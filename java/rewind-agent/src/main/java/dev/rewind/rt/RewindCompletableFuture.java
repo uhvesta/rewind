@@ -59,6 +59,33 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
     }
 
     @Override
+    public boolean complete(T value) {
+        boolean changed = super.complete(value);
+        if (changed) {
+            signalDone();
+        }
+        return changed;
+    }
+
+    @Override
+    public boolean completeExceptionally(Throwable ex) {
+        boolean changed = super.completeExceptionally(ex);
+        if (changed) {
+            signalDone();
+        }
+        return changed;
+    }
+
+    @Override
+    public boolean cancel(boolean mayInterruptIfRunning) {
+        boolean changed = super.cancel(mayInterruptIfRunning);
+        if (changed) {
+            signalDone();
+        }
+        return changed;
+    }
+
+    @Override
     public T get() throws InterruptedException, ExecutionException {
         if (Thread.interrupted()) {
             throw new InterruptedException();

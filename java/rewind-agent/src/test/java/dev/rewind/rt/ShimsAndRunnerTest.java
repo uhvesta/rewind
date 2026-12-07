@@ -803,4 +803,135 @@ class ShimsAndRunnerTest {
         };
         return loader.loadClass(binaryName);
     }
+
+    @Test
+    void scheduledExecutorShutdownCancelsPendingPeriodicTasksImmediately(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("periodic-shutdown");
+        cfg.seed = 37L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            RewindScheduledThreadPoolExecutor exec = new RewindScheduledThreadPoolExecutor(1);
+            AtomicInteger ticks = new AtomicInteger(0);
+            var periodic = exec.scheduleAtFixedRate(ticks::incrementAndGet, 5, 5, TimeUnit.SECONDS);
+            var fixedDelay = exec.scheduleWithFixedDelay(ticks::incrementAndGet, 10, 10, TimeUnit.SECONDS);
+            long beforeShutdownNs = sched.nanoTime();
+
+            exec.shutdown();
+            assertTrue(exec.awaitTermination(30, TimeUnit.SECONDS));
+            assertTrue(exec.isTerminated());
+            assertTrue(periodic.isCancelled());
+            assertTrue(fixedDelay.isCancelled());
+            assertEquals(0, ticks.get());
+            assertTrue(sched.nanoTime() - beforeShutdownNs < 1_000_000_000L,
+                    "awaitTermination should return immediately without advancing 30s virtual timeout");
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            assertEquals("pass", res.status);
+        }
+    }
+
+    @Test
+    void newCompletableFutureRewritesToCooperativeShimAndReplaysDeterministically(@TempDir Path dir) throws Exception {
+        Class<?> cfFactory = defineTransformedNewCompletableFutureFactory();
+
+        RewindScheduler.SessionResult rec = executeNewCompletableFutureSession(
+                cfFactory, dir.resolve("new-cf-run"), RewindScheduler.Mode.RUN, null, null);
+        RewindScheduler.SessionResult rep = executeNewCompletableFutureSession(
+                cfFactory,
+                dir.resolve("new-cf-replay"),
+                RewindScheduler.Mode.REPLAY,
+                dir.resolve("new-cf-run/schedule.bin"),
+                dir.resolve("new-cf-run/events.jsonl")
+        );
+
+        assertEquals("pass", rec.status);
+        assertEquals("pass", rep.status);
+        assertEquals(rec.eventHash, rep.eventHash);
+        assertTrue(rec.eventCount > 0);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static RewindScheduler.SessionResult executeNewCompletableFutureSession(
+            Class<?> cfFactory,
+            Path runDir,
+            RewindScheduler.Mode mode,
+            Path parentSchedule,
+            Path parentEvents
+    ) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = runDir;
+        cfg.mode = mode;
+        cfg.seed = 83L;
+        cfg.unmanagedBlockMs = 200L;
+        cfg.parentSchedulePath = parentSchedule;
+        cfg.parentEventsPath = parentEvents;
+
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        RewindScheduler.SessionResult res;
+        try {
+            CompletableFuture<String> cf1 = (CompletableFuture<String>) cfFactory.getMethod("newFuture").invoke(null);
+            CompletableFuture<String> cf2 = (CompletableFuture<String>) cfFactory.getMethod("newFuture").invoke(null);
+            assertInstanceOf(RewindCompletableFuture.class, cf1);
+            assertInstanceOf(RewindCompletableFuture.class, cf2);
+
+            RewindThread worker = new RewindThread(() -> {
+                RewindHooks.onStep("NewCfTest", "ShimsAndRunnerTest.java", 860, "line");
+                cf1.complete("from-get");
+                cf2.complete("from-join");
+            });
+            worker.start();
+
+            assertEquals("from-get", cf1.get(5, TimeUnit.SECONDS));
+            assertEquals("from-join", cf2.join());
+            RewindHooks.threadJoin(worker, "ShimsAndRunnerTest.java", 867);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            res = sched.endSession(err);
+            if (err == null) {
+                assertEquals("pass", res.status, () -> "Failure: " + (res.failure != null ? res.failure.message : res.status));
+            }
+        }
+        return res;
+    }
+
+    private static Class<?> defineTransformedNewCompletableFutureFactory() throws ClassNotFoundException {
+        String internalName = "sample/NewCfFactory";
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+
+        MethodVisitor mv = cw.visitMethod(
+                Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "newFuture",
+                "()Ljava/util/concurrent/CompletableFuture;",
+                null,
+                null
+        );
+        mv.visitCode();
+        mv.visitTypeInsn(Opcodes.NEW, "java/util/concurrent/CompletableFuture");
+        mv.visitInsn(Opcodes.DUP);
+        mv.visitMethodInsn(
+                Opcodes.INVOKESPECIAL,
+                "java/util/concurrent/CompletableFuture",
+                "<init>",
+                "()V",
+                false
+        );
+        mv.visitInsn(Opcodes.ARETURN);
+        mv.visitMaxs(2, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+
+        byte[] transformed = new RewindClassTransformer().transform(
+                null, ShimsAndRunnerTest.class.getClassLoader(), internalName, null, null, cw.toByteArray());
+        assertNotNull(transformed);
+        return defineSingleClass("sample.NewCfFactory", transformed);
+    }
 }

@@ -618,4 +618,68 @@ class RewindAgentTest {
                 null, RewindAgentTest.class.getClassLoader(), "sample/Java25Class", null, null, v25Writer.toByteArray());
         assertNotNull(transformedV25);
     }
+
+    @Test
+    void anonymousRandomSubclassRewritesSuperAndProducesDeterministicInts(@TempDir Path dir) throws Exception {
+        String subName = "sample/AnonRandomSub";
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, subName, null, "java/util/Random", null);
+
+        MethodVisitor init0 = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init0.visitCode();
+        init0.visitVarInsn(Opcodes.ALOAD, 0);
+        init0.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/Random", "<init>", "()V", false);
+        init0.visitInsn(Opcodes.RETURN);
+        init0.visitMaxs(1, 1);
+        init0.visitEnd();
+
+        MethodVisitor initSeed = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "(J)V", null, null);
+        initSeed.visitCode();
+        initSeed.visitVarInsn(Opcodes.ALOAD, 0);
+        initSeed.visitVarInsn(Opcodes.LLOAD, 1);
+        initSeed.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/Random", "<init>", "(J)V", false);
+        initSeed.visitInsn(Opcodes.RETURN);
+        initSeed.visitMaxs(3, 3);
+        initSeed.visitEnd();
+
+        MethodVisitor nextIntMv = cw.visitMethod(Opcodes.ACC_PUBLIC, "nextInt", "()I", null, null);
+        nextIntMv.visitCode();
+        nextIntMv.visitVarInsn(Opcodes.ALOAD, 0);
+        nextIntMv.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/Random", "nextInt", "()I", false);
+        nextIntMv.visitInsn(Opcodes.IRETURN);
+        nextIntMv.visitMaxs(1, 1);
+        nextIntMv.visitEnd();
+        cw.visitEnd();
+
+        byte[] transformed = new RewindClassTransformer().transform(
+                null, RewindAgentTest.class.getClassLoader(), subName, null, null, cw.toByteArray()
+        );
+        assertNotNull(transformed);
+        Class<?> subCls = defineClass("sample.AnonRandomSub", transformed, RewindAgentTest.class.getClassLoader());
+
+        int[] run1Vals = sampleAnonRandom(subCls, dir.resolve("rand1"), 91L);
+        int[] run2Vals = sampleAnonRandom(subCls, dir.resolve("rand2"), 91L);
+        assertArrayEquals(run1Vals, run2Vals);
+    }
+
+    private static int[] sampleAnonRandom(Class<?> subCls, Path runDir, long seed) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = runDir;
+        cfg.seed = seed;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            Random r0 = (Random) subCls.getConstructor().newInstance();
+            assertInstanceOf(RewindRandom.class, r0);
+            Random rSeeded = (Random) subCls.getConstructor(long.class).newInstance(12345L);
+            assertInstanceOf(RewindRandom.class, rSeeded);
+            return new int[]{r0.nextInt(), r0.nextInt(), rSeeded.nextInt()};
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            assertEquals("pass", res.status);
+        }
+    }
 }

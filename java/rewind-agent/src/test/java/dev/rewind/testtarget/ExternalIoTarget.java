@@ -2,6 +2,7 @@ package dev.rewind.testtarget;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URI;
 import java.net.URL;
@@ -9,6 +10,8 @@ import java.net.URLConnection;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
 
 /**
  * Helper class in a non-excluded package so RewindClassTransformer instruments its bytecode.
@@ -19,6 +22,24 @@ public final class ExternalIoTarget {
     public static void connectSocket(int port) throws IOException {
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress("127.0.0.1", port));
+        }
+    }
+
+    public static void connectSocketChannel(int port) throws IOException {
+        try (SocketChannel ch = SocketChannel.open()) {
+            ch.connect(new InetSocketAddress("127.0.0.1", port));
+        }
+    }
+
+    public static void acceptServerSocket(ServerSocket server) throws IOException {
+        try (Socket accepted = server.accept()) {
+            // closed immediately
+        }
+    }
+
+    public static void acceptServerSocketChannel(ServerSocketChannel server) throws IOException {
+        try (SocketChannel accepted = server.accept()) {
+            // closed immediately
         }
     }
 

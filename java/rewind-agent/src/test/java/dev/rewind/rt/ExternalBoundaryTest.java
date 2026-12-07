@@ -9,8 +9,11 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.InvocationTargetException;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.nio.channels.ServerSocketChannel;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -335,5 +338,86 @@ class ExternalBoundaryTest {
             assertEquals("pass", res.status);
         }
         return new FaultRunResult(outcomes, res.eventHash, res.virtualTimeNs, netFaults, procFaults);
+    }
+
+    @Test
+    void nioSocketChannelConnectAndServerAcceptEmitExternalIoAndRespectFailOnExternalIo(@TempDir Path dir)
+            throws Throwable {
+        Class<?> target = loadTransformedTarget();
+
+        // 1) detectExternalIo == true emits EXTERNAL_IO for SocketChannel.connect, ServerSocket.accept, ServerSocketChannel.accept
+        RewindScheduler.SessionConfig detectCfg = new RewindScheduler.SessionConfig();
+        detectCfg.runDir = dir.resolve("nio-detect");
+        detectCfg.seed = 41L;
+        detectCfg.detectExternalIo = true;
+
+        RewindScheduler detectSched = RewindScheduler.startSession(detectCfg);
+        Throwable detectErr = null;
+        try (ServerSocket serverSocket = new ServerSocket(0, 64, InetAddress.getLoopbackAddress());
+             ServerSocketChannel serverChannel = ServerSocketChannel.open()) {
+            serverChannel.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 64);
+            int sscPort = ((InetSocketAddress) serverChannel.getLocalAddress()).getPort();
+
+            invokeStatic(target, "connectSocketChannel", new Class<?>[]{int.class}, serverSocket.getLocalPort());
+            invokeStatic(target, "acceptServerSocket", new Class<?>[]{ServerSocket.class}, serverSocket);
+
+            try (Socket clientToSsc = new Socket(InetAddress.getLoopbackAddress(), sscPort)) {
+                assertTrue(clientToSsc.isConnected());
+                invokeStatic(target, "acceptServerSocketChannel",
+                        new Class<?>[]{ServerSocketChannel.class}, serverChannel);
+            }
+        } catch (Throwable t) {
+            detectErr = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = detectSched.endSession(detectErr);
+            assertEquals("pass", res.status);
+        }
+
+        List<EventLog.CanonicalEvent> detectEvents = EventLog.readAll(detectCfg.runDir.resolve("events.jsonl"));
+        List<String> detectOps = detectEvents.stream()
+                .filter(e -> e.kind == EventLog.EventKind.EXTERNAL_IO)
+                .map(e -> e.op)
+                .toList();
+        assertEquals(List.of("socket.connect", "socket.accept", "socket.accept"), detectOps);
+
+        // 2) failOnExternalIo == true throws IOException before connecting or accepting
+        RewindScheduler.SessionConfig failCfg = new RewindScheduler.SessionConfig();
+        failCfg.runDir = dir.resolve("nio-fail");
+        failCfg.seed = 43L;
+        failCfg.failOnExternalIo = true;
+
+        RewindScheduler failSched = RewindScheduler.startSession(failCfg);
+        Throwable failErr = null;
+        try (ServerSocket serverSocket = new ServerSocket(0, 64, InetAddress.getLoopbackAddress());
+             ServerSocketChannel serverChannel = ServerSocketChannel.open()) {
+            serverChannel.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 64);
+
+            IOException scEx = assertThrows(IOException.class, () ->
+                    invokeStatic(target, "connectSocketChannel", new Class<?>[]{int.class}, 65000));
+            assertTrue(scEx.getMessage().contains("unexpected external network I/O"));
+
+            IOException ssEx = assertThrows(IOException.class, () ->
+                    invokeStatic(target, "acceptServerSocket", new Class<?>[]{ServerSocket.class}, serverSocket));
+            assertTrue(ssEx.getMessage().contains("unexpected external network I/O"));
+
+            IOException sscEx = assertThrows(IOException.class, () ->
+                    invokeStatic(target, "acceptServerSocketChannel",
+                            new Class<?>[]{ServerSocketChannel.class}, serverChannel));
+            assertTrue(sscEx.getMessage().contains("unexpected external network I/O"));
+        } catch (Throwable t) {
+            failErr = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = failSched.endSession(failErr);
+            assertEquals("pass", res.status);
+        }
+
+        List<EventLog.CanonicalEvent> failEvents = EventLog.readAll(failCfg.runDir.resolve("events.jsonl"));
+        List<String> failOps = failEvents.stream()
+                .filter(e -> e.kind == EventLog.EventKind.EXTERNAL_IO)
+                .map(e -> e.op)
+                .toList();
+        assertEquals(List.of("socket.connect", "socket.accept", "socket.accept"), failOps);
     }
 }

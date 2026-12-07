@@ -166,9 +166,24 @@ public final class RewindExecutor extends AbstractExecutorService {
 
     @Override
     public void shutdown() {
+        List<RewindScheduledFuture<?>> toCancel = null;
         lock.lock();
         try {
             shutdown = true;
+            var it = queue.iterator();
+            while (it.hasNext()) {
+                QueueEntry entry = it.next();
+                if (entry.task instanceof RewindScheduledFuture<?>) {
+                    RewindScheduledFuture<?> sf = (RewindScheduledFuture<?>) entry.task;
+                    if (sf.periodic) {
+                        it.remove();
+                        if (toCancel == null) {
+                            toCancel = new ArrayList<>();
+                        }
+                        toCancel.add(sf);
+                    }
+                }
+            }
             notEmpty.signalAll();
             if (activeWorkers == 0 && queue.isEmpty()) {
                 terminatedCond.signalAll();
@@ -176,6 +191,11 @@ public final class RewindExecutor extends AbstractExecutorService {
         } finally {
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
+            }
+        }
+        if (toCancel != null) {
+            for (RewindScheduledFuture<?> sf : toCancel) {
+                sf.cancel(false);
             }
         }
     }
@@ -354,6 +374,7 @@ public final class RewindExecutor extends AbstractExecutorService {
         private final Callable<V> callable;
         private volatile long deadlineNs;
         private final long periodNs;
+        private final boolean periodic;
         private final RewindReentrantLock lock = new RewindReentrantLock();
         private final Condition doneCond = lock.newCondition();
         private boolean done = false;
@@ -367,6 +388,7 @@ public final class RewindExecutor extends AbstractExecutorService {
             this.callable = callable;
             this.deadlineNs = deadlineNs;
             this.periodNs = periodNs;
+            this.periodic = periodNs != 0L;
         }
 
         @Override
@@ -384,7 +406,7 @@ public final class RewindExecutor extends AbstractExecutorService {
             try {
                 if (isCancelled()) return;
                 V res = callable.call();
-                if (periodNs != 0L) {
+                if (periodic) {
                     lock.lock();
                     try {
                         runner = null;
@@ -448,7 +470,7 @@ public final class RewindExecutor extends AbstractExecutorService {
 
         @Override
         public boolean isPeriodic() {
-            return periodNs != 0L;
+            return periodic;
         }
 
         @Override

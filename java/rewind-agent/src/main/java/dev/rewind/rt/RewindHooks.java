@@ -755,6 +755,53 @@ public final class RewindHooks {
         socket.connect(endpoint, timeout);
     }
 
+    public static boolean socketChannelConnect(
+            java.nio.channels.SocketChannel channel,
+            java.net.SocketAddress endpoint,
+            String sourceFile,
+            int line) throws java.io.IOException {
+        if (RewindScheduler.isExternalBoundaryActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.onNetworkIo("socket.connect", fileLoc(sourceFile, line), String.valueOf(endpoint));
+            }
+        }
+        return channel.connect(endpoint);
+    }
+
+    public static java.nio.channels.SocketChannel serverSocketChannelAccept(
+            java.nio.channels.ServerSocketChannel channel,
+            String sourceFile,
+            int line) throws java.io.IOException {
+        if (RewindScheduler.isExternalBoundaryActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                String detail;
+                try {
+                    detail = String.valueOf(channel.getLocalAddress());
+                } catch (java.io.IOException ignored) {
+                    detail = String.valueOf(channel);
+                }
+                sched.onNetworkIo("socket.accept", fileLoc(sourceFile, line), detail);
+            }
+        }
+        return channel.accept();
+    }
+
+    public static java.net.Socket serverSocketAccept(
+            java.net.ServerSocket server,
+            String sourceFile,
+            int line) throws java.io.IOException {
+        if (RewindScheduler.isExternalBoundaryActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.onNetworkIo("socket.accept", fileLoc(sourceFile, line),
+                        String.valueOf(server.getLocalSocketAddress()));
+            }
+        }
+        return server.accept();
+    }
+
     public static java.net.URLConnection urlOpenConnection(java.net.URL url, String sourceFile, int line)
             throws java.io.IOException {
         if (RewindScheduler.isExternalBoundaryActive()) {
