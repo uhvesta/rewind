@@ -757,4 +757,63 @@ class CoreRtTest {
             assertEquals("pass", res.status);
         }
     }
+
+    @Test
+    void earlyThreadInterruptBeforeBodyEnterIsPreservedAcrossStartInterruptJoin(@TempDir Path dir) throws Exception {
+        boolean sawEntryInterrupt = false;
+        boolean sawAwaitInterrupt = false;
+        for (long seed = 1L; seed <= 20L; seed++) {
+            RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+            cfg.runDir = dir.resolve("early-interrupt-" + seed);
+            cfg.seed = seed;
+            cfg.strategy = (seed % 2 == 0) ? RewindScheduler.Strategy.RANDOM : RewindScheduler.Strategy.PCT;
+            cfg.depth = 3;
+            RewindScheduler sched = RewindScheduler.startSession(cfg);
+            Throwable err = null;
+            try {
+                RewindReentrantLock lock = new RewindReentrantLock();
+                Condition cond = lock.newCondition();
+                AtomicBoolean interruptedAtEntry = new AtomicBoolean(false);
+                AtomicBoolean interruptedInAwait = new AtomicBoolean(false);
+
+                RewindThread t = new RewindThread(() -> {
+                    if (Thread.currentThread().isInterrupted()) {
+                        interruptedAtEntry.set(true);
+                    }
+                    lock.lock();
+                    try {
+                        while (!Thread.currentThread().isInterrupted()) {
+                            cond.await();
+                        }
+                        interruptedInAwait.set(true);
+                    } catch (InterruptedException e) {
+                        interruptedInAwait.set(true);
+                    } finally {
+                        lock.unlock();
+                    }
+                });
+
+                t.start();
+                t.interrupt();
+                RewindHooks.threadJoin(t, "CoreRtTest.java", 790);
+
+                if (interruptedAtEntry.get()) {
+                    sawEntryInterrupt = true;
+                }
+                if (interruptedInAwait.get()) {
+                    sawAwaitInterrupt = true;
+                }
+                assertTrue(interruptedAtEntry.get() || interruptedInAwait.get(),
+                        "Expected T1 to observe interrupt on seed " + seed);
+            } catch (Throwable t) {
+                err = t;
+                throw t;
+            } finally {
+                RewindScheduler.SessionResult res = sched.endSession(err);
+                assertEquals("pass", res.status);
+            }
+        }
+        assertTrue(sawEntryInterrupt, "Expected at least one seed where T0 interrupted T1 before T1 entered run()");
+        assertTrue(sawAwaitInterrupt, "Expected T1 Condition.await() to observe InterruptedException cleanly");
+    }
 }

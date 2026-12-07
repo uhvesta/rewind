@@ -9,7 +9,6 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.Delayed;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RunnableScheduledFuture;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
@@ -17,10 +16,12 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.Condition;
 
 /**
- * Cooperative ScheduledExecutorService backed by RewindThread workers and
+ * Cooperative ExecutorService backed by RewindThread workers and
  * RewindReentrantLock/Condition so pool tasks execute deterministically without OS blocking.
+ * Does not implement ScheduledExecutorService directly; RewindScheduledThreadPoolExecutor
+ * delegates scheduled execution to an instance of this class.
  */
-public final class RewindExecutor extends AbstractExecutorService implements ScheduledExecutorService {
+public final class RewindExecutor extends AbstractExecutorService {
 
     private final int maxPoolSize;
     private final ThreadFactory threadFactory;
@@ -81,7 +82,9 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
         Thread t;
         if (threadFactory != null) {
             t = threadFactory.newThread(loop);
-            if (!(t instanceof RewindThread)) {
+            if (t == null) {
+                t = new RewindThread(loop, "rewind-pool-" + (workers.size() + 1));
+            } else if (!(t instanceof RewindThread)) {
                 RewindThread rt = new RewindThread(loop, t.getName());
                 rt.setDaemon(t.isDaemon());
                 if (t.getUncaughtExceptionHandler() != null) {
@@ -259,7 +262,6 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
         return new RewindScheduledFuture<>(this, callable, RewindHooks.nanoTime(), 0L);
     }
 
-    @Override
     public ScheduledFuture<?> schedule(Runnable command, long delay, TimeUnit unit) {
         return schedule(() -> {
             command.run();
@@ -267,7 +269,6 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
         }, delay, unit);
     }
 
-    @Override
     public <V> ScheduledFuture<V> schedule(Callable<V> callable, long delay, TimeUnit unit) {
         long delayNs = Math.max(0L, unit.toNanos(delay));
         long deadlineNs = RewindScheduler.satAdd(RewindHooks.nanoTime(), delayNs);
@@ -276,7 +277,6 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
         return future;
     }
 
-    @Override
     public ScheduledFuture<?> scheduleAtFixedRate(Runnable command, long initialDelay, long period, TimeUnit unit) {
         if (period <= 0L) throw new IllegalArgumentException();
         long initNs = Math.max(0L, unit.toNanos(initialDelay));
@@ -290,7 +290,6 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
         return future;
     }
 
-    @Override
     public ScheduledFuture<?> scheduleWithFixedDelay(Runnable command, long initialDelay, long delay, TimeUnit unit) {
         if (delay <= 0L) throw new IllegalArgumentException();
         long initNs = Math.max(0L, unit.toNanos(initialDelay));

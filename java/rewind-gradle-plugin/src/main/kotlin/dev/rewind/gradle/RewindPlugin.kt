@@ -212,17 +212,21 @@ abstract class RewindPlugin @Inject constructor(
             val activeSeed = taskOrderProp ?: ext.taskOrderSeed.orNull ?: if (requestedTaskOrder) 0L else null
 
             // Wire rewindTaskOrder to depend on subproject verification/test tasks (or all test tasks)
-            val subVerificationTasks = rootProject.subprojects.flatMap { sub ->
-                sub.tasks.matching { it.name == "test" || it.name == "check" }
-            }
-            val targetTasks = if (subVerificationTasks.isNotEmpty()) {
-                subVerificationTasks
-            } else {
-                rootProject.allprojects.flatMap { p ->
-                    p.tasks.matching { it.name == "test" }
-                }
-            }
+            // lazily without realizing unrelated tasks such as Spotless ratchet tasks.
             rewindTaskOrderTask.configure {
+                val subVerificationTasks = rootProject.subprojects.flatMap { sub ->
+                    listOfNotNull(
+                        runCatching { sub.tasks.findByName("test") }.getOrNull(),
+                        runCatching { sub.tasks.findByName("check") }.getOrNull()
+                    )
+                }
+                val targetTasks = if (subVerificationTasks.isNotEmpty()) {
+                    subVerificationTasks
+                } else {
+                    rootProject.allprojects.mapNotNull { p ->
+                        runCatching { p.tasks.findByName("test") }.getOrNull()
+                    }
+                }
                 dependsOn(targetTasks)
             }
 
@@ -245,7 +249,11 @@ abstract class RewindPlugin @Inject constructor(
     }
 
     private fun applyDeterministicTaskOrder(rootProject: Project, seed: Long) {
-        val allTasks = rootProject.allprojects.flatMap { it.tasks }.sortedBy { it.path }
+        val allTasks = rootProject.allprojects.flatMap { project ->
+            project.tasks.names.toList().mapNotNull { name ->
+                runCatching { project.tasks.getByName(name) }.getOrNull()
+            }
+        }.sortedBy { it.path }
         if (allTasks.size <= 1) return
 
         val byPath = allTasks.associateBy { it.path }

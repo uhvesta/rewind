@@ -1,6 +1,7 @@
 package dev.rewind.agent;
 
 import dev.rewind.rt.RewindExecutor;
+import dev.rewind.rt.RewindHooks;
 import dev.rewind.rt.RewindRandom;
 import dev.rewind.rt.RewindReentrantLock;
 import dev.rewind.rt.RewindScheduler;
@@ -388,6 +389,94 @@ class RewindAgentTest {
                 RewindAgentTest.class.getClassLoader());
         VerifyError jupVe = assertThrows(VerifyError.class, () -> JUnitPlatformInvoker.tryRun(jupCls, "boom"));
         assertEquals("jupiter verify error", jupVe.getMessage());
+    }
+
+    @Test
+    void innerTryCatchInClinitAndSynchronizedMethodIsNotShadowedByOuterHandler(@TempDir Path dir) throws Exception {
+        String internalName = "sample/ClinitAndSyncInnerCatch";
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "clinitCaught", "Z", null, null).visitEnd();
+
+        // <clinit>: try { Class.forName("does.not.exist.Foo"); } catch (ClassNotFoundException ignored) { clinitCaught = true; }
+        MethodVisitor clinit = cw.visitMethod(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+        clinit.visitCode();
+        Label cTryStart = new Label();
+        Label cTryEnd = new Label();
+        Label cCatch = new Label();
+        Label cAfter = new Label();
+        clinit.visitTryCatchBlock(cTryStart, cTryEnd, cCatch, "java/lang/ClassNotFoundException");
+        clinit.visitLabel(cTryStart);
+        clinit.visitLdcInsn("does.not.exist.Foo");
+        clinit.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Class", "forName", "(Ljava/lang/String;)Ljava/lang/Class;", false);
+        clinit.visitInsn(Opcodes.POP);
+        clinit.visitLabel(cTryEnd);
+        clinit.visitJumpInsn(Opcodes.GOTO, cAfter);
+        clinit.visitLabel(cCatch);
+        clinit.visitVarInsn(Opcodes.ASTORE, 0);
+        clinit.visitInsn(Opcodes.ICONST_1);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "clinitCaught", "Z");
+        clinit.visitLabel(cAfter);
+        clinit.visitInsn(Opcodes.RETURN);
+        clinit.visitMaxs(1, 1);
+        clinit.visitEnd();
+
+        // public static synchronized boolean syncCatch()
+        MethodVisitor syncMv = cw.visitMethod(
+                Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_SYNCHRONIZED,
+                "syncCatch", "()Z", null, null);
+        syncMv.visitCode();
+        Label sTryStart = new Label();
+        Label sTryEnd = new Label();
+        Label sCatch = new Label();
+        syncMv.visitTryCatchBlock(sTryStart, sTryEnd, sCatch, "java/lang/ClassNotFoundException");
+        syncMv.visitLabel(sTryStart);
+        syncMv.visitLdcInsn("does.not.exist.Foo");
+        syncMv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Class", "forName", "(Ljava/lang/String;)Ljava/lang/Class;", false);
+        syncMv.visitInsn(Opcodes.POP);
+        syncMv.visitInsn(Opcodes.ICONST_0);
+        syncMv.visitLabel(sTryEnd);
+        syncMv.visitInsn(Opcodes.IRETURN);
+        syncMv.visitLabel(sCatch);
+        syncMv.visitVarInsn(Opcodes.ASTORE, 0);
+        syncMv.visitInsn(Opcodes.ICONST_1);
+        syncMv.visitInsn(Opcodes.IRETURN);
+        syncMv.visitMaxs(1, 1);
+        syncMv.visitEnd();
+        cw.visitEnd();
+
+        byte[] transformed = new RewindClassTransformer().transform(
+                null, RewindAgentTest.class.getClassLoader(), internalName, null, null, cw.toByteArray());
+        assertNotNull(transformed);
+        Class<?> cls = defineClass("sample.ClinitAndSyncInnerCatch", transformed, RewindAgentTest.class.getClassLoader());
+
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("inner-catch");
+        cfg.seed = 11L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            assertTrue(cls.getField("clinitCaught").getBoolean(null));
+            assertEquals(Boolean.TRUE, cls.getMethod("syncCatch").invoke(null));
+            // Verify monitor was cleanly exited by calling syncCatch() a second time from another thread
+            AtomicBoolean secondCall = new AtomicBoolean(false);
+            RewindThread worker = new RewindThread(() -> {
+                try {
+                    secondCall.set((Boolean) cls.getMethod("syncCatch").invoke(null));
+                } catch (Throwable t) {
+                    throw new RuntimeException(t);
+                }
+            });
+            worker.start();
+            RewindHooks.threadJoin(worker, "RewindAgentTest.java", 470);
+            assertTrue(secondCall.get());
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            assertEquals("pass", res.status);
+        }
     }
 
     private static Class<?> defineClass(String binaryName, byte[] bytes, ClassLoader parent) throws ClassNotFoundException {

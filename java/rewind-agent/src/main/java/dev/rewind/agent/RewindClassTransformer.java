@@ -433,7 +433,6 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 tryStart = new Label();
                 tryEnd = new Label();
                 catchHandler = new Label();
-                mv.visitTryCatchBlock(tryStart, tryEnd, catchHandler, null);
                 mv.visitLabel(tryStart);
             }
         }
@@ -475,6 +474,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onClinitExit", "()V", false);
                 }
                 mv.visitInsn(Opcodes.ATHROW);
+                mv.visitTryCatchBlock(tryStart, tryEnd, catchHandler, null);
             }
             super.visitMaxs(maxStack, maxLocals);
         }

@@ -10,7 +10,10 @@ import org.objectweb.asm.Opcodes;
 import java.nio.file.Path;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -556,5 +559,60 @@ class ShimsAndRunnerTest {
         }
         blockedWaiter.join(2000);
         assertNull(abortUncaught.get(), () -> "Unexpected uncaught exception: " + abortUncaught.get());
+    }
+
+    @Test
+    void executorsFactoriesReturnExpectedScheduledAndNonScheduledTypes(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("executors-types");
+        cfg.seed = 29L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            ScheduledExecutorService scheduledPool = RewindHooks.newScheduledThreadPool(1);
+            ScheduledExecutorService scheduledPoolWithFactory = RewindHooks.newScheduledThreadPool(1, RewindThread::new);
+            ScheduledExecutorService singleScheduled = RewindHooks.newSingleThreadScheduledExecutor();
+            ScheduledExecutorService singleScheduledWithFactory = RewindHooks.newSingleThreadScheduledExecutor(RewindThread::new);
+
+            assertInstanceOf(ScheduledThreadPoolExecutor.class, scheduledPool);
+            assertInstanceOf(RewindScheduledThreadPoolExecutor.class, scheduledPool);
+            assertInstanceOf(ScheduledThreadPoolExecutor.class, scheduledPoolWithFactory);
+            assertInstanceOf(ScheduledThreadPoolExecutor.class, singleScheduled);
+            assertInstanceOf(ScheduledThreadPoolExecutor.class, singleScheduledWithFactory);
+
+            // Casting to ScheduledThreadPoolExecutor (as Reactor does) must succeed and execute tasks
+            ScheduledThreadPoolExecutor castPool = (ScheduledThreadPoolExecutor) scheduledPool;
+            assertEquals(42, castPool.schedule(() -> 42, 10, TimeUnit.MILLISECONDS).get(2, TimeUnit.SECONDS));
+
+            ExecutorService singleExec = RewindHooks.newSingleThreadExecutor();
+            ExecutorService singleExecWithFactory = RewindHooks.newSingleThreadExecutor(RewindThread::new);
+            ExecutorService fixedExec = RewindHooks.newFixedThreadPool(2);
+            ExecutorService cachedExec = RewindHooks.newCachedThreadPool();
+            ExecutorService virtualExec = RewindHooks.newVirtualThreadPerTaskExecutor();
+
+            assertFalse(singleExec instanceof ScheduledExecutorService);
+            assertFalse(singleExecWithFactory instanceof ScheduledExecutorService);
+            assertFalse(fixedExec instanceof ScheduledExecutorService);
+            assertFalse(cachedExec instanceof ScheduledExecutorService);
+            assertFalse(virtualExec instanceof ScheduledExecutorService);
+
+            assertEquals("ok", singleExec.submit(() -> "ok").get(2, TimeUnit.SECONDS));
+
+            scheduledPool.shutdownNow();
+            scheduledPoolWithFactory.shutdownNow();
+            singleScheduled.shutdownNow();
+            singleScheduledWithFactory.shutdownNow();
+            singleExec.shutdownNow();
+            singleExecWithFactory.shutdownNow();
+            fixedExec.shutdownNow();
+            cachedExec.shutdownNow();
+            virtualExec.shutdownNow();
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            assertEquals("pass", res.status);
+        }
     }
 }

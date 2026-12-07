@@ -596,22 +596,22 @@ public final class RewindHooks {
 
     public static ScheduledExecutorService newScheduledThreadPool(int corePoolSize) {
         if (!RewindScheduler.isActive()) return Executors.newScheduledThreadPool(corePoolSize);
-        return new RewindExecutor(Math.max(1, corePoolSize), null);
+        return new RewindScheduledThreadPoolExecutor(corePoolSize);
     }
 
     public static ScheduledExecutorService newScheduledThreadPool(int corePoolSize, java.util.concurrent.ThreadFactory threadFactory) {
         if (!RewindScheduler.isActive()) return Executors.newScheduledThreadPool(corePoolSize, threadFactory);
-        return new RewindExecutor(Math.max(1, corePoolSize), threadFactory);
+        return new RewindScheduledThreadPoolExecutor(corePoolSize, threadFactory);
     }
 
     public static ScheduledExecutorService newSingleThreadScheduledExecutor() {
         if (!RewindScheduler.isActive()) return Executors.newSingleThreadScheduledExecutor();
-        return new RewindExecutor(1, null);
+        return new RewindScheduledThreadPoolExecutor(1);
     }
 
     public static ScheduledExecutorService newSingleThreadScheduledExecutor(java.util.concurrent.ThreadFactory threadFactory) {
         if (!RewindScheduler.isActive()) return Executors.newSingleThreadScheduledExecutor(threadFactory);
-        return new RewindExecutor(1, threadFactory);
+        return new RewindScheduledThreadPoolExecutor(1, threadFactory);
     }
 
     public static RewindExecutor commonPool() {
