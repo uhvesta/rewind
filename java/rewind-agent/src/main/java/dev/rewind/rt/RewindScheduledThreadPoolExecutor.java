@@ -46,22 +46,22 @@ public class RewindScheduledThreadPoolExecutor extends ScheduledThreadPoolExecut
 
     @Override
     public void execute(Runnable command) {
-        delegate.execute(command);
+        schedule(command, 0L, TimeUnit.NANOSECONDS);
     }
 
     @Override
     public Future<?> submit(Runnable task) {
-        return delegate.submit(task);
+        return schedule(task, 0L, TimeUnit.NANOSECONDS);
     }
 
     @Override
     public <T> Future<T> submit(Runnable task, T result) {
-        return delegate.submit(task, result);
+        return schedule(Executors.callable(task, result), 0L, TimeUnit.NANOSECONDS);
     }
 
     @Override
     public <T> Future<T> submit(Callable<T> task) {
-        return delegate.submit(task);
+        return schedule(task, 0L, TimeUnit.NANOSECONDS);
     }
 
     @Override

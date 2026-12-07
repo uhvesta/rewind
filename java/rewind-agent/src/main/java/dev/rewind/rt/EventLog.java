@@ -1,6 +1,7 @@
 package dev.rewind.rt;
 
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
@@ -90,17 +91,28 @@ public final class EventLog implements AutoCloseable {
         }
     }
 
-    private final OutputStream out;
+    private final Path path;
+    private OutputStream out;
+    private ByteArrayOutputStream deferredBuf;
     private final MessageDigest digest;
     private long eventCount = 0;
     private String cachedHash = null;
 
     public EventLog(Path path) throws IOException {
-        Path parent = path.getParent();
-        if (parent != null) {
-            Files.createDirectories(parent);
+        this(path, false);
+    }
+
+    public EventLog(Path path, boolean deferFileWrite) throws IOException {
+        this.path = path;
+        if (deferFileWrite) {
+            this.deferredBuf = new ByteArrayOutputStream(4096);
+        } else {
+            Path parent = path.getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
+            this.out = new BufferedOutputStream(Files.newOutputStream(path), 8192);
         }
-        this.out = new BufferedOutputStream(Files.newOutputStream(path), 8192);
         try {
             this.digest = MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException e) {
@@ -110,10 +122,27 @@ public final class EventLog implements AutoCloseable {
 
     public void append(CanonicalEvent event) throws IOException {
         byte[] bytes = event.toCanonicalLine().getBytes(StandardCharsets.UTF_8);
-        out.write(bytes);
+        if (out != null) {
+            out.write(bytes);
+        } else if (deferredBuf != null) {
+            deferredBuf.write(bytes);
+        }
         digest.update(bytes);
         eventCount++;
         cachedHash = null;
+    }
+
+    public void materializeIfDeferred() throws IOException {
+        if (out == null && deferredBuf != null) {
+            Path parent = path.getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
+            out = new BufferedOutputStream(Files.newOutputStream(path), 8192);
+            deferredBuf.writeTo(out);
+            deferredBuf = null;
+            out.flush();
+        }
     }
 
     public long getEventCount() {
@@ -121,7 +150,9 @@ public final class EventLog implements AutoCloseable {
     }
 
     public void flush() throws IOException {
-        out.flush();
+        if (out != null) {
+            out.flush();
+        }
     }
 
     public String getEventHash() {
@@ -138,8 +169,12 @@ public final class EventLog implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
-        out.flush();
-        out.close();
+        deferredBuf = null;
+        if (out != null) {
+            out.flush();
+            out.close();
+            out = null;
+        }
     }
 
     public static List<CanonicalEvent> readAll(Path path) throws IOException {

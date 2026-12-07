@@ -218,6 +218,14 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+fn default_granularity() -> String {
+    "full".to_string()
+}
+
+fn is_default_granularity(g: &str) -> bool {
+    g.is_empty() || g == "full"
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunRecord {
@@ -250,6 +258,8 @@ pub struct RunRecord {
     pub fail_on_external_io: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fault_inject: Vec<String>,
+    #[serde(default = "default_granularity", skip_serializing_if = "is_default_granularity")]
+    pub granularity: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -277,6 +287,8 @@ pub struct WorkerConfig {
     pub fail_on_external_io: bool,
     #[serde(default)]
     pub fault_inject: Vec<String>,
+    #[serde(default = "default_granularity")]
+    pub granularity: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -355,11 +367,13 @@ mod tests {
         assert!(!rec.detect_external_io);
         assert!(!rec.fail_on_external_io);
         assert!(rec.fault_inject.is_empty());
+        assert_eq!(rec.granularity, "full");
 
         let reserialized = serde_json::to_string(&rec).unwrap();
         assert!(!reserialized.contains("detectExternalIo"));
         assert!(!reserialized.contains("failOnExternalIo"));
         assert!(!reserialized.contains("faultInject"));
+        assert!(!reserialized.contains("granularity"));
 
         let mut rec_with_flags = rec;
         rec_with_flags.detect_external_io = true;
@@ -405,5 +419,6 @@ mod tests {
         assert!(!cfg.detect_external_io);
         assert!(!cfg.fail_on_external_io);
         assert!(cfg.fault_inject.is_empty());
+        assert_eq!(cfg.granularity, "full");
     }
 }

@@ -128,6 +128,7 @@ pub fn analyze_failure(
                 detect_external_io: template_req.detect_external_io,
                 fail_on_external_io: template_req.fail_on_external_io,
                 fault_inject: template_req.fault_inject.clone(),
+                granularity: template_req.granularity.clone(),
             }
         };
 
@@ -455,6 +456,7 @@ fi
             detect_external_io: false,
             fail_on_external_io: false,
             fault_inject: Vec::new(),
+            granularity: "full".to_string(),
         };
 
         let mut pass_req = base_req.clone();
@@ -514,6 +516,7 @@ fi
             detect_external_io: false,
             fail_on_external_io: false,
             fault_inject: Vec::new(),
+            granularity: "full".to_string(),
         };
 
         let run_with_jobs = |jobs: Option<usize>| -> AnalysisResult {
@@ -671,6 +674,7 @@ fi
             detect_external_io: false,
             fail_on_external_io: false,
             fault_inject: Vec::new(),
+            granularity: "full".to_string(),
         };
         store.write_run_record(&run_dir, &fail_rec).unwrap();
 
@@ -692,6 +696,7 @@ fi
             detect_external_io: false,
             fail_on_external_io: false,
             fault_inject: Vec::new(),
+            granularity: "full".to_string(),
         };
 
         let analysis = analyze_failure(

@@ -16,6 +16,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -111,7 +113,7 @@ public final class RewindRunner {
             return;
         }
 
-        if (isJUnitPlatformAvailable() && JUnitPlatformInvoker.tryRun(clazz, methodName)) {
+        if (isJUnitPlatformEngineAvailable() && JUnitPlatformInvoker.tryRun(clazz, methodName)) {
             return;
         }
 
@@ -149,12 +151,12 @@ public final class RewindRunner {
         return true;
     }
 
-    private static boolean isJUnitPlatformAvailable() {
+    private static boolean isJUnitPlatformEngineAvailable() {
         return isRunnerClassAvailable(
-                "org.junit.platform.launcher.core.LauncherFactory",
-                "org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder",
-                "org.junit.platform.launcher.Launcher",
-                "org.junit.platform.launcher.TestPlan"
+                "org.junit.platform.engine.TestEngine",
+                "org.junit.platform.engine.EngineDiscoveryRequest",
+                "org.junit.platform.engine.ExecutionRequest",
+                "org.junit.platform.engine.discovery.DiscoverySelectors"
         );
     }
 
@@ -179,7 +181,9 @@ public final class RewindRunner {
             invokeLifecycleAndTest(clazz, tm);
             ranAny = true;
         }
-        for (Class<?> inner : clazz.getDeclaredClasses()) {
+        Class<?>[] declaredClasses = clazz.getDeclaredClasses();
+        Arrays.sort(declaredClasses, Comparator.comparing(Class::getName));
+        for (Class<?> inner : declaredClasses) {
             if (hasAnnotation(inner, "org.junit.jupiter.api.Nested") && runJupiterFallbackClass(inner)) {
                 ranAny = true;
             }
@@ -238,10 +242,18 @@ public final class RewindRunner {
         }
     }
 
+    private static Method[] sortedDeclaredMethods(Class<?> c) {
+        Method[] methods = c.getDeclaredMethods();
+        Arrays.sort(methods, Comparator
+                .comparing(Method::getName)
+                .thenComparing(m -> Arrays.toString(m.getParameterTypes())));
+        return methods;
+    }
+
     private static Method findMethodByName(Class<?> clazz, String name) {
         Class<?> cur = clazz;
         while (cur != null && cur != Object.class) {
-            for (Method m : cur.getDeclaredMethods()) {
+            for (Method m : sortedDeclaredMethods(cur)) {
                 if (m.getName().equals(name) && m.getParameterCount() == 0) {
                     return m;
                 }
@@ -251,11 +263,11 @@ public final class RewindRunner {
         return null;
     }
 
-    private static List<Method> findMethodsWithAnnotation(Class<?> clazz, String annotationName) {
+    static List<Method> findMethodsWithAnnotation(Class<?> clazz, String annotationName) {
         List<Method> result = new ArrayList<>();
         Class<?> cur = clazz;
         while (cur != null && cur != Object.class) {
-            for (Method m : cur.getDeclaredMethods()) {
+            for (Method m : sortedDeclaredMethods(cur)) {
                 if (hasAnnotation(m, annotationName)) {
                     result.add(m);
                 }
@@ -265,7 +277,7 @@ public final class RewindRunner {
         return result;
     }
 
-    private static List<Method> findLifecycleMethods(Class<?> clazz, String annotationName) {
+    static List<Method> findLifecycleMethods(Class<?> clazz, String annotationName) {
         List<Class<?>> hierarchy = new ArrayList<>();
         Class<?> cur = clazz;
         while (cur != null && cur != Object.class) {
@@ -274,7 +286,7 @@ public final class RewindRunner {
         }
         List<Method> result = new ArrayList<>();
         for (Class<?> c : hierarchy) {
-            for (Method m : c.getDeclaredMethods()) {
+            for (Method m : sortedDeclaredMethods(c)) {
                 if (hasAnnotation(m, annotationName)) {
                     result.add(m);
                 }

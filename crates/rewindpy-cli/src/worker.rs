@@ -80,6 +80,7 @@ mod tests {
             detect_external_io: false,
             fail_on_external_io: false,
             fault_inject: Vec::new(),
+            granularity: "full".to_string(),
         };
         let cmd = worker
             .build_command(&req, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))

@@ -141,6 +141,26 @@ bazel test --config=rewind //...
 
 ---
 
+## Reproducible Builds & Tests (Gradle Plugin)
+
+Enable everyday reproducible builds and tests with automatic random 63-bit seed recording and a one-line reproducer command on any failure:
+
+```kotlin
+// build.gradle.kts (or pass `-I ~/.rewind/gradle/rewind-init.gradle.kts -Prewind.tier=fast`)
+plugins {
+    id("dev.rewind.jvm")
+}
+rewind { tier.set("fast") }
+```
+
+| Tier | Enables | Expected Overhead | When to Use |
+|---|---|---|---|
+| `fast` | `granularity="sync"`, `reuseForks=true`, `preserveCache=true`, `autoSeed=true`, `recordEvents="onFailure"` | Low (sync-point scheduling, cached builds, reused test JVMs) | Everyday local builds & PR CI with instant seed reproducers |
+| `balanced` | `granularity="full"`, `reuseForks=true`, `preserveCache=false`, `autoSeed=true`, `recordEvents="onFailure"` | Medium (bytecode-level preemption, reused test JVMs) | Nightly / pre-merge concurrency & task-order checks |
+| `comprehensive` | `granularity="full"`, `reuseForks=false`, `preserveCache=false`, `autoSeed=false`, `recordEvents="always"` | High (fresh JVM per test, full event logs, uncached tasks) | Deep race hunting, `rewindCheck`, and exact `replay` / `fork` debugging |
+
+---
+
 ## Performance (10-Core Apple Silicon, 50 Schedules)
 
 | Target | 50 Schedules (Fixed) | 50 Schedules (Buggy + Deciding-Step Search) | Virtual-Clock Speedup (`timeout`) |

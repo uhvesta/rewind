@@ -2,16 +2,22 @@ package dev.rewind.rt;
 
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Method;
 import java.net.ProtocolFamily;
 import java.net.SocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.DatagramChannel;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -23,6 +29,7 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
@@ -68,6 +75,55 @@ public final class RewindHooks {
     private static final ReferenceQueue<Object> FALLBACK_QUEUE = new ReferenceQueue<>();
     private static final Map<WeakIdentityKey, FallbackMonitor> FALLBACK_MONITORS = new HashMap<>();
     private static final ThreadLocal<Integer> SESSION_MONITOR_DEPTH = ThreadLocal.withInitial(() -> 0);
+
+    private static final Object SELECTOR_LOCK = new Object();
+    private static final ReferenceQueue<Object> SELECTOR_QUEUE = new ReferenceQueue<>();
+    private static final Map<WeakIdentityKey, AtomicBoolean> SELECTOR_WAKEUPS = new HashMap<>();
+
+    private static final Method THREAD_IS_VIRTUAL_METHOD = resolveMethod(Thread.class, "isVirtual");
+    private static final Method START_VIRTUAL_THREAD_METHOD = resolveMethod(Thread.class, "startVirtualThread", Runnable.class);
+    private static final Method NEW_VIRTUAL_THREAD_EXECUTOR_METHOD = resolveMethod(Executors.class, "newVirtualThreadPerTaskExecutor");
+    private static final Method NEW_THREAD_PER_TASK_EXECUTOR_METHOD = resolveMethod(Executors.class, "newThreadPerTaskExecutor", ThreadFactory.class);
+    private static final Runnable NOOP_RUNNABLE = () -> {};
+
+    private static Method resolveMethod(Class<?> owner, String name, Class<?>... params) {
+        try {
+            return owner.getMethod(name, params);
+        } catch (NoSuchMethodException e) {
+            return null;
+        }
+    }
+
+    private static void expungeStaleSelectorsLocked() {
+        WeakIdentityKey ref;
+        while ((ref = (WeakIdentityKey) SELECTOR_QUEUE.poll()) != null) {
+            SELECTOR_WAKEUPS.remove(ref);
+        }
+    }
+
+    private static void markSelectorWokenUp(Selector sel) {
+        if (sel == null) return;
+        synchronized (SELECTOR_LOCK) {
+            expungeStaleSelectorsLocked();
+            WeakIdentityKey lookup = new WeakIdentityKey(sel, null);
+            AtomicBoolean flag = SELECTOR_WAKEUPS.get(lookup);
+            if (flag == null) {
+                flag = new AtomicBoolean(true);
+                SELECTOR_WAKEUPS.put(new WeakIdentityKey(sel, SELECTOR_QUEUE), flag);
+            } else {
+                flag.set(true);
+            }
+        }
+    }
+
+    static boolean consumeSelectorWakeup(Selector sel) {
+        if (sel == null) return false;
+        synchronized (SELECTOR_LOCK) {
+            expungeStaleSelectorsLocked();
+            AtomicBoolean flag = SELECTOR_WAKEUPS.get(new WeakIdentityKey(sel, null));
+            return flag != null && flag.getAndSet(false);
+        }
+    }
 
     private static void expungeStaleMonitorsLocked() {
         WeakIdentityKey ref;
@@ -436,6 +492,150 @@ public final class RewindHooks {
         return sched != null ? sched.isThreadAlive(target) : target.isAlive();
     }
 
+    public static boolean threadIsVirtual(Thread target) {
+        if (target == null) {
+            throw new NullPointerException();
+        }
+        if (target instanceof RewindThread) {
+            return ((RewindThread) target).isVirtualFlag();
+        }
+        if (THREAD_IS_VIRTUAL_METHOD != null) {
+            try {
+                return (Boolean) THREAD_IS_VIRTUAL_METHOD.invoke(target);
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    public static Thread.State threadGetState(Thread target) {
+        if (target == null) {
+            throw new NullPointerException();
+        }
+        if (!RewindScheduler.isActive()) {
+            return target.getState();
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        return sched != null ? sched.getThreadState(target) : target.getState();
+    }
+
+    public static Thread startVirtualThread(Runnable task) {
+        if (task == null) {
+            throw new NullPointerException();
+        }
+        if (!RewindScheduler.isActive()) {
+            if (START_VIRTUAL_THREAD_METHOD != null) {
+                try {
+                    return (Thread) START_VIRTUAL_THREAD_METHOD.invoke(null, task);
+                } catch (Throwable t) {
+                    if (t.getCause() instanceof RuntimeException) {
+                        throw (RuntimeException) t.getCause();
+                    }
+                    if (t.getCause() instanceof Error) {
+                        throw (Error) t.getCause();
+                    }
+                }
+            }
+            Thread t = new Thread(task);
+            t.setDaemon(true);
+            t.start();
+            return t;
+        }
+        RewindThread rt = new RewindThread(task);
+        rt.setVirtualFlag(true);
+        rt.setDaemon(true);
+        rt.start();
+        return rt;
+    }
+
+    public static Thread builderStart(Object builder, Runnable task) {
+        if (builder == null || task == null) {
+            throw new NullPointerException();
+        }
+        if (!RewindScheduler.isActive()) {
+            try {
+                Method m = builder.getClass().getMethod("start", Runnable.class);
+                m.setAccessible(true);
+                return (Thread) m.invoke(builder, task);
+            } catch (Throwable t) {
+                Throwable cause = t.getCause() != null ? t.getCause() : t;
+                if (cause instanceof RuntimeException) throw (RuntimeException) cause;
+                if (cause instanceof Error) throw (Error) cause;
+                throw new RuntimeException(cause);
+            }
+        }
+        Thread rt = builderUnstarted(builder, task);
+        rt.start();
+        return rt;
+    }
+
+    public static Thread builderUnstarted(Object builder, Runnable task) {
+        if (builder == null || task == null) {
+            throw new NullPointerException();
+        }
+        Thread template = null;
+        try {
+            Method m = builder.getClass().getMethod("unstarted", Runnable.class);
+            m.setAccessible(true);
+            template = (Thread) m.invoke(builder, NOOP_RUNNABLE);
+        } catch (Throwable ignored) {
+        }
+        boolean isVirtual = template != null
+                ? threadIsVirtual(template)
+                : builder.getClass().getName().contains("VirtualThread");
+        RewindThread rt = (template != null && template.getName() != null && !template.getName().isEmpty())
+                ? new RewindThread(task, template.getName())
+                : new RewindThread(task);
+        rt.setDaemon(isVirtual || (template != null && template.isDaemon()));
+        if (template != null && template.getUncaughtExceptionHandler() != null) {
+            rt.setUncaughtExceptionHandler(template.getUncaughtExceptionHandler());
+        }
+        rt.setVirtualFlag(isVirtual);
+        return rt;
+    }
+
+    public static ThreadFactory builderFactory(Object builder) {
+        if (builder == null) {
+            throw new NullPointerException();
+        }
+        ThreadFactory realFactory;
+        try {
+            Method m = builder.getClass().getMethod("factory");
+            m.setAccessible(true);
+            realFactory = (ThreadFactory) m.invoke(builder);
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            if (cause instanceof RuntimeException) throw (RuntimeException) cause;
+            if (cause instanceof Error) throw (Error) cause;
+            throw new RuntimeException(cause);
+        }
+        boolean builderIsVirtual = builder.getClass().getName().contains("VirtualThread");
+        return r -> {
+            Thread template = realFactory.newThread(r);
+            if (!RewindScheduler.isActive()) {
+                return template;
+            }
+            if (template instanceof RewindThread) {
+                if (builderIsVirtual) {
+                    ((RewindThread) template).setVirtualFlag(true);
+                    template.setDaemon(true);
+                }
+                return template;
+            }
+            boolean isVirtual = builderIsVirtual || (template != null && threadIsVirtual(template));
+            String name = template != null ? template.getName() : null;
+            RewindThread rt = (name != null && !name.isEmpty())
+                    ? new RewindThread(r, name)
+                    : new RewindThread(r);
+            rt.setDaemon(isVirtual || (template != null && template.isDaemon()));
+            if (template != null && template.getUncaughtExceptionHandler() != null) {
+                rt.setUncaughtExceptionHandler(template.getUncaughtExceptionHandler());
+            }
+            rt.setVirtualFlag(isVirtual);
+            return rt;
+        };
+    }
+
     public static boolean threadHoldsLock(Object obj) {
         if (obj == null) {
             throw new NullPointerException();
@@ -538,6 +738,86 @@ public final class RewindHooks {
         if (!RewindScheduler.isActive()) return System.currentTimeMillis();
         RewindScheduler sched = RewindScheduler.current();
         return sched != null ? sched.currentTimeMillis() : System.currentTimeMillis();
+    }
+
+    public static Instant instantNow() {
+        if (!RewindScheduler.isActive()) return Instant.now();
+        RewindScheduler sched = RewindScheduler.current();
+        return sched != null ? sched.currentInstant() : Instant.now();
+    }
+
+    public static Clock clockSystemUTC() {
+        return RewindClock.UTC;
+    }
+
+    public static Clock clockSystemDefaultZone() {
+        return new RewindClock(ZoneId.systemDefault());
+    }
+
+    public static Clock clockSystem(ZoneId zone) {
+        Objects.requireNonNull(zone, "zone");
+        if (ZoneOffset.UTC.equals(zone)) {
+            return RewindClock.UTC;
+        }
+        return new RewindClock(zone);
+    }
+
+    private static final class RewindClock extends Clock implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+        static final RewindClock UTC = new RewindClock(ZoneOffset.UTC);
+
+        private final ZoneId zone;
+
+        RewindClock(ZoneId zone) {
+            this.zone = Objects.requireNonNull(zone, "zone");
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return zone;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            Objects.requireNonNull(zone, "zone");
+            if (zone.equals(this.zone)) {
+                return this;
+            }
+            return ZoneOffset.UTC.equals(zone) ? UTC : new RewindClock(zone);
+        }
+
+        @Override
+        public long millis() {
+            if (!RewindScheduler.isActive()) {
+                return Clock.system(zone).millis();
+            }
+            return RewindHooks.currentTimeMillis();
+        }
+
+        @Override
+        public Instant instant() {
+            if (!RewindScheduler.isActive()) {
+                return Clock.system(zone).instant();
+            }
+            return RewindHooks.instantNow();
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) return true;
+            if (!(obj instanceof RewindClock)) return false;
+            return zone.equals(((RewindClock) obj).zone);
+        }
+
+        @Override
+        public int hashCode() {
+            return zone.hashCode() + 1;
+        }
+
+        @Override
+        public String toString() {
+            return "RewindClock[" + zone + "]";
+        }
     }
 
     public static long nextUserSeed() {
@@ -652,8 +932,32 @@ public final class RewindHooks {
     }
 
     public static ExecutorService newVirtualThreadPerTaskExecutor() {
-        if (!RewindScheduler.isActive()) return Executors.newCachedThreadPool();
-        return new RewindExecutor(64, null);
+        if (!RewindScheduler.isActive()) {
+            if (NEW_VIRTUAL_THREAD_EXECUTOR_METHOD != null) {
+                try {
+                    return (ExecutorService) NEW_VIRTUAL_THREAD_EXECUTOR_METHOD.invoke(null);
+                } catch (Throwable ignored) {
+                }
+            }
+            return Executors.newCachedThreadPool();
+        }
+        return new RewindExecutor(64, null, true);
+    }
+
+    public static ExecutorService newThreadPerTaskExecutor(ThreadFactory threadFactory) {
+        if (threadFactory == null) {
+            throw new NullPointerException();
+        }
+        if (!RewindScheduler.isActive()) {
+            if (NEW_THREAD_PER_TASK_EXECUTOR_METHOD != null) {
+                try {
+                    return (ExecutorService) NEW_THREAD_PER_TASK_EXECUTOR_METHOD.invoke(null, threadFactory);
+                } catch (Throwable ignored) {
+                }
+            }
+            return Executors.newCachedThreadPool(threadFactory);
+        }
+        return new RewindExecutor(64, threadFactory, false);
     }
 
     public static ScheduledExecutorService newScheduledThreadPool(int corePoolSize) {
@@ -1059,11 +1363,24 @@ public final class RewindHooks {
         return Selector.open();
     }
 
+    public static Selector selectorWakeup(Selector sel) {
+        if (sel != null) {
+            markSelectorWokenUp(sel);
+        }
+        return sel.wakeup();
+    }
+
     public static int selectorSelect(Selector sel, String sourceFile, int line) throws java.io.IOException {
         if (RewindScheduler.isExternalBoundaryActive()) {
             RewindScheduler sched = RewindScheduler.current();
             if (sched != null) {
                 sched.onNetworkIo("selector.select", fileLoc(sourceFile, line), "");
+            }
+        }
+        if (RewindScheduler.isActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null && sched.liveThreadCount > 1) {
+                return sched.cooperativeSelect(sel, null, 0L, fileLoc(sourceFile, line));
             }
         }
         return sel.select();
@@ -1074,6 +1391,12 @@ public final class RewindHooks {
             RewindScheduler sched = RewindScheduler.current();
             if (sched != null) {
                 sched.onNetworkIo("selector.select", fileLoc(sourceFile, line), "timeout=" + timeout);
+            }
+        }
+        if (RewindScheduler.isActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null && sched.liveThreadCount > 1) {
+                return sched.cooperativeSelect(sel, null, timeout, fileLoc(sourceFile, line));
             }
         }
         return sel.select(timeout);
@@ -1087,6 +1410,12 @@ public final class RewindHooks {
                 sched.onNetworkIo("selector.select", fileLoc(sourceFile, line), "");
             }
         }
+        if (RewindScheduler.isActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null && sched.liveThreadCount > 1) {
+                return sched.cooperativeSelect(sel, action, 0L, fileLoc(sourceFile, line));
+            }
+        }
         return sel.select(action);
     }
 
@@ -1097,6 +1426,12 @@ public final class RewindHooks {
             RewindScheduler sched = RewindScheduler.current();
             if (sched != null) {
                 sched.onNetworkIo("selector.select", fileLoc(sourceFile, line), "timeout=" + timeout);
+            }
+        }
+        if (RewindScheduler.isActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null && sched.liveThreadCount > 1) {
+                return sched.cooperativeSelect(sel, action, timeout, fileLoc(sourceFile, line));
             }
         }
         return sel.select(action, timeout);

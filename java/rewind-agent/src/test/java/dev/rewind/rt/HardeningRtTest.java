@@ -1,0 +1,297 @@
+package dev.rewind.rt;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.lang.ref.WeakReference;
+import java.nio.ByteBuffer;
+import java.nio.channels.Pipe;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.Selector;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.Condition;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class HardeningRtTest {
+
+    @Test
+    void weakIdentityMapsDoNotPinSynchronizedLockedOrHashedObjectsAcrossGc(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("weak-gc");
+        cfg.seed = 5L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            WeakReference<Object> monRef = useAndDropMonitor(sched);
+            WeakReference<RewindReentrantLock> lockRef = useAndDropLockAndCondition();
+            WeakReference<Object> hashRef = useAndDropIdentityHash(sched);
+
+            for (int i = 0; i < 15 && (monRef.get() != null || lockRef.get() != null || hashRef.get() != null); i++) {
+                System.gc();
+                Thread.sleep(20L);
+                // Trigger map access so ReferenceQueue entries are expunged
+                sched.identityHashCode(new Object());
+            }
+
+            assertNull(monRef.get(), "VirtualMonitor map must not strongly pin synchronized objects");
+            assertNull(lockRef.get(), "VirtualLock/Condition maps must not strongly pin lock objects");
+            assertNull(hashRef.get(), "identityHashes map must not strongly pin hashed objects");
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    private static WeakReference<Object> useAndDropMonitor(RewindScheduler sched) {
+        Object obj = new Object();
+        sched.monitorEnter(obj, "HardeningRtTest.java:56");
+        sched.monitorExit(obj, "HardeningRtTest.java:57");
+        return new WeakReference<>(obj);
+    }
+
+    private static WeakReference<RewindReentrantLock> useAndDropLockAndCondition() {
+        RewindReentrantLock lock = new RewindReentrantLock();
+        Condition cond = lock.newCondition();
+        lock.lock();
+        try {
+            cond.signalAll();
+        } finally {
+            lock.unlock();
+        }
+        return new WeakReference<>(lock);
+    }
+
+    private static WeakReference<Object> useAndDropIdentityHash(RewindScheduler sched) {
+        Object obj = new Object();
+        assertTrue(sched.identityHashCode(obj) > 0);
+        return new WeakReference<>(obj);
+    }
+
+    private static final class ContextAwareScheduledPool extends RewindScheduledThreadPoolExecutor {
+        final ThreadLocal<String> context;
+        final AtomicInteger scheduleRunnableCalls = new AtomicInteger(0);
+        final AtomicInteger scheduleCallableCalls = new AtomicInteger(0);
+
+        ContextAwareScheduledPool(int corePoolSize, ThreadLocal<String> context) {
+            super(corePoolSize);
+            this.context = context;
+        }
+
+        @Override
+        public ScheduledFuture<?> schedule(Runnable command, long delay, TimeUnit unit) {
+            scheduleRunnableCalls.incrementAndGet();
+            String captured = context.get();
+            return super.schedule(() -> {
+                String prev = context.get();
+                context.set(captured);
+                try {
+                    command.run();
+                } finally {
+                    if (prev == null) context.remove();
+                    else context.set(prev);
+                }
+            }, delay, unit);
+        }
+
+        @Override
+        public <V> ScheduledFuture<V> schedule(Callable<V> callable, long delay, TimeUnit unit) {
+            scheduleCallableCalls.incrementAndGet();
+            String captured = context.get();
+            return super.schedule(() -> {
+                String prev = context.get();
+                context.set(captured);
+                try {
+                    return callable.call();
+                } finally {
+                    if (prev == null) context.remove();
+                    else context.set(prev);
+                }
+            }, delay, unit);
+        }
+    }
+
+    @Test
+    void scheduledThreadPoolExecutorExecuteAndSubmitDelegateToScheduleForSubclassContextPropagation(@TempDir Path dir)
+            throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("stpe-delegate");
+        cfg.seed = 11L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            ThreadLocal<String> ctx = new ThreadLocal<>();
+            ContextAwareScheduledPool pool = new ContextAwareScheduledPool(1, ctx);
+            List<String> observed = new ArrayList<>();
+            RewindCountDownLatch execDone = new RewindCountDownLatch(1);
+
+            ctx.set("req-1");
+            pool.execute(() -> {
+                observed.add("exec:" + ctx.get());
+                execDone.countDown();
+            });
+            execDone.await();
+
+            ctx.set("req-2");
+            Future<?> f1 = pool.submit(() -> {
+                observed.add("submitRun:" + ctx.get());
+            });
+            f1.get();
+
+            ctx.set("req-3");
+            Future<String> f2 = pool.submit(() -> {
+                observed.add("submitRunRes:" + ctx.get());
+            }, "ok");
+            assertEquals("ok", f2.get());
+
+            ctx.set("req-4");
+            Future<String> f3 = pool.submit(() -> "submitCall:" + ctx.get());
+            observed.add(f3.get());
+            ctx.remove();
+
+            assertEquals(List.of("exec:req-1", "submitRun:req-2", "submitRunRes:req-3", "submitCall:req-4"), observed);
+            assertEquals(2, pool.scheduleRunnableCalls.get());
+            assertEquals(2, pool.scheduleCallableCalls.get());
+            pool.shutdown();
+            assertTrue(pool.awaitTermination(2, TimeUnit.SECONDS));
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            if (err == null) {
+                assertEquals("pass", res.status);
+            }
+        }
+    }
+
+    @Test
+    void selectorSelectReleasesSchedulerTurnCooperativelyWithoutHanging(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("selector-coop");
+        cfg.seed = 23L;
+        cfg.unmanagedBlockMs = 300L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        Pipe pipe = Pipe.open();
+        try (Selector selector = Selector.open();
+             Pipe.SourceChannel source = pipe.source();
+             Pipe.SinkChannel sink = pipe.sink()) {
+            source.configureBlocking(false);
+            source.register(selector, SelectionKey.OP_READ);
+
+            AtomicInteger selectedCount = new AtomicInteger(0);
+            AtomicBoolean wokenResultZeroOk = new AtomicBoolean(false);
+            RewindCountDownLatch readyToSelect = new RewindCountDownLatch(1);
+
+            // T1 calls blocking selectorSelect() while T0 is alive; T1 must yield turn so T0 can wake and write!
+            RewindThread loopThread = new RewindThread(() -> {
+                try {
+                    readyToSelect.countDown();
+                    int wokenKeys = RewindHooks.selectorSelect(selector, "HardeningRtTest.java", 180);
+                    wokenResultZeroOk.set(wokenKeys >= 0);
+
+                    int dataKeys = RewindHooks.selectorSelect(selector, 5000L, "HardeningRtTest.java", 183);
+                    selectedCount.set(dataKeys);
+                    selector.selectedKeys().clear();
+                } catch (Throwable t) {
+                    fail(t);
+                }
+            });
+            loopThread.start();
+            readyToSelect.await();
+
+            // Wake selector via RewindHooks.selectorWakeup, then send a byte down the pipe
+            RewindHooks.threadSleep(5L, "HardeningRtTest.java", 193);
+            RewindHooks.selectorWakeup(selector);
+            RewindHooks.threadSleep(5L, "HardeningRtTest.java", 195);
+            sink.write(ByteBuffer.wrap(new byte[]{42}));
+
+            RewindHooks.threadJoin(loopThread, "HardeningRtTest.java", 198);
+            assertTrue(wokenResultZeroOk.get());
+            assertEquals(1, selectedCount.get());
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    @Test
+    void recordEventsPropertySupportsNeverAndOnFailureModes(@TempDir Path dir) throws Exception {
+        String prev = System.getProperty("rewind.recordEvents");
+        try {
+            // 1) never: no events.jsonl on pass or fail
+            System.setProperty("rewind.recordEvents", "never");
+            Path neverPassDir = dir.resolve("never-pass");
+            RewindScheduler.SessionConfig cfgNever = new RewindScheduler.SessionConfig();
+            cfgNever.runDir = neverPassDir;
+            RewindScheduler s1 = RewindScheduler.startSession(cfgNever);
+            RewindScheduler.SessionResult r1 = s1.endSession(null);
+            assertEquals("pass", r1.status);
+            assertEquals(0L, r1.eventCount);
+            assertFalse(Files.exists(neverPassDir.resolve("events.jsonl")));
+
+            // 2) onFailure + pass: no events.jsonl written on disk, but eventCount/hash populated
+            System.setProperty("rewind.recordEvents", "onFailure");
+            Path onFailPassDir = dir.resolve("onfail-pass");
+            RewindScheduler.SessionConfig cfgPass = new RewindScheduler.SessionConfig();
+            cfgPass.runDir = onFailPassDir;
+            RewindScheduler s2 = RewindScheduler.startSession(cfgPass);
+            s2.identityHashCode(new Object());
+            RewindScheduler.SessionResult r2 = s2.endSession(null);
+            assertEquals("pass", r2.status);
+            assertTrue(r2.eventCount >= 2L);
+            assertFalse(r2.eventHash.isEmpty());
+            assertFalse(Files.exists(onFailPassDir.resolve("events.jsonl")));
+
+            // 3) onFailure + failure: events.jsonl IS written on disk
+            Path onFailFailDir = dir.resolve("onfail-fail");
+            RewindScheduler.SessionConfig cfgFail = new RewindScheduler.SessionConfig();
+            cfgFail.runDir = onFailFailDir;
+            RewindScheduler s3 = RewindScheduler.startSession(cfgFail);
+            RewindScheduler.SessionResult r3 = s3.endSession(new AssertionError("boom"));
+            assertEquals("fail", r3.status);
+            Path eventsFile = onFailFailDir.resolve("events.jsonl");
+            assertTrue(Files.isRegularFile(eventsFile));
+            List<EventLog.CanonicalEvent> events = EventLog.readAll(eventsFile);
+            assertEquals(r3.eventCount, events.size());
+        } finally {
+            if (prev == null) System.clearProperty("rewind.recordEvents");
+            else System.setProperty("rewind.recordEvents", prev);
+        }
+    }
+
+    @Test
+    void stepZeroStartupGracePreventsUnmanagedBlockingFalsePositiveRegardlessOfThreadState(@TempDir Path dir)
+            throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("step0-grace");
+        cfg.unmanagedBlockMs = 80L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            // While step == 0, put T0 in TIMED_WAITING (uninstrumented parkNanos) longer than unmanagedBlockMs (80ms)
+            // but well under the 10s step-0 startup grace.
+            java.util.concurrent.locks.LockSupport.parkNanos(250_000_000L);
+            assertFalse(sched.isAborted(), "Step-0 startup grace must prevent unmanaged_blocking during setup");
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+}

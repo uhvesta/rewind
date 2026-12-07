@@ -1077,6 +1077,7 @@ mod tests {
             detect_external_io: false,
             fail_on_external_io: false,
             fault_inject: Vec::new(),
+            granularity: "full".to_string(),
         }
     }
 

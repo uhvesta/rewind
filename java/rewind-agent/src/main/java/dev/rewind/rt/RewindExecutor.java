@@ -25,6 +25,7 @@ public final class RewindExecutor extends AbstractExecutorService {
 
     private final int maxPoolSize;
     private final ThreadFactory threadFactory;
+    private final boolean virtualThreads;
     private final RewindReentrantLock lock = new RewindReentrantLock();
     private final Condition notEmpty = lock.newCondition();
     private final Condition terminatedCond = lock.newCondition();
@@ -36,8 +37,13 @@ public final class RewindExecutor extends AbstractExecutorService {
     private int activeWorkers = 0;
 
     public RewindExecutor(int poolSize, ThreadFactory threadFactory) {
+        this(poolSize, threadFactory, false);
+    }
+
+    public RewindExecutor(int poolSize, ThreadFactory threadFactory, boolean virtualThreads) {
         this.maxPoolSize = Math.max(1, poolSize);
         this.threadFactory = threadFactory;
+        this.virtualThreads = virtualThreads;
     }
 
     @Override
@@ -80,13 +86,18 @@ public final class RewindExecutor extends AbstractExecutorService {
     private void spawnWorkerLocked() {
         Runnable loop = this::workerLoop;
         Thread t;
+        boolean markVirtual = virtualThreads;
         if (threadFactory != null) {
             t = threadFactory.newThread(loop);
             if (t == null) {
                 t = new RewindThread(loop, "rewind-pool-" + (workers.size() + 1));
-            } else if (!(t instanceof RewindThread)) {
+            } else if (t instanceof RewindThread) {
+                markVirtual = markVirtual || ((RewindThread) t).isVirtualFlag();
+            } else {
+                boolean wasVirtual = RewindHooks.threadIsVirtual(t);
+                markVirtual = markVirtual || wasVirtual;
                 RewindThread rt = new RewindThread(loop, t.getName());
-                rt.setDaemon(t.isDaemon());
+                rt.setDaemon(t.isDaemon() || wasVirtual);
                 if (t.getUncaughtExceptionHandler() != null) {
                     rt.setUncaughtExceptionHandler(t.getUncaughtExceptionHandler());
                 }
@@ -94,6 +105,10 @@ public final class RewindExecutor extends AbstractExecutorService {
             }
         } else {
             t = new RewindThread(loop, "rewind-pool-" + (workers.size() + 1));
+        }
+        if (markVirtual && t instanceof RewindThread) {
+            ((RewindThread) t).setVirtualFlag(true);
+            t.setDaemon(true);
         }
         workers.add(t);
         activeWorkers++;
@@ -283,6 +298,7 @@ public final class RewindExecutor extends AbstractExecutorService {
     }
 
     public ScheduledFuture<?> schedule(Runnable command, long delay, TimeUnit unit) {
+        if (command == null || unit == null) throw new NullPointerException();
         return schedule(() -> {
             command.run();
             return null;
@@ -290,6 +306,7 @@ public final class RewindExecutor extends AbstractExecutorService {
     }
 
     public <V> ScheduledFuture<V> schedule(Callable<V> callable, long delay, TimeUnit unit) {
+        if (callable == null || unit == null) throw new NullPointerException();
         long delayNs = Math.max(0L, unit.toNanos(delay));
         long deadlineNs = RewindScheduler.satAdd(RewindHooks.nanoTime(), delayNs);
         RewindScheduledFuture<V> future = new RewindScheduledFuture<>(this, callable, deadlineNs, 0L);
@@ -298,6 +315,7 @@ public final class RewindExecutor extends AbstractExecutorService {
     }
 
     public ScheduledFuture<?> scheduleAtFixedRate(Runnable command, long initialDelay, long period, TimeUnit unit) {
+        if (command == null || unit == null) throw new NullPointerException();
         if (period <= 0L) throw new IllegalArgumentException();
         long initNs = Math.max(0L, unit.toNanos(initialDelay));
         long periodNs = Math.max(1L, unit.toNanos(period));
@@ -311,6 +329,7 @@ public final class RewindExecutor extends AbstractExecutorService {
     }
 
     public ScheduledFuture<?> scheduleWithFixedDelay(Runnable command, long initialDelay, long delay, TimeUnit unit) {
+        if (command == null || unit == null) throw new NullPointerException();
         if (delay <= 0L) throw new IllegalArgumentException();
         long initNs = Math.max(0L, unit.toNanos(initialDelay));
         long delayNs = Math.max(1L, unit.toNanos(delay));

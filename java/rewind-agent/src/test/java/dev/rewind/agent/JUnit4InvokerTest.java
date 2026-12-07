@@ -2,11 +2,15 @@ package dev.rewind.agent;
 
 import org.junit.After;
 import org.junit.Before;
+import org.junit.BeforeClass;
+import org.junit.Ignore;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TestRule;
 import org.junit.rules.Timeout;
 import org.junit.runner.Description;
+import org.junit.runner.RunWith;
+import org.junit.runners.JUnit4;
 import org.junit.runners.model.Statement;
 
 import java.util.ArrayList;
@@ -64,6 +68,28 @@ class JUnit4InvokerTest {
         }
     }
 
+    @Ignore("class-level ignore")
+    public static class IgnoredJUnit4Target {
+        @BeforeClass
+        public static void shouldNotRunBeforeClass() {
+            fail("Ignored class @BeforeClass must not run");
+        }
+
+        @Test
+        public void shouldNotRunTest() {
+            fail("Ignored class @Test must not run");
+        }
+    }
+
+    @Ignore("class-level ignore with RunWith")
+    @RunWith(JUnit4.class)
+    public static class IgnoredRunWithJUnit4Target {
+        @Test
+        public void shouldNotRunTest() {
+            fail("Ignored @RunWith class @Test must not run");
+        }
+    }
+
     @org.junit.jupiter.api.Test
     void runsJUnit4MethodWithRulesAndStrippedTimeout() throws Throwable {
         SampleJUnit4Target.EVENTS.clear();
@@ -89,5 +115,12 @@ class JUnit4InvokerTest {
         assertTrue(JUnit4Invoker.tryRun(SampleJUnit4Target.class, null));
         assertTrue(SampleJUnit4Target.EVENTS.contains("test"));
         assertTrue(JUnit4Invoker.tryRun(SampleJUnit4Target.class, "expectedExceptionPasses"));
+    }
+
+    @org.junit.jupiter.api.Test
+    void skipsClassLevelIgnoredJUnit4TargetsWithoutRunningLifecycleOrTests() throws Throwable {
+        assertTrue(JUnit4Invoker.tryRun(IgnoredJUnit4Target.class, null));
+        assertTrue(JUnit4Invoker.tryRun(IgnoredJUnit4Target.class, "shouldNotRunTest"));
+        assertTrue(JUnit4Invoker.tryRun(IgnoredRunWithJUnit4Target.class, null));
     }
 }

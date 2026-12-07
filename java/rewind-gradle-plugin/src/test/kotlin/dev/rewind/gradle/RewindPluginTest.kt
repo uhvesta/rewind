@@ -463,4 +463,223 @@ class RewindPluginTest {
             "Expected -Drewind.pluginJar=${fakePluginJar.absolutePath} in child args: $childArgs"
         )
     }
+
+    @Test
+    fun `rewindCheck runs per target class collects failures and formats keep-passing with K`(@TempDir projectDir: File) {
+        val invocationsFile = File(projectDir, "invocations.txt")
+        val fakeRewindBin = File(projectDir, "fake-rewindjvm.sh").apply {
+            writeText(
+                """
+                #!/usr/bin/env sh
+                printf '%s\n' "$*" >> "${invocationsFile.absolutePath}"
+                for arg in "$@"; do
+                  if [ "${'$'}arg" = "sample.AlphaTest" ]; then
+                    echo '{"status":"fail","target":"sample.AlphaTest"}'
+                    exit 1
+                  fi
+                done
+                echo '{"status":"pass"}'
+                """.trimIndent()
+            )
+            setExecutable(true)
+        }
+
+        File(projectDir, "src/test/java/sample/AlphaTest.java").apply {
+            parentFile.mkdirs()
+            writeText("package sample;\npublic class AlphaTest { public void a() {} }\n")
+        }
+        File(projectDir, "src/test/java/sample/BetaTest.java").apply {
+            parentFile.mkdirs()
+            writeText("package sample;\npublic class BetaTest { public void b() {} }\n")
+        }
+
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"multi-target-test\"")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+                id("dev.rewind.jvm")
+            }
+            """.trimIndent()
+        )
+
+        val result = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                "rewindCheck",
+                "-Prewind.rewindBinary=${fakeRewindBin.absolutePath}",
+                "-Prewind.keepPassing=true",
+                "-Prewind.granularity=sync"
+            )
+            .buildAndFail()
+
+        assertTrue(invocationsFile.isFile, "Expected fake rewindjvm invocations file")
+        val calls = invocationsFile.readLines()
+        assertEquals(2, calls.size, "Expected 1 CLI invocation per target class, got: $calls")
+        assertTrue(calls[0].endsWith("-- sample.AlphaTest"), "Expected first call for AlphaTest: ${calls[0]}")
+        assertTrue(calls[1].endsWith("-- sample.BetaTest"), "Expected second call for BetaTest: ${calls[1]}")
+        assertTrue(calls.all { it.contains("--keep-passing 1") }, "Expected --keep-passing 1 in all calls: $calls")
+        assertTrue(calls.all { it.contains("--granularity sync") }, "Expected --granularity sync in all calls: $calls")
+
+        assertTrue(result.output.contains("passed=1/2, failed=1/2"), "Expected summary in output: ${result.output}")
+        val reportHtml = File(projectDir, "build/reports/rewind/index.html")
+        assertTrue(reportHtml.isFile, "Expected combined HTML report")
+        val reportText = reportHtml.readText()
+        assertTrue(reportText.contains("sample.AlphaTest"))
+        assertTrue(reportText.contains("sample.BetaTest"))
+    }
+
+    @Test
+    fun `tier presets and overrides resolve cleanly while preserving backward-compatible defaults`(@TempDir tempDir: File) {
+        val defaultProj = ProjectBuilder.builder().withProjectDir(File(tempDir, "default").apply { mkdirs() }).build()
+        defaultProj.plugins.apply(RewindPlugin::class.java)
+        val defaultExt = defaultProj.extensions.getByType(RewindExtension::class.java)
+        val defaultSettings = RewindPlugin.resolveEffectiveSettings(defaultProj, defaultExt)
+        assertEquals("full", defaultSettings.granularity)
+        assertEquals("always", defaultSettings.recordEvents)
+        assertFalse(defaultSettings.reuseForks)
+        assertFalse(defaultSettings.preserveCache)
+        assertFalse(defaultSettings.autoSeed)
+
+        val fastProj = ProjectBuilder.builder().withProjectDir(File(tempDir, "fast").apply { mkdirs() }).build()
+        fastProj.plugins.apply(RewindPlugin::class.java)
+        val fastExt = fastProj.extensions.getByType(RewindExtension::class.java)
+        fastExt.tier.set("fast")
+        val fastSettings = RewindPlugin.resolveEffectiveSettings(fastProj, fastExt)
+        assertEquals("sync", fastSettings.granularity)
+        assertEquals("onFailure", fastSettings.recordEvents)
+        assertTrue(fastSettings.reuseForks)
+        assertTrue(fastSettings.preserveCache)
+        assertTrue(fastSettings.autoSeed)
+
+        fastExt.reuseForks.set(false)
+        assertFalse(RewindPlugin.resolveEffectiveSettings(fastProj, fastExt).reuseForks)
+
+        val balancedProj = ProjectBuilder.builder().withProjectDir(File(tempDir, "balanced").apply { mkdirs() }).build()
+        balancedProj.plugins.apply(RewindPlugin::class.java)
+        val balancedExt = balancedProj.extensions.getByType(RewindExtension::class.java)
+        balancedExt.tier.set("balanced")
+        val balancedSettings = RewindPlugin.resolveEffectiveSettings(balancedProj, balancedExt)
+        assertEquals("full", balancedSettings.granularity)
+        assertEquals("onFailure", balancedSettings.recordEvents)
+        assertTrue(balancedSettings.reuseForks)
+        assertFalse(balancedSettings.preserveCache)
+        assertTrue(balancedSettings.autoSeed)
+
+        val compProj = ProjectBuilder.builder().withProjectDir(File(tempDir, "comp").apply { mkdirs() }).build()
+        compProj.plugins.apply(RewindPlugin::class.java)
+        val compExt = compProj.extensions.getByType(RewindExtension::class.java)
+        compExt.tier.set("comprehensive")
+        val compSettings = RewindPlugin.resolveEffectiveSettings(compProj, compExt)
+        assertEquals("full", compSettings.granularity)
+        assertEquals("always", compSettings.recordEvents)
+        assertFalse(compSettings.reuseForks)
+        assertFalse(compSettings.preserveCache)
+        assertFalse(compSettings.autoSeed)
+
+        // CLI -Prewind.tier overrides extension tier
+        compProj.extensions.extraProperties.set("rewind.tier", "fast")
+        val overridden = RewindPlugin.resolveEffectiveSettings(compProj, compExt)
+        assertEquals("sync", overridden.granularity)
+        assertTrue(overridden.reuseForks)
+        assertTrue(overridden.preserveCache)
+        assertTrue(overridden.autoSeed)
+    }
+
+    @Test
+    fun `fast tier configures Test forks granularity recordEvents and autoSeed`(@TempDir projectDir: File) {
+        val fakeAgent = File(projectDir, "fake-agent.jar").apply { writeText("stub") }
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"fast-tier-test\"")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+                id("dev.rewind.jvm")
+            }
+
+            tasks.test {
+                forkEvery = 10
+                maxParallelForks = 4
+            }
+
+            rewind {
+                tier.set("fast")
+                agentJar.set(file("${fakeAgent.absolutePath}"))
+            }
+
+            tasks.register("inspectTestConfig") {
+                doLast {
+                    val t = tasks.test.get()
+                    println("FORK_EVERY=" + t.forkEvery)
+                    println("MAX_PARALLEL_FORKS=" + t.maxParallelForks)
+                    println("JVM_ARGS=" + t.allJvmArgs.joinToString("|"))
+                }
+            }
+            """.trimIndent()
+        )
+
+        val fastResult = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("inspectTestConfig", "-Prewind.enabled=true")
+            .build()
+
+        assertTrue(fastResult.output.contains("FORK_EVERY=10"), fastResult.output)
+        assertTrue(fastResult.output.contains("MAX_PARALLEL_FORKS=4"), fastResult.output)
+        assertTrue(fastResult.output.contains("-Drewind.granularity=sync"), fastResult.output)
+        assertTrue(fastResult.output.contains("-Drewind.recordEvents=onFailure"), fastResult.output)
+        assertTrue(
+            Regex("""-Drewind\.seed=\d+""").containsMatchIn(fastResult.output),
+            "Expected auto-generated -Drewind.seed in ${fastResult.output}"
+        )
+
+        val compResult = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("inspectTestConfig", "-Prewind.enabled=true", "-Prewind.tier=comprehensive")
+            .build()
+
+        assertTrue(compResult.output.contains("FORK_EVERY=1"), compResult.output)
+        assertTrue(compResult.output.contains("MAX_PARALLEL_FORKS=1"), compResult.output)
+        assertTrue(compResult.output.contains("-Drewind.granularity=full"), compResult.output)
+        assertTrue(compResult.output.contains("-Drewind.recordEvents=always"), compResult.output)
+        assertTrue(compResult.output.contains("-Drewind.seed=0"), compResult.output)
+    }
+
+    @Test
+    fun `autoSeed logs taskOrderSeed reproducer on Level 2 build failure`(@TempDir projectDir: File) {
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"autoseed-level2-test\"")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            import org.gradle.api.GradleException
+
+            plugins {
+                java
+                id("dev.rewind.jvm")
+            }
+
+            rewind {
+                autoSeed.set(true)
+                preserveCache.set(true)
+            }
+
+            tasks.register("boom") {
+                doLast { throw GradleException("simulated build failure") }
+            }
+            """.trimIndent()
+        )
+
+        val result = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("boom")
+            .buildAndFail()
+
+        assertTrue(
+            Regex("""\[rewind] Task order seed: \d+ \(reproduce with -Prewind\.taskOrderSeed=\d+\)""")
+                .containsMatchIn(result.output),
+            "Expected taskOrderSeed reproducer in output: ${result.output}"
+        )
+    }
 }

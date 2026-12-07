@@ -19,10 +19,12 @@ public final class FieldMetaCache {
     private static final class ClassMeta {
         final String superName;
         final Set<String> skipFields;
+        final Set<String> volatileFields;
 
-        ClassMeta(String superName, Set<String> skipFields) {
+        ClassMeta(String superName, Set<String> skipFields, Set<String> volatileFields) {
             this.superName = superName;
             this.skipFields = skipFields;
+            this.volatileFields = volatileFields;
         }
     }
 
@@ -40,6 +42,29 @@ public final class FieldMetaCache {
                 break;
             }
             if (meta.skipFields.contains(fieldName)) {
+                return true;
+            }
+            cur = meta.superName;
+            depth++;
+        }
+        return false;
+    }
+
+    public boolean isVolatileField(ClassLoader loader, String ownerInternalName, String fieldName) {
+        if (fieldName.startsWith("$")) {
+            return false;
+        }
+        String cur = ownerInternalName;
+        int depth = 0;
+        while (cur != null && !"java/lang/Object".equals(cur) && depth < 32) {
+            ClassMeta meta = getMeta(loader, cur);
+            if (meta == null) {
+                break;
+            }
+            if (meta.skipFields.contains(fieldName)) {
+                return false;
+            }
+            if (meta.volatileFields.contains(fieldName)) {
                 return true;
             }
             cur = meta.superName;
@@ -68,6 +93,12 @@ public final class FieldMetaCache {
         return false;
     }
 
+    void registerClassMeta(String internalName, String superName, Set<String> skipFields, Set<String> volatileFields) {
+        if (internalName != null) {
+            cache.put(internalName, new ClassMeta(superName, Set.copyOf(skipFields), Set.copyOf(volatileFields)));
+        }
+    }
+
     private ClassMeta getMeta(ClassLoader loader, String internalName) {
         return cache.computeIfAbsent(internalName, name -> loadMeta(loader, name));
     }
@@ -82,12 +113,13 @@ public final class FieldMetaCache {
             in = ClassLoader.getSystemResourceAsStream(resource);
         }
         if (in == null) {
-            return new ClassMeta(null, Set.of());
+            return new ClassMeta(null, Set.of(), Set.of());
         }
         try (InputStream stream = in) {
             ClassReader cr = new ClassReader(stream);
             String[] superHolder = new String[1];
             Set<String> skip = new HashSet<>();
+            Set<String> volatiles = new HashSet<>();
             cr.accept(new ClassVisitor(Opcodes.ASM9) {
                 @Override
                 public void visit(int version, int access, String name, String signature, String superName, String[] interfaces) {
@@ -98,13 +130,15 @@ public final class FieldMetaCache {
                 public FieldVisitor visitField(int access, String name, String descriptor, String signature, Object value) {
                     if ((access & (Opcodes.ACC_FINAL | Opcodes.ACC_SYNTHETIC)) != 0) {
                         skip.add(name);
+                    } else if ((access & Opcodes.ACC_VOLATILE) != 0) {
+                        volatiles.add(name);
                     }
                     return null;
                 }
             }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
-            return new ClassMeta(superHolder[0], skip);
+            return new ClassMeta(superHolder[0], skip, volatiles);
         } catch (IOException e) {
-            return new ClassMeta(null, Set.of());
+            return new ClassMeta(null, Set.of(), Set.of());
         }
     }
 }

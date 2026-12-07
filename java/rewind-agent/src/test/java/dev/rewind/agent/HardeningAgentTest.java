@@ -1,0 +1,645 @@
+package dev.rewind.agent;
+
+import dev.rewind.rt.RewindCountDownLatch;
+import dev.rewind.rt.RewindHooks;
+import dev.rewind.rt.RewindScheduler;
+import dev.rewind.rt.RewindThread;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Disabled;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.BeforeEachCallback;
+import org.junit.jupiter.api.extension.ExtensionContext;
+import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Handle;
+import org.objectweb.asm.Label;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
+
+import java.lang.reflect.Method;
+import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class HardeningAgentTest {
+
+    private static final Handle LMF_HANDLE = new Handle(
+            Opcodes.H_INVOKESTATIC,
+            "java/lang/invoke/LambdaMetafactory",
+            "metafactory",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;"
+                    + "Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)"
+                    + "Ljava/lang/invoke/CallSite;",
+            false
+    );
+
+    @Test
+    void instantNowAndClockSystemFactoriesUseVirtualClockWhenActiveAndFallBackWhenInactive(@TempDir Path dir)
+            throws Exception {
+        Class<?> sample = defineTransformedTimeSample();
+
+        // Inactive session: falls back to real wall-clock Instant / Clock
+        assertFalse(RewindScheduler.isActive());
+        long realBeforeMs = System.currentTimeMillis();
+        Instant inactiveInstant = (Instant) sample.getMethod("directInstantNow").invoke(null);
+        Clock staticUtcClock = (Clock) sample.getMethod("getStaticUtcClock").invoke(null);
+        long realAfterMs = System.currentTimeMillis();
+        assertTrue(inactiveInstant.toEpochMilli() >= realBeforeMs - 1000L
+                && inactiveInstant.toEpochMilli() <= realAfterMs + 1000L);
+        assertEquals(ZoneOffset.UTC, staticUtcClock.getZone());
+
+        // Active session: uses RewindScheduler virtual clock (including static Clock initialized before session!)
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("virtual-time");
+        cfg.seed = 7L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            long baseMs = RewindHooks.currentTimeMillis();
+            assertEquals(1_700_000_000_000L, baseMs);
+
+            Instant t0 = (Instant) sample.getMethod("directInstantNow").invoke(null);
+            Clock utc = (Clock) sample.getMethod("directSystemUTC").invoke(null);
+            Clock def = (Clock) sample.getMethod("directSystemDefault").invoke(null);
+            ZoneId nyZone = ZoneId.of("America/New_York");
+            Clock ny = (Clock) sample.getMethod("directSystemZone", ZoneId.class).invoke(null, nyZone);
+
+            assertEquals(baseMs, t0.toEpochMilli());
+            assertEquals(baseMs, utc.millis());
+            assertEquals(baseMs, staticUtcClock.millis());
+            assertEquals(t0, utc.instant());
+            assertEquals(ZoneOffset.UTC, utc.getZone());
+            assertEquals(ZoneId.systemDefault(), def.getZone());
+            assertEquals(nyZone, ny.getZone());
+            assertEquals(t0, ny.instant());
+
+            // Advance virtual time via cooperative sleep
+            RewindHooks.threadSleep(25L, "HardeningAgentTest.java", 99);
+            Instant t1 = (Instant) sample.getMethod("directInstantNow").invoke(null);
+            assertTrue(t1.toEpochMilli() >= baseMs + 25L);
+            assertEquals(t1, staticUtcClock.instant());
+
+            // Method references
+            @SuppressWarnings("unchecked")
+            Supplier<Instant> instantRef = (Supplier<Instant>) sample.getMethod("instantNowRef").invoke(null);
+            @SuppressWarnings("unchecked")
+            Supplier<Clock> utcRef = (Supplier<Clock>) sample.getMethod("systemUtcRef").invoke(null);
+            @SuppressWarnings("unchecked")
+            Supplier<Clock> defRef = (Supplier<Clock>) sample.getMethod("systemDefaultRef").invoke(null);
+            @SuppressWarnings("unchecked")
+            Function<ZoneId, Clock> zoneRef = (Function<ZoneId, Clock>) sample.getMethod("systemZoneRef").invoke(null);
+
+            assertEquals(t1, instantRef.get());
+            assertEquals(t1, utcRef.get().instant());
+            assertEquals(t1, defRef.get().instant());
+            assertEquals(nyZone, zoneRef.apply(nyZone).getZone());
+            assertEquals(t1, zoneRef.apply(nyZone).instant());
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    private static Class<?> defineTransformedTimeSample() throws Exception {
+        String internalName = "sample/TimeSample";
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        cw.visitField(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "STATIC_UTC", "Ljava/time/Clock;", null, null).visitEnd();
+
+        MethodVisitor clinit = cw.visitMethod(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+        clinit.visitCode();
+        clinit.visitMethodInsn(Opcodes.INVOKESTATIC, "java/time/Clock", "systemUTC", "()Ljava/time/Clock;", false);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "STATIC_UTC", "Ljava/time/Clock;");
+        clinit.visitInsn(Opcodes.RETURN);
+        clinit.visitMaxs(1, 0);
+        clinit.visitEnd();
+
+        MethodVisitor getStatic = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "getStaticUtcClock", "()Ljava/time/Clock;", null, null);
+        getStatic.visitCode();
+        getStatic.visitFieldInsn(Opcodes.GETSTATIC, internalName, "STATIC_UTC", "Ljava/time/Clock;");
+        getStatic.visitInsn(Opcodes.ARETURN);
+        getStatic.visitMaxs(1, 0);
+        getStatic.visitEnd();
+
+        MethodVisitor nowMv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "directInstantNow", "()Ljava/time/Instant;", null, null);
+        nowMv.visitCode();
+        nowMv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/time/Instant", "now", "()Ljava/time/Instant;", false);
+        nowMv.visitInsn(Opcodes.ARETURN);
+        nowMv.visitMaxs(1, 0);
+        nowMv.visitEnd();
+
+        MethodVisitor utcMv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "directSystemUTC", "()Ljava/time/Clock;", null, null);
+        utcMv.visitCode();
+        utcMv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/time/Clock", "systemUTC", "()Ljava/time/Clock;", false);
+        utcMv.visitInsn(Opcodes.ARETURN);
+        utcMv.visitMaxs(1, 0);
+        utcMv.visitEnd();
+
+        MethodVisitor defMv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "directSystemDefault", "()Ljava/time/Clock;", null, null);
+        defMv.visitCode();
+        defMv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/time/Clock", "systemDefaultZone", "()Ljava/time/Clock;", false);
+        defMv.visitInsn(Opcodes.ARETURN);
+        defMv.visitMaxs(1, 0);
+        defMv.visitEnd();
+
+        MethodVisitor zoneMv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "directSystemZone", "(Ljava/time/ZoneId;)Ljava/time/Clock;", null, null);
+        zoneMv.visitCode();
+        zoneMv.visitVarInsn(Opcodes.ALOAD, 0);
+        zoneMv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/time/Clock", "system",
+                "(Ljava/time/ZoneId;)Ljava/time/Clock;", false);
+        zoneMv.visitInsn(Opcodes.ARETURN);
+        zoneMv.visitMaxs(1, 1);
+        zoneMv.visitEnd();
+
+        emitMethodRef(cw, "instantNowRef", "()Ljava/util/function/Supplier;", "get", "()Ljava/util/function/Supplier;",
+                Type.getMethodType("()Ljava/lang/Object;"),
+                new Handle(Opcodes.H_INVOKESTATIC, "java/time/Instant", "now", "()Ljava/time/Instant;", false),
+                Type.getMethodType("()Ljava/time/Instant;"));
+        emitMethodRef(cw, "systemUtcRef", "()Ljava/util/function/Supplier;", "get", "()Ljava/util/function/Supplier;",
+                Type.getMethodType("()Ljava/lang/Object;"),
+                new Handle(Opcodes.H_INVOKESTATIC, "java/time/Clock", "systemUTC", "()Ljava/time/Clock;", false),
+                Type.getMethodType("()Ljava/time/Clock;"));
+        emitMethodRef(cw, "systemDefaultRef", "()Ljava/util/function/Supplier;", "get", "()Ljava/util/function/Supplier;",
+                Type.getMethodType("()Ljava/lang/Object;"),
+                new Handle(Opcodes.H_INVOKESTATIC, "java/time/Clock", "systemDefaultZone", "()Ljava/time/Clock;", false),
+                Type.getMethodType("()Ljava/time/Clock;"));
+        emitMethodRef(cw, "systemZoneRef", "()Ljava/util/function/Function;", "apply", "()Ljava/util/function/Function;",
+                Type.getMethodType("(Ljava/lang/Object;)Ljava/lang/Object;"),
+                new Handle(Opcodes.H_INVOKESTATIC, "java/time/Clock", "system", "(Ljava/time/ZoneId;)Ljava/time/Clock;", false),
+                Type.getMethodType("(Ljava/time/ZoneId;)Ljava/time/Clock;"));
+
+        cw.visitEnd();
+        byte[] transformed = new RewindClassTransformer().transform(
+                null, HardeningAgentTest.class.getClassLoader(), internalName, null, null, cw.toByteArray()
+        );
+        assertNotNull(transformed);
+        return defineClass("sample.TimeSample", transformed, HardeningAgentTest.class.getClassLoader());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void threadIsVirtualAndGetStateAreRewrittenAndReflectLogicalSchedulerStates(@TempDir Path dir) throws Exception {
+        Class<?> sample = defineTransformedThreadInspectSample();
+
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("thread-state");
+        cfg.seed = 19L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            Predicate<Thread> isVirtualFn = (Predicate<Thread>) sample.getMethod("isVirtualRef").invoke(null);
+            Function<Thread, Thread.State> getStateFn = (Function<Thread, Thread.State>) sample.getMethod("getStateRef").invoke(null);
+
+            // Virtual executor spawns virtual RewindThreads
+            ExecutorService vexec = (ExecutorService) sample.getMethod("newVirtualExec").invoke(null);
+            Future<Boolean> vres = vexec.submit(() -> {
+                Thread cur = Thread.currentThread();
+                boolean directVirtual = (boolean) sample.getMethod("callIsVirtual", Thread.class).invoke(null, cur);
+                boolean refVirtual = isVirtualFn.test(cur);
+                Thread.State directState = (Thread.State) sample.getMethod("callGetState", Thread.class).invoke(null, cur);
+                return directVirtual && refVirtual && directState == Thread.State.RUNNABLE;
+            });
+            assertTrue(vres.get());
+            vexec.shutdown();
+
+            // Non-virtual RewindThread reports isVirtual == false
+            RewindThread platformRt = new RewindThread(() -> {});
+            assertFalse((boolean) sample.getMethod("callIsVirtual", Thread.class).invoke(null, platformRt));
+            assertEquals(Thread.State.NEW, sample.getMethod("callGetState", Thread.class).invoke(null, platformRt));
+            assertEquals(Thread.State.NEW, getStateFn.apply(platformRt));
+
+            // Parked thread reports WAITING; timed-parked thread reports TIMED_WAITING;
+            // yielding/waiting-for-turn thread reports RUNNABLE; monitor-contended reports BLOCKED; exited reports TERMINATED.
+            RewindCountDownLatch parked = new RewindCountDownLatch(1);
+            RewindThread parker = new RewindThread(() -> {
+                parked.countDown();
+                RewindHooks.park("HardeningAgentTest.java", 200);
+            });
+            parker.start();
+            parked.await();
+            RewindHooks.threadYield("HardeningAgentTest.java", 204);
+            assertEquals(Thread.State.WAITING, sample.getMethod("callGetState", Thread.class).invoke(null, parker));
+            RewindHooks.unpark(parker, "HardeningAgentTest.java", 206);
+            RewindHooks.threadJoin(parker, "HardeningAgentTest.java", 207);
+            assertEquals(Thread.State.TERMINATED, sample.getMethod("callGetState", Thread.class).invoke(null, parker));
+
+            RewindCountDownLatch timedParked = new RewindCountDownLatch(1);
+            RewindThread timedParker = new RewindThread(() -> {
+                timedParked.countDown();
+                RewindHooks.parkNanos(50_000_000L, "HardeningAgentTest.java", 213);
+            });
+            timedParker.start();
+            timedParked.await();
+            RewindHooks.threadYield("HardeningAgentTest.java", 217);
+            assertEquals(Thread.State.TIMED_WAITING, sample.getMethod("callGetState", Thread.class).invoke(null, timedParker));
+            RewindHooks.threadJoin(timedParker, "HardeningAgentTest.java", 219);
+
+            // Monitor-contended thread reports BLOCKED
+            Object mon = new Object();
+            RewindHooks.monitorEnter(mon, "HardeningAgentTest.java", 236);
+            RewindCountDownLatch aboutToBlock = new RewindCountDownLatch(1);
+            RewindThread blocker = new RewindThread(() -> {
+                aboutToBlock.countDown();
+                RewindHooks.monitorEnter(mon, "HardeningAgentTest.java", 240);
+                RewindHooks.monitorExit(mon, "HardeningAgentTest.java", 241);
+            });
+            blocker.start();
+            aboutToBlock.await();
+            RewindHooks.threadYield("HardeningAgentTest.java", 245);
+            assertEquals(Thread.State.BLOCKED, sample.getMethod("callGetState", Thread.class).invoke(null, blocker));
+            RewindHooks.monitorExit(mon, "HardeningAgentTest.java", 247);
+            RewindHooks.threadJoin(blocker, "HardeningAgentTest.java", 248);
+
+            // Yielding runnable thread (waiting on turnCond in OS WAITING!) still reports logical RUNNABLE
+            RewindCountDownLatch started = new RewindCountDownLatch(1);
+            AtomicBoolean stop = new AtomicBoolean(false);
+            RewindThread runner = new RewindThread(() -> {
+                started.countDown();
+                while (!stop.get()) {
+                    RewindHooks.threadYield("HardeningAgentTest.java", 227);
+                }
+            });
+            runner.start();
+            started.await();
+            assertEquals(Thread.State.RUNNABLE, sample.getMethod("callGetState", Thread.class).invoke(null, runner));
+            stop.set(true);
+            RewindHooks.threadJoin(runner, "HardeningAgentTest.java", 233);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    private static Class<?> defineTransformedThreadInspectSample() throws Exception {
+        String internalName = "sample/ThreadInspectSample";
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+
+        MethodVisitor isVirt = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "callIsVirtual", "(Ljava/lang/Thread;)Z", null, null);
+        isVirt.visitCode();
+        isVirt.visitVarInsn(Opcodes.ALOAD, 0);
+        isVirt.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Thread", "isVirtual", "()Z", false);
+        isVirt.visitInsn(Opcodes.IRETURN);
+        isVirt.visitMaxs(1, 1);
+        isVirt.visitEnd();
+
+        MethodVisitor getState = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "callGetState", "(Ljava/lang/Thread;)Ljava/lang/Thread$State;", null, null);
+        getState.visitCode();
+        getState.visitVarInsn(Opcodes.ALOAD, 0);
+        getState.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Thread", "getState", "()Ljava/lang/Thread$State;", false);
+        getState.visitInsn(Opcodes.ARETURN);
+        getState.visitMaxs(1, 1);
+        getState.visitEnd();
+
+        MethodVisitor vExec = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "newVirtualExec", "()Ljava/util/concurrent/ExecutorService;", null, null);
+        vExec.visitCode();
+        vExec.visitMethodInsn(Opcodes.INVOKESTATIC, "java/util/concurrent/Executors",
+                "newVirtualThreadPerTaskExecutor", "()Ljava/util/concurrent/ExecutorService;", false);
+        vExec.visitInsn(Opcodes.ARETURN);
+        vExec.visitMaxs(1, 0);
+        vExec.visitEnd();
+
+        emitMethodRef(cw, "isVirtualRef", "()Ljava/util/function/Predicate;", "test", "()Ljava/util/function/Predicate;",
+                Type.getMethodType("(Ljava/lang/Object;)Z"),
+                new Handle(Opcodes.H_INVOKEVIRTUAL, "java/lang/Thread", "isVirtual", "()Z", false),
+                Type.getMethodType("(Ljava/lang/Thread;)Z"));
+
+        emitMethodRef(cw, "getStateRef", "()Ljava/util/function/Function;", "apply", "()Ljava/util/function/Function;",
+                Type.getMethodType("(Ljava/lang/Object;)Ljava/lang/Object;"),
+                new Handle(Opcodes.H_INVOKEVIRTUAL, "java/lang/Thread", "getState", "()Ljava/lang/Thread$State;", false),
+                Type.getMethodType("(Ljava/lang/Thread;)Ljava/lang/Thread$State;"));
+
+        cw.visitEnd();
+        byte[] transformed = new RewindClassTransformer().transform(
+                null, HardeningAgentTest.class.getClassLoader(), internalName, null, null, cw.toByteArray()
+        );
+        assertNotNull(transformed);
+        return defineClass("sample.ThreadInspectSample", transformed, HardeningAgentTest.class.getClassLoader());
+    }
+
+    @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME)
+    @interface FallbackTest {}
+
+    @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME)
+    @interface FallbackBeforeEach {}
+
+    static class UnsortedFallbackBase {
+        @FallbackBeforeEach
+        void baseZ() {}
+
+        @FallbackBeforeEach
+        void baseA() {}
+    }
+
+    static class UnsortedFallbackSub extends UnsortedFallbackBase {
+        @FallbackTest
+        void zebra() {}
+
+        @FallbackTest
+        void alpha(int a) {}
+
+        @FallbackTest
+        void alpha() {}
+
+        @FallbackTest
+        void middle() {}
+
+        @FallbackBeforeEach
+        void subB() {}
+
+        @FallbackBeforeEach
+        void subA() {}
+    }
+
+    @Test
+    void rewindRunnerSortsFallbackTestAndLifecycleMethodsDeterministically() {
+        List<Method> tests = RewindRunner.findMethodsWithAnnotation(
+                UnsortedFallbackSub.class, FallbackTest.class.getName());
+        List<String> testSigs = new ArrayList<>();
+        for (Method m : tests) {
+            testSigs.add(m.getName() + "(" + m.getParameterCount() + ")");
+        }
+        assertEquals(List.of("alpha(0)", "alpha(1)", "middle(0)", "zebra(0)"), testSigs);
+
+        List<Method> befores = RewindRunner.findLifecycleMethods(
+                UnsortedFallbackSub.class, FallbackBeforeEach.class.getName());
+        List<String> beforeNames = new ArrayList<>();
+        for (Method m : befores) {
+            beforeNames.add(m.getDeclaringClass().getSimpleName() + "." + m.getName());
+        }
+        assertEquals(
+                List.of("UnsortedFallbackBase.baseA", "UnsortedFallbackBase.baseZ",
+                        "UnsortedFallbackSub.subA", "UnsortedFallbackSub.subB"),
+                beforeNames
+        );
+    }
+
+    static class ServiceLoaderJupiterSample {
+        static final List<String> EVENTS = new ArrayList<>();
+
+        @RegisterExtension
+        static final BeforeEachCallback EXT = (ExtensionContext ctx) ->
+                EVENTS.add("ext:" + ctx.getRequiredTestMethod().getName());
+
+        @BeforeAll
+        static void beforeAll() {
+            EVENTS.add("beforeAll");
+        }
+
+        @AfterAll
+        static void afterAll() {
+            EVENTS.add("afterAll");
+        }
+
+        @Test
+        void simple() {
+            EVENTS.add("simple");
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"x", "y"})
+        void param(String v) {
+            EVENTS.add("param:" + v);
+        }
+
+        @Disabled("should skip")
+        @Test
+        void disabledTest() {
+            fail("Disabled test must not run");
+        }
+    }
+
+    @Disabled("class disabled")
+    static class ServiceLoaderDisabledClass {
+        @Test
+        void shouldNotRun() {
+            fail("Disabled class must not run");
+        }
+    }
+
+    @Test
+    void junitPlatformServiceLoaderFallbackRunsBeforeAllExtensionsParameterizedAndDisabled() throws Throwable {
+        ServiceLoaderJupiterSample.EVENTS.clear();
+        assertTrue(JUnitPlatformInvoker.tryRunWithServiceLoader(ServiceLoaderJupiterSample.class, null));
+        assertTrue(ServiceLoaderJupiterSample.EVENTS.contains("beforeAll"));
+        assertTrue(ServiceLoaderJupiterSample.EVENTS.contains("afterAll"));
+        assertTrue(ServiceLoaderJupiterSample.EVENTS.contains("ext:simple"));
+        assertTrue(ServiceLoaderJupiterSample.EVENTS.contains("simple"));
+        assertTrue(ServiceLoaderJupiterSample.EVENTS.contains("param:x"));
+        assertTrue(ServiceLoaderJupiterSample.EVENTS.contains("param:y"));
+
+        assertTrue(JUnitPlatformInvoker.tryRunWithServiceLoader(ServiceLoaderDisabledClass.class, null));
+    }
+
+    @Test
+    void granularitySyncSkipsOnStepAndPlainFieldsWhileKeepingVolatileMonitorAndAtomicHooks() throws Exception {
+        byte[] raw = buildGranularitySampleBytes();
+        String prev = System.getProperty("rewind.granularity");
+        try {
+            System.setProperty("rewind.granularity", "full");
+            byte[] fullBytes = new RewindClassTransformer().transform(
+                    null, HardeningAgentTest.class.getClassLoader(), "sample/GranularitySample", null, null, raw);
+            assertNotNull(fullBytes);
+            List<String> fullHooks = collectHookCalls(fullBytes);
+            assertTrue(fullHooks.contains("onStep"));
+            assertTrue(fullHooks.stream().filter(s -> s.startsWith("onFieldAccess:")).count() >= 4);
+
+            System.setProperty("rewind.granularity", "sync");
+            byte[] syncBytes = new RewindClassTransformer().transform(
+                    null, HardeningAgentTest.class.getClassLoader(), "sample/GranularitySample", null, null, raw);
+            assertNotNull(syncBytes);
+            List<String> syncHooks = collectHookCalls(syncBytes);
+
+            assertFalse(syncHooks.contains("onStep"), "sync granularity must skip per-line onStep");
+            assertFalse(syncHooks.contains("onFieldAccess:plainField"),
+                    "sync granularity must skip non-volatile instance field hook");
+            assertFalse(syncHooks.contains("onFieldAccess:plainStatic"),
+                    "sync granularity must skip non-volatile static field hook");
+            assertTrue(syncHooks.contains("onFieldAccess:volatileField"),
+                    "sync granularity must keep volatile field hook");
+            assertTrue(syncHooks.contains("monitorEnter"));
+            assertTrue(syncHooks.contains("monitorExit"));
+            assertTrue(syncHooks.contains("onAtomicAccess"));
+
+            Class<?> cls = defineClass("sample.GranularitySample", syncBytes, HardeningAgentTest.class.getClassLoader());
+            Object instance = cls.getDeclaredConstructor().newInstance();
+            assertEquals(3, cls.getMethod("exercise").invoke(instance));
+        } finally {
+            if (prev == null) System.clearProperty("rewind.granularity");
+            else System.setProperty("rewind.granularity", prev);
+        }
+    }
+
+    private static byte[] buildGranularitySampleBytes() {
+        String internalName = "sample/GranularitySample";
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+
+        cw.visitField(Opcodes.ACC_PRIVATE, "plainField", "I", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PRIVATE | Opcodes.ACC_VOLATILE, "volatileField", "I", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC, "plainStatic", "I", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PRIVATE | Opcodes.ACC_FINAL, "atom",
+                "Ljava/util/concurrent/atomic/AtomicInteger;", null, null).visitEnd();
+
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitTypeInsn(Opcodes.NEW, "java/util/concurrent/atomic/AtomicInteger");
+        init.visitInsn(Opcodes.DUP);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/concurrent/atomic/AtomicInteger", "<init>", "()V", false);
+        init.visitFieldInsn(Opcodes.PUTFIELD, internalName, "atom", "Ljava/util/concurrent/atomic/AtomicInteger;");
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(3, 1);
+        init.visitEnd();
+
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, "exercise", "()I", null, null);
+        mv.visitCode();
+        Label l1 = new Label();
+        mv.visitLabel(l1);
+        mv.visitLineNumber(10, l1);
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitInsn(Opcodes.ICONST_1);
+        mv.visitFieldInsn(Opcodes.PUTFIELD, internalName, "plainField", "I");
+
+        Label l2 = new Label();
+        mv.visitLabel(l2);
+        mv.visitLineNumber(11, l2);
+        mv.visitInsn(Opcodes.ICONST_1);
+        mv.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "plainStatic", "I");
+
+        Label l3 = new Label();
+        mv.visitLabel(l3);
+        mv.visitLineNumber(12, l3);
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitInsn(Opcodes.ICONST_1);
+        mv.visitFieldInsn(Opcodes.PUTFIELD, internalName, "volatileField", "I");
+
+        Label l4 = new Label();
+        mv.visitLabel(l4);
+        mv.visitLineNumber(13, l4);
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitInsn(Opcodes.DUP);
+        mv.visitInsn(Opcodes.MONITORENTER);
+        mv.visitInsn(Opcodes.MONITOREXIT);
+
+        Label l5 = new Label();
+        mv.visitLabel(l5);
+        mv.visitLineNumber(14, l5);
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitFieldInsn(Opcodes.GETFIELD, internalName, "atom", "Ljava/util/concurrent/atomic/AtomicInteger;");
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/concurrent/atomic/AtomicInteger",
+                "incrementAndGet", "()I", false);
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitFieldInsn(Opcodes.GETFIELD, internalName, "plainField", "I");
+        mv.visitInsn(Opcodes.IADD);
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitFieldInsn(Opcodes.GETFIELD, internalName, "volatileField", "I");
+        mv.visitInsn(Opcodes.IADD);
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitMaxs(3, 1);
+        mv.visitEnd();
+
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static List<String> collectHookCalls(byte[] classBytes) {
+        List<String> calls = new ArrayList<>();
+        new ClassReader(classBytes).accept(new ClassVisitor(Opcodes.ASM9) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                if (!"exercise".equals(name)) return null;
+                return new MethodVisitor(Opcodes.ASM9) {
+                    final List<String> ldcStrings = new ArrayList<>();
+
+                    @Override
+                    public void visitLdcInsn(Object value) {
+                        if (value instanceof String) {
+                            ldcStrings.add((String) value);
+                        }
+                    }
+
+                    @Override
+                    public void visitMethodInsn(int opcode, String owner, String mName, String desc, boolean isInterface) {
+                        if ("dev/rewind/rt/RewindHooks".equals(owner)) {
+                            if ("onFieldAccess".equals(mName) && ldcStrings.size() >= 2) {
+                                // Arguments pushed before onFieldAccess: owner, name, isWrite, sourceFile, line
+                                String fieldName = ldcStrings.get(ldcStrings.size() - 2);
+                                calls.add("onFieldAccess:" + fieldName);
+                            } else {
+                                calls.add(mName);
+                            }
+                        }
+                    }
+                };
+            }
+        }, 0);
+        return calls;
+    }
+
+    private static void emitMethodRef(
+            ClassWriter cw,
+            String methodName,
+            String methodDesc,
+            String samMethodName,
+            String indyDesc,
+            Type samType,
+            Handle implHandle,
+            Type instantiatedType
+    ) {
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, methodName, methodDesc, null, null);
+        mv.visitCode();
+        mv.visitInvokeDynamicInsn(samMethodName, indyDesc, LMF_HANDLE, samType, implHandle, instantiatedType);
+        mv.visitInsn(Opcodes.ARETURN);
+        mv.visitMaxs(1, 0);
+        mv.visitEnd();
+    }
+
+    private static Class<?> defineClass(String binaryName, byte[] bytes, ClassLoader parent) throws Exception {
+        ClassLoader cl = new ClassLoader(parent) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if (name.equals(binaryName)) {
+                    return defineClass(name, bytes, 0, bytes.length);
+                }
+                throw new ClassNotFoundException(name);
+            }
+        };
+        return cl.loadClass(binaryName);
+    }
+}

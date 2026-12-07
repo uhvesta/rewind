@@ -1,13 +1,16 @@
 package dev.rewind.gradle
 
 import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.logging.Logging
 import org.gradle.api.provider.Property
 import org.gradle.api.services.BuildService
 import org.gradle.api.services.BuildServiceParameters
 import org.gradle.tooling.events.FinishEvent
 import org.gradle.tooling.events.OperationCompletionListener
+import org.gradle.tooling.events.task.TaskFailureResult
 import org.gradle.tooling.events.task.TaskFinishEvent
 import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Level 2 BuildService recording observed task execution order when rewindTaskOrder / taskOrderSeed is active.
@@ -20,15 +23,25 @@ abstract class RewindTaskOrderService :
     interface Params : BuildServiceParameters {
         val outputFile: RegularFileProperty
         val seed: Property<Long>
+        val logSeedOnFailure: Property<Boolean>
     }
 
     private val executedTasks: MutableList<String> = Collections.synchronizedList(mutableListOf())
+    private val anyFailed = AtomicBoolean(false)
 
     override fun onFinish(event: FinishEvent) {
         if (event is TaskFinishEvent) {
             executedTasks.add(
                 formatTaskOrderEntry(event.descriptor.taskPath, event.result.javaClass.simpleName)
             )
+            if (event.result is TaskFailureResult && anyFailed.compareAndSet(false, true)) {
+                if (parameters.logSeedOnFailure.getOrElse(false)) {
+                    val seedVal = parameters.seed.getOrElse(0L)
+                    Logging.getLogger(RewindTaskOrderService::class.java).lifecycle(
+                        "[rewind] Task order seed: $seedVal (reproduce with -Prewind.taskOrderSeed=$seedVal)"
+                    )
+                }
+            }
         }
     }
 

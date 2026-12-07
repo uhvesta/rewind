@@ -1,5 +1,6 @@
 package dev.rewind.agent;
 
+import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.rules.TestRule;
 import org.junit.rules.Timeout;
@@ -29,6 +30,9 @@ final class JUnit4Invoker {
     private JUnit4Invoker() {}
 
     static boolean tryRun(Class<?> clazz, String methodName) throws Throwable {
+        if (clazz.isAnnotationPresent(Ignore.class)) {
+            return true;
+        }
         RunWith runWith = clazz.getAnnotation(RunWith.class);
         if (runWith != null) {
             Class<? extends Runner> runnerCls = runWith.value();

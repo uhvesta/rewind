@@ -56,19 +56,58 @@ if (gradle.parent == null) {
                     val agentJar = findProperty("rewind.agentJar")?.toString()
                         ?: System.getenv("REWIND_AGENT_JAR")
                     if (enabled && agentJar != null && file(agentJar).isFile) {
+                        val tier = findProperty("rewind.tier")?.toString()?.trim()?.lowercase()
+                        val defaultGranularity = if (tier == "fast") "sync" else "full"
+                        val defaultRecordEvents = if (tier == "fast" || tier == "balanced") "onFailure" else "always"
+                        val defaultReuseForks = (tier == "fast" || tier == "balanced")
+                        val defaultPreserveCache = (tier == "fast")
+                        val defaultAutoSeed = (tier == "fast" || tier == "balanced")
+
+                        val granularity = findProperty("rewind.granularity")?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: defaultGranularity
+                        val recordEvents = findProperty("rewind.recordEvents")?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: defaultRecordEvents
+                        val reuseForks = findProperty("rewind.reuseForks")?.toString()?.trim()?.toBooleanStrictOrNull() ?: defaultReuseForks
+                        val preserveCache = findProperty("rewind.preserveCache")?.toString()?.trim()?.toBooleanStrictOrNull() ?: defaultPreserveCache
+                        val autoSeed = findProperty("rewind.autoSeed")?.toString()?.trim()?.toBooleanStrictOrNull() ?: defaultAutoSeed
+                        val seed = findProperty("rewind.seed")?.toString()?.takeIf { it.isNotBlank() }
+                            ?: if (autoSeed) java.util.concurrent.ThreadLocalRandom.current().nextLong(0L, Long.MAX_VALUE).toString() else "0"
+
                         tasks.withType(org.gradle.api.tasks.testing.Test::class.java).configureEach {
-                            forkEvery = 1
-                            maxParallelForks = 1
-                            outputs.upToDateWhen { false }
-                            outputs.cacheIf { false }
+                            val testTask = this
+                            if (!reuseForks) {
+                                forkEvery = 1
+                                maxParallelForks = 1
+                            }
+                            if (!preserveCache) {
+                                outputs.upToDateWhen { false }
+                                outputs.cacheIf { false }
+                            }
                             jvmArgs(
                                 "-javaagent:${file(agentJar).absolutePath}",
                                 "-Djunit.jupiter.extensions.autodetection.enabled=true",
                                 "-Drewind.active=true",
                                 "-Drewind.strategy=${findProperty("rewind.strategy") ?: "pct"}",
-                                "-Drewind.seed=${findProperty("rewind.seed") ?: "0"}",
-                                "-Drewind.depth=${findProperty("rewind.depth") ?: "3"}"
+                                "-Drewind.seed=$seed",
+                                "-Drewind.depth=${findProperty("rewind.depth") ?: "3"}",
+                                "-Drewind.granularity=$granularity",
+                                "-Drewind.recordEvents=$recordEvents"
                             )
+                            if (autoSeed) {
+                                addTestListener(object : org.gradle.api.tasks.testing.TestListener {
+                                    override fun beforeSuite(suite: org.gradle.api.tasks.testing.TestDescriptor) {}
+                                    override fun beforeTest(testDescriptor: org.gradle.api.tasks.testing.TestDescriptor) {}
+                                    override fun afterSuite(suite: org.gradle.api.tasks.testing.TestDescriptor, result: org.gradle.api.tasks.testing.TestResult) {}
+                                    override fun afterTest(testDescriptor: org.gradle.api.tasks.testing.TestDescriptor, result: org.gradle.api.tasks.testing.TestResult) {
+                                        if (result.resultType == org.gradle.api.tasks.testing.TestResult.ResultType.FAILURE) {
+                                            val cls = testDescriptor.className
+                                            val method = testDescriptor.name.substringBefore('(').trim()
+                                            val target = if (!cls.isNullOrBlank() && method.isNotBlank()) "$cls.$method" else (cls ?: testDescriptor.name)
+                                            testTask.logger.lifecycle(
+                                                "[rewind] Reproduce with: ./gradlew ${testTask.path} --tests $target -Prewind.enabled=true -Prewind.seed=$seed"
+                                            )
+                                        }
+                                    }
+                                })
+                            }
                         }
                     }
                 }

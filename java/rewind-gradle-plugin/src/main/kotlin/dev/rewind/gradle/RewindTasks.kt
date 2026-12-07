@@ -52,6 +52,14 @@ abstract class RewindCheckTask : DefaultTask() {
     abstract val timeoutVirtual: Property<String>
 
     @get:Input
+    @get:Optional
+    abstract val granularity: Property<String>
+
+    @get:Input
+    @get:Optional
+    abstract val autoSeed: Property<Boolean>
+
+    @get:Input
     abstract val debug: Property<Boolean>
 
     @get:Input
@@ -97,7 +105,15 @@ abstract class RewindCheckTask : DefaultTask() {
         val store = storeDir.get().asFile
         store.mkdirs()
 
-        val cmd = mutableListOf(
+        val effectiveGranularity = granularity.orNull?.takeIf { it.isNotBlank() } ?: "full"
+        val useAutoSeed = autoSeed.getOrElse(false)
+        val effectiveSeed: Long? = baseSeed.orNull ?: if (useAutoSeed) {
+            RewindTaskSupport.nextRandom63BitSeed()
+        } else {
+            null
+        }
+
+        val baseCmd = mutableListOf(
             bin, "check",
             "--cp", cpEntries,
             "--agent-jar", agentJar.get().asFile.absolutePath,
@@ -107,41 +123,63 @@ abstract class RewindCheckTask : DefaultTask() {
             "--depth", depth.get().toString(),
             "--max-steps", maxSteps.get().toString(),
             "--timeout-virtual", timeoutVirtual.get(),
+            "--granularity", effectiveGranularity,
             "--store", store.absolutePath,
             "--json"
         )
-        if (baseSeed.isPresent) {
-            cmd.addAll(listOf("--seed", baseSeed.get().toString()))
+        if (effectiveSeed != null) {
+            baseCmd.addAll(listOf("--seed", effectiveSeed.toString()))
         }
-        if (debug.get()) cmd.add("--debug")
-        if (keepPassing.get()) cmd.add("--keep-passing")
+        if (debug.get()) baseCmd.add("--debug")
+        if (keepPassing.get()) baseCmd.addAll(listOf("--keep-passing", "1"))
         for (arg in jvmArgs.getOrElse(emptyList())) {
-            cmd.addAll(listOf("--jvm-arg", arg))
+            baseCmd.addAll(listOf("--jvm-arg", arg))
         }
-        cmd.add("--")
-        cmd.addAll(targets)
 
-        val pb = ProcessBuilder(cmd)
-        pb.directory(projectDirProp.get().asFile)
-        val proc = pb.start()
-        val stdout = proc.inputStream.bufferedReader().readText()
-        val stderr = proc.errorStream.bufferedReader().readText()
-        val exitCode = proc.waitFor()
+        val results = mutableListOf<RewindTaskSupport.TargetCheckResult>()
+        for (target in targets) {
+            val cmd = ArrayList<String>(baseCmd.size + 2).apply {
+                addAll(baseCmd)
+                add("--")
+                add(target)
+            }
+            val pb = ProcessBuilder(cmd)
+            pb.directory(projectDirProp.get().asFile)
+            val proc = pb.start()
+            val stdout = proc.inputStream.bufferedReader().readText()
+            val stderr = proc.errorStream.bufferedReader().readText()
+            val exitCode = proc.waitFor()
 
-        if (stderr.isNotBlank()) {
-            logger.warn(stderr.trim())
+            if (stderr.isNotBlank()) {
+                logger.warn(stderr.trim())
+            }
+            val statusLabel = if (exitCode == 0) "PASS" else "FAIL (exit=$exitCode)"
+            logger.lifecycle("[rewind] check $target -> $statusLabel")
+            if (stdout.isNotBlank()) {
+                logger.lifecycle(stdout)
+            }
+            results.add(RewindTaskSupport.TargetCheckResult(target, exitCode, stdout, stderr))
         }
 
         val reportFile = reportHtml.get().asFile
-        RewindTaskSupport.writeHtmlReport(reportFile, store, targets, stdout, exitCode)
+        RewindTaskSupport.writeCombinedHtmlReport(reportFile, store, results)
         logger.lifecycle("[rewind] HTML report: file://${reportFile.absolutePath}")
 
-        if (stdout.isNotBlank()) {
-            logger.lifecycle(stdout)
-        }
+        val failed = results.filter { it.exitCode != 0 }
+        val passedCount = results.size - failed.size
+        logger.lifecycle("[rewind] rewindCheck summary: passed=$passedCount/${results.size}, failed=${failed.size}/${results.size}")
 
-        if (exitCode != 0) {
-            throw GradleException("rewindCheck detected concurrency failures (exitCode=$exitCode). Report: file://${reportFile.absolutePath}")
+        if (failed.isNotEmpty()) {
+            if (useAutoSeed && effectiveSeed != null) {
+                for (fail in failed) {
+                    logger.lifecycle("[rewind] Reproduce with: ./gradlew $path -Prewind.test=${fail.target} -Prewind.seed=$effectiveSeed")
+                }
+            }
+            val failSummary = failed.joinToString(", ") { "${it.target} (exitCode=${it.exitCode})" }
+            throw GradleException(
+                "rewindCheck detected concurrency failures in ${failed.size}/${results.size} target(s): " +
+                    "$failSummary. Report: file://${reportFile.absolutePath}"
+            )
         }
     }
 
@@ -156,6 +194,14 @@ abstract class RewindReplayTask : DefaultTask() {
     @get:Input
     @get:Optional
     abstract val runId: Property<String>
+
+    @get:Input
+    @get:Optional
+    abstract val granularity: Property<String>
+
+    @get:Input
+    @get:Optional
+    abstract val autoSeed: Property<Boolean>
 
     @get:Input
     abstract val debug: Property<Boolean>
@@ -207,6 +253,14 @@ abstract class RewindForkTask : DefaultTask() {
 
     @get:Input
     abstract val depth: Property<Int>
+
+    @get:Input
+    @get:Optional
+    abstract val granularity: Property<String>
+
+    @get:Input
+    @get:Optional
+    abstract val autoSeed: Property<Boolean>
 
     @get:Input
     abstract val debug: Property<Boolean>
@@ -539,6 +593,16 @@ abstract class RewindCheckBuildTask : DefaultTask() {
 internal object RewindTaskSupport {
     private val PREFERRED_TEST_SUFFIXES = listOf("Test", "Tests", "Spec", "IT")
 
+    internal data class TargetCheckResult(
+        val target: String,
+        val exitCode: Int,
+        val stdout: String,
+        val stderr: String
+    )
+
+    fun nextRandom63BitSeed(): Long =
+        java.util.concurrent.ThreadLocalRandom.current().nextLong(0L, Long.MAX_VALUE)
+
     fun discoverTargets(testClassesDirs: Iterable<File>, targetFilter: String?): List<String> {
         val filter = targetFilter?.takeIf { it.isNotBlank() }
         if (filter != null && filter.contains("#")) {
@@ -653,7 +717,23 @@ internal object RewindTaskSupport {
     }
 
     fun writeHtmlReport(reportFile: File, storeDir: File, targets: List<String>, jsonOutput: String, exitCode: Int) {
+        val results = targets.map { target ->
+            TargetCheckResult(target = target, exitCode = exitCode, stdout = jsonOutput, stderr = "")
+        }
+        writeCombinedHtmlReport(reportFile, storeDir, results)
+    }
+
+    fun writeCombinedHtmlReport(reportFile: File, storeDir: File, results: List<TargetCheckResult>) {
         reportFile.parentFile.mkdirs()
+        val anyFailed = results.any { it.exitCode != 0 }
+        val passedCount = results.count { it.exitCode == 0 }
+        val statusClass = if (!anyFailed) "status-pass" else "status-fail"
+        val statusText = if (!anyFailed) {
+            "PASS ($passedCount/${results.size} targets)"
+        } else {
+            "FAIL (${results.size - passedCount}/${results.size} targets failed)"
+        }
+
         val runLinks = storeDir.listFiles()
             ?.filter { it.isDirectory }
             ?.sortedBy { it.name }
@@ -664,6 +744,19 @@ internal object RewindTaskSupport {
                 val eventsLink = if (eventsJsonl.exists()) "<a href=\"file://${eventsJsonl.absolutePath}\">events.jsonl</a>" else ""
                 "<li><strong>${escapeHtml(runDir.name)}</strong>: $runJsonLink $eventsLink</li>"
             } ?: ""
+
+        val targetItems = results.joinToString("\n") { res ->
+            val cls = if (res.exitCode == 0) "status-pass" else "status-fail"
+            val label = if (res.exitCode == 0) "PASS" else "FAIL (exit=${res.exitCode})"
+            "<li><code>${escapeHtml(res.target)}</code> — <strong class=\"$cls\">$label</strong></li>"
+        }
+
+        val rawOutputs = results.joinToString("\n") { res ->
+            val cls = if (res.exitCode == 0) "status-pass" else "status-fail"
+            val label = if (res.exitCode == 0) "PASS" else "FAIL (exit=${res.exitCode})"
+            "<h3><code>${escapeHtml(res.target)}</code> (<span class=\"$cls\">$label</span>)</h3>\n" +
+                "<pre>${escapeHtml(res.stdout)}</pre>"
+        }
 
         val html = """
             <!DOCTYPE html>
@@ -680,13 +773,13 @@ internal object RewindTaskSupport {
             </head>
             <body>
               <h1>RewindJVM Deterministic Concurrency Report</h1>
-              <p>Status: <strong class="${if (exitCode == 0) "status-pass" else "status-fail"}">${if (exitCode == 0) "PASS" else "FAIL (exit=$exitCode)"}</strong></p>
+              <p>Status: <strong class="$statusClass">$statusText</strong></p>
               <h2>Targets</h2>
-              <ul>${targets.joinToString("") { "<li><code>${escapeHtml(it)}</code></li>" }}</ul>
+              <ul>$targetItems</ul>
               <h2>Stored Runs</h2>
               <ul>$runLinks</ul>
               <h2>Raw Output</h2>
-              <pre>${escapeHtml(jsonOutput)}</pre>
+              $rawOutputs
             </body>
             </html>
         """.trimIndent()

@@ -5,6 +5,8 @@ package dev.rewind.rt;
  */
 public class RewindThread extends Thread {
 
+    private volatile boolean virtualThread = false;
+
     public RewindThread() {
         super();
     }
@@ -39,6 +41,14 @@ public class RewindThread extends Thread {
 
     public RewindThread(ThreadGroup group, Runnable target, String name, long stackSize, boolean inheritThreadLocals) {
         super(group, target, name, stackSize, inheritThreadLocals);
+    }
+
+    public boolean isVirtualFlag() {
+        return virtualThread;
+    }
+
+    public void setVirtualFlag(boolean virtualThread) {
+        this.virtualThread = virtualThread;
     }
 
     @Override

@@ -112,6 +112,7 @@ fn handle_check(args: &CheckArgs, backend: &dyn CliBackend) -> Result<i32> {
         detect_external_io: args.detect_external_io,
         fail_on_external_io: args.fail_on_external_io,
         fault_inject,
+        granularity: args.granularity.as_str().to_string(),
     };
 
     let batch = execute_check_batch(
@@ -265,6 +266,16 @@ fn handle_replay(args: &ReplayArgs, backend: &dyn CliBackend) -> Result<i32> {
         detect_external_io: parent.detect_external_io,
         fail_on_external_io: parent.fail_on_external_io,
         fault_inject: parent.fault_inject.clone(),
+        granularity: args
+            .granularity
+            .map(|g| g.as_str().to_string())
+            .unwrap_or_else(|| {
+                if parent.granularity.is_empty() {
+                    "full".to_string()
+                } else {
+                    parent.granularity.clone()
+                }
+            }),
     };
 
     let rec = execute_single_run(&store, adapter.as_ref(), &req)?;
@@ -350,6 +361,16 @@ fn handle_fork(args: &ForkArgs, backend: &dyn CliBackend) -> Result<i32> {
         detect_external_io: parent.detect_external_io,
         fail_on_external_io: parent.fail_on_external_io,
         fault_inject: parent.fault_inject.clone(),
+        granularity: args
+            .granularity
+            .map(|g| g.as_str().to_string())
+            .unwrap_or_else(|| {
+                if parent.granularity.is_empty() {
+                    "full".to_string()
+                } else {
+                    parent.granularity.clone()
+                }
+            }),
     };
 
     let rec = execute_single_run(&store, adapter.as_ref(), &req)?;
@@ -546,7 +567,7 @@ mod tests {
 
     #[test]
     fn check_replay_and_fork_inherit_external_io_and_fault_inject_settings() {
-        use crate::cli::CliStrategy;
+        use crate::cli::{CliGranularity, CliStrategy};
         use rewind_core::runner::WorkerCommand;
         use std::path::{Path, PathBuf};
 
@@ -650,6 +671,7 @@ EOF
             depth: 3,
             max_steps: 100,
             timeout_virtual: "10s".to_string(),
+            granularity: CliGranularity::Sync,
             keep_passing: 1,
             jobs: Some(1),
             debug: false,
@@ -686,6 +708,7 @@ EOF
             captured_cfg["faultInject"],
             serde_json::json!(["net-error", "proc-latency"])
         );
+        assert_eq!(captured_cfg["granularity"], "sync");
 
         // Replay inherits the exact same opt-in settings from parent RunRecord.
         let replay_args = ReplayArgs {
@@ -694,6 +717,7 @@ EOF
             debug: false,
             max_steps: None,
             timeout_virtual: None,
+            granularity: None,
             json: false,
         };
         assert_eq!(handle_replay(&replay_args, &backend).unwrap(), 0);
@@ -708,6 +732,7 @@ EOF
             depth: None,
             max_steps: None,
             timeout_virtual: None,
+            granularity: None,
             debug: false,
             store: Some(store_path.clone()),
             json: false,
@@ -723,6 +748,7 @@ EOF
                 rec.fault_inject,
                 vec!["net-error".to_string(), "proc-latency".to_string()]
             );
+            assert_eq!(rec.granularity, "sync");
         }
     }
 
@@ -808,6 +834,7 @@ EOF
             detect_external_io: false,
             fail_on_external_io: false,
             fault_inject: vec![],
+            granularity: "full".to_string(),
         };
         let mut ls_writer = BrokenPipeAfter {
             remaining_bytes: 20,

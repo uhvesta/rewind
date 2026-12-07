@@ -49,6 +49,7 @@ pub struct RunRequest {
     pub detect_external_io: bool,
     pub fail_on_external_io: bool,
     pub fault_inject: Vec<String>,
+    pub granularity: String,
 }
 
 #[derive(Clone, Debug)]
@@ -148,6 +149,7 @@ pub fn execute_single_run(
         detect_external_io: req.detect_external_io,
         fail_on_external_io: req.fail_on_external_io,
         fault_inject: req.fault_inject.clone(),
+        granularity: req.granularity.clone(),
     };
     fs::write(&config_path, serde_json::to_string_pretty(&worker_config)?)
         .with_context(|| format!("failed to write {}", config_path.display()))?;
@@ -416,6 +418,7 @@ pub fn execute_single_run(
         detect_external_io: req.detect_external_io,
         fail_on_external_io: req.fail_on_external_io,
         fault_inject: req.fault_inject.clone(),
+        granularity: req.granularity.clone(),
     };
 
     store.write_run_record(&abs_run_dir, &record)?;
@@ -702,6 +705,7 @@ fi
             detect_external_io: false,
             fail_on_external_io: false,
             fault_inject: Vec::new(),
+            granularity: "full".to_string(),
         }
     }
 

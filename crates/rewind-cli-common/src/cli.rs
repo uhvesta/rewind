@@ -9,6 +9,21 @@ pub enum CliStrategy {
     Random,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum CliGranularity {
+    Full,
+    Sync,
+}
+
+impl CliGranularity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CliGranularity::Full => "full",
+            CliGranularity::Sync => "sync",
+        }
+    }
+}
+
 impl From<CliStrategy> for StrategyKind {
     fn from(v: CliStrategy) -> Self {
         match v {
@@ -62,6 +77,9 @@ pub struct CheckArgs {
     #[arg(long, default_value = "30s", value_name = "DUR")]
     pub timeout_virtual: String,
 
+    #[arg(long, value_enum, default_value_t = CliGranularity::Full, env = "REWIND_GRANULARITY")]
+    pub granularity: CliGranularity,
+
     #[arg(long, default_value_t = 1, value_name = "K")]
     pub keep_passing: usize,
 
@@ -112,6 +130,9 @@ pub struct ReplayArgs {
     #[arg(long, value_name = "DUR")]
     pub timeout_virtual: Option<String>,
 
+    #[arg(long, value_enum)]
+    pub granularity: Option<CliGranularity>,
+
     #[arg(long)]
     pub json: bool,
 }
@@ -142,6 +163,9 @@ pub struct ForkArgs {
 
     #[arg(long, value_name = "DUR")]
     pub timeout_virtual: Option<String>,
+
+    #[arg(long, value_enum)]
+    pub granularity: Option<CliGranularity>,
 
     #[arg(long)]
     pub debug: bool,
@@ -352,6 +376,62 @@ mod tests {
                 assert_eq!(c.target, vec!["tests/test_net.py::test_fetch"]);
             }
             _ => panic!("expected check"),
+        }
+    }
+
+    #[test]
+    fn check_replay_and_fork_parse_granularity_flag() {
+        let cli_check = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--granularity",
+            "sync",
+            "--",
+            "SampleTest",
+        ])
+        .unwrap();
+        match cli_check.command {
+            CliCommand::Check(c) => assert_eq!(c.granularity, CliGranularity::Sync),
+            _ => panic!("expected check"),
+        }
+
+        let cli_default = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--",
+            "SampleTest",
+        ])
+        .unwrap();
+        match cli_default.command {
+            CliCommand::Check(c) => assert_eq!(c.granularity, CliGranularity::Full),
+            _ => panic!("expected check"),
+        }
+
+        let cli_replay = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "replay",
+            "run123",
+            "--granularity",
+            "sync",
+        ])
+        .unwrap();
+        match cli_replay.command {
+            CliCommand::Replay(r) => assert_eq!(r.granularity, Some(CliGranularity::Sync)),
+            _ => panic!("expected replay"),
+        }
+
+        let cli_fork = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "fork",
+            "run123",
+            "10",
+            "--granularity",
+            "full",
+        ])
+        .unwrap();
+        match cli_fork.command {
+            CliCommand::Fork(f) => assert_eq!(f.granularity, Some(CliGranularity::Full)),
+            _ => panic!("expected fork"),
         }
     }
 }

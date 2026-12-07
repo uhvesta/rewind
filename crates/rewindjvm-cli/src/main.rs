@@ -105,6 +105,8 @@ impl CliBackend for JvmBackend {
                 }
             } else if arg == "-Drewind.junit=true" {
                 rec_junit = true;
+            } else if arg.starts_with("-Drewind.granularity=") {
+                // Forwarded from RunRequest.granularity on each execution.
             } else if arg == "dev.rewind.agent.RewindRunner" {
                 break;
             } else {

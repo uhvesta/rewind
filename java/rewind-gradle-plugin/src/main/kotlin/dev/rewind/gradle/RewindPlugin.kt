@@ -24,6 +24,11 @@ abstract class RewindPlugin @Inject constructor(
 
     override fun apply(project: Project) {
         val ext = project.extensions.create("rewind", RewindExtension::class.java)
+        if (project != project.rootProject) {
+            project.rootProject.extensions.findByType(RewindExtension::class.java)?.let { rootExt ->
+                ext.tier.convention(rootExt.tier)
+            }
+        }
 
         val agentJarProvider = project.providers.provider {
             resolveAgentJar(project, ext)
@@ -51,79 +56,104 @@ abstract class RewindPlugin @Inject constructor(
 
         val enabled = isRewindEnabled(project)
         val propStrategy = project.findProperty("rewind.strategy")?.toString()
-        val propSeed = project.findProperty("rewind.seed")?.toString()
+        val propSeed = project.findProperty("rewind.seed")?.toString()?.takeIf { it.isNotBlank() }
         val propDepth = project.findProperty("rewind.depth")?.toString()
 
-        project.tasks.withType(Test::class.java).configureEach {
-            if (enabled) {
-                val testTask = this
-                val agentFile = agentJarProvider.get()
-                val junitFile = resolveJunitJar(project)
-                val strategy = propStrategy ?: ext.strategy.get()
-                val seed = propSeed ?: "0"
-                val depth = propDepth ?: ext.depth.get().toString()
-                val maxSteps = ext.maxSteps.get().toString()
-                val runsOutDir = testReportsRunsDir.get().asFile
+        if (enabled) {
+            project.gradle.projectsEvaluated {
+                val settings = resolveEffectiveSettings(project, ext)
+                val effectiveSeed = propSeed ?: if (settings.autoSeed) {
+                    RewindTaskSupport.nextRandom63BitSeed().toString()
+                } else {
+                    "0"
+                }
+                project.tasks.withType(Test::class.java).configureEach {
+                    val testTask = this
+                    val agentFile = agentJarProvider.get()
+                    val junitFile = resolveJunitJar(project)
+                    val strategy = propStrategy ?: ext.strategy.get()
+                    val depth = propDepth ?: ext.depth.get().toString()
+                    val maxSteps = ext.maxSteps.get().toString()
+                    val runsOutDir = testReportsRunsDir.get().asFile
 
-                testTask.forkEvery = 1
-                testTask.maxParallelForks = 1
-                testTask.outputs.upToDateWhen { false }
-                testTask.outputs.cacheIf { false }
-                testTask.classpath = testTask.classpath + project.files(junitFile)
-                testTask.jvmArgs(
-                    "-javaagent:${agentFile.absolutePath}",
-                    "-Djunit.jupiter.extensions.autodetection.enabled=true",
-                    "-Drewind.active=true",
-                    "-Drewind.strategy=$strategy",
-                    "-Drewind.seed=$seed",
-                    "-Drewind.depth=$depth",
-                    "-Drewind.maxSteps=$maxSteps",
-                    "-Drewind.storeDir=${runsOutDir.absolutePath}"
-                )
-
-                val recordedTests = mutableListOf<String>()
-                testTask.addTestListener(object : TestListener {
-                    override fun beforeSuite(suite: TestDescriptor) {}
-                    override fun beforeTest(testDescriptor: TestDescriptor) {}
-                    override fun afterTest(testDescriptor: TestDescriptor, result: TestResult) {
-                        val slug = "${testDescriptor.className}_${testDescriptor.name}_seed$seed"
-                        val runDir = File(runsOutDir, slug)
-                        val eventsFile = File(runDir, "events.jsonl")
-                        val schedFile = File(runDir, "schedule.bin")
-                        recordedTests.add(
-                            "<li><strong>${testDescriptor.className}#${testDescriptor.name}</strong> " +
-                                "(${result.resultType}) " +
-                                "<a href=\"file://${eventsFile.absolutePath}\">events.jsonl</a> " +
-                                "<a href=\"file://${schedFile.absolutePath}\">schedule.bin</a></li>"
-                        )
-                        if (eventsFile.exists()) {
-                            testTask.logger.lifecycle(
-                                "[rewind] ${testDescriptor.className}#${testDescriptor.name} -> " +
-                                    "file://${eventsFile.absolutePath}"
-                            )
-                        }
+                    if (!settings.reuseForks) {
+                        testTask.forkEvery = 1
+                        testTask.maxParallelForks = 1
                     }
-
-                    override fun afterSuite(suite: TestDescriptor, result: TestResult) {
-                        if (suite.parent == null) {
-                            val htmlFile = reportHtmlProp.get().asFile
-                            htmlFile.parentFile.mkdirs()
-                            val statusClass = if (result.resultType == TestResult.ResultType.SUCCESS) "pass" else "fail"
-                            htmlFile.writeText(
-                                """
-                                <!DOCTYPE html>
-                                <html><head><meta charset="UTF-8"/><title>RewindJVM Test Report</title></head>
-                                <body>
-                                <h1>RewindJVM Instrumented Gradle Test Report ($statusClass)</h1>
-                                <p>Strategy: <code>$strategy</code>, Seed: <code>$seed</code>, Depth: <code>$depth</code></p>
-                                <ul>${recordedTests.joinToString("\n")}</ul>
-                                </body></html>
-                                """.trimIndent()
-                            )
-                            testTask.logger.lifecycle("[rewind] Report: file://${htmlFile.absolutePath}")
-                        }
+                    if (!settings.preserveCache) {
+                        testTask.outputs.upToDateWhen { false }
+                        testTask.outputs.cacheIf { false }
                     }
-                })
+                    testTask.classpath = testTask.classpath + project.files(junitFile)
+                    testTask.jvmArgs(
+                        "-javaagent:${agentFile.absolutePath}",
+                        "-Djunit.jupiter.extensions.autodetection.enabled=true",
+                        "-Drewind.active=true",
+                        "-Drewind.strategy=$strategy",
+                        "-Drewind.seed=$effectiveSeed",
+                        "-Drewind.depth=$depth",
+                        "-Drewind.maxSteps=$maxSteps",
+                        "-Drewind.granularity=${settings.granularity}",
+                        "-Drewind.recordEvents=${settings.recordEvents}",
+                        "-Drewind.storeDir=${runsOutDir.absolutePath}"
+                    )
+
+                    val recordedTests = mutableListOf<String>()
+                    testTask.addTestListener(object : TestListener {
+                        override fun beforeSuite(suite: TestDescriptor) {}
+                        override fun beforeTest(testDescriptor: TestDescriptor) {}
+                        override fun afterTest(testDescriptor: TestDescriptor, result: TestResult) {
+                            val slug = "${testDescriptor.className}_${testDescriptor.name}_seed$effectiveSeed"
+                            val runDir = File(runsOutDir, slug)
+                            val eventsFile = File(runDir, "events.jsonl")
+                            val schedFile = File(runDir, "schedule.bin")
+                            recordedTests.add(
+                                "<li><strong>${testDescriptor.className}#${testDescriptor.name}</strong> " +
+                                    "(${result.resultType}) " +
+                                    "<a href=\"file://${eventsFile.absolutePath}\">events.jsonl</a> " +
+                                    "<a href=\"file://${schedFile.absolutePath}\">schedule.bin</a></li>"
+                            )
+                            if (eventsFile.exists()) {
+                                testTask.logger.lifecycle(
+                                    "[rewind] ${testDescriptor.className}#${testDescriptor.name} -> " +
+                                        "file://${eventsFile.absolutePath}"
+                                )
+                            }
+                            if (settings.autoSeed && result.resultType == TestResult.ResultType.FAILURE) {
+                                val cls = testDescriptor.className
+                                val method = testDescriptor.name.substringBefore('(').trim()
+                                val targetFilter = if (!cls.isNullOrBlank() && method.isNotBlank()) {
+                                    "$cls.$method"
+                                } else {
+                                    cls ?: testDescriptor.name
+                                }
+                                testTask.logger.lifecycle(
+                                    "[rewind] Reproduce with: ./gradlew ${testTask.path} --tests $targetFilter -Prewind.enabled=true -Prewind.seed=$effectiveSeed"
+                                )
+                            }
+                        }
+
+                        override fun afterSuite(suite: TestDescriptor, result: TestResult) {
+                            if (suite.parent == null) {
+                                val htmlFile = reportHtmlProp.get().asFile
+                                htmlFile.parentFile.mkdirs()
+                                val statusClass = if (result.resultType == TestResult.ResultType.SUCCESS) "pass" else "fail"
+                                htmlFile.writeText(
+                                    """
+                                    <!DOCTYPE html>
+                                    <html><head><meta charset="UTF-8"/><title>RewindJVM Test Report</title></head>
+                                    <body>
+                                    <h1>RewindJVM Instrumented Gradle Test Report ($statusClass)</h1>
+                                    <p>Strategy: <code>$strategy</code>, Seed: <code>$effectiveSeed</code>, Depth: <code>$depth</code>, Granularity: <code>${settings.granularity}</code></p>
+                                    <ul>${recordedTests.joinToString("\n")}</ul>
+                                    </body></html>
+                                    """.trimIndent()
+                                )
+                                testTask.logger.lifecycle("[rewind] Report: file://${htmlFile.absolutePath}")
+                            }
+                        }
+                    })
+                }
             }
         }
 
@@ -148,6 +178,8 @@ abstract class RewindPlugin @Inject constructor(
             depth.set(project.findProperty("rewind.depth")?.toString()?.toIntOrNull() ?: ext.depth.get())
             maxSteps.set(project.findProperty("rewind.maxSteps")?.toString()?.toLongOrNull() ?: ext.maxSteps.get())
             timeoutVirtual.set(project.findProperty("rewind.timeoutVirtual")?.toString() ?: ext.timeoutVirtual.get())
+            granularity.set(project.providers.provider { resolveEffectiveSettings(project, ext).granularity })
+            autoSeed.set(project.providers.provider { resolveEffectiveSettings(project, ext).autoSeed })
             debug.set(project.findProperty("rewind.debug")?.toString()?.toBoolean() ?: ext.debug.get())
             keepPassing.set(project.findProperty("rewind.keepPassing")?.toString()?.toBoolean() ?: ext.keepPassing.get())
             targetFilter.set(project.findProperty("rewind.test")?.toString())
@@ -205,14 +237,13 @@ abstract class RewindPlugin @Inject constructor(
         val rewindTaskOrderTask = rootProject.tasks.register("rewindTaskOrder") {
             group = "verification"
             description = "Runs verification tasks in a deterministic seed-shuffled topological order (Level 2)."
-            outputs.upToDateWhen { false }
             doLast {
                 val report = taskOrderReportFile.get().asFile
                 logger.lifecycle("[rewind] Task execution order will be written to file://${report.absolutePath}")
             }
         }
 
-        rootProject.tasks.register("rewindCheckBuild", RewindCheckBuildTask::class.java) {
+        val rewindCheckBuildTask = rootProject.tasks.register("rewindCheckBuild", RewindCheckBuildTask::class.java) {
             group = "verification"
             description = "Runs Gradle build tasks across multiple task-order seeds to detect flaky task dependencies."
             buildTasks.set(rootProject.findProperty("rewind.buildTasks")?.toString())
@@ -223,12 +254,27 @@ abstract class RewindPlugin @Inject constructor(
             reportJson.set(rootProject.layout.buildDirectory.file("reports/rewind/build-flakiness.json"))
             initScripts.set(rootProject.gradle.startParameter.initScripts.map { it.absolutePath })
             System.getProperty("rewind.pluginJar")?.takeIf { it.isNotBlank() }?.let { pluginJarProp.set(it) }
-            outputs.upToDateWhen { false }
-            outputs.cacheIf { false }
         }
 
         rootProject.gradle.projectsEvaluated {
-            val activeSeed = taskOrderProp ?: ext.taskOrderSeed.orNull ?: if (requestedTaskOrder) 0L else null
+            val settings = resolveEffectiveSettings(rootProject, ext)
+
+            if (!settings.preserveCache) {
+                rewindTaskOrderTask.configure {
+                    outputs.upToDateWhen { false }
+                }
+                rewindCheckBuildTask.configure {
+                    outputs.upToDateWhen { false }
+                    outputs.cacheIf { false }
+                }
+            }
+
+            val explicitSeed = taskOrderProp ?: ext.taskOrderSeed.orNull
+            val activeSeed = explicitSeed ?: when {
+                requestedTaskOrder -> 0L
+                settings.autoSeed -> RewindTaskSupport.nextRandom63BitSeed()
+                else -> null
+            }
 
             // Wire rewindTaskOrder to depend on subproject verification/test tasks (or all test tasks)
             // lazily without realizing unrelated tasks such as Spotless ratchet tasks.
@@ -260,14 +306,15 @@ abstract class RewindPlugin @Inject constructor(
             ) {
                 parameters.outputFile.set(orderFile)
                 parameters.seed.set(activeSeed)
+                parameters.logSeedOnFailure.set(settings.autoSeed)
             }
             listenerRegistry.onTaskCompletion(serviceProvider)
 
-            applyDeterministicTaskOrder(rootProject, activeSeed)
+            applyDeterministicTaskOrder(rootProject, activeSeed, settings.preserveCache)
         }
     }
 
-    private fun applyDeterministicTaskOrder(rootProject: Project, seed: Long) {
+    private fun applyDeterministicTaskOrder(rootProject: Project, seed: Long, preserveCache: Boolean) {
         val allTasks = rootProject.allprojects.flatMap { project ->
             project.tasks.names.toList().mapNotNull { name ->
                 if (name.startsWith("publish") || name.startsWith("sign")
@@ -398,13 +445,15 @@ abstract class RewindPlugin @Inject constructor(
         }
 
         // Disable up-to-date and caching on verification/requested tasks so task order is always exercised
-        val noCacheTasks = targetTasks.filter { t ->
-            t is Test || t.name == "check" || t.name.startsWith("verify") ||
-                t.path in requestedNames || t.name in requestedNames
-        }
-        for (t in noCacheTasks) {
-            t.outputs.upToDateWhen { false }
-            t.outputs.cacheIf { false }
+        if (!preserveCache) {
+            val noCacheTasks = targetTasks.filter { t ->
+                t is Test || t.name == "check" || t.name.startsWith("verify") ||
+                    t.path in requestedNames || t.name in requestedNames
+            }
+            for (t in noCacheTasks) {
+                t.outputs.upToDateWhen { false }
+                t.outputs.cacheIf { false }
+            }
         }
     }
 
@@ -424,6 +473,63 @@ abstract class RewindPlugin @Inject constructor(
     }
 
     internal companion object {
+        internal fun resolveEffectiveSettings(project: Project, ext: RewindExtension): RewindEffectiveSettings {
+            val propTier = project.findProperty("rewind.tier")?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            val cliPreset = propTier?.let { RewindTierPreset.fromName(it) }
+
+            val propGranularity = project.findProperty("rewind.granularity")?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            val propRecordEvents = project.findProperty("rewind.recordEvents")?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            val propReuseForks = parseBooleanProperty(project, "rewind.reuseForks")
+            val propPreserveCache = parseBooleanProperty(project, "rewind.preserveCache")
+            val propAutoSeed = parseBooleanProperty(project, "rewind.autoSeed")
+
+            val granularity = validateGranularity(propGranularity ?: cliPreset?.granularity ?: ext.granularity.get())
+            val recordEvents = validateRecordEvents(propRecordEvents ?: cliPreset?.recordEvents ?: ext.recordEvents.get())
+            val reuseForks = propReuseForks ?: cliPreset?.reuseForks ?: ext.reuseForks.get()
+            val preserveCache = propPreserveCache ?: cliPreset?.preserveCache ?: ext.preserveCache.get()
+            val autoSeed = propAutoSeed ?: cliPreset?.autoSeed ?: ext.autoSeed.get()
+
+            return RewindEffectiveSettings(
+                granularity = granularity,
+                recordEvents = recordEvents,
+                reuseForks = reuseForks,
+                preserveCache = preserveCache,
+                autoSeed = autoSeed
+            )
+        }
+
+        private fun parseBooleanProperty(project: Project, propName: String): Boolean? {
+            val raw = project.findProperty(propName)?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            return when (raw.lowercase()) {
+                "true" -> true
+                "false" -> false
+                else -> throw org.gradle.api.GradleException(
+                    "Invalid boolean value '$raw' for $propName (expected 'true' or 'false')."
+                )
+            }
+        }
+
+        internal fun validateGranularity(raw: String): String {
+            val normalized = raw.trim().lowercase()
+            if (normalized != "full" && normalized != "sync") {
+                throw org.gradle.api.GradleException(
+                    "Invalid rewind.granularity '$raw' (expected 'full' or 'sync')."
+                )
+            }
+            return normalized
+        }
+
+        internal fun validateRecordEvents(raw: String): String {
+            return when (raw.trim().lowercase()) {
+                "always" -> "always"
+                "onfailure", "on_failure" -> "onFailure"
+                "never" -> "never"
+                else -> throw org.gradle.api.GradleException(
+                    "Invalid rewind.recordEvents '$raw' (expected 'always', 'onFailure', or 'never')."
+                )
+            }
+        }
+
         internal fun collectForwardedTestJvmArgs(allJvmArgs: List<String>): List<String> {
             val out = LinkedHashSet<String>()
             var i = 0

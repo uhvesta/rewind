@@ -15,7 +15,7 @@ pub struct JvmWorker {
 impl WorkerAdapter for JvmWorker {
     fn build_command(
         &self,
-        _req: &RunRequest,
+        req: &RunRequest,
         _run_dir: &Path,
         _config_path: &Path,
     ) -> Result<WorkerCommand> {
@@ -23,6 +23,18 @@ impl WorkerAdapter for JvmWorker {
         args.push(format!("-javaagent:{}", self.agent_jar.display()));
         if self.junit_mode {
             args.push("-Drewind.junit=true".to_string());
+        }
+        let has_granularity_flag = self
+            .jvm_args
+            .iter()
+            .any(|arg| arg.starts_with("-Drewind.granularity="));
+        if !has_granularity_flag {
+            let gran = if req.granularity.is_empty() {
+                "full"
+            } else {
+                req.granularity.as_str()
+            };
+            args.push(format!("-Drewind.granularity={gran}"));
         }
         let has_tiered_flag = self.jvm_args.iter().any(|arg| {
             arg.starts_with("-XX:Tiered")
@@ -82,6 +94,7 @@ mod tests {
             detect_external_io: false,
             fail_on_external_io: false,
             fault_inject: Vec::new(),
+            granularity: "full".to_string(),
         };
         let cmd = worker
             .build_command(&req, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
@@ -91,6 +104,7 @@ mod tests {
             cmd.args,
             vec![
                 "-javaagent:/opt/rewind-agent-all.jar",
+                "-Drewind.granularity=full",
                 "-XX:TieredStopAtLevel=1",
                 "-Xmx256m",
                 "-cp",
@@ -101,7 +115,7 @@ mod tests {
     }
 
     #[test]
-    fn jvm_worker_respects_user_tiered_flag() {
+    fn jvm_worker_forwards_sync_granularity_and_respects_user_tiered_flag() {
         let worker = JvmWorker {
             java_exe: PathBuf::from("/usr/bin/java"),
             agent_jar: PathBuf::from("/opt/rewind-agent-all.jar"),
@@ -128,6 +142,7 @@ mod tests {
             detect_external_io: false,
             fail_on_external_io: false,
             fault_inject: Vec::new(),
+            granularity: "sync".to_string(),
         };
         let cmd = worker
             .build_command(&req, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
@@ -136,6 +151,7 @@ mod tests {
             cmd.args,
             vec![
                 "-javaagent:/opt/rewind-agent-all.jar",
+                "-Drewind.granularity=sync",
                 "-XX:TieredStopAtLevel=4",
                 "-Xmx256m",
                 "-cp",
