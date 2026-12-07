@@ -1,6 +1,8 @@
 package dev.rewind.gradle
 
 import org.gradle.testkit.runner.GradleRunner
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -181,5 +183,102 @@ class RewindPluginTest {
             .build()
         assertTrue(seededResult.output.contains("ran alpha"))
         assertTrue(seededResult.output.contains("ran beta"))
+    }
+
+    @Test
+    fun `rewindCheck forwards add-opens add-exports and -D jvmArgs while filtering duplicates`(@TempDir projectDir: File) {
+        val collected = RewindPlugin.collectForwardedTestJvmArgs(
+            listOf(
+                "-javaagent:/tmp/agent.jar",
+                "-Xmx512m",
+                "-Xms64m",
+                "-ea",
+                "-enableassertions",
+                "--add-opens=java.base/java.lang=ALL-UNNAMED",
+                "--add-opens",
+                "java.base/java.util=ALL-UNNAMED",
+                "--add-exports=java.base/sun.nio.ch=ALL-UNNAMED",
+                "--add-exports",
+                "java.base/jdk.internal.misc=ALL-UNNAMED",
+                "-Dcustom.key=value1",
+                "-Dcustom.key=value1",
+                "-Drewind.active=true",
+                "-Dorg.gradle.internal.worker=1"
+            )
+        )
+        assertEquals(
+            listOf(
+                "--add-opens=java.base/java.lang=ALL-UNNAMED",
+                "--add-opens=java.base/java.util=ALL-UNNAMED",
+                "--add-exports=java.base/sun.nio.ch=ALL-UNNAMED",
+                "--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED",
+                "-Dcustom.key=value1"
+            ),
+            collected
+        )
+
+        val argsFile = File(projectDir, "captured-args.txt")
+        val fakeRewindBin = File(projectDir, "fake-rewindjvm.sh").apply {
+            writeText(
+                """
+                #!/usr/bin/env sh
+                printf '%s\n' "$@" > "${argsFile.absolutePath}"
+                echo '{"status":"pass"}'
+                """.trimIndent()
+            )
+            setExecutable(true)
+        }
+
+        val testSrc = File(projectDir, "src/test/java/sample/SampleTest.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package sample;
+                public class SampleTest {
+                    public void dummy() {}
+                }
+                """.trimIndent()
+            )
+        }
+        assertTrue(testSrc.isFile)
+
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"jvm-args-forward-test\"")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+                id("dev.rewind.jvm")
+            }
+
+            tasks.test {
+                jvmArgs(
+                    "--add-opens=java.base/java.lang=ALL-UNNAMED",
+                    "--add-exports=java.base/sun.nio.ch=ALL-UNNAMED",
+                    "-Xmx512m",
+                    "-Xms64m",
+                    "-ea",
+                    "-javaagent:/tmp/some-other-agent.jar"
+                )
+                systemProperty("example.custom.prop", "propVal")
+            }
+            """.trimIndent()
+        )
+
+        GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                "rewindCheck",
+                "-Prewind.rewindBinary=${fakeRewindBin.absolutePath}"
+            )
+            .build()
+
+        assertTrue(argsFile.isFile)
+        val lines = argsFile.readLines()
+        val forwardedPairs = lines.zipWithNext().filter { it.first == "--jvm-arg" }.map { it.second }
+        assertTrue(forwardedPairs.contains("--add-opens=java.base/java.lang=ALL-UNNAMED"), "Missing --add-opens in $lines")
+        assertTrue(forwardedPairs.contains("--add-exports=java.base/sun.nio.ch=ALL-UNNAMED"), "Missing --add-exports in $lines")
+        assertTrue(forwardedPairs.contains("-Dexample.custom.prop=propVal"), "Missing -D prop in $lines")
+        assertFalse(forwardedPairs.any { it.startsWith("-Xmx") || it.startsWith("-Xms") || it == "-ea" || it.startsWith("-javaagent:") }, "Unexpected excluded arg in $forwardedPairs")
     }
 }

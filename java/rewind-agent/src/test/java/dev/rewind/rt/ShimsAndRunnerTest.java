@@ -9,13 +9,16 @@ import org.objectweb.asm.Opcodes;
 
 import java.nio.file.Path;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -614,5 +617,190 @@ class ShimsAndRunnerTest {
             RewindScheduler.SessionResult res = sched.endSession(err);
             assertEquals("pass", res.status);
         }
+    }
+
+    @Test
+    void cyclicBarrierSynchronizesThreeThreadsDeterministically(@TempDir Path dir) throws Exception {
+        Class<?> callerClass = defineTransformedCyclicBarrierCaller();
+        Class<?> subclassClass = defineTransformedCyclicBarrierSubclass();
+
+        RewindScheduler.SessionResult runRes = executeCyclicBarrierSession(
+                callerClass, subclassClass, dir.resolve("cb-run"), RewindScheduler.Mode.RUN, null, null);
+        RewindScheduler.SessionResult replayRes = executeCyclicBarrierSession(
+                callerClass,
+                subclassClass,
+                dir.resolve("cb-replay"),
+                RewindScheduler.Mode.REPLAY,
+                dir.resolve("cb-run/schedule.bin"),
+                dir.resolve("cb-run/events.jsonl")
+        );
+
+        assertEquals("pass", runRes.status);
+        assertEquals("pass", replayRes.status);
+        assertEquals(runRes.eventHash, replayRes.eventHash);
+        assertTrue(runRes.eventCount > 0);
+    }
+
+    private static RewindScheduler.SessionResult executeCyclicBarrierSession(
+            Class<?> callerClass,
+            Class<?> subclassClass,
+            Path runDir,
+            RewindScheduler.Mode mode,
+            Path parentSchedule,
+            Path parentEvents
+    ) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = runDir;
+        cfg.mode = mode;
+        cfg.seed = 47L;
+        cfg.unmanagedBlockMs = 500L;
+        cfg.parentSchedulePath = parentSchedule;
+        cfg.parentEventsPath = parentEvents;
+
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        RewindScheduler.SessionResult res;
+        try {
+            AtomicInteger actionRuns = new AtomicInteger(0);
+            CyclicBarrier barrier = (CyclicBarrier) callerClass
+                    .getMethod("newBarrier", int.class, Runnable.class)
+                    .invoke(null, 3, (Runnable) actionRuns::incrementAndGet);
+            assertInstanceOf(RewindCyclicBarrier.class, barrier);
+            assertEquals(3, barrier.getParties());
+            assertFalse(barrier.isBroken());
+            assertEquals(0, barrier.getNumberWaiting());
+
+            AtomicInteger arrivals = new AtomicInteger(0);
+            RewindThread[] threads = new RewindThread[3];
+            for (int i = 0; i < 3; i++) {
+                threads[i] = new RewindThread(() -> {
+                    try {
+                        RewindHooks.onStep("CyclicBarrierTest", "ShimsAndRunnerTest.java", 650, "line");
+                        barrier.await();
+                        arrivals.incrementAndGet();
+                        barrier.await();
+                        arrivals.incrementAndGet();
+                    } catch (Throwable t) {
+                        throw new RuntimeException(t);
+                    }
+                });
+                threads[i].start();
+            }
+            for (RewindThread t : threads) {
+                RewindHooks.threadJoin(t, "ShimsAndRunnerTest.java", 662);
+            }
+            assertEquals(6, arrivals.get());
+            assertEquals(2, actionRuns.get());
+            assertEquals(0, barrier.getNumberWaiting());
+            assertFalse(barrier.isBroken());
+
+            // Verify CyclicBarrier subclass instrumentation + timed await/reset semantics
+            CyclicBarrier subBarrier = (CyclicBarrier) subclassClass
+                    .getConstructor(int.class)
+                    .newInstance(2);
+            assertInstanceOf(RewindCyclicBarrier.class, subBarrier);
+            assertThrows(TimeoutException.class, () -> subBarrier.await(1, TimeUnit.MILLISECONDS));
+            assertTrue(subBarrier.isBroken());
+            subBarrier.reset();
+            assertFalse(subBarrier.isBroken());
+
+            RewindCountDownLatch waitingStarted = new RewindCountDownLatch(1);
+            AtomicBoolean sawBroken = new AtomicBoolean(false);
+            RewindThread waiter = new RewindThread(() -> {
+                waitingStarted.countDown();
+                try {
+                    subBarrier.await();
+                } catch (BrokenBarrierException e) {
+                    sawBroken.set(true);
+                } catch (InterruptedException ignored) {
+                }
+            });
+            waiter.start();
+            waitingStarted.await();
+            RewindHooks.threadSleep(5, "ShimsAndRunnerTest.java", 690);
+            assertEquals(1, subBarrier.getNumberWaiting());
+            subBarrier.reset();
+            RewindHooks.threadJoin(waiter, "ShimsAndRunnerTest.java", 693);
+            assertTrue(sawBroken.get());
+            assertFalse(subBarrier.isBroken());
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            res = sched.endSession(err);
+            if (err == null) {
+                assertEquals("pass", res.status, () -> "Failure: " + (res.failure != null ? res.failure.message : res.status));
+            }
+        }
+        return res;
+    }
+
+    private static Class<?> defineTransformedCyclicBarrierCaller() throws ClassNotFoundException {
+        String internalName = "sample/CbCaller";
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+
+        MethodVisitor mv = cw.visitMethod(
+                Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "newBarrier",
+                "(ILjava/lang/Runnable;)Ljava/util/concurrent/CyclicBarrier;",
+                null,
+                null
+        );
+        mv.visitCode();
+        mv.visitTypeInsn(Opcodes.NEW, "java/util/concurrent/CyclicBarrier");
+        mv.visitInsn(Opcodes.DUP);
+        mv.visitVarInsn(Opcodes.ILOAD, 0);
+        mv.visitVarInsn(Opcodes.ALOAD, 1);
+        mv.visitMethodInsn(
+                Opcodes.INVOKESPECIAL,
+                "java/util/concurrent/CyclicBarrier",
+                "<init>",
+                "(ILjava/lang/Runnable;)V",
+                false
+        );
+        mv.visitInsn(Opcodes.ARETURN);
+        mv.visitMaxs(4, 2);
+        mv.visitEnd();
+        cw.visitEnd();
+
+        byte[] transformed = new RewindClassTransformer().transform(
+                null, ShimsAndRunnerTest.class.getClassLoader(), internalName, null, null, cw.toByteArray());
+        assertNotNull(transformed);
+        return defineSingleClass("sample.CbCaller", transformed);
+    }
+
+    private static Class<?> defineTransformedCyclicBarrierSubclass() throws ClassNotFoundException {
+        String internalName = "sample/CbSubclass";
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/util/concurrent/CyclicBarrier", null);
+
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "(I)V", null, null);
+        mv.visitCode();
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitVarInsn(Opcodes.ILOAD, 1);
+        mv.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/concurrent/CyclicBarrier", "<init>", "(I)V", false);
+        mv.visitInsn(Opcodes.RETURN);
+        mv.visitMaxs(2, 2);
+        mv.visitEnd();
+        cw.visitEnd();
+
+        byte[] transformed = new RewindClassTransformer().transform(
+                null, ShimsAndRunnerTest.class.getClassLoader(), internalName, null, null, cw.toByteArray());
+        assertNotNull(transformed);
+        return defineSingleClass("sample.CbSubclass", transformed);
+    }
+
+    private static Class<?> defineSingleClass(String binaryName, byte[] bytes) throws ClassNotFoundException {
+        ClassLoader loader = new ClassLoader(ShimsAndRunnerTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if (binaryName.equals(name)) {
+                    return defineClass(name, bytes, 0, bytes.length);
+                }
+                throw new ClassNotFoundException(name);
+            }
+        };
+        return loader.loadClass(binaryName);
     }
 }

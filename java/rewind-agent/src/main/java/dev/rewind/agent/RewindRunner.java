@@ -72,6 +72,7 @@ public final class RewindRunner {
             System.exit(1);
             return;
         }
+        config.haltOnUnwindTimeout = true;
 
         RewindScheduler sched = null;
         Throwable failure = null;

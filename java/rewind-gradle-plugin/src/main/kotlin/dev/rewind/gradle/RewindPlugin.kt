@@ -152,6 +152,16 @@ abstract class RewindPlugin @Inject constructor(
             keepPassing.set(project.findProperty("rewind.keepPassing")?.toString()?.toBoolean() ?: ext.keepPassing.get())
             targetFilter.set(project.findProperty("rewind.test")?.toString())
             project.findProperty("rewind.seed")?.toString()?.toLongOrNull()?.let { baseSeed.set(it) }
+            jvmArgs.set(
+                project.providers.provider {
+                    val testTask = project.tasks.findByName("test") as? Test
+                    if (testTask == null) {
+                        emptyList()
+                    } else {
+                        collectForwardedTestJvmArgs(testTask.allJvmArgs)
+                    }
+                }
+            )
             storeDir.set(storeDirProp)
             reportHtml.set(reportHtmlProp)
         }
@@ -251,7 +261,14 @@ abstract class RewindPlugin @Inject constructor(
     private fun applyDeterministicTaskOrder(rootProject: Project, seed: Long) {
         val allTasks = rootProject.allprojects.flatMap { project ->
             project.tasks.names.toList().mapNotNull { name ->
-                runCatching { project.tasks.getByName(name) }.getOrNull()
+                if (name.startsWith("publish") || name.startsWith("sign")
+                    || name.startsWith("spotless") || name.startsWith("dokka")
+                    || name.startsWith("javadoc")
+                ) {
+                    null
+                } else {
+                    runCatching { project.tasks.getByName(name) }.getOrNull()
+                }
             }
         }.sortedBy { it.path }
         if (allTasks.size <= 1) return
@@ -395,6 +412,39 @@ abstract class RewindPlugin @Inject constructor(
             }
         }
         return false
+    }
+
+    internal companion object {
+        internal fun collectForwardedTestJvmArgs(allJvmArgs: List<String>): List<String> {
+            val out = LinkedHashSet<String>()
+            var i = 0
+            while (i < allJvmArgs.size) {
+                val arg = allJvmArgs[i]
+                when {
+                    arg.startsWith("-javaagent:") ||
+                        arg.startsWith("-Xmx") ||
+                        arg.startsWith("-Xms") ||
+                        arg == "-ea" ||
+                        arg == "-enableassertions" -> {
+                        // Excluded duplicates / agent / heap / assertions
+                    }
+                    arg.startsWith("--add-opens=") || arg.startsWith("--add-exports=") -> {
+                        out.add(arg)
+                    }
+                    (arg == "--add-opens" || arg == "--add-exports") && i + 1 < allJvmArgs.size -> {
+                        out.add("$arg=${allJvmArgs[i + 1]}")
+                        i++
+                    }
+                    arg.startsWith("-D") && arg.length > 2 -> {
+                        if (!arg.startsWith("-Drewind.") && !arg.startsWith("-Dorg.gradle.")) {
+                            out.add(arg)
+                        }
+                    }
+                }
+                i++
+            }
+            return out.toList()
+        }
     }
 
     private fun isRewindEnabled(project: Project): Boolean {

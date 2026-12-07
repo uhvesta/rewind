@@ -5,6 +5,7 @@ import org.gradle.api.GradleException
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Classpath
 import org.gradle.api.tasks.Input
@@ -64,6 +65,10 @@ abstract class RewindCheckTask : DefaultTask() {
     @get:Optional
     abstract val baseSeed: Property<Long>
 
+    @get:Input
+    @get:Optional
+    abstract val jvmArgs: ListProperty<String>
+
     @get:OutputDirectory
     abstract val storeDir: DirectoryProperty
 
@@ -104,6 +109,9 @@ abstract class RewindCheckTask : DefaultTask() {
         }
         if (debug.get()) cmd.add("--debug")
         if (keepPassing.get()) cmd.add("--keep-passing")
+        for (arg in jvmArgs.getOrElse(emptyList())) {
+            cmd.addAll(listOf("--jvm-arg", arg))
+        }
         cmd.add("--")
         cmd.addAll(targets)
 

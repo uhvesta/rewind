@@ -55,6 +55,7 @@ public final class RewindScheduler {
         public Path parentSchedulePath = null;
         public Path parentEventsPath = null;
         public long unmanagedBlockMs = 2000L;
+        public boolean haltOnUnwindTimeout = false;
         public Path workerResultPath = null;
         public boolean debug = false;
         public boolean detectExternalIo = false;
@@ -183,7 +184,8 @@ public final class RewindScheduler {
         return INTERNAL_THREAD_NAMES.contains(name)
                 || name.endsWith(" handler")
                 || name.startsWith("Cleaner-")
-                || "com.google.common.base.internal.Finalizer".equals(name);
+                || "com.google.common.base.internal.Finalizer".equals(name)
+                || "Native reference cleanup thread".equals(name);
     }
 
     private static final class TrackedProcess {
@@ -278,8 +280,10 @@ public final class RewindScheduler {
     private ScheduleCodec.Writer scheduleWriter = null;
     private EventLog eventLog = null;
 
-    private boolean aborted = false;
-    private boolean finished = false;
+    private volatile boolean aborted = false;
+    private volatile boolean finished = false;
+    private volatile boolean sessionEnded = false;
+    private final java.util.concurrent.CountDownLatch sessionEndedLatch = new java.util.concurrent.CountDownLatch(1);
     private String abortStatus = "error";
     private FailureInfo abortFailure = null;
 
@@ -380,6 +384,44 @@ public final class RewindScheduler {
         watchdogThread.start();
     }
 
+    private static final String[] NATIVE_BLOCKING_TOKENS = {
+            "sleep", "park", "wait", "socket", "read", "accept", "connect",
+            "poll", "select", "epoll", "kqueue"
+    };
+
+    static boolean isLikelyCpuBoundClassloading(Thread.State state, StackTraceElement[] stack) {
+        if (state != Thread.State.RUNNABLE || stack == null || stack.length == 0) {
+            return false;
+        }
+        StackTraceElement top = stack[0];
+        String method = top.getMethodName() != null
+                ? top.getMethodName().toLowerCase(java.util.Locale.ROOT)
+                : "";
+        String cls = top.getClassName() != null
+                ? top.getClassName().toLowerCase(java.util.Locale.ROOT)
+                : "";
+        if ("java.lang.thread".equals(cls) && method.startsWith("sleep")) {
+            return false;
+        }
+        if (cls.endsWith(".unsafe") && method.contains("park")) {
+            return false;
+        }
+        if ("java.lang.object".equals(cls) && method.startsWith("wait")) {
+            return false;
+        }
+        if (top.isNativeMethod()) {
+            for (String token : NATIVE_BLOCKING_TOKENS) {
+                if (method.contains(token)) {
+                    return false;
+                }
+            }
+            if (cls.contains("socket") || cls.contains("epoll") || cls.contains("kqueue")) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private void watchdogLoop() {
         long thresholdNs = config.unmanagedBlockMs * 1_000_000L;
         while (active && !finished && !aborted) {
@@ -396,16 +438,28 @@ public final class RewindScheduler {
                 continue;
             }
             Thread target = activeJavaThread;
-            long elapsed = System.nanoTime() - lastStepWallNs;
+            long now = System.nanoTime();
+            long elapsed = now - lastStepWallNs;
             if (target != null && elapsed > thresholdNs) {
-                handleUnmanagedBlocking(target, elapsed / 1_000_000L);
+                Thread.State state = target.getState();
+                StackTraceElement[] stack = target.getStackTrace();
+                if (!active || finished || aborted || activeJavaThread != target || activeSt.waitingInScheduler) {
+                    continue;
+                }
+                if (isLikelyCpuBoundClassloading(state, stack)) {
+                    lastStepWallNs = System.nanoTime();
+                    continue;
+                }
+                handleUnmanagedBlocking(target, stack, elapsed / 1_000_000L);
                 return;
             }
         }
     }
 
-    private void handleUnmanagedBlocking(Thread blockedThread, long elapsedMs) {
-        StackTraceElement[] stack = blockedThread.getStackTrace();
+    private void handleUnmanagedBlocking(Thread blockedThread, StackTraceElement[] capturedStack, long elapsedMs) {
+        StackTraceElement[] stack = (capturedStack != null && capturedStack.length > 0)
+                ? capturedStack
+                : blockedThread.getStackTrace();
         String loc = "";
         String fn = "";
         for (StackTraceElement el : stack) {
@@ -448,12 +502,24 @@ public final class RewindScheduler {
 
         blockedThread.interrupt();
 
-        if (config.workerResultPath != null) {
+        if (config.haltOnUnwindTimeout) {
             try {
-                Thread.sleep(100L);
+                sessionEndedLatch.await(250L, java.util.concurrent.TimeUnit.MILLISECONDS);
             } catch (InterruptedException ignored) {
             }
-            if (!finished) {
+            if (!sessionEnded) {
+                if (schedLock.tryLock()) {
+                    try {
+                        flushLogsQuietly();
+                        if (config.workerResultPath != null) {
+                            SessionResult partial = buildResultLocked(null);
+                            writeWorkerResultQuietly(config.workerResultPath, partial);
+                        }
+                        closeLogsQuietly();
+                    } finally {
+                        schedLock.unlock();
+                    }
+                }
                 Runtime.getRuntime().halt(1);
             }
         }
@@ -2054,41 +2120,46 @@ public final class RewindScheduler {
             schedLock.unlock();
         }
 
-        if (poolToShutdown != null) {
-            try {
-                poolToShutdown.shutdownNow();
-            } catch (Throwable ignored) {
+        try {
+            if (config.workerResultPath != null) {
+                writeWorkerResultQuietly(config.workerResultPath, result);
             }
-        }
 
-        for (Process p : processesToDestroy) {
-            try {
-                p.destroy();
-                if (!p.waitFor(200L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
-                    p.destroyForcibly();
-                    p.waitFor(200L, java.util.concurrent.TimeUnit.MILLISECONDS);
+            if (poolToShutdown != null) {
+                try {
+                    poolToShutdown.shutdownNow();
+                } catch (Throwable ignored) {
                 }
-            } catch (InterruptedException ignored) {
-                p.destroyForcibly();
-            } catch (Throwable ignored) {
             }
-        }
 
-        if (watchdogThread != null) {
-            watchdogThread.interrupt();
-        }
-        for (Thread t : threadsToInterrupt) {
-            t.interrupt();
-        }
-        for (Thread t : threadsToInterrupt) {
-            try {
-                t.join(200L);
-            } catch (InterruptedException ignored) {
+            for (Process p : processesToDestroy) {
+                try {
+                    p.destroy();
+                    if (!p.waitFor(200L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                        p.destroyForcibly();
+                        p.waitFor(200L, java.util.concurrent.TimeUnit.MILLISECONDS);
+                    }
+                } catch (InterruptedException ignored) {
+                    p.destroyForcibly();
+                } catch (Throwable ignored) {
+                }
             }
-        }
 
-        if (config.workerResultPath != null) {
-            writeWorkerResultQuietly(config.workerResultPath, result);
+            if (watchdogThread != null) {
+                watchdogThread.interrupt();
+            }
+            for (Thread t : threadsToInterrupt) {
+                t.interrupt();
+            }
+            for (Thread t : threadsToInterrupt) {
+                try {
+                    t.join(200L);
+                } catch (InterruptedException ignored) {
+                }
+            }
+        } finally {
+            sessionEnded = true;
+            sessionEndedLatch.countDown();
         }
         return result;
     }

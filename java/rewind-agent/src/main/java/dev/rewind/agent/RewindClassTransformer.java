@@ -15,7 +15,7 @@ import java.security.ProtectionDomain;
 import java.util.Set;
 
 /**
- * ASM 9.7 bytecode transformer implementing section 4.3 instrumentation rules.
+ * ASM 9.8 bytecode transformer implementing section 4.3 instrumentation rules.
  */
 public final class RewindClassTransformer implements ClassFileTransformer {
     private static final String HOOKS = "dev/rewind/rt/RewindHooks";
@@ -24,35 +24,38 @@ public final class RewindClassTransformer implements ClassFileTransformer {
     private static final String REWIND_RANDOM = "dev/rewind/rt/RewindRandom";
     private static final String REWIND_SEMAPHORE = "dev/rewind/rt/RewindSemaphore";
     private static final String REWIND_LATCH = "dev/rewind/rt/RewindCountDownLatch";
+    private static final String REWIND_CYCLIC_BARRIER = "dev/rewind/rt/RewindCyclicBarrier";
     private static final String REWIND_TPE = "dev/rewind/rt/RewindThreadPoolExecutor";
     private static final String REWIND_STPE = "dev/rewind/rt/RewindScheduledThreadPoolExecutor";
     private static final String REWIND_ABQ = "dev/rewind/rt/RewindArrayBlockingQueue";
     private static final String REWIND_LBQ = "dev/rewind/rt/RewindLinkedBlockingQueue";
     private static final String REWIND_SQ = "dev/rewind/rt/RewindSynchronousQueue";
 
-    private static final java.util.Map<String, String> TYPE_REWRITES = java.util.Map.of(
-            "java/lang/Thread", REWIND_THREAD,
-            "java/util/concurrent/locks/ReentrantLock", REWIND_LOCK,
-            "java/util/concurrent/Semaphore", REWIND_SEMAPHORE,
-            "java/util/concurrent/CountDownLatch", REWIND_LATCH,
-            "java/util/concurrent/ThreadPoolExecutor", REWIND_TPE,
-            "java/util/concurrent/ScheduledThreadPoolExecutor", REWIND_STPE,
-            "java/util/concurrent/ArrayBlockingQueue", REWIND_ABQ,
-            "java/util/concurrent/LinkedBlockingQueue", REWIND_LBQ,
-            "java/util/concurrent/SynchronousQueue", REWIND_SQ
+    private static final java.util.Map<String, String> TYPE_REWRITES = java.util.Map.ofEntries(
+            java.util.Map.entry("java/lang/Thread", REWIND_THREAD),
+            java.util.Map.entry("java/util/concurrent/locks/ReentrantLock", REWIND_LOCK),
+            java.util.Map.entry("java/util/concurrent/Semaphore", REWIND_SEMAPHORE),
+            java.util.Map.entry("java/util/concurrent/CountDownLatch", REWIND_LATCH),
+            java.util.Map.entry("java/util/concurrent/CyclicBarrier", REWIND_CYCLIC_BARRIER),
+            java.util.Map.entry("java/util/concurrent/ThreadPoolExecutor", REWIND_TPE),
+            java.util.Map.entry("java/util/concurrent/ScheduledThreadPoolExecutor", REWIND_STPE),
+            java.util.Map.entry("java/util/concurrent/ArrayBlockingQueue", REWIND_ABQ),
+            java.util.Map.entry("java/util/concurrent/LinkedBlockingQueue", REWIND_LBQ),
+            java.util.Map.entry("java/util/concurrent/SynchronousQueue", REWIND_SQ)
     );
 
-    private static final java.util.Map<String, String> REVERSE_TYPE_REWRITES = java.util.Map.of(
-            REWIND_THREAD, "java/lang/Thread",
-            REWIND_LOCK, "java/util/concurrent/locks/ReentrantLock",
-            REWIND_RANDOM, "java/util/Random",
-            REWIND_SEMAPHORE, "java/util/concurrent/Semaphore",
-            REWIND_LATCH, "java/util/concurrent/CountDownLatch",
-            REWIND_TPE, "java/util/concurrent/ThreadPoolExecutor",
-            REWIND_STPE, "java/util/concurrent/ScheduledThreadPoolExecutor",
-            REWIND_ABQ, "java/util/concurrent/ArrayBlockingQueue",
-            REWIND_LBQ, "java/util/concurrent/LinkedBlockingQueue",
-            REWIND_SQ, "java/util/concurrent/SynchronousQueue"
+    private static final java.util.Map<String, String> REVERSE_TYPE_REWRITES = java.util.Map.ofEntries(
+            java.util.Map.entry(REWIND_THREAD, "java/lang/Thread"),
+            java.util.Map.entry(REWIND_LOCK, "java/util/concurrent/locks/ReentrantLock"),
+            java.util.Map.entry(REWIND_RANDOM, "java/util/Random"),
+            java.util.Map.entry(REWIND_SEMAPHORE, "java/util/concurrent/Semaphore"),
+            java.util.Map.entry(REWIND_LATCH, "java/util/concurrent/CountDownLatch"),
+            java.util.Map.entry(REWIND_CYCLIC_BARRIER, "java/util/concurrent/CyclicBarrier"),
+            java.util.Map.entry(REWIND_TPE, "java/util/concurrent/ThreadPoolExecutor"),
+            java.util.Map.entry(REWIND_STPE, "java/util/concurrent/ScheduledThreadPoolExecutor"),
+            java.util.Map.entry(REWIND_ABQ, "java/util/concurrent/ArrayBlockingQueue"),
+            java.util.Map.entry(REWIND_LBQ, "java/util/concurrent/LinkedBlockingQueue"),
+            java.util.Map.entry(REWIND_SQ, "java/util/concurrent/SynchronousQueue")
     );
 
     private static final String[] EXCLUDED_PREFIXES = {
@@ -170,7 +173,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         return false;
     }
 
-    private static final class TypeInfo {
+    static final class TypeInfo {
         final String superName;
         final String[] interfaces;
         final boolean isInterface;
@@ -185,11 +188,16 @@ public final class RewindClassTransformer implements ClassFileTransformer {
     private static final java.util.concurrent.ConcurrentHashMap<String, TypeInfo> TYPE_INFO_CACHE =
             new java.util.concurrent.ConcurrentHashMap<>();
 
-    private static final class LoaderAwareClassWriter extends ClassWriter {
+    static final class LoaderAwareClassWriter extends ClassWriter {
         private final ClassLoader loader;
 
         LoaderAwareClassWriter(ClassReader cr, int flags, ClassLoader loader) {
             super(cr, flags);
+            this.loader = loader;
+        }
+
+        LoaderAwareClassWriter(int flags, ClassLoader loader) {
+            super(flags);
             this.loader = loader;
         }
 
@@ -277,20 +285,61 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             if (cached != null) {
                 return cached;
             }
-            ClassLoader cl = loader != null ? loader : ClassLoader.getSystemClassLoader();
             String resource = internalName + ".class";
-            try (java.io.InputStream in = cl.getResourceAsStream(resource)) {
-                if (in == null) {
-                    return null;
+            java.io.InputStream in = null;
+            if (loader != null) {
+                try {
+                    in = loader.getResourceAsStream(resource);
+                } catch (Throwable ignored) {
+                    in = null;
                 }
-                ClassReader reader = new ClassReader(in);
-                TypeInfo info = new TypeInfo(
-                        reader.getSuperName(),
-                        reader.getInterfaces(),
-                        (reader.getAccess() & Opcodes.ACC_INTERFACE) != 0
-                );
-                TYPE_INFO_CACHE.put(internalName, info);
-                return info;
+            }
+            if (in == null) {
+                try {
+                    in = ClassLoader.getSystemResourceAsStream(resource);
+                } catch (Throwable ignored) {
+                    in = null;
+                }
+            }
+            if (in != null) {
+                try (java.io.InputStream stream = in) {
+                    ClassReader reader = new ClassReader(stream);
+                    TypeInfo info = new TypeInfo(
+                            reader.getSuperName(),
+                            reader.getInterfaces(),
+                            (reader.getAccess() & Opcodes.ACC_INTERFACE) != 0
+                    );
+                    TYPE_INFO_CACHE.put(internalName, info);
+                    return info;
+                } catch (Throwable ignored) {
+                    // Fall through to bootstrap fallback if eligible
+                }
+            }
+            if (internalName.startsWith("java/")
+                    || internalName.startsWith("javax/")
+                    || internalName.startsWith("jdk/")) {
+                TypeInfo info = readBootstrapTypeInfo(internalName);
+                if (info != null) {
+                    TYPE_INFO_CACHE.put(internalName, info);
+                    return info;
+                }
+            }
+            return null;
+        }
+
+        static TypeInfo readBootstrapTypeInfo(String internalName) {
+            try {
+                Class<?> cls = Class.forName(internalName.replace('/', '.'), false, null);
+                Class<?> superCls = cls.getSuperclass();
+                String superName = cls.isInterface()
+                        ? "java/lang/Object"
+                        : (superCls != null ? superCls.getName().replace('.', '/') : null);
+                Class<?>[] ifaces = cls.getInterfaces();
+                String[] ifaceNames = new String[ifaces.length];
+                for (int i = 0; i < ifaces.length; i++) {
+                    ifaceNames[i] = ifaces[i].getName().replace('.', '/');
+                }
+                return new TypeInfo(superName, ifaceNames, cls.isInterface());
             } catch (Throwable ignored) {
                 return null;
             }
@@ -581,6 +630,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
                 if ("java/util/concurrent/locks/ReentrantLock".equals(owner)) {
                     return new Handle(Opcodes.H_NEWINVOKESPECIAL, REWIND_LOCK, "<init>", desc, false);
+                }
+                if ("java/util/concurrent/CyclicBarrier".equals(owner)) {
+                    return new Handle(Opcodes.H_NEWINVOKESPECIAL, REWIND_CYCLIC_BARRIER, "<init>", desc, false);
                 }
                 if ("java/util/Random".equals(owner)) {
                     if ("()V".equals(desc)) {

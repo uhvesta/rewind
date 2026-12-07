@@ -559,4 +559,63 @@ class RewindAgentTest {
         };
         return loader.loadClass(binaryName);
     }
+
+    @Test
+    void loaderAwareClassWriterResolvesBootstrapCommonSuperClassWithNullOrIsolatedLoader() {
+        ClassLoader isolated = new ClassLoader(null) {
+            @Override
+            public java.io.InputStream getResourceAsStream(String name) {
+                return null;
+            }
+        };
+
+        RewindClassTransformer.LoaderAwareClassWriter nullLoaderWriter =
+                new RewindClassTransformer.LoaderAwareClassWriter(ClassWriter.COMPUTE_FRAMES, null);
+        assertEquals(
+                "java/lang/RuntimeException",
+                nullLoaderWriter.getCommonSuperClass("java/lang/IllegalArgumentException", "java/lang/IllegalStateException")
+        );
+        assertEquals(
+                "java/lang/Exception",
+                nullLoaderWriter.getCommonSuperClass("java/lang/Exception", "java/lang/RuntimeException")
+        );
+
+        RewindClassTransformer.LoaderAwareClassWriter isolatedWriter =
+                new RewindClassTransformer.LoaderAwareClassWriter(ClassWriter.COMPUTE_FRAMES, isolated);
+        assertEquals(
+                "java/lang/RuntimeException",
+                isolatedWriter.getCommonSuperClass("java/lang/IllegalArgumentException", "java/lang/IllegalStateException")
+        );
+        assertEquals(
+                "java/lang/Exception",
+                isolatedWriter.getCommonSuperClass("java/lang/Exception", "java/lang/RuntimeException")
+        );
+
+        RewindClassTransformer.TypeInfo iaeInfo =
+                RewindClassTransformer.LoaderAwareClassWriter.readBootstrapTypeInfo("java/lang/IllegalArgumentException");
+        assertNotNull(iaeInfo);
+        assertEquals("java/lang/RuntimeException", iaeInfo.superName);
+        assertFalse(iaeInfo.isInterface);
+
+        RewindClassTransformer.TypeInfo listInfo =
+                RewindClassTransformer.LoaderAwareClassWriter.readBootstrapTypeInfo("java/util/List");
+        assertNotNull(listInfo);
+        assertEquals("java/lang/Object", listInfo.superName);
+        assertTrue(listInfo.isInterface);
+
+        // Verify ASM 9.8 supports Java 25 classfile major version 69
+        ClassWriter v25Writer = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        v25Writer.visit(69, Opcodes.ACC_PUBLIC, "sample/Java25Class", null, "java/lang/Object", null);
+        MethodVisitor mv = v25Writer.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "id", "(I)I", null, null);
+        mv.visitCode();
+        mv.visitVarInsn(Opcodes.ILOAD, 0);
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitMaxs(1, 1);
+        mv.visitEnd();
+        v25Writer.visitEnd();
+
+        byte[] transformedV25 = new RewindClassTransformer().transform(
+                null, RewindAgentTest.class.getClassLoader(), "sample/Java25Class", null, null, v25Writer.toByteArray());
+        assertNotNull(transformedV25);
+    }
 }

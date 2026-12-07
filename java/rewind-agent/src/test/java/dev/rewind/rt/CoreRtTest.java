@@ -953,4 +953,68 @@ class CoreRtTest {
         assertEquals("pass", res.status);
         return res.eventHash;
     }
+
+    @Test
+    void watchdogClassloadingHeuristicAndNonHaltingAbort(@TempDir Path dir) throws Exception {
+        StackTraceElement[] byteBuddyStack = {
+                new StackTraceElement("net.bytebuddy.pool.TypePool$Default", "doDescribe", "TypePool.java", 1024),
+                new StackTraceElement("java.lang.ClassLoader", "loadClass", "ClassLoader.java", 525)
+        };
+        StackTraceElement[] defineClassStack = {
+                new StackTraceElement("java.lang.ClassLoader", "defineClass1", "ClassLoader.java", -2)
+        };
+        StackTraceElement[] reflectStack = {
+                new StackTraceElement("java.lang.reflect.Method", "invoke", "Method.java", 568)
+        };
+        StackTraceElement[] zipStack = {
+                new StackTraceElement("java.util.zip.Inflater", "inflateBytesBytes", "Inflater.java", -2)
+        };
+
+        assertTrue(RewindScheduler.isLikelyCpuBoundClassloading(Thread.State.RUNNABLE, byteBuddyStack));
+        assertTrue(RewindScheduler.isLikelyCpuBoundClassloading(Thread.State.RUNNABLE, defineClassStack));
+        assertTrue(RewindScheduler.isLikelyCpuBoundClassloading(Thread.State.RUNNABLE, reflectStack));
+        assertTrue(RewindScheduler.isLikelyCpuBoundClassloading(Thread.State.RUNNABLE, zipStack));
+
+        StackTraceElement[] sleepStack = {
+                new StackTraceElement("java.lang.Thread", "sleep0", "Thread.java", -2)
+        };
+        StackTraceElement[] parkStack = {
+                new StackTraceElement("jdk.internal.misc.Unsafe", "park", "Unsafe.java", -2)
+        };
+        StackTraceElement[] socketReadStack = {
+                new StackTraceElement("sun.nio.ch.SocketDispatcher", "read0", "SocketDispatcher.java", -2)
+        };
+
+        assertFalse(RewindScheduler.isLikelyCpuBoundClassloading(Thread.State.RUNNABLE, sleepStack));
+        assertFalse(RewindScheduler.isLikelyCpuBoundClassloading(Thread.State.RUNNABLE, parkStack));
+        assertFalse(RewindScheduler.isLikelyCpuBoundClassloading(Thread.State.RUNNABLE, socketReadStack));
+        assertFalse(RewindScheduler.isLikelyCpuBoundClassloading(Thread.State.WAITING, byteBuddyStack));
+        assertFalse(RewindScheduler.isLikelyCpuBoundClassloading(Thread.State.TIMED_WAITING, defineClassStack));
+        assertFalse(RewindScheduler.isLikelyCpuBoundClassloading(Thread.State.BLOCKED, byteBuddyStack));
+        assertFalse(RewindScheduler.isLikelyCpuBoundClassloading(Thread.State.RUNNABLE, new StackTraceElement[0]));
+        assertFalse(RewindScheduler.isLikelyCpuBoundClassloading(Thread.State.RUNNABLE, null));
+
+        // Verify unmanaged_blocking fires cleanly without halting when haltOnUnwindTimeout == false
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("unmanaged-sleep");
+        cfg.seed = 404L;
+        cfg.unmanagedBlockMs = 150L;
+        cfg.haltOnUnwindTimeout = false;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            try {
+                Thread.sleep(1000L);
+            } catch (InterruptedException ignored) {
+                // Expected watchdog interrupt
+            }
+        } catch (Throwable t) {
+            err = t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            assertEquals("unmanaged_error", res.status);
+            assertNotNull(res.failure);
+            assertEquals("unmanaged_blocking", res.failure.kind);
+        }
+    }
 }

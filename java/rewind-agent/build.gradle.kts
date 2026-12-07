@@ -10,9 +10,9 @@ java {
 }
 
 dependencies {
-    implementation("org.ow2.asm:asm:9.7")
-    implementation("org.ow2.asm:asm-commons:9.7")
-    implementation("org.ow2.asm:asm-tree:9.7")
+    implementation("org.ow2.asm:asm:9.8")
+    implementation("org.ow2.asm:asm-commons:9.8")
+    implementation("org.ow2.asm:asm-tree:9.8")
 
     compileOnly("org.junit.jupiter:junit-jupiter-api:5.11.3")
     compileOnly("org.junit.platform:junit-platform-launcher:1.11.3")
