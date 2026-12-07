@@ -87,10 +87,14 @@ public final class RewindRunner {
         } finally {
             if (sched != null) {
                 SessionResult result = sched.endSession(failure);
-                System.exit(result.exitCode);
+                System.out.flush();
+                System.err.flush();
+                Runtime.getRuntime().halt(result.exitCode);
             }
         }
-        System.exit(failure == null ? 0 : 1);
+        System.out.flush();
+        System.err.flush();
+        Runtime.getRuntime().halt(failure == null ? 0 : 1);
     }
 
     static void runTarget(String target, String targetKind) throws Throwable {

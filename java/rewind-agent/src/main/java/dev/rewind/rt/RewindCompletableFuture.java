@@ -5,6 +5,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Condition;
 
 /**
@@ -14,18 +15,33 @@ import java.util.concurrent.locks.Condition;
 public class RewindCompletableFuture<T> extends CompletableFuture<T> {
     private final RewindReentrantLock lock = new RewindReentrantLock();
     private final Condition doneCond = lock.newCondition();
+    private final AtomicBoolean signalAttached = new AtomicBoolean(false);
     private boolean attaching = false;
 
     public RewindCompletableFuture() {
-        attaching = true;
-        try {
-            super.whenComplete((v, ex) -> signalDone());
-        } finally {
-            attaching = false;
+        if (getClass() == RewindCompletableFuture.class) {
+            signalAttached.set(true);
+            attaching = true;
+            try {
+                super.whenComplete((v, ex) -> signalDone());
+            } finally {
+                attaching = false;
+            }
         }
     }
 
     private RewindCompletableFuture(boolean ignored) {
+        signalAttached.set(true);
+    }
+
+    private void ensureSignalAttached() {
+        if (signalAttached.compareAndSet(false, true)) {
+            try {
+                super.whenComplete((v, ex) -> signalDone());
+            } catch (Throwable ignored) {
+                // Subclass may forbid newIncompleteFuture(); explicit completion overrides still call signalDone().
+            }
+        }
     }
 
     private void signalDone() {
@@ -86,11 +102,24 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
     }
 
     @Override
+    public void obtrudeValue(T value) {
+        super.obtrudeValue(value);
+        signalDone();
+    }
+
+    @Override
+    public void obtrudeException(Throwable ex) {
+        super.obtrudeException(ex);
+        signalDone();
+    }
+
+    @Override
     public T get() throws InterruptedException, ExecutionException {
         if (Thread.interrupted()) {
             throw new InterruptedException();
         }
         if (!isDone() && RewindScheduler.isActive()) {
+            ensureSignalAttached();
             lock.lockInterruptibly();
             try {
                 while (!isDone() && RewindScheduler.isActive()) {
@@ -112,6 +141,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             throw new InterruptedException();
         }
         if (!isDone() && RewindScheduler.isActive()) {
+            ensureSignalAttached();
             long nanos = Math.max(0L, unit.toNanos(timeout));
             boolean timedOut = false;
             lock.lockInterruptibly();
@@ -138,6 +168,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
     @Override
     public T join() {
         if (!isDone() && RewindScheduler.isActive()) {
+            ensureSignalAttached();
             boolean interrupted = false;
             lock.lock();
             try {

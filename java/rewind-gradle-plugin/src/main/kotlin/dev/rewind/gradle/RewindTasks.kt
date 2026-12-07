@@ -77,6 +77,9 @@ abstract class RewindCheckTask : DefaultTask() {
     @get:Optional
     abstract val jvmArgs: ListProperty<String>
 
+    @get:Internal
+    abstract val javaHomeProp: Property<String>
+
     @get:OutputDirectory
     abstract val storeDir: DirectoryProperty
 
@@ -145,6 +148,18 @@ abstract class RewindCheckTask : DefaultTask() {
             }
             val pb = ProcessBuilder(cmd)
             pb.directory(projectDirProp.get().asFile)
+            val configuredJavaHome = javaHomeProp.orNull?.takeIf { it.isNotBlank() }
+            if (configuredJavaHome != null) {
+                val env = pb.environment()
+                env["JAVA_HOME"] = configuredJavaHome
+                val binDir = File(configuredJavaHome, "bin").absolutePath
+                val existingPath = env["PATH"] ?: System.getenv("PATH") ?: ""
+                env["PATH"] = if (existingPath.isNotBlank()) {
+                    "$binDir${File.pathSeparator}$existingPath"
+                } else {
+                    binDir
+                }
+            }
             val proc = pb.start()
             val stdout = proc.inputStream.bufferedReader().readText()
             val stderr = proc.errorStream.bufferedReader().readText()

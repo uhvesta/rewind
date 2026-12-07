@@ -137,6 +137,8 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
             if (t.getUncaughtExceptionHandler() != null) {
                 rt.setUncaughtExceptionHandler(t.getUncaughtExceptionHandler());
             }
+            rt.setContextClassLoader(t.getContextClassLoader());
+            rt.setPriority(t.getPriority());
             t = rt;
         }
         workers.add(t);

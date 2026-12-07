@@ -1,8 +1,10 @@
 package dev.rewind.agent;
 
 import dev.rewind.rt.RewindCountDownLatch;
+import dev.rewind.rt.RewindDelayQueue;
 import dev.rewind.rt.RewindHooks;
 import dev.rewind.rt.RewindLinkedBlockingDeque;
+import dev.rewind.rt.RewindReentrantReadWriteLock;
 import dev.rewind.rt.RewindScheduler;
 import dev.rewind.rt.RewindThread;
 import org.junit.jupiter.api.AfterAll;
@@ -34,6 +36,7 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.DelayQueue;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ForkJoinPool;
@@ -43,6 +46,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.RecursiveTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntSupplier;
@@ -1529,6 +1533,172 @@ class HardeningAgentTest {
             }
             // Monitor must be cleanly exited even after exception so subsequent call succeeds without deadlock
             assertEquals(10, (int) legacyCls.getMethod("syncAdd", int.class).invoke(null, 9));
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    @Test
+    void delayQueueAndReentrantReadWriteLockAreRewrittenIncludingLambdas() throws Exception {
+        String binName = "dev.rewind.testgen.DelayAndRwSample";
+        String intName = binName.replace('.', '/');
+
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, intName, null, "java/lang/Object", null);
+
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "newDelayQueue", "()Ljava/util/concurrent/DelayQueue;", null, null);
+        mv.visitCode();
+        mv.visitTypeInsn(Opcodes.NEW, "java/util/concurrent/DelayQueue");
+        mv.visitInsn(Opcodes.DUP);
+        mv.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/concurrent/DelayQueue", "<init>", "()V", false);
+        mv.visitInsn(Opcodes.ARETURN);
+        mv.visitMaxs(2, 0);
+        mv.visitEnd();
+
+        emitMethodRef(cw, "delayQueueSupplier", "()Ljava/util/function/Supplier;", "get", "()Ljava/util/function/Supplier;",
+                Type.getMethodType("()Ljava/lang/Object;"),
+                new Handle(Opcodes.H_NEWINVOKESPECIAL, "java/util/concurrent/DelayQueue", "<init>", "()V", false),
+                Type.getMethodType("()Ljava/util/concurrent/DelayQueue;"));
+
+        mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "newRwLock", "(Z)Ljava/util/concurrent/locks/ReentrantReadWriteLock;", null, null);
+        mv.visitCode();
+        mv.visitTypeInsn(Opcodes.NEW, "java/util/concurrent/locks/ReentrantReadWriteLock");
+        mv.visitInsn(Opcodes.DUP);
+        mv.visitVarInsn(Opcodes.ILOAD, 0);
+        mv.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/concurrent/locks/ReentrantReadWriteLock", "<init>", "(Z)V", false);
+        mv.visitInsn(Opcodes.ARETURN);
+        mv.visitMaxs(3, 1);
+        mv.visitEnd();
+
+        emitMethodRef(cw, "rwLockSupplier", "()Ljava/util/function/Supplier;", "get", "()Ljava/util/function/Supplier;",
+                Type.getMethodType("()Ljava/lang/Object;"),
+                new Handle(Opcodes.H_NEWINVOKESPECIAL, "java/util/concurrent/locks/ReentrantReadWriteLock", "<init>", "()V", false),
+                Type.getMethodType("()Ljava/util/concurrent/locks/ReentrantReadWriteLock;"));
+
+        cw.visitEnd();
+        byte[] transformed = new RewindClassTransformer().transform(
+                null, HardeningAgentTest.class.getClassLoader(), intName, null, null, cw.toByteArray());
+        assertNotNull(transformed);
+        Class<?> sample = defineClass(binName, transformed, HardeningAgentTest.class.getClassLoader());
+
+        assertInstanceOf(RewindDelayQueue.class, (DelayQueue<?>) sample.getMethod("newDelayQueue").invoke(null));
+        @SuppressWarnings("unchecked")
+        Supplier<DelayQueue<?>> dqSup = (Supplier<DelayQueue<?>>) sample.getMethod("delayQueueSupplier").invoke(null);
+        assertInstanceOf(RewindDelayQueue.class, dqSup.get());
+
+        ReentrantReadWriteLock rw = (ReentrantReadWriteLock) sample.getMethod("newRwLock", boolean.class).invoke(null, true);
+        assertInstanceOf(RewindReentrantReadWriteLock.class, rw);
+        assertTrue(rw.isFair());
+
+        @SuppressWarnings("unchecked")
+        Supplier<ReentrantReadWriteLock> rwSup = (Supplier<ReentrantReadWriteLock>) sample.getMethod("rwLockSupplier").invoke(null);
+        assertInstanceOf(RewindReentrantReadWriteLock.class, rwSup.get());
+    }
+
+    @Test
+    void mockitoTimerAndVerificationOverTimeImplAreNotExcludedFromTransformation() {
+        RewindClassTransformer transformer = new RewindClassTransformer();
+        for (String intName : List.of(
+                "org/mockito/internal/util/Timer",
+                "org/mockito/internal/verification/VerificationOverTimeImpl",
+                "org/mockito/internal/verification/VerificationOverTimeImpl$1")) {
+            ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+            cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, intName, null, "java/lang/Object", null);
+            MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "tick", "()J", null, null);
+            mv.visitCode();
+            mv.visitLdcInsn(1L);
+            mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Thread", "sleep", "(J)V", false);
+            mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "nanoTime", "()J", false);
+            mv.visitInsn(Opcodes.LRETURN);
+            mv.visitMaxs(2, 0);
+            mv.visitEnd();
+            cw.visitEnd();
+
+            byte[] out = transformer.transform(
+                    null, HardeningAgentTest.class.getClassLoader(), intName, null, null, cw.toByteArray());
+            assertNotNull(out, "Expected Mockito timing class to be transformed: " + intName);
+
+            List<String> hookCalls = new ArrayList<>();
+            new ClassReader(out).accept(new ClassVisitor(Opcodes.ASM9) {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                    return new MethodVisitor(Opcodes.ASM9) {
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String mName, String desc, boolean isIface) {
+                            if ("dev/rewind/rt/RewindHooks".equals(owner)) {
+                                hookCalls.add(mName);
+                            }
+                        }
+                    };
+                }
+            }, 0);
+            assertTrue(hookCalls.contains("threadSleep"));
+            assertTrue(hookCalls.contains("nanoTime"));
+        }
+
+        // Other org/mockito/ classes remain excluded
+        ClassWriter otherCw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        otherCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "org/mockito/Mockito", null, "java/lang/Object", null);
+        otherCw.visitEnd();
+        assertNull(transformer.transform(
+                null, HardeningAgentTest.class.getClassLoader(), "org/mockito/Mockito", null, null, otherCw.toByteArray()));
+    }
+
+    @Test
+    void clinitRewritesSystemNanoTimeAndCurrentTimeMillisToVirtualClock(@TempDir Path dir) throws Exception {
+        String binName = "dev.rewind.testgen.ClinitClockSample";
+        String intName = binName.replace('.', '/');
+
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, intName, null, "java/lang/Object", null);
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL, "START_NANO", "J", null, null).visitEnd();
+        cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL, "START_MS", "J", null, null).visitEnd();
+
+        MethodVisitor clinit = cw.visitMethod(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+        clinit.visitCode();
+        clinit.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "nanoTime", "()J", false);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, intName, "START_NANO", "J");
+        clinit.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "currentTimeMillis", "()J", false);
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, intName, "START_MS", "J");
+        clinit.visitInsn(Opcodes.RETURN);
+        clinit.visitMaxs(2, 0);
+        clinit.visitEnd();
+
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "elapsedNanos", "()J", null, null);
+        mv.visitCode();
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "nanoTime", "()J", false);
+        mv.visitFieldInsn(Opcodes.GETSTATIC, intName, "START_NANO", "J");
+        mv.visitInsn(Opcodes.LSUB);
+        mv.visitInsn(Opcodes.LRETURN);
+        mv.visitMaxs(4, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+
+        byte[] transformed = new RewindClassTransformer().transform(
+                null, HardeningAgentTest.class.getClassLoader(), intName, null, null, cw.toByteArray());
+        assertNotNull(transformed);
+        Class<?> sample = defineClass(binName, transformed, HardeningAgentTest.class.getClassLoader());
+
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("clinit-clock");
+        cfg.seed = 123L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            long startNano = sample.getField("START_NANO").getLong(null);
+            long startMs = sample.getField("START_MS").getLong(null);
+            // Virtual clock starts near 1_000_000_000L ns and BASE_EPOCH_MS (1_700_000_000_000L)
+            assertTrue(startNano >= 1_000_000_000L && startNano < 2_000_000_000L, "Expected virtual START_NANO, got " + startNano);
+            assertEquals(1_700_000_000_000L, startMs);
+
+            sched.sleep(25L, 0, "HardeningAgentTest.java:1");
+            long elapsed = (long) sample.getMethod("elapsedNanos").invoke(null);
+            assertTrue(elapsed >= 20_000_000L && elapsed < 100_000_000L, "Expected ~25ms virtual elapsed, got " + elapsed);
         } catch (Throwable t) {
             err = t;
             throw t;

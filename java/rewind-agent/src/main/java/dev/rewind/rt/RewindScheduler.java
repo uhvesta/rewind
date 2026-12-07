@@ -2090,6 +2090,9 @@ public final class RewindScheduler {
                 }
                 List<ThreadState> runnable = collectRunnableLocked();
                 if (runnable.size() > 1) {
+                    me.nonSpinSteps = 0;
+                    me.spinStepCount++;
+                    spinSinceProgress++;
                     if (config.strategy == Strategy.PCT && me.clinitDepth == 0) {
                         lowestBand -= 1L;
                         me.pctBand = lowestBand;
@@ -2510,7 +2513,8 @@ public final class RewindScheduler {
         boolean isSpinOp = kind == EventKind.STEP
                 && ("thread.yield".equals(op)
                 || "thread.onSpinWait".equals(op)
-                || "future.await".equals(op));
+                || "future.await".equals(op)
+                || "selector.yield".equals(op));
         boolean isAtomicRead = kind == EventKind.MEM_READ && op != null && op.startsWith("atomic.");
         if (me.status == ThreadStatus.BLOCKED) {
             me.consecutiveSteps = 0;

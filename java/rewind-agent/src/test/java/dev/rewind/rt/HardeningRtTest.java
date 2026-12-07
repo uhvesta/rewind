@@ -20,14 +20,20 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.DelayQueue;
+import java.util.concurrent.Delayed;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.Lock;
 
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Label;
@@ -827,6 +833,477 @@ class HardeningRtTest {
             throw t;
         } finally {
             assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    private static final class VirtualDelayed implements Delayed {
+        final String name;
+        final long triggerNs;
+
+        VirtualDelayed(String name, long delayMs) {
+            this.name = name;
+            this.triggerNs = RewindHooks.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delayMs);
+        }
+
+        @Override
+        public long getDelay(TimeUnit unit) {
+            return unit.convert(triggerNs - RewindHooks.nanoTime(), TimeUnit.NANOSECONDS);
+        }
+
+        @Override
+        public int compareTo(Delayed o) {
+            if (o instanceof VirtualDelayed) {
+                return Long.compare(this.triggerNs, ((VirtualDelayed) o).triggerNs);
+            }
+            return Long.compare(getDelay(TimeUnit.NANOSECONDS), o.getDelay(TimeUnit.NANOSECONDS));
+        }
+    }
+
+    @Test
+    void delayQueueCooperativelyAdvancesVirtualTimeAndSupportsOperations(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("delay-queue");
+        cfg.seed = 31L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            RewindDelayQueue<VirtualDelayed> dq = new RewindDelayQueue<>();
+            VirtualDelayed d50 = new VirtualDelayed("d50", 50L);
+            VirtualDelayed d10 = new VirtualDelayed("d10", 10L);
+            VirtualDelayed d20 = new VirtualDelayed("d20", 20L);
+            assertTrue(dq.offer(d50));
+            dq.put(d10);
+            assertTrue(dq.add(d20));
+            assertEquals(3, dq.size());
+            assertFalse(dq.isEmpty());
+            assertSame(d10, dq.peek());
+            assertNull(dq.poll());
+
+            // poll with short timeout expires without removing
+            assertNull(dq.poll(5L, TimeUnit.MILLISECONDS));
+            // take() advances virtual time cleanly to d10's deadline
+            assertSame(d10, dq.take());
+            assertSame(d20, dq.poll(25L, TimeUnit.MILLISECONDS));
+
+            // remove, iterator.remove, toArray, drainTo, clear
+            VirtualDelayed d0 = new VirtualDelayed("d0", 0L);
+            VirtualDelayed dExtra = new VirtualDelayed("dExtra", 100L);
+            dq.offer(d0);
+            dq.offer(dExtra);
+            assertTrue(dq.remove(d50));
+            assertEquals(2, dq.size());
+            assertEquals(2, dq.toArray().length);
+
+            List<VirtualDelayed> drained = new ArrayList<>();
+            assertEquals(1, dq.drainTo(drained));
+            assertEquals(List.of(d0), drained);
+
+            Iterator<VirtualDelayed> it = dq.iterator();
+            assertTrue(it.hasNext());
+            assertSame(dExtra, it.next());
+            it.remove();
+            assertTrue(dq.isEmpty());
+
+            dq.offer(new VirtualDelayed("c", 5L));
+            dq.clear();
+            assertTrue(dq.isEmpty());
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    @Test
+    void reentrantReadWriteLockSupportsReadersWriterExclusionDowngradeAndWriteCondition(@TempDir Path dir)
+            throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("rw-lock");
+        cfg.seed = 41L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            RewindReentrantReadWriteLock rw = new RewindReentrantReadWriteLock(true);
+            Lock r = rw.readLock();
+            Lock w = rw.writeLock();
+            Condition wCond = w.newCondition();
+
+            // Reentrant write lock + downgrade to read lock
+            w.lock();
+            w.lock();
+            assertTrue(rw.isWriteLocked());
+            assertTrue(rw.isWriteLockedByCurrentThread());
+            assertEquals(2, rw.getWriteHoldCount());
+            r.lock();
+            assertEquals(1, rw.getReadLockCount());
+            assertEquals(1, rw.getReadHoldCount());
+            w.unlock();
+            w.unlock();
+            assertFalse(rw.isWriteLocked());
+            assertEquals(1, rw.getReadLockCount());
+
+            // Timed write tryLock fails while read lock is held, using virtual clock
+            AtomicBoolean writerTried = new AtomicBoolean(true);
+            RewindThread writerBlocked = new RewindThread(() -> {
+                try {
+                    writerTried.set(w.tryLock(5L, TimeUnit.MILLISECONDS));
+                } catch (InterruptedException e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            writerBlocked.start();
+            RewindHooks.threadJoin(writerBlocked, "HardeningRtTest.java", 930);
+            assertFalse(writerTried.get());
+            r.unlock();
+            assertEquals(0, rw.getReadLockCount());
+
+            // WriteLock.newCondition() releases and restores reentrant write holds across await()
+            AtomicBoolean ready = new AtomicBoolean(false);
+            RewindThread signaler = new RewindThread(() -> {
+                w.lock();
+                try {
+                    ready.set(true);
+                    wCond.signal();
+                } finally {
+                    w.unlock();
+                }
+            });
+            w.lock();
+            w.lock();
+            signaler.start();
+            while (!ready.get()) {
+                wCond.await();
+            }
+            assertEquals(2, rw.getWriteHoldCount());
+            assertTrue(rw.isWriteLockedByCurrentThread());
+            w.unlock();
+            w.unlock();
+            RewindHooks.threadJoin(signaler, "HardeningRtTest.java", 955);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    private static class SubCompletableFuture<T> extends RewindCompletableFuture<T> {
+        @Override
+        public <U> CompletableFuture<U> newIncompleteFuture() {
+            return new SubCompletableFuture<>();
+        }
+    }
+
+    @Test
+    void completableFutureSubclassOverridingNewIncompleteFutureDoesNotStackOverflow(@TempDir Path dir)
+            throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("cf-subclass");
+        cfg.seed = 51L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            SubCompletableFuture<String> cf1 = new SubCompletableFuture<>();
+            RewindThread completer = new RewindThread(() -> {
+                try {
+                    RewindHooks.threadSleep(5L, "HardeningRtTest.java", 980);
+                } catch (InterruptedException ignored) {
+                }
+                cf1.complete("kafka-ok");
+            });
+            completer.start();
+            assertEquals("kafka-ok", cf1.get());
+            RewindHooks.threadJoin(completer, "HardeningRtTest.java", 986);
+
+            SubCompletableFuture<String> cf2 = new SubCompletableFuture<>();
+            RewindThread obtruder = new RewindThread(() -> cf2.obtrudeValue("obtruded"));
+            obtruder.start();
+            assertEquals("obtruded", cf2.join());
+            RewindHooks.threadJoin(obtruder, "HardeningRtTest.java", 993);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    private static final class Fake$MockitoMock$Cf extends CompletableFuture<String> {
+        @Override
+        public boolean isDone() {
+            throw new AssertionError("isDone() must not be invoked on Mockito mock");
+        }
+
+        @Override
+        public String get() {
+            return "mock-cf";
+        }
+
+        @Override
+        public String get(long timeout, TimeUnit unit) {
+            return "mock-cf-timed";
+        }
+
+        @Override
+        public String join() {
+            return "mock-cf-join";
+        }
+    }
+
+    private static final class Fake$MockitoMock$Future implements Future<String> {
+        @Override
+        public boolean cancel(boolean mayInterruptIfRunning) {
+            return false;
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return false;
+        }
+
+        @Override
+        public boolean isDone() {
+            throw new AssertionError("isDone() must not be invoked on Mockito mock");
+        }
+
+        @Override
+        public String get() {
+            return "mock-future";
+        }
+
+        @Override
+        public String get(long timeout, TimeUnit unit) {
+            return "mock-future-timed";
+        }
+    }
+
+    @Test
+    void cfGetAndFutureGetSkipIsDoneForSingleThreadAndMockitoMocks(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("mockito-future");
+        cfg.seed = 61L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            // 1) Single-thread (liveThreadCount == 1): even plain Future/CF skips isDone()
+            CompletableFuture<String> inlineStyleCf = new CompletableFuture<>() {
+                @Override
+                public boolean isDone() {
+                    throw new AssertionError("isDone() must not be called when liveThreadCount <= 1");
+                }
+
+                @Override
+                public String get() {
+                    return "single-cf";
+                }
+            };
+            assertEquals("single-cf", RewindHooks.cfGet(inlineStyleCf));
+
+            // 2) Multi-thread (liveThreadCount > 1): Mockito mock class name still skips isDone()
+            RewindCountDownLatch started = new RewindCountDownLatch(1);
+            RewindCountDownLatch done = new RewindCountDownLatch(1);
+            RewindThread bg = new RewindThread(() -> {
+                started.countDown();
+                try {
+                    done.await();
+                } catch (InterruptedException ignored) {
+                }
+            });
+            bg.start();
+            started.await();
+            assertTrue(sched.liveThreadCount > 1);
+
+            Fake$MockitoMock$Cf mockCf = new Fake$MockitoMock$Cf();
+            assertEquals("mock-cf", RewindHooks.cfGet(mockCf));
+            assertEquals("mock-cf-timed", RewindHooks.cfGet(mockCf, 10L, TimeUnit.MILLISECONDS));
+            assertEquals("mock-cf-join", RewindHooks.cfJoin(mockCf));
+
+            Fake$MockitoMock$Future mockFut = new Fake$MockitoMock$Future();
+            assertEquals("mock-future", RewindHooks.futureGet(mockFut));
+            assertEquals("mock-future-timed", RewindHooks.futureGet(mockFut, 10L, TimeUnit.MILLISECONDS));
+
+            done.countDown();
+            RewindHooks.threadJoin(bg, "HardeningRtTest.java", 1086);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    @Test
+    void objectHashCodeHandlesNullCustomAndDefaultIdentityHash(@TempDir Path dir) throws Exception {
+        assertEquals(0, RewindHooks.objectHashCode(null));
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("obj-hash");
+        cfg.seed = 71L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            Object plain = new Object();
+            assertEquals(RewindHooks.identityHashCode(plain), RewindHooks.objectHashCode(plain));
+
+            Object custom = new Object() {
+                @Override
+                public int hashCode() {
+                    return 987654;
+                }
+            };
+            assertEquals(987654, RewindHooks.objectHashCode(custom));
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    @Test
+    void rewindExecutorCopiesContextClassLoaderAndPriorityFromCustomThreadFactory(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("tf-ccl-priority");
+        cfg.seed = 81L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            ClassLoader customCl = new ClassLoader(getClass().getClassLoader()) {};
+            int customPrio = Thread.MIN_PRIORITY + 2;
+            ThreadFactory tf = r -> {
+                Thread t = new Thread(r, "custom-tf-worker");
+                t.setDaemon(true);
+                t.setContextClassLoader(customCl);
+                t.setPriority(customPrio);
+                return t;
+            };
+            RewindExecutor exec = new RewindExecutor(1, tf);
+            AtomicReference<ClassLoader> seenCl = new AtomicReference<>();
+            AtomicInteger seenPrio = new AtomicInteger();
+            exec.submit(() -> {
+                seenCl.set(Thread.currentThread().getContextClassLoader());
+                seenPrio.set(Thread.currentThread().getPriority());
+            }).get();
+            exec.shutdown();
+            assertTrue(exec.awaitTermination(5L, TimeUnit.SECONDS));
+            assertSame(customCl, seenCl.get());
+            assertEquals(customPrio, seenPrio.get());
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    @Test
+    void twoCooperativeSelectorsYieldingAdvanceVirtualClockForSleeper(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("two-selectors-yield");
+        cfg.seed = 91L;
+        cfg.maxSteps = 50_000L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try (Selector s1 = Selector.open(); Selector s2 = Selector.open()) {
+            AtomicBoolean running = new AtomicBoolean(true);
+            RewindThread loop1 = new RewindThread(() -> {
+                try {
+                    while (running.get()) {
+                        sched.cooperativeSelect(s1, null, 0L, "HardeningRtTest.java:1");
+                    }
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            RewindThread loop2 = new RewindThread(() -> {
+                try {
+                    while (running.get()) {
+                        sched.cooperativeSelect(s2, null, 0L, "HardeningRtTest.java:2");
+                    }
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            loop1.start();
+            loop2.start();
+            // Sleep 50ms in virtual time while loop1 & loop2 ping-pong in selector.yield
+            sched.sleep(50L, 0, "HardeningRtTest.java:3");
+            running.set(false);
+            RewindHooks.selectorWakeup(s1);
+            RewindHooks.selectorWakeup(s2);
+            RewindHooks.threadJoin(loop1, "HardeningRtTest.java", 1165);
+            RewindHooks.threadJoin(loop2, "HardeningRtTest.java", 1166);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            if (err == null) {
+                assertEquals("pass", res.status, () -> res.failure != null ? res.failure.message : res.status);
+            }
+        }
+    }
+
+    @Test
+    void scheduledThreadPoolExecutorGetQueueRemoveAndPurgeReflectDelegateTasks(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("stpe-queue");
+        cfg.seed = 101L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            RewindScheduledThreadPoolExecutor exec = new RewindScheduledThreadPoolExecutor(1);
+            Runnable r1 = () -> {};
+            Runnable r2 = () -> {};
+            ScheduledFuture<?> f1 = exec.schedule(r1, 10L, TimeUnit.SECONDS);
+            ScheduledFuture<?> f2 = exec.schedule(r2, 20L, TimeUnit.SECONDS);
+
+            assertEquals(2, exec.getQueue().size());
+            assertFalse(exec.getQueue().isEmpty());
+            assertTrue(exec.getQueue().contains(f1));
+            assertTrue(exec.getQueue().contains(r1));
+            assertEquals(2, exec.getQueue().toArray().length);
+
+            // remove(Runnable) removes matching scheduled task
+            assertTrue(exec.remove(r1));
+            assertEquals(1, exec.getQueue().size());
+            assertFalse(exec.getQueue().contains(f1));
+
+            // cancel non-head task + purge removes cancelled task from queue view
+            ScheduledFuture<?> fKeep = exec.schedule(() -> {}, 5L, TimeUnit.SECONDS);
+            assertEquals(2, exec.getQueue().size());
+            assertTrue(f2.cancel(false));
+            assertEquals(2, exec.getQueue().size());
+            exec.purge();
+            assertEquals(1, exec.getQueue().size());
+            assertTrue(exec.getQueue().contains(fKeep));
+            assertTrue(exec.remove((Runnable) fKeep));
+            assertTrue(exec.getQueue().isEmpty());
+
+            // removeOnCancelPolicy removes immediately upon cancel
+            exec.setRemoveOnCancelPolicy(true);
+            assertTrue(exec.getRemoveOnCancelPolicy());
+            ScheduledFuture<?> f3 = exec.schedule(() -> {}, 30L, TimeUnit.SECONDS);
+            assertEquals(1, exec.getQueue().size());
+            assertTrue(f3.cancel(false));
+            assertTrue(exec.getQueue().isEmpty());
+
+            // clear() empties pending queue
+            exec.schedule(() -> {}, 40L, TimeUnit.SECONDS);
+            assertEquals(1, exec.getQueue().size());
+            exec.getQueue().clear();
+            assertTrue(exec.getQueue().isEmpty());
+
+            exec.shutdownNow();
+            assertTrue(exec.awaitTermination(5L, TimeUnit.SECONDS));
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            if (err == null) {
+                assertEquals("pass", res.status, () -> res.failure != null ? res.failure.message : res.status);
+            }
         }
     }
 }

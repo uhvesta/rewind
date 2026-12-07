@@ -200,6 +200,25 @@ abstract class RewindPlugin @Inject constructor(
                     }
                 }
             )
+            javaHomeProp.set(
+                project.providers.provider {
+                    val testTask = project.tasks.findByName("test") as? Test
+                    val launcherHome = runCatching {
+                        testTask?.javaLauncher?.orNull?.metadata?.installationPath?.asFile?.absolutePath
+                    }.getOrNull()
+                    if (!launcherHome.isNullOrBlank()) {
+                        launcherHome
+                    } else {
+                        val exe = testTask?.executable?.takeIf { it.isNotBlank() }
+                        val exeFile = exe?.let { File(it) }
+                        if (exeFile != null && exeFile.parentFile?.name == "bin") {
+                            exeFile.parentFile.parentFile?.absolutePath ?: ""
+                        } else {
+                            ""
+                        }
+                    }
+                }
+            )
             storeDir.set(storeDirProp)
             reportHtml.set(reportHtmlProp)
             projectDirProp.set(project.layout.projectDirectory)
@@ -579,14 +598,13 @@ abstract class RewindPlugin @Inject constructor(
             }
             return out.toList()
         }
-    }
-
-    private fun isIsolatedProjectsEnabled(project: Project): Boolean {
-        val prop = localOrGradleProperty(project, "org.gradle.unsafe.isolated-projects")
-            ?: localOrGradleProperty(project, "org.gradle.isolated-projects")
-            ?: System.getProperty("org.gradle.unsafe.isolated-projects")
-            ?: System.getProperty("org.gradle.isolated-projects")
-        return prop.equals("true", ignoreCase = true)
+        internal fun isIsolatedProjectsEnabled(project: Project): Boolean {
+            val prop = System.getProperty("org.gradle.unsafe.isolated-projects")
+                ?: System.getProperty("org.gradle.isolated-projects")
+                ?: localOrGradleProperty(project, "org.gradle.unsafe.isolated-projects")
+                ?: localOrGradleProperty(project, "org.gradle.isolated-projects")
+            return prop.equals("true", ignoreCase = true)
+        }
     }
 
     private fun isRewindEnabled(project: Project): Boolean {

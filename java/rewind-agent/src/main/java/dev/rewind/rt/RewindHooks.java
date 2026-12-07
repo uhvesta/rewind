@@ -98,16 +98,16 @@ public final class RewindHooks {
     private static final Runnable NOOP_RUNNABLE = () -> {};
     private static final RewindForkJoinPool FORK_JOIN_COMMON_POOL = new RewindForkJoinPool(true);
     private static final ThreadLocal<RewindExecutor> CURRENT_FJ_EXECUTOR = new ThreadLocal<>();
-    private static final ClassValue<Boolean> USES_IDENTITY_HASH_CODE = new ClassValue<>() {
-        @Override
-        protected Boolean computeValue(Class<?> type) {
-            try {
-                return type.getMethod("hashCode").getDeclaringClass() == Object.class;
-            } catch (NoSuchMethodException e) {
-                return Boolean.FALSE;
-            }
+
+    private static boolean isMockitoMock(Object obj) {
+        if (obj == null) {
+            return false;
         }
-    };
+        String name = obj.getClass().getName();
+        return name.contains("MockitoMock")
+                || name.contains("EnhancerByMockito")
+                || name.contains("$ByteBuddy$");
+    }
 
     private static Class<?> resolveClass(String name) {
         try {
@@ -946,12 +946,13 @@ public final class RewindHooks {
 
     public static int objectHashCode(Object obj) {
         if (obj == null) {
-            throw new NullPointerException();
+            return 0;
         }
-        if (RewindScheduler.isActive() && USES_IDENTITY_HASH_CODE.get(obj.getClass())) {
+        int realHash = obj.hashCode();
+        if (RewindScheduler.isActive() && realHash == System.identityHashCode(obj)) {
             return identityHashCode(obj);
         }
-        return obj.hashCode();
+        return realHash;
     }
 
     public static Object classForMonitor(String internalName) {
@@ -1124,11 +1125,11 @@ public final class RewindHooks {
     }
 
     public static <T> T forkJoinTaskJoin(ForkJoinTask<T> task, String sourceFile, int line) {
-        if (!RewindScheduler.isActive() || task.isDone()) {
+        if (!RewindScheduler.isActive() || isMockitoMock(task)) {
             return task.join();
         }
         RewindScheduler sched = RewindScheduler.current();
-        if (sched == null) {
+        if (sched == null || sched.liveThreadCount <= 1 || task.isDone()) {
             return task.join();
         }
         try {
@@ -1229,17 +1230,17 @@ public final class RewindHooks {
 
     public static <T> T cfGet(CompletableFuture<T> cf, String sourceFile, int line)
             throws InterruptedException, ExecutionException {
-        if (!RewindScheduler.isActive() || cf instanceof RewindCompletableFuture) {
+        if (!RewindScheduler.isActive() || cf instanceof RewindCompletableFuture || isMockitoMock(cf)) {
+            return cf.get();
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null || sched.liveThreadCount <= 1) {
             return cf.get();
         }
         if (Thread.interrupted()) {
             throw new InterruptedException();
         }
         if (cf.isDone()) {
-            return cf.get();
-        }
-        RewindScheduler sched = RewindScheduler.current();
-        if (sched == null) {
             return cf.get();
         }
         final Thread waiter = Thread.currentThread();
@@ -1255,7 +1256,11 @@ public final class RewindHooks {
 
     public static <T> T cfGet(CompletableFuture<T> cf, long timeout, TimeUnit unit, String sourceFile, int line)
             throws InterruptedException, ExecutionException, TimeoutException {
-        if (!RewindScheduler.isActive() || cf instanceof RewindCompletableFuture) {
+        if (!RewindScheduler.isActive() || cf instanceof RewindCompletableFuture || isMockitoMock(cf)) {
+            return cf.get(timeout, unit);
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null || sched.liveThreadCount <= 1) {
             return cf.get(timeout, unit);
         }
         if (Thread.interrupted()) {
@@ -1267,10 +1272,6 @@ public final class RewindHooks {
         long timeoutNs = unit.toNanos(timeout);
         if (timeoutNs <= 0L) {
             throw new TimeoutException();
-        }
-        RewindScheduler sched = RewindScheduler.current();
-        if (sched == null) {
-            return cf.get(timeout, unit);
         }
         final Thread waiter = Thread.currentThread();
         cf.whenComplete((v, ex) -> sched.wakeCfWaiter(waiter));
@@ -1286,14 +1287,14 @@ public final class RewindHooks {
     }
 
     public static <T> T cfJoin(CompletableFuture<T> cf, String sourceFile, int line) {
-        if (!RewindScheduler.isActive() || cf instanceof RewindCompletableFuture) {
-            return cf.join();
-        }
-        if (cf.isDone()) {
+        if (!RewindScheduler.isActive() || cf instanceof RewindCompletableFuture || isMockitoMock(cf)) {
             return cf.join();
         }
         RewindScheduler sched = RewindScheduler.current();
-        if (sched == null) {
+        if (sched == null || sched.liveThreadCount <= 1) {
+            return cf.join();
+        }
+        if (cf.isDone()) {
             return cf.join();
         }
         final Thread waiter = Thread.currentThread();
@@ -1316,17 +1317,17 @@ public final class RewindHooks {
         if (future instanceof CompletableFuture<?>) {
             return cfGet((CompletableFuture<T>) future, sourceFile, line);
         }
-        if (!RewindScheduler.isActive() || future instanceof RewindCooperativeFuture) {
+        if (!RewindScheduler.isActive() || future instanceof RewindCooperativeFuture || isMockitoMock(future)) {
+            return future.get();
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null || sched.liveThreadCount <= 1) {
             return future.get();
         }
         if (Thread.interrupted()) {
             throw new InterruptedException();
         }
         if (future.isDone()) {
-            return future.get();
-        }
-        RewindScheduler sched = RewindScheduler.current();
-        if (sched == null) {
             return future.get();
         }
         sched.awaitFuture(future, false, 0L, true, fileLoc(sourceFile, line));
@@ -1344,7 +1345,11 @@ public final class RewindHooks {
         if (future instanceof CompletableFuture<?>) {
             return cfGet((CompletableFuture<T>) future, timeout, unit, sourceFile, line);
         }
-        if (!RewindScheduler.isActive() || future instanceof RewindCooperativeFuture) {
+        if (!RewindScheduler.isActive() || future instanceof RewindCooperativeFuture || isMockitoMock(future)) {
+            return future.get(timeout, unit);
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null || sched.liveThreadCount <= 1) {
             return future.get(timeout, unit);
         }
         if (Thread.interrupted()) {
@@ -1356,10 +1361,6 @@ public final class RewindHooks {
         long timeoutNs = unit.toNanos(timeout);
         if (timeoutNs <= 0L) {
             throw new TimeoutException();
-        }
-        RewindScheduler sched = RewindScheduler.current();
-        if (sched == null) {
-            return future.get(timeout, unit);
         }
         boolean done = sched.awaitFuture(future, true, timeoutNs, true, fileLoc(sourceFile, line));
         if (!done && !future.isDone()) {

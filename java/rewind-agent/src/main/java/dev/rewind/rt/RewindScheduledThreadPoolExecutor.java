@@ -1,7 +1,12 @@
 package dev.rewind.rt;
 
+import java.util.AbstractQueue;
 import java.util.Collection;
+import java.util.Iterator;
 import java.util.List;
+import java.util.NoSuchElementException;
+import java.util.Objects;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
@@ -20,6 +25,7 @@ import java.util.concurrent.TimeoutException;
  */
 public class RewindScheduledThreadPoolExecutor extends ScheduledThreadPoolExecutor {
     private final RewindExecutor delegate;
+    private final BlockingQueue<Runnable> queueView = new DelegateQueueView();
     private volatile int corePoolSize;
     private volatile int maximumPoolSize = Integer.MAX_VALUE;
 
@@ -156,5 +162,154 @@ public class RewindScheduledThreadPoolExecutor extends ScheduledThreadPoolExecut
     public void setMaximumPoolSize(int maximumPoolSize) {
         if (maximumPoolSize <= 0 || maximumPoolSize < corePoolSize) throw new IllegalArgumentException();
         this.maximumPoolSize = maximumPoolSize;
+    }
+
+    @Override
+    public BlockingQueue<Runnable> getQueue() {
+        return queueView;
+    }
+
+    @Override
+    public boolean remove(Runnable task) {
+        return queueView.remove(task);
+    }
+
+    @Override
+    public void purge() {
+        delegate.purgeCancelledTasks();
+    }
+
+    @Override
+    public void setRemoveOnCancelPolicy(boolean value) {
+        delegate.setRemoveOnCancelPolicy(value);
+    }
+
+    @Override
+    public boolean getRemoveOnCancelPolicy() {
+        return delegate.getRemoveOnCancelPolicy();
+    }
+
+    private final class DelegateQueueView extends AbstractQueue<Runnable> implements BlockingQueue<Runnable> {
+        @Override
+        public Iterator<Runnable> iterator() {
+            List<Runnable> snapshot = delegate.snapshotQueue();
+            return new Iterator<>() {
+                private int idx = 0;
+                private Runnable last = null;
+
+                @Override
+                public boolean hasNext() {
+                    return idx < snapshot.size();
+                }
+
+                @Override
+                public Runnable next() {
+                    if (idx >= snapshot.size()) {
+                        throw new NoSuchElementException();
+                    }
+                    last = snapshot.get(idx++);
+                    return last;
+                }
+
+                @Override
+                public void remove() {
+                    if (last == null) {
+                        throw new IllegalStateException();
+                    }
+                    delegate.removeQueuedTask(last);
+                    last = null;
+                }
+            };
+        }
+
+        @Override
+        public int size() {
+            return delegate.getQueuedTaskCount();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return delegate.getQueuedTaskCount() == 0;
+        }
+
+        @Override
+        public boolean contains(Object o) {
+            return delegate.queueContains(o);
+        }
+
+        @Override
+        public boolean remove(Object o) {
+            return delegate.removeQueuedTask(o);
+        }
+
+        @Override
+        public void clear() {
+            delegate.clearQueue();
+        }
+
+        @Override
+        public boolean offer(Runnable e) {
+            return delegate.offerToQueue(e);
+        }
+
+        @Override
+        public void put(Runnable e) {
+            offer(e);
+        }
+
+        @Override
+        public boolean offer(Runnable e, long timeout, TimeUnit unit) {
+            return offer(e);
+        }
+
+        @Override
+        public Runnable poll() {
+            return delegate.pollQueuedTask();
+        }
+
+        @Override
+        public Runnable peek() {
+            return delegate.peekQueuedTask();
+        }
+
+        @Override
+        public Runnable take() throws InterruptedException {
+            throw new UnsupportedOperationException("take() not supported on executor queue view");
+        }
+
+        @Override
+        public Runnable poll(long timeout, TimeUnit unit) throws InterruptedException {
+            Objects.requireNonNull(unit);
+            return delegate.pollQueuedTask();
+        }
+
+        @Override
+        public int remainingCapacity() {
+            return Integer.MAX_VALUE;
+        }
+
+        @Override
+        public int drainTo(Collection<? super Runnable> c) {
+            return drainTo(c, Integer.MAX_VALUE);
+        }
+
+        @Override
+        public int drainTo(Collection<? super Runnable> c, int maxElements) {
+            Objects.requireNonNull(c);
+            if (c == this) {
+                throw new IllegalArgumentException();
+            }
+            return delegate.drainQueueTo(c, maxElements);
+        }
+
+        @Override
+        public Object[] toArray() {
+            return delegate.snapshotQueue().toArray();
+        }
+
+        @Override
+        public <T> T[] toArray(T[] a) {
+            return delegate.snapshotQueue().toArray(a);
+        }
     }
 }

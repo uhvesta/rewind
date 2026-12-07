@@ -848,4 +848,111 @@ class RewindPluginTest {
         assertTrue(fallback.output.contains("-Drewind.active=true"), fallback.output)
         assertTrue(fallback.output.contains("-Drewind.seed=9"), fallback.output)
     }
+
+    @Test
+    fun `system property overrides gradle property for isolated-projects`(@TempDir tempDir: File) {
+        val prevUnsafe = System.getProperty("org.gradle.unsafe.isolated-projects")
+        val prevIso = System.getProperty("org.gradle.isolated-projects")
+        try {
+            val project = ProjectBuilder.builder().withProjectDir(tempDir).build()
+            project.extensions.extraProperties.set("org.gradle.unsafe.isolated-projects", "true")
+
+            System.clearProperty("org.gradle.unsafe.isolated-projects")
+            System.clearProperty("org.gradle.isolated-projects")
+            assertTrue(RewindPlugin.isIsolatedProjectsEnabled(project))
+
+            System.setProperty("org.gradle.isolated-projects", "false")
+            assertFalse(RewindPlugin.isIsolatedProjectsEnabled(project))
+
+            System.clearProperty("org.gradle.isolated-projects")
+            System.setProperty("org.gradle.unsafe.isolated-projects", "false")
+            assertFalse(RewindPlugin.isIsolatedProjectsEnabled(project))
+        } finally {
+            if (prevUnsafe == null) {
+                System.clearProperty("org.gradle.unsafe.isolated-projects")
+            } else {
+                System.setProperty("org.gradle.unsafe.isolated-projects", prevUnsafe)
+            }
+            if (prevIso == null) {
+                System.clearProperty("org.gradle.isolated-projects")
+            } else {
+                System.setProperty("org.gradle.isolated-projects", prevIso)
+            }
+        }
+    }
+
+    @Test
+    fun `rewindCheck sets JAVA_HOME and PATH from Test javaLauncher`(@TempDir projectDir: File) {
+        val envFile = File(projectDir, "captured-env.txt")
+        val fakeRewindBin = File(projectDir, "fake-rewindjvm.sh").apply {
+            writeText(
+                """
+                #!/usr/bin/env sh
+                printf 'JAVA_HOME=%s\nPATH=%s\n' "${'$'}JAVA_HOME" "${'$'}PATH" > "${envFile.absolutePath}"
+                echo '{"status":"pass"}'
+                """.trimIndent()
+            )
+            setExecutable(true)
+        }
+        val fakeAgent = File(projectDir, "fake-agent.jar").apply { writeText("stub") }
+        File(projectDir, "src/test/java/sample/ToolchainSampleTest.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package sample;
+                public class ToolchainSampleTest {
+                    public void ok() {}
+                }
+                """.trimIndent()
+            )
+        }
+        val currentFeature = Runtime.version().feature()
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"toolchain-java-home-test\"")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+                id("dev.rewind.jvm")
+            }
+            java {
+                toolchain {
+                    languageVersion.set(JavaLanguageVersion.of($currentFeature))
+                }
+            }
+            val expectedJavaHome = project.layout.buildDirectory.file("expected-java-home.txt")
+            tasks.register("recordExpectedHome") {
+                val out = expectedJavaHome
+                val testTask = tasks.named<Test>("test")
+                doLast {
+                    val home = testTask.get().javaLauncher.get().metadata.installationPath.asFile.absolutePath
+                    out.get().asFile.apply { parentFile.mkdirs(); writeText(home) }
+                }
+            }
+            tasks.named("rewindCheck") {
+                dependsOn("recordExpectedHome")
+            }
+            rewind {
+                agentJar.set(file("${fakeAgent.absolutePath}"))
+                rewindBinary.set("${fakeRewindBin.absolutePath}")
+            }
+            """.trimIndent()
+        )
+
+        GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("rewindCheck")
+            .build()
+
+        val expectedHome = File(projectDir, "build/expected-java-home.txt").readText().trim()
+        assertTrue(expectedHome.isNotBlank())
+        val envLines = envFile.readLines()
+        val javaHomeLine = envLines.first { it.startsWith("JAVA_HOME=") }.removePrefix("JAVA_HOME=")
+        val pathLine = envLines.first { it.startsWith("PATH=") }.removePrefix("PATH=")
+        assertEquals(expectedHome, javaHomeLine)
+        assertTrue(
+            pathLine.startsWith(File(expectedHome, "bin").absolutePath),
+            "Expected PATH to start with ${File(expectedHome, "bin").absolutePath}, got $pathLine"
+        )
+    }
 }

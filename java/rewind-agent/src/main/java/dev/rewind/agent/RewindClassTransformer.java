@@ -32,11 +32,14 @@ public final class RewindClassTransformer implements ClassFileTransformer {
     private static final String REWIND_LBQ = "dev/rewind/rt/RewindLinkedBlockingQueue";
     private static final String REWIND_LBD = "dev/rewind/rt/RewindLinkedBlockingDeque";
     private static final String REWIND_SQ = "dev/rewind/rt/RewindSynchronousQueue";
+    private static final String REWIND_DELAY_QUEUE = "dev/rewind/rt/RewindDelayQueue";
+    private static final String REWIND_RW_LOCK = "dev/rewind/rt/RewindReentrantReadWriteLock";
     private static final String REWIND_COMPLETABLE_FUTURE = "dev/rewind/rt/RewindCompletableFuture";
 
     private static final java.util.Map<String, String> TYPE_REWRITES = java.util.Map.ofEntries(
             java.util.Map.entry("java/lang/Thread", REWIND_THREAD),
             java.util.Map.entry("java/util/concurrent/locks/ReentrantLock", REWIND_LOCK),
+            java.util.Map.entry("java/util/concurrent/locks/ReentrantReadWriteLock", REWIND_RW_LOCK),
             java.util.Map.entry("java/util/concurrent/Semaphore", REWIND_SEMAPHORE),
             java.util.Map.entry("java/util/concurrent/CountDownLatch", REWIND_LATCH),
             java.util.Map.entry("java/util/concurrent/CyclicBarrier", REWIND_CYCLIC_BARRIER),
@@ -47,12 +50,14 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             java.util.Map.entry("java/util/concurrent/LinkedBlockingQueue", REWIND_LBQ),
             java.util.Map.entry("java/util/concurrent/LinkedBlockingDeque", REWIND_LBD),
             java.util.Map.entry("java/util/concurrent/SynchronousQueue", REWIND_SQ),
+            java.util.Map.entry("java/util/concurrent/DelayQueue", REWIND_DELAY_QUEUE),
             java.util.Map.entry("java/util/concurrent/CompletableFuture", REWIND_COMPLETABLE_FUTURE)
     );
 
     private static final java.util.Map<String, String> REVERSE_TYPE_REWRITES = java.util.Map.ofEntries(
             java.util.Map.entry(REWIND_THREAD, "java/lang/Thread"),
             java.util.Map.entry(REWIND_LOCK, "java/util/concurrent/locks/ReentrantLock"),
+            java.util.Map.entry(REWIND_RW_LOCK, "java/util/concurrent/locks/ReentrantReadWriteLock"),
             java.util.Map.entry(REWIND_RANDOM, "java/util/Random"),
             java.util.Map.entry(REWIND_SEMAPHORE, "java/util/concurrent/Semaphore"),
             java.util.Map.entry(REWIND_LATCH, "java/util/concurrent/CountDownLatch"),
@@ -64,6 +69,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             java.util.Map.entry(REWIND_LBQ, "java/util/concurrent/LinkedBlockingQueue"),
             java.util.Map.entry(REWIND_LBD, "java/util/concurrent/LinkedBlockingDeque"),
             java.util.Map.entry(REWIND_SQ, "java/util/concurrent/SynchronousQueue"),
+            java.util.Map.entry(REWIND_DELAY_QUEUE, "java/util/concurrent/DelayQueue"),
             java.util.Map.entry(REWIND_COMPLETABLE_FUTURE, "java/util/concurrent/CompletableFuture")
     );
 
@@ -205,6 +211,12 @@ public final class RewindClassTransformer implements ClassFileTransformer {
     private static boolean isExcluded(String internalName) {
         if ("org/junit/internal/runners/statements/FailOnTimeout".equals(internalName)
                 || internalName.startsWith("org/junit/internal/runners/statements/FailOnTimeout$")) {
+            return false;
+        }
+        if ("org/mockito/internal/verification/VerificationOverTimeImpl".equals(internalName)
+                || internalName.startsWith("org/mockito/internal/verification/VerificationOverTimeImpl$")
+                || "org/mockito/internal/util/Timer".equals(internalName)
+                || internalName.startsWith("org/mockito/internal/util/Timer$")) {
             return false;
         }
         if (internalName.contains("$MockitoMock$")
@@ -740,6 +752,12 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 if ("java/util/concurrent/locks/ReentrantLock".equals(owner)) {
                     return new Handle(Opcodes.H_NEWINVOKESPECIAL, REWIND_LOCK, "<init>", desc, false);
                 }
+                if ("java/util/concurrent/locks/ReentrantReadWriteLock".equals(owner)) {
+                    return new Handle(Opcodes.H_NEWINVOKESPECIAL, REWIND_RW_LOCK, "<init>", desc, false);
+                }
+                if ("java/util/concurrent/DelayQueue".equals(owner)) {
+                    return new Handle(Opcodes.H_NEWINVOKESPECIAL, REWIND_DELAY_QUEUE, "<init>", desc, false);
+                }
                 if ("java/util/concurrent/CyclicBarrier".equals(owner)) {
                     return new Handle(Opcodes.H_NEWINVOKESPECIAL, REWIND_CYCLIC_BARRIER, "<init>", desc, false);
                 }
@@ -916,6 +934,22 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 if ("newSingleThreadScheduledExecutor".equals(name) && ("()Ljava/util/concurrent/ScheduledExecutorService;".equals(descriptor)
                         || "(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ScheduledExecutorService;".equals(descriptor))) {
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "newSingleThreadScheduledExecutor", descriptor, false);
+                    return;
+                }
+            }
+
+            // Virtual System.nanoTime / currentTimeMillis / identityHashCode (also active in <clinit>)
+            if (opcode == Opcodes.INVOKESTATIC && "java/lang/System".equals(owner)) {
+                if ("nanoTime".equals(name) && "()J".equals(descriptor)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "nanoTime", "()J", false);
+                    return;
+                }
+                if ("currentTimeMillis".equals(name) && "()J".equals(descriptor)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "currentTimeMillis", "()J", false);
+                    return;
+                }
+                if ("identityHashCode".equals(name) && "(Ljava/lang/Object;)I".equals(descriptor)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "identityHashCode", "(Ljava/lang/Object;)I", false);
                     return;
                 }
             }
@@ -1253,21 +1287,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 return;
             }
 
-            // Virtual clock & identityHashCode & Random
-            if (opcode == Opcodes.INVOKESTATIC && "java/lang/System".equals(owner)) {
-                if ("nanoTime".equals(name) && "()J".equals(descriptor)) {
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "nanoTime", "()J", false);
-                    return;
-                }
-                if ("currentTimeMillis".equals(name) && "()J".equals(descriptor)) {
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "currentTimeMillis", "()J", false);
-                    return;
-                }
-                if ("identityHashCode".equals(name) && "(Ljava/lang/Object;)I".equals(descriptor)) {
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "identityHashCode", "(Ljava/lang/Object;)I", false);
-                    return;
-                }
-            }
+            // Random
             if (opcode == Opcodes.INVOKESTATIC && "java/lang/Math".equals(owner)
                     && "random".equals(name) && "()D".equals(descriptor)) {
                 super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "mathRandom", "()D", false);
