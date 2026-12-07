@@ -208,7 +208,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 || internalName.startsWith("dev/rewind/gradle/");
     }
 
-    private static boolean isExcluded(String internalName) {
+    static boolean isExcluded(String internalName) {
         if ("org/junit/internal/runners/statements/FailOnTimeout".equals(internalName)
                 || internalName.startsWith("org/junit/internal/runners/statements/FailOnTimeout$")) {
             return false;
@@ -217,6 +217,10 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 || internalName.startsWith("org/mockito/internal/verification/VerificationOverTimeImpl$")
                 || "org/mockito/internal/util/Timer".equals(internalName)
                 || internalName.startsWith("org/mockito/internal/util/Timer$")) {
+            return false;
+        }
+        if (internalName.startsWith("kotlin/concurrent/")
+                || internalName.startsWith("kotlin/time/")) {
             return false;
         }
         if (internalName.contains("$MockitoMock$")

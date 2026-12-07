@@ -10,6 +10,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Handle;
 import org.objectweb.asm.Label;
@@ -28,6 +29,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
@@ -988,5 +990,97 @@ class RewindAgentTest {
         assertTrue(JUnitPlatformInvoker.tryRun(disabledCls, null));
         assertDoesNotThrow(() -> RewindRunner.runTarget(AbstractTestTarget.class.getName(), "junit"));
         assertDoesNotThrow(() -> RewindRunner.runTarget(AbstractTestTarget.class.getName() + "#inheritedTest", "junit"));
+    }
+
+    @Test
+    void kotlinConcurrentAndTimePackagesAreExemptedAndInstrumented(@TempDir Path dir) throws Throwable {
+        assertFalse(RewindClassTransformer.isExcluded("kotlin/concurrent/ThreadsKt"));
+        assertFalse(RewindClassTransformer.isExcluded("kotlin/concurrent/ThreadsKt$thread$thread$1"));
+        assertFalse(RewindClassTransformer.isExcluded("kotlin/time/InstantJvmKt"));
+        assertFalse(RewindClassTransformer.isExcluded("kotlin/time/MonotonicTimeSource"));
+        assertTrue(RewindClassTransformer.isExcluded("kotlin/collections/MapsKt"));
+        assertTrue(RewindClassTransformer.isExcluded("kotlin/coroutines/ContinuationKt"));
+
+        // 1) kotlin/concurrent/ThreadsKt$thread$thread$1 extending Thread becomes a RewindThread subclass
+        String threadSubclass = "kotlin/concurrent/ThreadsKt$thread$thread$1";
+        ClassWriter threadCw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        threadCw.visit(Opcodes.V11, Opcodes.ACC_PUBLIC, threadSubclass, null, "java/lang/Thread", null);
+
+        MethodVisitor tInit = threadCw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "(Ljava/lang/Runnable;)V", null, null);
+        tInit.visitCode();
+        tInit.visitVarInsn(Opcodes.ALOAD, 0);
+        tInit.visitVarInsn(Opcodes.ALOAD, 1);
+        tInit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Thread", "<init>", "(Ljava/lang/Runnable;)V", false);
+        tInit.visitInsn(Opcodes.RETURN);
+        tInit.visitMaxs(2, 2);
+        tInit.visitEnd();
+
+        MethodVisitor tRun = threadCw.visitMethod(Opcodes.ACC_PUBLIC, "run", "()V", null, null);
+        tRun.visitCode();
+        tRun.visitVarInsn(Opcodes.ALOAD, 0);
+        tRun.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Thread", "run", "()V", false);
+        tRun.visitInsn(Opcodes.RETURN);
+        tRun.visitMaxs(1, 1);
+        tRun.visitEnd();
+        threadCw.visitEnd();
+
+        RewindClassTransformer transformer = new RewindClassTransformer();
+        byte[] transformedThread = transformer.transform(
+                null, RewindAgentTest.class.getClassLoader(), threadSubclass, null, null, threadCw.toByteArray());
+        assertNotNull(transformedThread, "kotlin/concurrent thread subclass must be transformed");
+        ClassReader threadCr = new ClassReader(transformedThread);
+        assertEquals("dev/rewind/rt/RewindThread", threadCr.getSuperName());
+
+        // 2) kotlin/time/InstantJvmKt calling System.currentTimeMillis() / nanoTime() / Instant.now() uses RewindHooks
+        String timeHelper = "kotlin/time/InstantJvmKt";
+        ClassWriter timeCw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        timeCw.visit(Opcodes.V11, Opcodes.ACC_PUBLIC, timeHelper, null, "java/lang/Object", null);
+
+        MethodVisitor clockMv = timeCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "readNano", "()J", null, null);
+        clockMv.visitCode();
+        clockMv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "nanoTime", "()J", false);
+        clockMv.visitInsn(Opcodes.LRETURN);
+        clockMv.visitMaxs(2, 0);
+        clockMv.visitEnd();
+
+        MethodVisitor instantMv = timeCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "readInstant", "()Ljava/time/Instant;", null, null);
+        instantMv.visitCode();
+        instantMv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/time/Instant", "now", "()Ljava/time/Instant;", false);
+        instantMv.visitInsn(Opcodes.ARETURN);
+        instantMv.visitMaxs(1, 0);
+        instantMv.visitEnd();
+        timeCw.visitEnd();
+
+        byte[] transformedTime = transformer.transform(
+                null, RewindAgentTest.class.getClassLoader(), timeHelper, null, null, timeCw.toByteArray());
+        assertNotNull(transformedTime, "kotlin/time helper must be transformed");
+
+        ClassLoader isolatedLoader = new ClassLoader(RewindAgentTest.class.getClassLoader()) {};
+        Class<?> threadCls = defineClass("kotlin.concurrent.ThreadsKt$thread$thread$1", transformedThread, isolatedLoader);
+        Class<?> timeCls = defineClass("kotlin.time.InstantJvmKt", transformedTime, isolatedLoader);
+
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("kotlin-concurrent-time");
+        cfg.seed = 603L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            AtomicReference<Thread> spawned = new AtomicReference<>();
+            Thread ktThread = (Thread) threadCls.getConstructor(Runnable.class)
+                    .newInstance((Runnable) () -> spawned.set(Thread.currentThread()));
+            ktThread.start();
+            RewindHooks.threadJoin(ktThread, "RewindAgentTest.java", 1068);
+            assertInstanceOf(RewindThread.class, spawned.get());
+
+            long nano = (long) timeCls.getMethod("readNano").invoke(null);
+            assertEquals(sched.nanoTime() - 1L, nano);
+            Object inst = timeCls.getMethod("readInstant").invoke(null);
+            assertEquals(sched.currentInstant().toEpochMilli(), ((java.time.Instant) inst).toEpochMilli());
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
     }
 }

@@ -829,6 +829,9 @@ class CoreRtTest {
         assertTrue(RewindScheduler.isJvmInternalThread("Native reference cleanup thread"));
         assertTrue(RewindScheduler.isJvmInternalThread("com.amazon.corretto.crypto.provider.Janitor"));
         assertTrue(RewindScheduler.isJvmInternalThread("com.amazon.corretto.crypto.provider.Janitor$1"));
+        assertTrue(RewindScheduler.isJvmInternalThread("Coroutines Debugger Cleaner"));
+        assertTrue(RewindScheduler.isJvmInternalThread("kotlinx.coroutines.debug.internal.DebugProbesImpl"));
+        assertTrue(RewindScheduler.isJvmInternalThread("kotlinx.coroutines.debug.internal.DebugProbesImpl$1"));
 
         assertFalse(RewindScheduler.isJvmInternalThread(null));
         assertFalse(RewindScheduler.isJvmInternalThread(""));
@@ -1281,6 +1284,93 @@ class CoreRtTest {
             throw t;
         } finally {
             assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    @Test
+    void coroutinesDebuggerCleanerThreadBlockingOnReferenceQueueDoesNotTripUnmanagedBlocking(@TempDir Path dir)
+            throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("coroutines-cleaner");
+        cfg.seed = 604L;
+        cfg.unmanagedBlockMs = 150L;
+        cfg.haltOnUnwindTimeout = false;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        java.lang.ref.ReferenceQueue<Object> queue = new java.lang.ref.ReferenceQueue<>();
+        RewindThread cleaner = null;
+        try {
+            // Simulates kotlin.concurrent.thread(isDaemon = true, name = "Coroutines Debugger Cleaner")
+            // whose run() blocks natively inside ReferenceQueue.remove().
+            cleaner = new RewindThread(() -> {
+                try {
+                    queue.remove(350L);
+                } catch (InterruptedException ignored) {
+                }
+            }, "Coroutines Debugger Cleaner");
+            cleaner.setDaemon(true);
+            cleaner.start();
+
+            AtomicBoolean workerDone = new AtomicBoolean(false);
+            RewindThread worker = new RewindThread(() -> {
+                RewindHooks.onStep("CoroutinesTest", "CoreRtTest.java", 1315, "line");
+                workerDone.set(true);
+            });
+            worker.start();
+            RewindHooks.threadJoin(worker, "CoreRtTest.java", 1319);
+            assertTrue(workerDone.get());
+            assertFalse(sched.isAborted(), "Coroutines Debugger Cleaner must not trip unmanaged_blocking");
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            if (cleaner != null) {
+                cleaner.interrupt();
+                cleaner.join(1000L);
+            }
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            assertEquals("pass", res.status, () -> "Failure: " + (res.failure != null ? res.failure.message : res.status));
+        }
+    }
+
+    @Test
+    void clockPollingLoopDemotesAndYieldsBeforeJumpingVirtualClock(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("clock-poll-yield");
+        cfg.seed = 605L;
+        cfg.strategy = RewindScheduler.Strategy.PCT;
+        cfg.depth = 3;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            long startMs = sched.currentTimeMillis();
+            long waitTill = startMs + 5_000L;
+            AtomicBoolean poolFinished = new AtomicBoolean(false);
+
+            // Simulates a shutting-down pool thread under --granularity sync
+            RewindThread poolThread = new RewindThread(() -> poolFinished.set(true), "pool-shutdown");
+            poolThread.start();
+
+            // Busy clock-polling loop without any other yield points (e.g. --granularity sync)
+            int polls = 0;
+            while (sched.currentTimeMillis() <= waitTill && !poolFinished.get()) {
+                polls++;
+                if (polls > 100) {
+                    fail("Clock-polling loop did not yield to runnable poolThread");
+                }
+            }
+
+            assertTrue(poolFinished.get(), "Clock-polling loop must yield so runnable poolThread finishes");
+            long elapsedMs = sched.currentTimeMillis() - startMs;
+            assertTrue(elapsedMs < 5_000L,
+                    "Expected clock-polling loop to yield before jumping virtual clock to waitTill, elapsedMs=" + elapsedMs);
+            RewindHooks.threadJoin(poolThread, "CoreRtTest.java", 1363);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            assertEquals("pass", res.status, () -> "Failure: " + (res.failure != null ? res.failure.message : res.status));
         }
     }
 }

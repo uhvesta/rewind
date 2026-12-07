@@ -3,6 +3,7 @@ package dev.rewind.gradle
 import org.gradle.api.Plugin
 import org.gradle.api.Project
 import org.gradle.api.Task
+import org.gradle.api.file.FileCollection
 import org.gradle.api.plugins.JavaPlugin
 import org.gradle.api.plugins.JavaPluginExtension
 import org.gradle.api.tasks.testing.Test
@@ -11,6 +12,7 @@ import org.gradle.api.tasks.testing.TestListener
 import org.gradle.api.tasks.testing.TestResult
 import org.gradle.build.event.BuildEventsListenerRegistry
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 
 /**
@@ -36,9 +38,18 @@ abstract class RewindPlugin @Inject constructor(
             resolveAgentJar(project, ext)
         }
 
-        // Level 1: configure Java test tasks and rewindCheck/rewindReplay/rewindFork tasks
+        // Level 1: configure Java / KMP test tasks and rewindCheck/rewindReplay/rewindFork tasks
+        val level1Configured = AtomicBoolean(false)
+        val configureLevel1 = {
+            if (level1Configured.compareAndSet(false, true)) {
+                configureTestIntegration(project, ext, agentJarProvider)
+            }
+        }
         project.plugins.withType(JavaPlugin::class.java) {
-            configureJavaTestIntegration(project, ext, agentJarProvider)
+            configureLevel1()
+        }
+        project.plugins.withId("org.jetbrains.kotlin.multiplatform") {
+            configureLevel1()
         }
 
         // Level 2: register BuildService + rewindTaskOrder on root project
@@ -47,12 +58,11 @@ abstract class RewindPlugin @Inject constructor(
         }
     }
 
-    private fun configureJavaTestIntegration(
+    private fun configureTestIntegration(
         project: Project,
         ext: RewindExtension,
         agentJarProvider: org.gradle.api.provider.Provider<File>
     ) {
-        val storeDirProp = project.layout.projectDirectory.dir(".rewind/runs")
         val reportHtmlProp = project.layout.buildDirectory.file("reports/rewind/index.html")
         val testReportsRunsDir = project.layout.buildDirectory.dir("reports/rewind/runs")
 
@@ -163,19 +173,70 @@ abstract class RewindPlugin @Inject constructor(
             }
         }
 
-        val javaExt = project.extensions.getByType(JavaPluginExtension::class.java)
-        val testSourceSet = javaExt.sourceSets.findByName("test")
+        val javaExt = project.extensions.findByType(JavaPluginExtension::class.java)
+        if (javaExt != null) {
+            val testSourceSet = javaExt.sourceSets.findByName("test")
+            registerVerificationTasks(
+                project = project,
+                ext = ext,
+                agentJarProvider = agentJarProvider,
+                classesDirs = testSourceSet?.output?.classesDirs,
+                classpath = testSourceSet?.runtimeClasspath,
+                preferredTestTaskName = "test",
+                compileDependsOn = "testClasses"
+            )
+        } else {
+            project.afterEvaluate {
+                if (project.tasks.findByName("rewindCheck") == null) {
+                    val jvmTestTask = (project.tasks.findByName("jvmTest") as? Test)
+                        ?: (project.tasks.findByName("test") as? Test)
+                    if (jvmTestTask != null) {
+                        val compileDep = when {
+                            jvmTestTask.name == "jvmTest" && project.tasks.findByName("jvmTestClasses") != null -> "jvmTestClasses"
+                            jvmTestTask.name == "test" && project.tasks.findByName("testClasses") != null -> "testClasses"
+                            else -> null
+                        }
+                        registerVerificationTasks(
+                            project = project,
+                            ext = ext,
+                            agentJarProvider = agentJarProvider,
+                            classesDirs = jvmTestTask.testClassesDirs,
+                            classpath = jvmTestTask.classpath,
+                            preferredTestTaskName = jvmTestTask.name,
+                            compileDependsOn = compileDep
+                        )
+                    }
+                }
+            }
+        }
+    }
 
+    private fun registerVerificationTasks(
+        project: Project,
+        ext: RewindExtension,
+        agentJarProvider: org.gradle.api.provider.Provider<File>,
+        classesDirs: FileCollection?,
+        classpath: FileCollection?,
+        preferredTestTaskName: String,
+        compileDependsOn: String?
+    ) {
+        val storeDirProp = project.layout.projectDirectory.dir(".rewind/runs")
+        val reportHtmlProp = project.layout.buildDirectory.file("reports/rewind/index.html")
         val propRewindBinary = localOrGradleProperty(project, "rewind.rewindBinary")
             ?: localOrGradleProperty(project, "rewind.binary")
 
         project.tasks.register("rewindCheck", RewindCheckTask::class.java) {
             group = "verification"
             description = "Runs rewindjvm deterministic concurrency exploration over test targets."
-            dependsOn("testClasses")
-            if (testSourceSet != null) {
-                testClassesDirs.from(testSourceSet.output.classesDirs)
-                testClasspath.from(testSourceSet.runtimeClasspath)
+            if (compileDependsOn != null) {
+                dependsOn(compileDependsOn)
+            }
+            if (classesDirs != null) {
+                testClassesDirs.from(classesDirs)
+                dependsOn(classesDirs)
+            }
+            if (classpath != null) {
+                testClasspath.from(classpath)
             }
             agentJar.set(project.layout.file(agentJarProvider))
             rewindBinary.set(propRewindBinary ?: ext.rewindBinary.get())
@@ -192,7 +253,9 @@ abstract class RewindPlugin @Inject constructor(
             localOrGradleProperty(project, "rewind.seed")?.toLongOrNull()?.let { baseSeed.set(it) }
             jvmArgs.set(
                 project.providers.provider {
-                    val testTask = project.tasks.findByName("test") as? Test
+                    val testTask = (project.tasks.findByName(preferredTestTaskName) as? Test)
+                        ?: (project.tasks.findByName("test") as? Test)
+                        ?: (project.tasks.findByName("jvmTest") as? Test)
                     if (testTask == null) {
                         emptyList()
                     } else {
@@ -202,7 +265,9 @@ abstract class RewindPlugin @Inject constructor(
             )
             javaHomeProp.set(
                 project.providers.provider {
-                    val testTask = project.tasks.findByName("test") as? Test
+                    val testTask = (project.tasks.findByName(preferredTestTaskName) as? Test)
+                        ?: (project.tasks.findByName("test") as? Test)
+                        ?: (project.tasks.findByName("jvmTest") as? Test)
                     val launcherHome = runCatching {
                         testTask?.javaLauncher?.orNull?.metadata?.installationPath?.asFile?.absolutePath
                     }.getOrNull()
@@ -268,6 +333,9 @@ abstract class RewindPlugin @Inject constructor(
             }
         }
 
+        val detectedNoDaemon = isNoDaemonConfigured(rootProject)
+        val detectedMaxWorkers = resolveConfiguredMaxWorkers(rootProject)
+
         val rewindCheckBuildTask = rootProject.tasks.register("rewindCheckBuild", RewindCheckBuildTask::class.java) {
             group = "verification"
             description = "Runs Gradle build tasks across multiple task-order seeds to detect flaky task dependencies."
@@ -278,6 +346,12 @@ abstract class RewindPlugin @Inject constructor(
             taskOrderFile.set(rootProject.layout.buildDirectory.file("reports/rewind/task-order.txt"))
             reportJson.set(rootProject.layout.buildDirectory.file("reports/rewind/build-flakiness.json"))
             initScripts.set(rootProject.gradle.startParameter.initScripts.map { it.absolutePath })
+            if (detectedNoDaemon) {
+                noDaemon.set(true)
+            }
+            if (detectedMaxWorkers != null) {
+                maxWorkers.set(detectedMaxWorkers)
+            }
             System.getProperty("rewind.pluginJar")?.takeIf { it.isNotBlank() }?.let { pluginJarProp.set(it) }
         }
 
@@ -344,12 +418,10 @@ abstract class RewindPlugin @Inject constructor(
     }
 
     private fun applyDeterministicTaskOrder(rootProject: Project, seed: Long, preserveCache: Boolean) {
-        val allTasks = rootProject.allprojects.flatMap { project ->
+        val projectsToOrder = selectProjectsToOrder(rootProject)
+        val allTasks = projectsToOrder.flatMap { project ->
             project.tasks.names.toList().mapNotNull { name ->
-                if (name.startsWith("publish") || name.startsWith("sign")
-                    || name.startsWith("spotless") || name.startsWith("dokka")
-                    || name.startsWith("javadoc")
-                ) {
+                if (shouldSkipTaskForOrdering(name)) {
                     null
                 } else {
                     runCatching { project.tasks.getByName(name) }.getOrNull()
@@ -604,6 +676,95 @@ abstract class RewindPlugin @Inject constructor(
                 ?: localOrGradleProperty(project, "org.gradle.unsafe.isolated-projects")
                 ?: localOrGradleProperty(project, "org.gradle.isolated-projects")
             return prop.equals("true", ignoreCase = true)
+        }
+
+        private val SKIPPED_TASK_PREFIXES = listOf(
+            "publish", "sign", "spotless", "dokka", "javadoc",
+            "js", "wasm", "ios", "macos", "linux", "mingw",
+            "native", "link", "cinterop"
+        )
+
+        internal fun shouldSkipTaskForOrdering(name: String): Boolean {
+            return SKIPPED_TASK_PREFIXES.any { name.startsWith(it) }
+        }
+
+        internal fun selectProjectsToOrder(rootProject: Project): List<Project> {
+            val allProjects = rootProject.allprojects.toList()
+            val anyExecuted = allProjects.any { it.state.executed }
+            val taskNames = rootProject.gradle.startParameter.taskNames
+            val explicitProjectPaths = taskNames
+                .asSequence()
+                .filter { it.contains(':') }
+                .map { taskName ->
+                    val raw = taskName.substringBeforeLast(':')
+                    when {
+                        raw.isEmpty() -> ":"
+                        raw.startsWith(":") -> raw
+                        else -> ":$raw"
+                    }
+                }
+                .toSet()
+
+            if (allProjects.size > 20 && explicitProjectPaths.isNotEmpty()) {
+                val selected = LinkedHashMap<String, Project>()
+                val queue = ArrayDeque<Project>()
+                for (projPath in explicitProjectPaths) {
+                    val proj = rootProject.findProject(projPath)
+                    if (proj != null && selected.putIfAbsent(proj.path, proj) == null) {
+                        queue.add(proj)
+                    }
+                }
+                if (selected.isNotEmpty()) {
+                    while (queue.isNotEmpty()) {
+                        val cur = queue.removeFirst()
+                        for (cfg in cur.configurations.toList()) {
+                            for (dep in cfg.dependencies.withType(org.gradle.api.artifacts.ProjectDependency::class.java)) {
+                                val depProj = runCatching {
+                                    rootProject.findProject(dep.path)
+                                }.getOrNull() ?: runCatching {
+                                    @Suppress("DEPRECATION")
+                                    dep.dependencyProject
+                                }.getOrNull()
+                                if (depProj != null && (!anyExecuted || depProj.state.executed)) {
+                                    if (selected.putIfAbsent(depProj.path, depProj) == null) {
+                                        queue.add(depProj)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return selected.values.toList()
+                }
+            }
+
+            return if (anyExecuted) {
+                allProjects.filter { it.state.executed }
+            } else {
+                allProjects
+            }
+        }
+
+        internal fun isNoDaemonConfigured(project: Project): Boolean {
+            val sp = project.gradle.startParameter
+            val prop = localOrGradleProperty(project, "org.gradle.daemon")
+                ?: sp.systemPropertiesArgs["org.gradle.daemon"]
+                ?: System.getProperty("org.gradle.daemon")
+            if (prop != null) {
+                return prop.equals("false", ignoreCase = true)
+            }
+            val cmd = System.getProperty("sun.java.command").orEmpty()
+            return cmd.contains("--no-daemon") || (cmd.contains("GradleMain") && !cmd.contains("GradleDaemon"))
+        }
+
+        internal fun resolveConfiguredMaxWorkers(project: Project): Int? {
+            val sp = project.gradle.startParameter
+            val workers = sp.maxWorkerCount
+            if (workers <= 0) return null
+            val explicitlySet = workers != Runtime.getRuntime().availableProcessors() ||
+                localOrGradleProperty(project, "org.gradle.workers.max") != null ||
+                sp.systemPropertiesArgs.containsKey("org.gradle.workers.max") ||
+                System.getProperty("org.gradle.workers.max") != null
+            return if (explicitlySet) workers else null
         }
     }
 

@@ -955,4 +955,280 @@ class RewindPluginTest {
             "Expected PATH to start with ${File(expectedHome, "bin").absolutePath}, got $pathLine"
         )
     }
+
+    @Test
+    fun `kotlin multiplatform plugin hooks instrument jvmTest and register rewindCheck`(@TempDir tempDir: File) {
+        val initScriptText = checkNotNull(
+            javaClass.classLoader.getResource("rewind-init.gradle.kts")
+        ) { "rewind-init.gradle.kts resource missing" }.readText()
+        val initScriptFile = File(tempDir, "rewind-init.gradle.kts").apply {
+            writeText(initScriptText)
+        }
+
+        val pluginJar = File(tempDir, "rewind-gradle-plugin.jar")
+        val pluginClasspath = GradleRunner.create().withPluginClasspath().pluginClasspath
+        JarOutputStream(pluginJar.outputStream()).use { jarOut ->
+            val seen = HashSet<String>()
+            for (entry in pluginClasspath) {
+                if (entry.isDirectory) {
+                    entry.walkTopDown().filter { it.isFile }.forEach { file ->
+                        val relPath = file.relativeTo(entry).invariantSeparatorsPath
+                        if (seen.add(relPath)) {
+                            jarOut.putNextEntry(JarEntry(relPath))
+                            file.inputStream().use { it.copyTo(jarOut) }
+                            jarOut.closeEntry()
+                        }
+                    }
+                }
+            }
+        }
+
+        val projectDir = File(tempDir, "kmp-project").apply { mkdirs() }
+        val buildSrcDir = File(projectDir, "buildSrc").apply { mkdirs() }
+        File(buildSrcDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                `kotlin-dsl`
+            }
+            repositories {
+                gradlePluginPortal()
+            }
+            """.trimIndent()
+        )
+        File(buildSrcDir, "src/main/kotlin/org.jetbrains.kotlin.multiplatform.gradle.kts").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                val classesDir = layout.buildDirectory.dir("classes/kotlin/jvm/test")
+                val jvmTestClasses by tasks.registering {
+                    val outDir = classesDir
+                    doLast {
+                        val pkg = File(outDir.get().asFile, "sample")
+                        pkg.mkdirs()
+                        // Minimal valid classfile header (ACC_PUBLIC) for KmpSampleTest
+                        File(pkg, "KmpSampleTest.class").writeBytes(
+                            byteArrayOf(
+                                0xCA.toByte(), 0xFE.toByte(), 0xBA.toByte(), 0xBE.toByte(),
+                                0x00, 0x00, 0x00, 0x3D, 0x00, 0x01, 0x00, 0x21
+                            )
+                        )
+                    }
+                }
+                val jvmTest by tasks.registering(Test::class) {
+                    dependsOn(jvmTestClasses)
+                    testClassesDirs = files(classesDir).builtBy(jvmTestClasses)
+                    classpath = files(classesDir)
+                }
+                """.trimIndent()
+            )
+        }
+
+        val fakeAgent = File(tempDir, "fake-agent.jar").apply { writeText("stub") }
+        val argsFile = File(tempDir, "kmp-captured-args.txt")
+        val fakeRewindBin = File(tempDir, "fake-rewindjvm.sh").apply {
+            writeText(
+                """
+                #!/usr/bin/env sh
+                printf '%s\n' "$@" > "${argsFile.absolutePath}"
+                echo '{"status":"pass"}'
+                """.trimIndent()
+            )
+            setExecutable(true)
+        }
+
+        File(projectDir, "settings.gradle.kts").writeText(
+            """
+            rootProject.name = "kmp-sample"
+            include(":kmp-lib")
+            """.trimIndent()
+        )
+        File(projectDir, "build.gradle.kts").writeText("// root project\n")
+        val subDir = File(projectDir, "kmp-lib").apply { mkdirs() }
+        File(subDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                id("org.jetbrains.kotlin.multiplatform")
+            }
+            tasks.register("inspectKmpJvmTest") {
+                val jvmArgsProvider = tasks.named<Test>("jvmTest").map { it.allJvmArgs.joinToString("|") }
+                doLast {
+                    println("KMP_JVM_ARGS=" + jvmArgsProvider.get())
+                }
+            }
+            """.trimIndent()
+        )
+
+        // 1) Init script + RewindPlugin: instruments jvmTest and registers rewindCheck wired to jvmTest
+        val kmpInspect = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withArguments(
+                ":kmp-lib:inspectKmpJvmTest",
+                ":kmp-lib:rewindCheck",
+                "-I", initScriptFile.absolutePath,
+                "-Drewind.pluginJar=${pluginJar.absolutePath}",
+                "-Prewind.enabled=true",
+                "-Prewind.agentJar=${fakeAgent.absolutePath}",
+                "-Prewind.rewindBinary=${fakeRewindBin.absolutePath}",
+                "-Prewind.seed=11"
+            )
+            .build()
+
+        assertTrue(kmpInspect.output.contains("-Drewind.active=true"), kmpInspect.output)
+        assertTrue(kmpInspect.output.contains("-Drewind.seed=11"), kmpInspect.output)
+        assertTrue(argsFile.isFile, "Expected rewindCheck to execute on KMP subproject")
+        val capturedArgs = argsFile.readLines()
+        assertTrue(capturedArgs.contains("sample.KmpSampleTest"), "Expected KmpSampleTest target in $capturedArgs")
+
+        // 2) Fallback path in rewind-init.gradle.kts also instruments KMP jvmTest
+        val fallbackInit = File(tempDir, "rewind-init-kmp-fallback.gradle.kts").apply {
+            writeText(
+                initScriptText.replace(
+                    "\"dev.rewind.gradle.RewindPlugin\"",
+                    "\"dev.rewind.gradle.NonExistentPlugin\""
+                )
+            )
+        }
+        val fallbackRun = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withArguments(
+                ":kmp-lib:inspectKmpJvmTest",
+                "-I", fallbackInit.absolutePath,
+                "-Prewind.enabled=true",
+                "-Prewind.agentJar=${fakeAgent.absolutePath}",
+                "-Prewind.seed=19"
+            )
+            .build()
+
+        assertTrue(fallbackRun.output.contains("-Drewind.active=true"), fallbackRun.output)
+        assertTrue(fallbackRun.output.contains("-Drewind.seed=19"), fallbackRun.output)
+    }
+
+    @Test
+    fun `applyDeterministicTaskOrder scopes large monorepos and skips native js publish tasks`(@TempDir tempDir: File) {
+        assertTrue(RewindPlugin.shouldSkipTaskForOrdering("publishAllPublicationsToMavenRepository"))
+        assertTrue(RewindPlugin.shouldSkipTaskForOrdering("signJvmPublication"))
+        assertTrue(RewindPlugin.shouldSkipTaskForOrdering("spotlessCheck"))
+        assertTrue(RewindPlugin.shouldSkipTaskForOrdering("dokkaHtml"))
+        assertTrue(RewindPlugin.shouldSkipTaskForOrdering("javadoc"))
+        assertTrue(RewindPlugin.shouldSkipTaskForOrdering("jsBrowserTest"))
+        assertTrue(RewindPlugin.shouldSkipTaskForOrdering("wasmJsTest"))
+        assertTrue(RewindPlugin.shouldSkipTaskForOrdering("iosArm64Test"))
+        assertTrue(RewindPlugin.shouldSkipTaskForOrdering("macosArm64Test"))
+        assertTrue(RewindPlugin.shouldSkipTaskForOrdering("linuxX64Test"))
+        assertTrue(RewindPlugin.shouldSkipTaskForOrdering("mingwX64Test"))
+        assertTrue(RewindPlugin.shouldSkipTaskForOrdering("nativeTest"))
+        assertTrue(RewindPlugin.shouldSkipTaskForOrdering("linkDebugTestLinuxX64"))
+        assertTrue(RewindPlugin.shouldSkipTaskForOrdering("cinteropMyLib"))
+        assertFalse(RewindPlugin.shouldSkipTaskForOrdering("jvmTest"))
+        assertFalse(RewindPlugin.shouldSkipTaskForOrdering("compileKotlinJvm"))
+        assertFalse(RewindPlugin.shouldSkipTaskForOrdering("test"))
+        assertFalse(RewindPlugin.shouldSkipTaskForOrdering("check"))
+
+        // ProjectBuilder check with > 20 subprojects and explicit project-qualified taskName
+        val rootDir = File(tempDir, "pb-mono").apply { mkdirs() }
+        val rootProject = ProjectBuilder.builder().withProjectDir(rootDir).build()
+        val subs = (1..22).map { i ->
+            val dir = File(rootDir, "sub$i").apply { mkdirs() }
+            val sub = ProjectBuilder.builder().withName("sub$i").withParent(rootProject).withProjectDir(dir).build()
+            sub.plugins.apply("java")
+            sub
+        }
+        subs[4].dependencies.add("implementation", subs[1]) // :sub5 depends on :sub2
+        rootProject.gradle.startParameter.setTaskNames(listOf(":sub5:testClasses"))
+        val selected = RewindPlugin.selectProjectsToOrder(rootProject).map { it.path }.toSet()
+        assertEquals(setOf(":sub5", ":sub2"), selected)
+
+        // End-to-end GradleRunner check: >20 subprojects where unrelated subprojects have throwing lazy tasks
+        val monoDir = File(tempDir, "runner-mono").apply { mkdirs() }
+        val includes = (1..22).joinToString(", ") { "\":sub$it\"" }
+        File(monoDir, "settings.gradle.kts").writeText(
+            """
+            rootProject.name = "mono-test"
+            include($includes)
+            """.trimIndent()
+        )
+        File(monoDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                id("dev.rewind.jvm")
+            }
+            """.trimIndent()
+        )
+        for (i in 1..22) {
+            val sDir = File(monoDir, "sub$i").apply { mkdirs() }
+            val extra = if (i == 5) {
+                """
+                dependencies {
+                    implementation(project(":sub2"))
+                }
+                tasks.register("alpha") {
+                    doLast { println("RAN_SUB5_ALPHA") }
+                }
+                tasks.register("iosArm64Test") {
+                    throw org.gradle.api.GradleException("Must skip ios* task realization")
+                }
+                """.trimIndent()
+            } else if (i == 2) {
+                """
+                tasks.register("helper") {
+                    doLast { println("RAN_SUB2_HELPER") }
+                }
+                """.trimIndent()
+            } else {
+                """
+                tasks.register("unrelatedBrokenTask") {
+                    throw org.gradle.api.GradleException("Must not realize unrelated subproject sub$i")
+                }
+                """.trimIndent()
+            }
+            File(sDir, "build.gradle.kts").writeText(
+                """
+                plugins {
+                    java
+                }
+                $extra
+                """.trimIndent()
+            )
+        }
+
+        val monoResult = GradleRunner.create()
+            .withProjectDir(monoDir)
+            .withPluginClasspath()
+            .withArguments(":sub5:alpha", "-Prewind.taskOrderSeed=42")
+            .build()
+        assertTrue(monoResult.output.contains("RAN_SUB5_ALPHA"), monoResult.output)
+    }
+
+    @Test
+    fun `rewindCheckBuild splits space and comma buildTasks and forwards no-daemon and max-workers`(@TempDir tempDir: File) {
+        assertEquals(listOf(":a:test", ":b:test"), RewindCheckBuildTask.parseBuildTasks(":a:test,:b:test"))
+        assertEquals(listOf(":a:test", ":b:test"), RewindCheckBuildTask.parseBuildTasks("  :a:test   :b:test  "))
+        assertEquals(
+            listOf(":a:test", ":b:test", ":c:check"),
+            RewindCheckBuildTask.parseBuildTasks(":a:test, :b:test  :c:check")
+        )
+
+        val cmd = RewindCheckBuildTask.buildGradleCommand(
+            gradleCmd = "./gradlew",
+            tasks = listOf(":a:test", ":b:test"),
+            initScripts = listOf("/tmp/init.gradle.kts"),
+            pluginJar = "/tmp/plugin.jar",
+            seed = 12L,
+            noDaemon = true,
+            maxWorkers = 2
+        )
+        assertTrue(cmd.contains("--no-daemon"), "Expected --no-daemon in $cmd")
+        assertTrue(cmd.contains("--max-workers=2"), "Expected --max-workers=2 in $cmd")
+        assertTrue(cmd.containsAll(listOf(":a:test", ":b:test")))
+
+        // Verify plugin wires noDaemon and maxWorkers from startParameter / properties onto RewindCheckBuildTask
+        val rootDir = File(tempDir, "checkbuild-root").apply { mkdirs() }
+        val rootProject = ProjectBuilder.builder().withProjectDir(rootDir).build()
+        rootProject.gradle.startParameter.maxWorkerCount = 2
+        rootProject.extensions.extraProperties.set("org.gradle.daemon", "false")
+        rootProject.plugins.apply(RewindPlugin::class.java)
+        val task = rootProject.tasks.getByName("rewindCheckBuild") as RewindCheckBuildTask
+        assertTrue(task.noDaemon.getOrElse(false))
+        assertEquals(2, task.maxWorkers.orNull)
+    }
 }

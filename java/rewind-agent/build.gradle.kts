@@ -9,6 +9,12 @@ java {
     }
 }
 
+tasks.withType<JavaCompile>().configureEach {
+    if (name == "compileJava") {
+        options.release.set(11)
+    }
+}
+
 dependencies {
     implementation("org.ow2.asm:asm:9.8")
     implementation("org.ow2.asm:asm-commons:9.8")

@@ -182,7 +182,8 @@ public final class RewindScheduler {
             "Common-Cleaner",
             "Attach Listener",
             "rewind-watchdog",
-            "DestroyJavaVM"
+            "DestroyJavaVM",
+            "Coroutines Debugger Cleaner"
     );
 
     static boolean isJvmInternalThread(String name) {
@@ -195,7 +196,9 @@ public final class RewindScheduler {
                 || "com.google.common.base.internal.Finalizer".equals(name)
                 || "Native reference cleanup thread".equals(name)
                 || "com.amazon.corretto.crypto.provider.Janitor".equals(name)
-                || name.startsWith("com.amazon.corretto.crypto.provider.Janitor$");
+                || name.startsWith("com.amazon.corretto.crypto.provider.Janitor$")
+                || "kotlinx.coroutines.debug.internal.DebugProbesImpl".equals(name)
+                || name.startsWith("kotlinx.coroutines.debug.internal.DebugProbesImpl$");
     }
 
     private static final class TrackedProcess {
@@ -1517,6 +1520,11 @@ public final class RewindScheduler {
                 throw new IllegalThreadStateException();
             }
 
+            if (isJvmInternalThread(child.getName())) {
+                actualStart.run();
+                return;
+            }
+
             int tid = nextThreadId++;
             ThreadState childState = new ThreadState(tid, child, schedLock.newCondition());
             childState.pctBand = 0L;
@@ -1911,6 +1919,20 @@ public final class RewindScheduler {
         me.nonSpinSteps = 0;
         me.spinStepCount++;
         consecutiveClockPolls++;
+        if (consecutiveClockPolls >= 8
+                && (consecutiveClockPolls % 8 == 0)
+                && collectRunnableLocked().size() > 1) {
+            if (config.strategy == Strategy.PCT && me.clinitDepth == 0) {
+                lowestBand -= 1L;
+                me.pctBand = lowestBand;
+                me.pctSubprio = 0L;
+                me.consecutiveSteps = 0;
+            }
+            yieldPointLocked(me, EventKind.STEP, "clock.poll.yield", "", "", "", ScheduleCodec.KIND_YIELD);
+            if (aborted || finished) {
+                return;
+            }
+        }
         if (consecutiveClockPolls >= 32) {
             consecutiveClockPolls = 0;
             spinSinceProgress = 0;
@@ -2514,7 +2536,8 @@ public final class RewindScheduler {
                 && ("thread.yield".equals(op)
                 || "thread.onSpinWait".equals(op)
                 || "future.await".equals(op)
-                || "selector.yield".equals(op));
+                || "selector.yield".equals(op)
+                || "clock.poll.yield".equals(op));
         boolean isAtomicRead = kind == EventKind.MEM_READ && op != null && op.startsWith("atomic.");
         if (me.status == ThreadStatus.BLOCKED) {
             me.consecutiveSteps = 0;

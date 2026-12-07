@@ -341,6 +341,14 @@ abstract class RewindCheckBuildTask : DefaultTask() {
     @get:Internal
     abstract val pluginJarProp: Property<String>
 
+    @get:Input
+    @get:Optional
+    abstract val noDaemon: Property<Boolean>
+
+    @get:Input
+    @get:Optional
+    abstract val maxWorkers: Property<Int>
+
     @get:OutputFile
     abstract val reportJson: RegularFileProperty
 
@@ -363,11 +371,7 @@ abstract class RewindCheckBuildTask : DefaultTask() {
 
     @TaskAction
     fun runCheckBuild() {
-        val tasks = buildTasks.orNull
-            ?.split(',')
-            ?.map { it.trim() }
-            ?.filter { it.isNotEmpty() }
-            .orEmpty()
+        val tasks = parseBuildTasks(buildTasks.orNull)
         if (tasks.isEmpty()) {
             throw GradleException("rewindCheckBuild requires -Prewind.buildTasks=<task1,task2,...>")
         }
@@ -389,22 +393,14 @@ abstract class RewindCheckBuildTask : DefaultTask() {
                 orderFile.delete()
             }
 
-            val cmd = mutableListOf(gradleCmd)
-            cmd.addAll(tasks)
-            for (scriptPath in initScripts.getOrElse(emptyList())) {
-                cmd.add("-I")
-                cmd.add(scriptPath)
-            }
-            pluginJarProp.orNull?.takeIf { it.isNotBlank() }?.let { pj ->
-                cmd.add("-Drewind.pluginJar=$pj")
-            }
-            cmd.addAll(
-                listOf(
-                    "--rerun-tasks",
-                    "--no-build-cache",
-                    "-Prewind.taskOrderSeed=$seed",
-                    "--console=plain"
-                )
+            val cmd = buildGradleCommand(
+                gradleCmd = gradleCmd,
+                tasks = tasks,
+                initScripts = initScripts.getOrElse(emptyList()),
+                pluginJar = pluginJarProp.orNull,
+                seed = seed,
+                noDaemon = noDaemon.getOrElse(false),
+                maxWorkers = maxWorkers.orNull
             )
 
             val pb = ProcessBuilder(cmd)
@@ -602,6 +598,53 @@ abstract class RewindCheckBuildTask : DefaultTask() {
         }
         out.append('"')
         return out.toString()
+    }
+
+    internal companion object {
+        private val TASK_SPLIT_REGEX = Regex("[,\\s]+")
+
+        internal fun parseBuildTasks(raw: String?): List<String> {
+            return raw
+                ?.trim()
+                ?.split(TASK_SPLIT_REGEX)
+                ?.filter { it.isNotEmpty() }
+                .orEmpty()
+        }
+
+        internal fun buildGradleCommand(
+            gradleCmd: String,
+            tasks: List<String>,
+            initScripts: List<String>,
+            pluginJar: String?,
+            seed: Long,
+            noDaemon: Boolean,
+            maxWorkers: Int?
+        ): List<String> {
+            val cmd = mutableListOf(gradleCmd)
+            cmd.addAll(tasks)
+            for (scriptPath in initScripts) {
+                cmd.add("-I")
+                cmd.add(scriptPath)
+            }
+            pluginJar?.takeIf { it.isNotBlank() }?.let { pj ->
+                cmd.add("-Drewind.pluginJar=$pj")
+            }
+            if (noDaemon) {
+                cmd.add("--no-daemon")
+            }
+            if (maxWorkers != null && maxWorkers > 0) {
+                cmd.add("--max-workers=$maxWorkers")
+            }
+            cmd.addAll(
+                listOf(
+                    "--rerun-tasks",
+                    "--no-build-cache",
+                    "-Prewind.taskOrderSeed=$seed",
+                    "--console=plain"
+                )
+            )
+            return cmd
+        }
     }
 }
 

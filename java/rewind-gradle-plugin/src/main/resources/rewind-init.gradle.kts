@@ -42,15 +42,19 @@ if (gradle.parent == null) {
                     plugins.apply(rewindPluginClass)
                 }
             } else {
-                pluginManager.withPlugin("java") {
+                val applyRewind = org.gradle.api.Action<org.gradle.api.plugins.AppliedPlugin> {
                     if (!plugins.hasPlugin(rewindPluginClass)) {
                         plugins.apply(rewindPluginClass)
                     }
                 }
+                pluginManager.withPlugin("java", applyRewind)
+                pluginManager.withPlugin("org.jetbrains.kotlin.multiplatform", applyRewind)
             }
         } else {
-            pluginManager.withPlugin("java") {
-                if (!plugins.hasPlugin("dev.rewind.jvm")) {
+            var fallbackConfigured = false
+            val applyFallback = org.gradle.api.Action<org.gradle.api.plugins.AppliedPlugin> {
+                if (!fallbackConfigured && !plugins.hasPlugin("dev.rewind.jvm")) {
+                    fallbackConfigured = true
                     // Fallback direct Test instrumentation if plugin jar was not on initscript classpath
                     val enabled = providers.gradleProperty("rewind.enabled").orNull?.toBoolean() == true
                     val agentJar = providers.gradleProperty("rewind.agentJar").orNull
@@ -116,6 +120,8 @@ if (gradle.parent == null) {
                     }
                 }
             }
+            pluginManager.withPlugin("java", applyFallback)
+            pluginManager.withPlugin("org.jetbrains.kotlin.multiplatform", applyFallback)
         }
     }
 }
