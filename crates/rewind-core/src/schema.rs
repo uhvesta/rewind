@@ -100,6 +100,7 @@ pub enum EventKind {
     MemRead,
     MemWrite,
     Unmanaged,
+    ExternalIo,
     Deadlock,
     Timeout,
     RunEnd,
@@ -123,6 +124,7 @@ impl EventKind {
             "MEM_READ" => Some(EventKind::MemRead),
             "MEM_WRITE" => Some(EventKind::MemWrite),
             "UNMANAGED" => Some(EventKind::Unmanaged),
+            "EXTERNAL_IO" => Some(EventKind::ExternalIo),
             "DEADLOCK" => Some(EventKind::Deadlock),
             "TIMEOUT" => Some(EventKind::Timeout),
             "RUN_END" => Some(EventKind::RunEnd),
@@ -149,6 +151,7 @@ impl fmt::Display for EventKind {
             EventKind::MemRead => "MEM_READ",
             EventKind::MemWrite => "MEM_WRITE",
             EventKind::Unmanaged => "UNMANAGED",
+            EventKind::ExternalIo => "EXTERNAL_IO",
             EventKind::Deadlock => "DEADLOCK",
             EventKind::Timeout => "TIMEOUT",
             EventKind::RunEnd => "RUN_END",
@@ -211,6 +214,10 @@ pub struct FailureInfo {
     pub divergence: Option<DivergenceInfo>,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunRecord {
@@ -237,6 +244,12 @@ pub struct RunRecord {
     pub failure: Option<FailureInfo>,
     pub started_at_utc: String,
     pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub detect_external_io: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fail_on_external_io: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fault_inject: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -258,6 +271,12 @@ pub struct WorkerConfig {
     pub preempt_on: String,
     pub debug: bool,
     pub unmanaged_block_ms: u64,
+    #[serde(default)]
+    pub detect_external_io: bool,
+    #[serde(default)]
+    pub fail_on_external_io: bool,
+    #[serde(default)]
+    pub fault_inject: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -270,4 +289,121 @@ pub struct WorkerResult {
     pub event_count: Option<u64>,
     pub event_hash: Option<String>,
     pub failure: Option<FailureInfo>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_io_event_roundtrip() {
+        let ev = CanonicalEvent {
+            step: 4,
+            t: 1_000,
+            tid: "T0".to_string(),
+            kind: EventKind::ExternalIo,
+            op: "socket.connect".to_string(),
+            loc: "client.py:18".to_string(),
+            res: "127.0.0.1:8080".to_string(),
+            detail: "injected=net-latency".to_string(),
+        };
+
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(json.contains("\"kind\":\"EXTERNAL_IO\""));
+        let decoded: CanonicalEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, ev);
+        assert_eq!(EventKind::ExternalIo.to_string(), "EXTERNAL_IO");
+        assert_eq!(
+            EventKind::from_str_name("external_io"),
+            Some(EventKind::ExternalIo)
+        );
+        assert_eq!(
+            EventKind::from_str_name("EXTERNAL_IO"),
+            Some(EventKind::ExternalIo)
+        );
+    }
+
+    #[test]
+    fn run_record_v1_backward_compat_and_skip_serializing_defaults() {
+        let v1_json = r#"{
+            "formatVersion": 1,
+            "runId": "abcd1234",
+            "runtime": "python",
+            "runtimeVersion": "3.12.0",
+            "target": "tests/test_net.py::test_req",
+            "command": ["python", "-m", "rewindpy.worker"],
+            "inputsHash": "sha256:00",
+            "strategy": "pct",
+            "seed": 0,
+            "depth": 3,
+            "maxSteps": 1000,
+            "timeoutVirtualNs": 30000000000,
+            "parentRunId": null,
+            "forkFromStep": null,
+            "status": "pass",
+            "exitCode": 0,
+            "steps": 5,
+            "virtualTimeNs": 0,
+            "eventCount": 6,
+            "eventHash": "sha256:11",
+            "failure": null,
+            "startedAtUtc": "2026-12-07T00:00:00Z",
+            "durationMs": 10
+        }"#;
+
+        let rec: RunRecord = serde_json::from_str(v1_json).unwrap();
+        assert!(!rec.detect_external_io);
+        assert!(!rec.fail_on_external_io);
+        assert!(rec.fault_inject.is_empty());
+
+        let reserialized = serde_json::to_string(&rec).unwrap();
+        assert!(!reserialized.contains("detectExternalIo"));
+        assert!(!reserialized.contains("failOnExternalIo"));
+        assert!(!reserialized.contains("faultInject"));
+
+        let mut rec_with_flags = rec;
+        rec_with_flags.detect_external_io = true;
+        rec_with_flags.fail_on_external_io = true;
+        rec_with_flags.fault_inject = vec!["net-error".to_string(), "proc-latency".to_string()];
+
+        let json_with_flags = serde_json::to_string(&rec_with_flags).unwrap();
+        assert!(json_with_flags.contains("\"detectExternalIo\":true"));
+        assert!(json_with_flags.contains("\"failOnExternalIo\":true"));
+        assert!(json_with_flags.contains("\"faultInject\":[\"net-error\",\"proc-latency\"]"));
+
+        let roundtrip: RunRecord = serde_json::from_str(&json_with_flags).unwrap();
+        assert!(roundtrip.detect_external_io);
+        assert!(roundtrip.fail_on_external_io);
+        assert_eq!(
+            roundtrip.fault_inject,
+            vec!["net-error".to_string(), "proc-latency".to_string()]
+        );
+    }
+
+    #[test]
+    fn worker_config_v1_backward_compat() {
+        let v1_cfg = r#"{
+            "runId": "abcd1234",
+            "runDir": "/tmp/runs/abcd1234",
+            "mode": "run",
+            "strategy": "pct",
+            "seed": 0,
+            "depth": 3,
+            "maxSteps": 1000,
+            "timeoutVirtualNs": 30000000000,
+            "forkFromStep": null,
+            "parentSchedulePath": null,
+            "parentEventsPath": null,
+            "target": "t",
+            "targetKind": "pytest",
+            "preemptOn": "line",
+            "debug": false,
+            "unmanagedBlockMs": 2000
+        }"#;
+
+        let cfg: WorkerConfig = serde_json::from_str(v1_cfg).unwrap();
+        assert!(!cfg.detect_external_io);
+        assert!(!cfg.fail_on_external_io);
+        assert!(cfg.fault_inject.is_empty());
+    }
 }

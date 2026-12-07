@@ -212,7 +212,8 @@ fn apply_event(
         | EventKind::MemRead
         | EventKind::MemWrite
         | EventKind::Random
-        | EventKind::Unmanaged => {
+        | EventKind::Unmanaged
+        | EventKind::ExternalIo => {
             if !ev.tid.is_empty() {
                 let st = threads.entry(ev.tid.clone()).or_default();
                 st.state = ThreadStateKind::Runnable;
@@ -349,6 +350,9 @@ mod tests {
             failure: None,
             started_at_utc: "2026-12-07T00:00:00Z".to_string(),
             duration_ms: 12,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
         }
     }
 

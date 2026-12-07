@@ -83,6 +83,15 @@ pub struct CheckArgs {
     #[arg(long)]
     pub no_analyze: bool,
 
+    #[arg(long)]
+    pub detect_external_io: bool,
+
+    #[arg(long)]
+    pub fail_on_external_io: bool,
+
+    #[arg(long, value_delimiter = ',', value_name = "MODES")]
+    pub fault_inject: Vec<String>,
+
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "TARGET")]
     pub target: Vec<String>,
 }
@@ -310,7 +319,37 @@ mod tests {
             CliCommand::Check(c) => {
                 assert_eq!(c.seeds, 50);
                 assert_eq!(c.keep_passing, 1);
+                assert!(!c.detect_external_io);
+                assert!(!c.fail_on_external_io);
+                assert!(c.fault_inject.is_empty());
                 assert_eq!(c.target, vec!["tests/test_counter.py"]);
+            }
+            _ => panic!("expected check"),
+        }
+    }
+
+    #[test]
+    fn check_parses_external_io_and_fault_inject_flags() {
+        let cli = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindpy",
+            "check",
+            "--detect-external-io",
+            "--fail-on-external-io",
+            "--fault-inject",
+            "net-error,proc-latency",
+            "--",
+            "tests/test_net.py::test_fetch",
+        ])
+        .unwrap();
+        match cli.command {
+            CliCommand::Check(c) => {
+                assert!(c.detect_external_io);
+                assert!(c.fail_on_external_io);
+                assert_eq!(
+                    c.fault_inject,
+                    vec!["net-error".to_string(), "proc-latency".to_string()]
+                );
+                assert_eq!(c.target, vec!["tests/test_net.py::test_fetch"]);
             }
             _ => panic!("expected check"),
         }

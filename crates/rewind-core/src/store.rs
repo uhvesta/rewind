@@ -286,6 +286,9 @@ mod tests {
             failure: None,
             started_at_utc: "2026-12-07T00:00:00Z".to_string(),
             duration_ms: 5,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
         }
     }
 

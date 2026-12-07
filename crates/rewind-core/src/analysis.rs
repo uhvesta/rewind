@@ -125,6 +125,9 @@ pub fn analyze_failure(
                 unmanaged_block_ms: template_req.unmanaged_block_ms,
                 target_kind: template_req.target_kind.clone(),
                 preempt_on: template_req.preempt_on.clone(),
+                detect_external_io: template_req.detect_external_io,
+                fail_on_external_io: template_req.fail_on_external_io,
+                fault_inject: template_req.fault_inject.clone(),
             }
         };
 
@@ -449,6 +452,9 @@ fi
             unmanaged_block_ms: 2000,
             target_kind: "pytest".to_string(),
             preempt_on: "line".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
         };
 
         let mut pass_req = base_req.clone();
@@ -505,6 +511,9 @@ fi
             unmanaged_block_ms: 2000,
             target_kind: "pytest".to_string(),
             preempt_on: "line".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
         };
 
         let run_with_jobs = |jobs: Option<usize>| -> AnalysisResult {
@@ -659,6 +668,9 @@ fi
             }),
             started_at_utc: "2026-01-01T00:00:00Z".to_string(),
             duration_ms: 1,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
         };
         store.write_run_record(&run_dir, &fail_rec).unwrap();
 
@@ -677,6 +689,9 @@ fi
             unmanaged_block_ms: 2000,
             target_kind: "junit".to_string(),
             preempt_on: "line".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
         };
 
         let analysis = analyze_failure(

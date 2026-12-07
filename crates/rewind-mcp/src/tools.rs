@@ -18,7 +18,7 @@ pub fn tool_definitions() -> Value {
     json!([
         {
             "name": "rewind_check",
-            "description": "Run deterministic concurrency schedules (PCT depth=3 or random) on a Python (rewindpy) or JVM (rewindjvm) target to reproduce races, deadlocks, virtual-clock timeouts, or unseeded randomness.\nWhen to call: First to capture a failing `runId` and `decidingStep`, and always after editing code with `seeds >= 200` to verify the fix holds across schedules. (For Gradle build task-order flakiness, use `rewind_gradle_check_build`.)\nReturns: `totalSchedules`, `passed`, `failed`, `firstFailure` (`runId`, `seed`, `status`, `failure`), and root-cause analysis (`decidingStep`, `decidingRange`, `decidingEvent`, `firstDivergence`, `passingForkRunId`, `passingForkStep`).\nWhat to do next: If any seed fails, immediately call `rewind_where(run_id=firstFailure.runId, step=decidingStep)` before reading full files or editing code. Never edit code blind without inspecting `decidingStep`.",
+            "description": "Run deterministic concurrency schedules (PCT depth=3 or random) on a Python (rewindpy) or JVM (rewindjvm) target to reproduce races, deadlocks, virtual-clock timeouts, unseeded randomness, or opt-in external-boundary I/O flakiness (`detect_external_io`, `fail_on_external_io`, `fault_inject`).\nWhen to call: First to capture a failing `runId` and `decidingStep`, and always after editing code with `seeds >= 200` to verify the fix holds across schedules. (For Gradle build task-order flakiness, use `rewind_gradle_check_build`.)\nReturns: `totalSchedules`, `passed`, `failed`, `firstFailure` (`runId`, `seed`, `status`, `failure`), and root-cause analysis (`decidingStep`, `decidingRange`, `decidingEvent`, `firstDivergence`, `passingForkRunId`, `passingForkStep`).\nWhat to do next: If any seed fails, immediately call `rewind_where(run_id=firstFailure.runId, step=decidingStep)` before reading full files or editing code. Never edit code blind without inspecting `decidingStep`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -79,6 +79,21 @@ pub fn tool_definitions() -> Value {
                         "type": "boolean",
                         "default": false,
                         "description": "JVM only: run target via JUnit 5 Launcher (`--junit`)."
+                    },
+                    "detect_external_io": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Opt-in: record EXTERNAL_IO events when tests cross unvirtualized network or subprocess boundaries."
+                    },
+                    "fail_on_external_io": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Opt-in: fail runs that perform unvirtualized external I/O."
+                    },
+                    "fault_inject": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Opt-in deterministic fault-injection modes at external boundaries (e.g. `[\"net-latency\", \"net-error\", \"proc-latency\", \"proc-error\"]` or `[\"all\"]`)."
                     }
                 },
                 "required": ["target"],
@@ -402,6 +417,9 @@ struct CheckParams {
     store: Option<String>,
     cp: Option<String>,
     junit: Option<bool>,
+    detect_external_io: Option<bool>,
+    fail_on_external_io: Option<bool>,
+    fault_inject: Option<Vec<String>>,
 }
 
 fn default_check_seeds() -> u64 {
@@ -679,9 +697,7 @@ fn run_cli_json(bin: &Path, args: &[String], working_dir: Option<&str>) -> Resul
     );
 }
 
-fn run_rewind_check(p: CheckParams) -> Result<Value> {
-    let runtime = infer_check_runtime(p.runtime, &p.target, p.working_dir.as_deref())?;
-    let bin = resolve_runtime_bin(runtime)?;
+fn build_check_args(runtime: RuntimeKind, p: CheckParams) -> Result<Vec<String>> {
     let mut args = Vec::new();
 
     if runtime == RuntimeKind::Jvm {
@@ -720,11 +736,36 @@ fn run_rewind_check(p: CheckParams) -> Result<Value> {
         args.push("--store".to_string());
         args.push(store);
     }
+    if p.detect_external_io.unwrap_or(false) {
+        args.push("--detect-external-io".to_string());
+    }
+    if p.fail_on_external_io.unwrap_or(false) {
+        args.push("--fail-on-external-io".to_string());
+    }
+    if let Some(modes) = p.fault_inject {
+        let cleaned: Vec<String> = modes
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !cleaned.is_empty() {
+            args.push("--fault-inject".to_string());
+            args.push(cleaned.join(","));
+        }
+    }
 
     args.push("--".to_string());
     args.push(p.target);
+    Ok(args)
+}
 
-    let mut val = run_cli_json(&bin, &args, p.working_dir.as_deref())?;
+fn run_rewind_check(p: CheckParams) -> Result<Value> {
+    let runtime = infer_check_runtime(p.runtime, &p.target, p.working_dir.as_deref())?;
+    let bin = resolve_runtime_bin(runtime)?;
+    let working_dir = p.working_dir.clone();
+    let args = build_check_args(runtime, p)?;
+
+    let mut val = run_cli_json(&bin, &args, working_dir.as_deref())?;
 
     // Surface key analysis fields at top-level for direct consumption while keeping token output compact.
     if let Some(obj) = val.as_object_mut() {
@@ -1033,6 +1074,9 @@ mod tests {
             }),
             started_at_utc: "2026-12-07T00:00:00Z".to_string(),
             duration_ms: 12,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
         }
     }
 
@@ -1115,6 +1159,51 @@ mod tests {
         assert_eq!(
             resolve_runtime_for_existing(RuntimeParam::Auto, &loaded_rec),
             RuntimeKind::Jvm
+        );
+    }
+
+    #[test]
+    fn check_tool_schema_and_params_support_external_io_and_fault_inject() {
+        let defs = tool_definitions();
+        let tools = defs.as_array().unwrap();
+        let check_tool = tools
+            .iter()
+            .find(|t| t["name"] == "rewind_check")
+            .expect("rewind_check tool");
+        let props = &check_tool["inputSchema"]["properties"];
+        assert_eq!(props["detect_external_io"]["type"], "boolean");
+        assert_eq!(props["fail_on_external_io"]["type"], "boolean");
+        assert_eq!(props["fault_inject"]["type"], "array");
+
+        let params: CheckParams = parse_params(json!({
+            "target": "tests/test_net.py::test_req",
+            "detect_external_io": true,
+            "fail_on_external_io": true,
+            "fault_inject": ["net-error", "proc-latency"]
+        }))
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(params.detect_external_io, Some(true));
+        assert_eq!(params.fail_on_external_io, Some(true));
+        assert_eq!(
+            params.fault_inject,
+            Some(vec!["net-error".to_string(), "proc-latency".to_string()])
+        );
+
+        let args = build_check_args(RuntimeKind::Python, params).unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "check",
+                "--json",
+                "--seeds",
+                "50",
+                "--detect-external-io",
+                "--fail-on-external-io",
+                "--fault-inject",
+                "net-error,proc-latency",
+                "--",
+                "tests/test_net.py::test_req",
+            ]
         );
     }
 }

@@ -46,6 +46,9 @@ pub struct RunRequest {
     pub unmanaged_block_ms: u64,
     pub target_kind: String,
     pub preempt_on: String,
+    pub detect_external_io: bool,
+    pub fail_on_external_io: bool,
+    pub fault_inject: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -142,6 +145,9 @@ pub fn execute_single_run(
         preempt_on: req.preempt_on.clone(),
         debug: req.debug,
         unmanaged_block_ms: req.unmanaged_block_ms,
+        detect_external_io: req.detect_external_io,
+        fail_on_external_io: req.fail_on_external_io,
+        fault_inject: req.fault_inject.clone(),
     };
     fs::write(&config_path, serde_json::to_string_pretty(&worker_config)?)
         .with_context(|| format!("failed to write {}", config_path.display()))?;
@@ -407,6 +413,9 @@ pub fn execute_single_run(
         failure,
         started_at_utc,
         duration_ms,
+        detect_external_io: req.detect_external_io,
+        fail_on_external_io: req.fail_on_external_io,
+        fault_inject: req.fault_inject.clone(),
     };
 
     store.write_run_record(&abs_run_dir, &record)?;
@@ -690,6 +699,9 @@ fi
             unmanaged_block_ms: 2000,
             target_kind: "pytest".to_string(),
             preempt_on: "line".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
         }
     }
 

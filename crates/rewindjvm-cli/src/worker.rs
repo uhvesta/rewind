@@ -79,6 +79,9 @@ mod tests {
             unmanaged_block_ms: 2000,
             target_kind: "method".to_string(),
             preempt_on: "line".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
         };
         let cmd = worker
             .build_command(&req, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
@@ -122,6 +125,9 @@ mod tests {
             unmanaged_block_ms: 2000,
             target_kind: "method".to_string(),
             preempt_on: "line".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
         };
         let cmd = worker
             .build_command(&req, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))

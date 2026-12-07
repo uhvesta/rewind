@@ -85,6 +85,13 @@ fn handle_check(args: &CheckArgs, backend: &dyn CliBackend) -> Result<i32> {
     let store = RunStore::new(resolve_store_dir(args.store.as_deref()));
     let jobs = resolve_jobs(args.jobs);
 
+    let fault_inject: Vec<String> = args
+        .fault_inject
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
     let template_req = RunRequest {
         runtime: ctx.runtime,
         target: ctx.target.clone(),
@@ -100,6 +107,9 @@ fn handle_check(args: &CheckArgs, backend: &dyn CliBackend) -> Result<i32> {
         unmanaged_block_ms: unmanaged_block_ms_from_env(),
         target_kind: ctx.target_kind,
         preempt_on: ctx.preempt_on,
+        detect_external_io: args.detect_external_io,
+        fail_on_external_io: args.fail_on_external_io,
+        fault_inject,
     };
 
     let batch = execute_check_batch(
@@ -250,6 +260,9 @@ fn handle_replay(args: &ReplayArgs, backend: &dyn CliBackend) -> Result<i32> {
         unmanaged_block_ms: unmanaged_block_ms_from_env(),
         target_kind,
         preempt_on,
+        detect_external_io: parent.detect_external_io,
+        fail_on_external_io: parent.fail_on_external_io,
+        fault_inject: parent.fault_inject.clone(),
     };
 
     let rec = execute_single_run(&store, adapter.as_ref(), &req)?;
@@ -332,6 +345,9 @@ fn handle_fork(args: &ForkArgs, backend: &dyn CliBackend) -> Result<i32> {
         unmanaged_block_ms: unmanaged_block_ms_from_env(),
         target_kind,
         preempt_on,
+        detect_external_io: parent.detect_external_io,
+        fail_on_external_io: parent.fail_on_external_io,
+        fault_inject: parent.fault_inject.clone(),
     };
 
     let rec = execute_single_run(&store, adapter.as_ref(), &req)?;
@@ -466,5 +482,187 @@ mod tests {
         assert_eq!(resolve_jobs(Some(0)), expected_default);
         assert_eq!(resolve_jobs(Some(1)), 1);
         assert_eq!(resolve_jobs(Some(6)), 6);
+    }
+
+    #[test]
+    fn check_replay_and_fork_inherit_external_io_and_fault_inject_settings() {
+        use crate::cli::CliStrategy;
+        use rewind_core::runner::WorkerCommand;
+        use std::path::{Path, PathBuf};
+
+        struct TempDir(PathBuf);
+        impl TempDir {
+            fn new() -> Self {
+                let p = std::env::temp_dir().join(format!(
+                    "rewind_cli_common_test_{}_{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                ));
+                std::fs::create_dir_all(&p).unwrap();
+                Self(p)
+            }
+            fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        struct EchoConfigAdapter;
+
+        impl WorkerAdapter for EchoConfigAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cp "$cfg" "$run_dir/captured_config.json"
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+{"step":1,"t":0,"tid":"T0","kind":"EXTERNAL_IO","op":"socket.connect","loc":"app.py:5","res":"example.com:80","detail":""}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}
+EOF
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        struct MockBackend;
+
+        impl CliBackend for MockBackend {
+            fn tool_name(&self) -> &'static str {
+                "rewindpy"
+            }
+
+            fn resolve_for_check(
+                &self,
+                _args: &CheckArgs,
+                _timeout_virtual_ns: u64,
+            ) -> Result<ResolvedRunContext> {
+                Ok(ResolvedRunContext {
+                    runtime: RuntimeKind::Python,
+                    runtime_version: "3.12.0".to_string(),
+                    target: "tests/test_net.py::test_fetch".to_string(),
+                    target_kind: "pytest".to_string(),
+                    preempt_on: "line".to_string(),
+                    inputs_hash: "sha256:test".to_string(),
+                    adapter: Box::new(EchoConfigAdapter),
+                })
+            }
+
+            fn resolve_for_existing(
+                &self,
+                _record: &RunRecord,
+            ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+                Ok((
+                    Box::new(EchoConfigAdapter),
+                    "pytest".to_string(),
+                    "line".to_string(),
+                ))
+            }
+        }
+
+        let dir = TempDir::new();
+        let store_path = dir.path().join("runs");
+        let backend = MockBackend;
+
+        let check_args = CheckArgs {
+            seeds: 1,
+            seed: 0,
+            strategy: CliStrategy::Pct,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual: "10s".to_string(),
+            keep_passing: 1,
+            jobs: Some(1),
+            debug: false,
+            store: Some(store_path.clone()),
+            json: false,
+            junit_xml: None,
+            no_analyze: true,
+            detect_external_io: true,
+            fail_on_external_io: true,
+            fault_inject: vec!["net-error".to_string(), "proc-latency".to_string()],
+            target: vec!["tests/test_net.py::test_fetch".to_string()],
+        };
+        assert_eq!(handle_check(&check_args, &backend).unwrap(), 0);
+
+        let store = RunStore::new(store_path.clone());
+        let runs = store.list_runs(None, None, 10).unwrap();
+        assert_eq!(runs.len(), 1);
+        let parent = &runs[0];
+        assert!(parent.detect_external_io);
+        assert!(parent.fail_on_external_io);
+        assert_eq!(
+            parent.fault_inject,
+            vec!["net-error".to_string(), "proc-latency".to_string()]
+        );
+
+        let (_, parent_dir) = store.resolve_run(&parent.run_id).unwrap();
+        let captured_cfg: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(parent_dir.join("captured_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(captured_cfg["detectExternalIo"], true);
+        assert_eq!(captured_cfg["failOnExternalIo"], true);
+        assert_eq!(
+            captured_cfg["faultInject"],
+            serde_json::json!(["net-error", "proc-latency"])
+        );
+
+        // Replay inherits the exact same opt-in settings from parent RunRecord.
+        let replay_args = ReplayArgs {
+            run_id: parent.run_id.clone(),
+            store: Some(store_path.clone()),
+            debug: false,
+            max_steps: None,
+            timeout_virtual: None,
+            json: false,
+        };
+        assert_eq!(handle_replay(&replay_args, &backend).unwrap(), 0);
+
+        // Fork inherits the exact same opt-in settings from parent RunRecord.
+        let fork_args = ForkArgs {
+            run_id: parent.run_id.clone(),
+            step_pos: Some(0),
+            from_flag: None,
+            seed: Some(1),
+            strategy: None,
+            depth: None,
+            max_steps: None,
+            timeout_virtual: None,
+            debug: false,
+            store: Some(store_path.clone()),
+            json: false,
+        };
+        assert_eq!(handle_fork(&fork_args, &backend).unwrap(), 0);
+
+        let all_runs = store.list_runs(None, None, 10).unwrap();
+        assert_eq!(all_runs.len(), 3);
+        for rec in &all_runs {
+            assert!(rec.detect_external_io);
+            assert!(rec.fail_on_external_io);
+            assert_eq!(
+                rec.fault_inject,
+                vec!["net-error".to_string(), "proc-latency".to_string()]
+            );
+        }
     }
 }
