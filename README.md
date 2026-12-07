@@ -4,6 +4,55 @@ Deterministic concurrency testing, virtual-clock simulation, exact `eventHash` r
 
 ---
 
+## Installation
+
+### 1. Rust CLIs & MCP Server (`rewindjvm`, `rewindpy`, `rewind-mcp`)
+
+```bash
+# Install directly from GitHub onto PATH (~/.cargo/bin)
+cargo install --git https://github.com/uhvesta/rewind.git rewindjvm-cli rewindpy-cli rewind-mcp
+
+# Or from a local clone (also builds the JVM agent jar + Gradle plugin)
+./scripts/build_all.sh
+cargo install --path crates/rewindjvm-cli --path crates/rewindpy-cli --path crates/rewind-mcp
+```
+
+### 2. Python Runtime (`uv`) & JVM Agent
+
+```bash
+# Add rewindpy to a uv project
+uv add --dev "git+https://github.com/uhvesta/rewind.git#subdirectory=python"
+
+# Build the JVM agent fat jar & Gradle plugin (java/rewind-agent/build/libs/rewind-agent-all.jar)
+(cd java && ./gradlew build shadowJar)
+```
+
+### 3. Agent Plugins (Claude Code, GitHub Copilot CLI, Antigravity)
+
+Ensure `rewind-mcp`, `rewindjvm`, and `rewindpy` are on your `PATH` (via `cargo install` above), then install the plugin for your CLI:
+
+- **Claude Code**:
+  ```bash
+  claude plugin marketplace add https://github.com/uhvesta/rewind.git
+  claude plugin install rewind@rewind-local
+  # Or load directly from a local clone:
+  claude --plugin-dir /path/to/rewind
+  ```
+- **GitHub Copilot CLI**:
+  ```bash
+  copilot plugin install /path/to/rewind/plugins/copilot
+  # Or test directly for a single session:
+  copilot --plugin-dir /path/to/rewind/plugins/copilot
+  ```
+- **Antigravity**:
+  ```bash
+  # Automatically discovered when `.agents/plugins/rewind/` is present in a workspace,
+  # or install globally from a local clone:
+  agy plugin install /path/to/rewind/.agents/plugins/rewind
+  ```
+
+---
+
 ## Architecture Overview
 
 Rewind isolates concurrency non-determinism across multi-threaded tests by controlling thread scheduling, synchronization primitives, random number generators, and virtual time under a single cooperative scheduler token:
