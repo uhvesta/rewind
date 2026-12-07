@@ -7,6 +7,8 @@ import concurrent.futures.thread
 import queue as _queue
 import random as _random
 import secrets as _secrets
+import socket as _socket
+import subprocess as _subprocess
 import _thread as _raw_thread
 import threading as _threading
 import time as _time
@@ -131,3 +133,9 @@ orig_secrets_token_hex = _secrets.token_hex
 orig_secrets_token_urlsafe = _secrets.token_urlsafe
 orig_secrets_randbelow = _secrets.randbelow
 orig_secrets_choice = _secrets.choice
+
+# Original socket / subprocess
+orig_socket_connect = _socket.socket.connect
+orig_create_connection = _socket.create_connection
+orig_socket_global_default_timeout = _socket._GLOBAL_DEFAULT_TIMEOUT  # type: ignore[attr-defined]
+orig_Popen = _subprocess.Popen

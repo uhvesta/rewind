@@ -490,6 +490,22 @@ public final class RewindHooks {
         }
     }
 
+    public static void onClinitEnter() {
+        if (!RewindScheduler.isActive()) return;
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null) {
+            sched.onClinitEnter();
+        }
+    }
+
+    public static void onClinitExit() {
+        if (!RewindScheduler.isActive()) return;
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null) {
+            sched.onClinitExit();
+        }
+    }
+
     public static boolean lockHasQueuedThreads(java.util.concurrent.locks.ReentrantLock lock) {
         if (lock instanceof RewindReentrantLock) {
             return ((RewindReentrantLock) lock).rewindHasQueuedThreads();
@@ -523,5 +539,158 @@ public final class RewindHooks {
             return ((RewindSemaphore) sem).rewindGetQueueLength();
         }
         return sem.getQueueLength();
+    }
+
+    public static void socketConnect(java.net.Socket socket, java.net.SocketAddress endpoint, String sourceFile, int line)
+            throws java.io.IOException {
+        if (RewindScheduler.isExternalBoundaryActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.onNetworkIo("socket.connect", fileLoc(sourceFile, line), String.valueOf(endpoint));
+            }
+        }
+        socket.connect(endpoint);
+    }
+
+    public static void socketConnect(java.net.Socket socket, java.net.SocketAddress endpoint, int timeout, String sourceFile, int line)
+            throws java.io.IOException {
+        if (RewindScheduler.isExternalBoundaryActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.onNetworkIo("socket.connect", fileLoc(sourceFile, line), String.valueOf(endpoint));
+            }
+        }
+        socket.connect(endpoint, timeout);
+    }
+
+    public static java.net.URLConnection urlOpenConnection(java.net.URL url, String sourceFile, int line)
+            throws java.io.IOException {
+        if (RewindScheduler.isExternalBoundaryActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.onNetworkIo("url.open", fileLoc(sourceFile, line), String.valueOf(url));
+            }
+        }
+        return url.openConnection();
+    }
+
+    public static java.net.URLConnection urlOpenConnection(java.net.URL url, java.net.Proxy proxy, String sourceFile, int line)
+            throws java.io.IOException {
+        if (RewindScheduler.isExternalBoundaryActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.onNetworkIo("url.open", fileLoc(sourceFile, line), String.valueOf(url));
+            }
+        }
+        return url.openConnection(proxy);
+    }
+
+    public static void onHttpSend(Object request, String sourceFile, int line) throws java.io.IOException {
+        if (!RewindScheduler.isExternalBoundaryActive()) return;
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null) {
+            sched.onNetworkIo("http.send", fileLoc(sourceFile, line), String.valueOf(request));
+        }
+    }
+
+    public static Process processBuilderStart(ProcessBuilder pb, String sourceFile, int line) throws java.io.IOException {
+        RewindScheduler sched = RewindScheduler.isExternalBoundaryActive() ? RewindScheduler.current() : null;
+        String loc = fileLoc(sourceFile, line);
+        String cmd = pb.command() != null ? String.join(" ", pb.command()) : "";
+        if (sched != null) {
+            sched.onSubprocessBefore("subprocess.spawn", loc, cmd);
+        }
+        Process proc = pb.start();
+        if (sched != null) {
+            sched.trackSubprocess(proc, loc, cmd);
+        }
+        return proc;
+    }
+
+    public static Process runtimeExec(Runtime runtime, String command, String sourceFile, int line)
+            throws java.io.IOException {
+        RewindScheduler sched = RewindScheduler.isExternalBoundaryActive() ? RewindScheduler.current() : null;
+        String loc = fileLoc(sourceFile, line);
+        if (sched != null) {
+            sched.onSubprocessBefore("subprocess.spawn", loc, command);
+        }
+        Process proc = runtime.exec(command);
+        if (sched != null) {
+            sched.trackSubprocess(proc, loc, command);
+        }
+        return proc;
+    }
+
+    public static Process runtimeExec(Runtime runtime, String command, String[] envp, String sourceFile, int line)
+            throws java.io.IOException {
+        RewindScheduler sched = RewindScheduler.isExternalBoundaryActive() ? RewindScheduler.current() : null;
+        String loc = fileLoc(sourceFile, line);
+        if (sched != null) {
+            sched.onSubprocessBefore("subprocess.spawn", loc, command);
+        }
+        Process proc = runtime.exec(command, envp);
+        if (sched != null) {
+            sched.trackSubprocess(proc, loc, command);
+        }
+        return proc;
+    }
+
+    public static Process runtimeExec(Runtime runtime, String command, String[] envp, java.io.File dir, String sourceFile, int line)
+            throws java.io.IOException {
+        RewindScheduler sched = RewindScheduler.isExternalBoundaryActive() ? RewindScheduler.current() : null;
+        String loc = fileLoc(sourceFile, line);
+        if (sched != null) {
+            sched.onSubprocessBefore("subprocess.spawn", loc, command);
+        }
+        Process proc = runtime.exec(command, envp, dir);
+        if (sched != null) {
+            sched.trackSubprocess(proc, loc, command);
+        }
+        return proc;
+    }
+
+    public static Process runtimeExec(Runtime runtime, String[] cmdarray, String sourceFile, int line)
+            throws java.io.IOException {
+        RewindScheduler sched = RewindScheduler.isExternalBoundaryActive() ? RewindScheduler.current() : null;
+        String loc = fileLoc(sourceFile, line);
+        String cmd = cmdarray != null ? String.join(" ", cmdarray) : "";
+        if (sched != null) {
+            sched.onSubprocessBefore("subprocess.spawn", loc, cmd);
+        }
+        Process proc = runtime.exec(cmdarray);
+        if (sched != null) {
+            sched.trackSubprocess(proc, loc, cmd);
+        }
+        return proc;
+    }
+
+    public static Process runtimeExec(Runtime runtime, String[] cmdarray, String[] envp, String sourceFile, int line)
+            throws java.io.IOException {
+        RewindScheduler sched = RewindScheduler.isExternalBoundaryActive() ? RewindScheduler.current() : null;
+        String loc = fileLoc(sourceFile, line);
+        String cmd = cmdarray != null ? String.join(" ", cmdarray) : "";
+        if (sched != null) {
+            sched.onSubprocessBefore("subprocess.spawn", loc, cmd);
+        }
+        Process proc = runtime.exec(cmdarray, envp);
+        if (sched != null) {
+            sched.trackSubprocess(proc, loc, cmd);
+        }
+        return proc;
+    }
+
+    public static Process runtimeExec(Runtime runtime, String[] cmdarray, String[] envp, java.io.File dir, String sourceFile, int line)
+            throws java.io.IOException {
+        RewindScheduler sched = RewindScheduler.isExternalBoundaryActive() ? RewindScheduler.current() : null;
+        String loc = fileLoc(sourceFile, line);
+        String cmd = cmdarray != null ? String.join(" ", cmdarray) : "";
+        if (sched != null) {
+            sched.onSubprocessBefore("subprocess.spawn", loc, cmd);
+        }
+        Process proc = runtime.exec(cmdarray, envp, dir);
+        if (sched != null) {
+            sched.trackSubprocess(proc, loc, cmd);
+        }
+        return proc;
     }
 }

@@ -9,9 +9,13 @@ import concurrent.futures._base
 import concurrent.futures.thread
 import heapq
 import inspect
+import os
 import queue
 import random
 import secrets
+import socket
+import subprocess
+import sysconfig
 import threading
 import time
 import types
@@ -23,6 +27,12 @@ from .protocol import normalize_loc
 from .scheduler import ManagedThread, get_active_scheduler
 
 _PATCHED = False
+_IN_CREATE_CONNECTION: set[int] = set()
+_STDLIB_DIRS = tuple(
+    os.path.abspath(p)
+    for p in (sysconfig.get_path("stdlib"), sysconfig.get_path("platstdlib"))
+    if p
+)
 
 
 def _caller_loc(sched: Any, depth: int = 2) -> str:
@@ -37,6 +47,31 @@ def _caller_loc(sched: Any, depth: int = 2) -> str:
             if "rewindpy" not in fn:
                 return normalize_loc(fn, frame.f_lineno, getattr(sched, "project_root", None))
             frame = frame.f_back
+    except Exception:
+        pass
+    return ""
+
+
+def _external_caller_loc(sched: Any, depth: int = 2) -> str:
+    try:
+        frame = inspect.currentframe()
+        for _ in range(depth):
+            if frame is None:
+                return ""
+            frame = frame.f_back
+        fallback = ""
+        project_root = getattr(sched, "project_root", None)
+        while frame is not None:
+            fn = frame.f_code.co_filename
+            if "rewindpy" not in fn:
+                if not fallback:
+                    fallback = normalize_loc(fn, frame.f_lineno, project_root)
+                abs_fn = os.path.abspath(fn) if fn and not fn.startswith("<") else ""
+                in_stdlib = any(abs_fn == d or abs_fn.startswith(d + os.sep) for d in _STDLIB_DIRS)
+                if not in_stdlib:
+                    return normalize_loc(fn, frame.f_lineno, project_root)
+            frame = frame.f_back
+        return fallback
     except Exception:
         pass
     return ""
@@ -998,6 +1033,83 @@ def _patched_AcquireFutures_init(self: Any, futures: Any) -> None:
 
 
 # ----------------------------------------------------------------------
+# External-Boundary Hooks (Network Sockets & Subprocesses)
+# ----------------------------------------------------------------------
+
+
+def _extract_host_port(address: Any) -> tuple[str, Any]:
+    if isinstance(address, tuple) and len(address) >= 2:
+        return str(address[0]), address[1]
+    if isinstance(address, bytes):
+        return address.decode("utf-8", errors="replace"), None
+    return str(address), None
+
+
+def _format_cmd(cmd_arg: Any) -> str:
+    if isinstance(cmd_arg, (list, tuple)):
+        return " ".join(str(x) for x in cmd_arg)
+    if isinstance(cmd_arg, bytes):
+        return cmd_arg.decode("utf-8", errors="replace")
+    return str(cmd_arg)
+
+
+def _patched_socket_connect(self: Any, address: Any) -> Any:
+    sched = get_active_scheduler()
+    if sched is None or not sched.external_io_enabled:
+        return _orig.orig_socket_connect(self, address)
+    ident = _orig.orig_get_ident()
+    if ident in _IN_CREATE_CONNECTION:
+        return _orig.orig_socket_connect(self, address)
+    host, port = _extract_host_port(address)
+    sched.on_external_net_connect(host=host, port=port, loc=_external_caller_loc(sched))
+    return _orig.orig_socket_connect(self, address)
+
+
+def _patched_create_connection(
+    address: tuple[str, int],
+    timeout: Any = _orig.orig_socket_global_default_timeout,
+    source_address: tuple[str, int] | None = None,
+    *,
+    all_errors: bool = False,
+) -> Any:
+    sched = get_active_scheduler()
+    if sched is None or not sched.external_io_enabled:
+        return _orig.orig_create_connection(
+            address, timeout=timeout, source_address=source_address, all_errors=all_errors
+        )
+    host, port = _extract_host_port(address)
+    sched.on_external_net_connect(host=host, port=port, loc=_external_caller_loc(sched))
+    ident = _orig.orig_get_ident()
+    _IN_CREATE_CONNECTION.add(ident)
+    try:
+        return _orig.orig_create_connection(
+            address, timeout=timeout, source_address=source_address, all_errors=all_errors
+        )
+    finally:
+        _IN_CREATE_CONNECTION.discard(ident)
+
+
+class _RewindPopen(_orig.orig_Popen):  # type: ignore[type-arg]
+    """Audited/fault-injectable wrapper for subprocess.Popen."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._child_created = False
+        sched = get_active_scheduler()
+        if sched is None or not sched.external_io_enabled:
+            super().__init__(*args, **kwargs)
+            self._waitpid_lock = _orig.orig_Lock()
+            return
+        cmd_arg = args[0] if args else kwargs.get("args", "")
+        cmd = _format_cmd(cmd_arg)
+        loc = _external_caller_loc(sched)
+        sched.on_external_proc_spawn(cmd=cmd, loc=loc)
+        super().__init__(*args, **kwargs)
+        self._waitpid_lock = _orig.orig_Lock()
+        if sched.detect_external_io:
+            sched.register_spawned_process(self, cmd=cmd, loc=loc)
+
+
+# ----------------------------------------------------------------------
 # Install / Uninstall
 # ----------------------------------------------------------------------
 
@@ -1058,6 +1170,11 @@ def install_patches() -> None:
     secrets.token_urlsafe = _rewind_secrets_token_urlsafe
     secrets.randbelow = _rewind_secrets_randbelow
     secrets.choice = _rewind_secrets_choice
+
+    # socket & subprocess
+    socket.socket.connect = _patched_socket_connect  # type: ignore[method-assign]
+    socket.create_connection = _patched_create_connection  # type: ignore[assignment]
+    subprocess.Popen = _RewindPopen  # type: ignore[misc]
 
 
 def is_patched() -> bool:

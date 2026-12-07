@@ -32,6 +32,7 @@ public final class EventLog implements AutoCloseable {
         RANDOM,
         MEM_READ,
         MEM_WRITE,
+        EXTERNAL_IO,
         UNMANAGED,
         DEADLOCK,
         TIMEOUT,

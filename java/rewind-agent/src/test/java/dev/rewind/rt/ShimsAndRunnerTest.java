@@ -208,4 +208,129 @@ class ShimsAndRunnerTest {
             assertEquals("pass", res.status);
         }
     }
+
+    @Test
+    void clinitDepthPreventsPreemptionToOtherThread(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("clinit-no-preempt");
+        cfg.seed = 0L;
+        cfg.strategy = RewindScheduler.Strategy.PCT;
+        cfg.depth = 3;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            AtomicBoolean otherRanDuringClinit = new AtomicBoolean(false);
+            AtomicBoolean inClinit = new AtomicBoolean(false);
+            RewindThread worker = new RewindThread(() -> {
+                if (inClinit.get()) {
+                    otherRanDuringClinit.set(true);
+                }
+            });
+            worker.start();
+
+            RewindHooks.onClinitEnter();
+            inClinit.set(true);
+            try {
+                for (int i = 0; i < 20; i++) {
+                    RewindHooks.onStep("ClinitTest", "ClinitTest.java", 10 + i, "line");
+                }
+            } finally {
+                inClinit.set(false);
+                RewindHooks.onClinitExit();
+            }
+
+            RewindHooks.threadJoin(worker, "ShimsAndRunnerTest.java", 230);
+            assertFalse(otherRanDuringClinit.get());
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            assertEquals("pass", res.status);
+        }
+    }
+
+    @Test
+    void scheduledExecutorOrdersByDeadlineAndSharesVirtualTime(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("exec-deadline");
+        cfg.seed = 3L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            RewindScheduledThreadPoolExecutor exec = new RewindScheduledThreadPoolExecutor(1);
+            java.util.List<String> order = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+            RewindCountDownLatch done = new RewindCountDownLatch(12);
+
+            exec.schedule(() -> {
+                order.add("late");
+                done.countDown();
+            }, 500, TimeUnit.MILLISECONDS);
+            for (int i = 0; i < 10; i++) {
+                exec.schedule(() -> {
+                    order.add("batch100");
+                    done.countDown();
+                }, 100, TimeUnit.MILLISECONDS);
+            }
+            exec.schedule(() -> {
+                order.add("early");
+                done.countDown();
+            }, 20, TimeUnit.MILLISECONDS);
+
+            // Total virtual time should be ~500ms (not 500 + 10*100 + 20 = 1520ms)
+            assertTrue(done.await(1000, TimeUnit.MILLISECONDS));
+            assertTrue(sched.nanoTime() - 1_000_000_000L < 700_000_000L);
+            assertEquals("early", order.get(0));
+            assertEquals("late", order.get(order.size() - 1));
+            exec.shutdownNow();
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            assertEquals("pass", res.status);
+        }
+    }
+
+    @Test
+    void atomicReadSpinLoopExitsWithoutLivelock(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("spin-exit");
+        cfg.seed = 0L;
+        cfg.strategy = RewindScheduler.Strategy.PCT;
+        cfg.depth = 3;
+        cfg.maxSteps = 5000L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            AtomicInteger sync = new AtomicInteger(2);
+            RewindThread t1 = new RewindThread(() -> {
+                RewindHooks.onAtomicAccess("java/util/concurrent/atomic/AtomicInteger", "decrementAndGet", "ShimsAndRunnerTest.java", 300);
+                if (sync.decrementAndGet() != 0) {
+                    while (true) {
+                        RewindHooks.onStep("ShimsAndRunnerTest", "ShimsAndRunnerTest.java", 301, "line");
+                        RewindHooks.onAtomicAccess("java/util/concurrent/atomic/AtomicInteger", "get", "ShimsAndRunnerTest.java", 301);
+                        if (sync.get() == 0) break;
+                    }
+                }
+            });
+            t1.start();
+            RewindHooks.onAtomicAccess("java/util/concurrent/atomic/AtomicInteger", "decrementAndGet", "ShimsAndRunnerTest.java", 306);
+            if (sync.decrementAndGet() != 0) {
+                while (true) {
+                    RewindHooks.onStep("ShimsAndRunnerTest", "ShimsAndRunnerTest.java", 307, "line");
+                    RewindHooks.onAtomicAccess("java/util/concurrent/atomic/AtomicInteger", "get", "ShimsAndRunnerTest.java", 307);
+                    if (sync.get() == 0) break;
+                }
+            }
+            RewindHooks.threadJoin(t1, "ShimsAndRunnerTest.java", 310);
+            assertEquals(0, sync.get());
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            assertEquals("pass", res.status);
+        }
+    }
 }

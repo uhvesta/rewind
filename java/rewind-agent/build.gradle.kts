@@ -17,9 +17,11 @@ dependencies {
     compileOnly("org.junit.jupiter:junit-jupiter-api:5.11.3")
     compileOnly("org.junit.platform:junit-platform-launcher:1.11.3")
     compileOnly("junit:junit:4.13.2")
+    compileOnly("org.testng:testng:7.10.2")
 
     testImplementation("org.junit.jupiter:junit-jupiter:5.11.3")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.testng:testng:7.10.2")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 

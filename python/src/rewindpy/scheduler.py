@@ -36,6 +36,9 @@ class RewindAbortError(BaseException):
     """Internal control-flow abort raised when a run terminates early (deadlock/timeout/unmanaged/divergence)."""
 
 
+VALID_FAULT_INJECT = frozenset({"net-latency", "net-error", "proc-latency", "proc-error", "all"})
+
+
 _active_scheduler: RewindScheduler | None = None
 
 
@@ -132,6 +135,9 @@ class RewindScheduler:
         parent_schedule_path: str | None = None,
         unmanaged_block_ms: int = 2000,
         exit_on_hang: bool = False,
+        detect_external_io: bool = False,
+        fail_on_external_io: bool = False,
+        fault_inject: list[str] | tuple[str, ...] | set[str] | None = None,
     ) -> None:
         self.mode = "run" if mode == "check" else mode
         self.strategy = strategy
@@ -145,6 +151,26 @@ class RewindScheduler:
         self.fork_from_step = fork_from_step
         self.unmanaged_block_ms = unmanaged_block_ms
         self.exit_on_hang = exit_on_hang
+
+        self.detect_external_io = bool(detect_external_io)
+        self.fail_on_external_io = bool(fail_on_external_io)
+        normalized_faults = tuple(
+            dict.fromkeys(str(item).strip() for item in (fault_inject or ()) if str(item).strip())
+        )
+        for item in normalized_faults:
+            if item not in VALID_FAULT_INJECT:
+                raise ValueError(
+                    f"Unsupported fault_inject mode {item!r}; expected one of {sorted(VALID_FAULT_INJECT)}"
+                )
+        self.fault_inject: tuple[str, ...] = normalized_faults
+        self.external_io_enabled: bool = bool(
+            self.detect_external_io or self.fail_on_external_io or self.fault_inject
+        )
+        self._inject_net_latency: bool = "all" in self.fault_inject or "net-latency" in self.fault_inject
+        self._inject_net_error: bool = "all" in self.fault_inject or "net-error" in self.fault_inject
+        self._inject_proc_latency: bool = "all" in self.fault_inject or "proc-latency" in self.fault_inject
+        self._inject_proc_error: bool = "all" in self.fault_inject or "proc-error" in self.fault_inject
+        self._spawned_procs: list[tuple[Any, str, str]] = []
 
         self._sched_lock = _orig.orig_Lock()
         self._threads: dict[int, ManagedThread] = {}
@@ -421,28 +447,33 @@ class RewindScheduler:
             for t in self._threads.values():
                 t.cond.notify_all()
 
-        # Wait briefly for worker OS threads to exit cleanly
-        for done_ev in list(self._worker_done_events):
-            done_ev.wait(timeout=0.25)
+        try:
+            # Wait briefly for worker OS threads to exit cleanly
+            for done_ev in list(self._worker_done_events):
+                done_ev.wait(timeout=0.25)
 
-        status = self.result_status or "error"
-        exit_code = 0 if status == "pass" else (2 if status == "divergence" else 1)
+            _set_active_scheduler(None)
+            self._cleanup_and_check_spawned_procs()
 
-        self.event_writer.emit(
-            step=self.current_step,
-            t=self.virtual_time_ns,
-            tid="T0",
-            kind="RUN_END",
-            op=status,
-            loc="",
-            res="",
-            detail=f"steps={self.current_step} vtime_ns={self.virtual_time_ns}",
-        )
-        event_hash = self.event_writer.close()
-        event_count = self.event_writer.count
-        self.schedule_writer.close()
-        _set_active_scheduler(None)
-        return status, exit_code, self.failure_info, event_hash, event_count
+            status = self.result_status or "error"
+            exit_code = 0 if status == "pass" else (2 if status == "divergence" else 1)
+
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid="T0",
+                kind="RUN_END",
+                op=status,
+                loc="",
+                res="",
+                detail=f"steps={self.current_step} vtime_ns={self.virtual_time_ns}",
+            )
+            event_hash = self.event_writer.close()
+            event_count = self.event_writer.count
+            self.schedule_writer.close()
+            return status, exit_code, self.failure_info, event_hash, event_count
+        finally:
+            _set_active_scheduler(None)
 
     def _build_exception_failure(self, exc: BaseException, tid_name: str) -> FailureInfo:
         kind = "assertion" if isinstance(exc, AssertionError) else "exception"
@@ -709,38 +740,154 @@ class RewindScheduler:
     def sleep(self, seconds: float, loc: str = "") -> None:
         with self._sched_lock:
             caller = self._require_caller_locked()
-            if loc:
-                caller.loc = loc
-            if seconds <= 0:
-                self._schedule_decision_locked(
-                    caller=caller,
-                    decision_kind=DECISION_YIELD,
-                    op="sleep.zero",
-                    loc=caller.loc,
-                )
-                return
+            self._sleep_locked(caller, seconds, loc=loc)
 
-            duration_ns = int(seconds * 1_000_000_000)
-            jitter_ns = self._clock_rng.next_bound(max(1, duration_ns // 4))
-            wake_ns = self.virtual_time_ns + duration_ns + jitter_ns
+    def _sleep_locked(self, caller: ManagedThread, seconds: float, loc: str = "") -> None:
+        if loc:
+            caller.loc = loc
+        if seconds <= 0:
+            self._schedule_decision_locked(
+                caller=caller,
+                decision_kind=DECISION_YIELD,
+                op="sleep.zero",
+                loc=caller.loc,
+            )
+            return
 
-            caller.state = "sleeping"
-            caller.wake_time_ns = wake_ns
+        duration_ns = int(seconds * 1_000_000_000)
+        jitter_ns = self._clock_rng.next_bound(max(1, duration_ns // 4))
+        wake_ns = self.virtual_time_ns + duration_ns + jitter_ns
+
+        caller.state = "sleeping"
+        caller.wake_time_ns = wake_ns
+        self.event_writer.emit(
+            step=self.current_step,
+            t=self.virtual_time_ns,
+            tid=caller.name,
+            kind="SLEEP",
+            op="sleep",
+            loc=caller.loc,
+            res=f"duration_ns={duration_ns}",
+            detail=f"jitter_ns={jitter_ns}",
+        )
+        self._schedule_decision_locked(
+            caller=caller,
+            decision_kind=DECISION_YIELD,
+            op="sleep",
+            loc=caller.loc,
+        )
+
+    # ------------------------------------------------------------------
+    # External-Boundary Auditing & Fault/Latency Injection
+    # ------------------------------------------------------------------
+
+    def on_external_net_connect(self, host: str, port: Any = None, loc: str = "") -> None:
+        """Audit an external socket connection and optionally fail or inject latency/faults."""
+        target = f"{host}:{port}" if port is not None and port != "" else str(host)
+        with self._sched_lock:
+            caller = self._require_caller_locked()
+            eff_loc = loc or caller.loc
             self.event_writer.emit(
                 step=self.current_step,
                 t=self.virtual_time_ns,
                 tid=caller.name,
-                kind="SLEEP",
-                op="sleep",
-                loc=caller.loc,
-                res=f"duration_ns={duration_ns}",
-                detail=f"jitter_ns={jitter_ns}",
+                kind="EXTERNAL_IO",
+                op="socket.connect",
+                loc=eff_loc,
+                res="net",
+                detail=f"addr={target}",
             )
-            self._schedule_decision_locked(
-                caller=caller,
-                decision_kind=DECISION_YIELD,
-                op="sleep",
-                loc=caller.loc,
+            if self.fail_on_external_io:
+                raise RuntimeError(f"rewind: unexpected external network I/O to {target}")
+            if self._inject_net_latency:
+                latency_ms = 10 + self._user_rng.next_bound(241)
+                self._sleep_locked(caller, latency_ms / 1000.0, loc=eff_loc)
+            if self._inject_net_error:
+                if self._user_rng.next_bound(100) < 40:
+                    if self._user_rng.next_bound(2) == 0:
+                        raise ConnectionResetError("rewind injected network fault")
+                    raise TimeoutError("rewind injected network timeout")
+
+    def on_external_proc_spawn(self, cmd: str, loc: str = "") -> None:
+        """Audit a subprocess spawn and optionally fail or inject latency/faults."""
+        with self._sched_lock:
+            caller = self._require_caller_locked()
+            eff_loc = loc or caller.loc
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=caller.name,
+                kind="EXTERNAL_IO",
+                op="subprocess.spawn",
+                loc=eff_loc,
+                res="proc",
+                detail=f"cmd={cmd}",
+            )
+            if self.fail_on_external_io:
+                raise RuntimeError(f"rewind: unexpected subprocess spawn: {cmd}")
+            if self._inject_proc_latency:
+                latency_ms = 10 + self._user_rng.next_bound(241)
+                self._sleep_locked(caller, latency_ms / 1000.0, loc=eff_loc)
+            if self._inject_proc_error:
+                if self._user_rng.next_bound(100) < 40:
+                    raise OSError("rewind injected subprocess fault")
+
+    def register_spawned_process(self, proc: Any, cmd: str, loc: str = "") -> None:
+        """Track a spawned Popen instance for leaked-process auditing at teardown."""
+        with self._sched_lock:
+            self._spawned_procs.append((proc, cmd, loc))
+
+    def _cleanup_and_check_spawned_procs(self) -> None:
+        """Check for unawaited/running child processes at teardown, terminate cleanly, and record failure."""
+        if not self.detect_external_io or not self._spawned_procs:
+            return
+        leaked: list[tuple[Any, str, str]] = []
+        for proc, cmd, spawn_loc in list(self._spawned_procs):
+            try:
+                is_running = proc.poll() is None
+            except Exception:
+                is_running = False
+            if is_running:
+                leaked.append((proc, cmd, spawn_loc))
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+        self._spawned_procs.clear()
+        if not leaked:
+            return
+        for _proc, cmd, spawn_loc in leaked:
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid="T0",
+                kind="EXTERNAL_IO",
+                op="subprocess.leaked",
+                loc=spawn_loc,
+                res="proc",
+                detail=f"cmd={cmd}",
+            )
+        if self.result_status == "pass":
+            _, first_cmd, first_loc = leaked[0]
+            loc_info: LocationInfo | None = None
+            if first_loc and ":" in first_loc:
+                f, _, lno = first_loc.rpartition(":")
+                try:
+                    loc_info = LocationInfo(file=f, line=int(lno), function="")
+                except ValueError:
+                    loc_info = None
+            self.result_status = "fail"
+            self.failure_info = FailureInfo(
+                kind="external_io",
+                message=f"Leaked subprocess detected ({len(leaked)} unawaited): {first_cmd}",
+                step=self.current_step,
+                thread="T0",
+                location=loc_info,
             )
 
     # ------------------------------------------------------------------

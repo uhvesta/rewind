@@ -126,6 +126,16 @@ public final class RewindRunner {
             }
         }
 
+        if (isTestNGAvailable()) {
+            try {
+                if (TestNGInvoker.tryRun(clazz, methodName)) {
+                    return;
+                }
+            } catch (LinkageError ignored) {
+                // Fall back if TestNG isn't on the user's classpath or API is incompatible
+            }
+        }
+
         if (methodName == null) {
             List<Method> testMethods = findMethodsWithAnnotation(clazz, "org.junit.jupiter.api.Test");
             if (testMethods.isEmpty()) {
@@ -156,6 +166,15 @@ public final class RewindRunner {
     private static boolean isJUnit4Available() {
         try {
             Class.forName("org.junit.runner.JUnitCore", false, RewindRunner.class.getClassLoader());
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isTestNGAvailable() {
+        try {
+            Class.forName("org.testng.TestNG", false, RewindRunner.class.getClassLoader());
             return true;
         } catch (Throwable ignored) {
             return false;
@@ -267,7 +286,7 @@ public final class RewindRunner {
         return cur;
     }
 
-    private static SessionConfig buildConfig(Map<String, Object> m) {
+    public static SessionConfig buildConfig(Map<String, Object> m) {
         SessionConfig cfg = new SessionConfig();
         String runId = strVal(m.get("runId"));
         if (runId != null) cfg.runId = runId;
@@ -312,6 +331,15 @@ public final class RewindRunner {
 
         Boolean dbg = boolVal(m.get("debug"));
         if (dbg != null) cfg.debug = dbg;
+
+        Boolean detectExt = boolVal(m.get("detectExternalIo"));
+        if (detectExt != null) cfg.detectExternalIo = detectExt;
+
+        Boolean failExt = boolVal(m.get("failOnExternalIo"));
+        if (failExt != null) cfg.failOnExternalIo = failExt;
+
+        List<String> faults = strListVal(m.get("faultInject"));
+        if (!faults.isEmpty()) cfg.faultInject = faults;
         return cfg;
     }
 
@@ -350,7 +378,20 @@ public final class RewindRunner {
         return o instanceof Boolean ? (Boolean) o : null;
     }
 
-    private static Map<String, Object> parseFlatJsonObject(String json) throws IOException {
+    private static List<String> strListVal(Object o) {
+        if (!(o instanceof List<?>)) {
+            return List.of();
+        }
+        List<String> out = new ArrayList<>();
+        for (Object item : (List<?>) o) {
+            if (item instanceof String) {
+                out.add((String) item);
+            }
+        }
+        return out;
+    }
+
+    public static Map<String, Object> parseFlatJsonObject(String json) throws IOException {
         Map<String, Object> out = new LinkedHashMap<>();
         int[] pos = {0};
         skipWs(json, pos);
@@ -421,9 +462,15 @@ public final class RewindRunner {
     }
 
     private static Object parseValue(String s, int[] pos) throws IOException {
+        if (pos[0] >= s.length()) {
+            throw new IOException("Unexpected end of JSON");
+        }
         char c = s.charAt(pos[0]);
         if (c == '"') {
             return parseString(s, pos);
+        }
+        if (c == '[') {
+            return parseArray(s, pos);
         }
         if (s.startsWith("null", pos[0])) {
             pos[0] += 4;
@@ -440,7 +487,7 @@ public final class RewindRunner {
         int start = pos[0];
         while (pos[0] < s.length()) {
             char d = s.charAt(pos[0]);
-            if (d == ',' || d == '}' || Character.isWhitespace(d)) break;
+            if (d == ',' || d == '}' || d == ']' || Character.isWhitespace(d)) break;
             pos[0]++;
         }
         String num = s.substring(start, pos[0]);
@@ -448,5 +495,31 @@ public final class RewindRunner {
             return Long.parseLong(num);
         }
         return Long.parseUnsignedLong(num);
+    }
+
+    private static List<Object> parseArray(String s, int[] pos) throws IOException {
+        if (pos[0] >= s.length() || s.charAt(pos[0]) != '[') {
+            throw new IOException("Expected '[' at " + pos[0]);
+        }
+        pos[0]++;
+        List<Object> list = new ArrayList<>();
+        while (pos[0] < s.length()) {
+            skipWs(s, pos);
+            if (pos[0] < s.length() && s.charAt(pos[0]) == ']') {
+                pos[0]++;
+                return list;
+            }
+            list.add(parseValue(s, pos));
+            skipWs(s, pos);
+            if (pos[0] < s.length() && s.charAt(pos[0]) == ',') {
+                pos[0]++;
+            } else if (pos[0] < s.length() && s.charAt(pos[0]) == ']') {
+                pos[0]++;
+                return list;
+            } else {
+                throw new IOException("Expected ',' or ']' in array at " + pos[0]);
+            }
+        }
+        throw new IOException("Unterminated JSON array");
     }
 }

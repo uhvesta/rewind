@@ -167,6 +167,9 @@ def main(argv: list[str] | None = None) -> int:
         unmanaged_block_ms=cfg.unmanaged_block_ms,
         exit_on_hang=True,
         suppress_exceptions=True,
+        detect_external_io=cfg.detect_external_io,
+        fail_on_external_io=cfg.fail_on_external_io,
+        fault_inject=cfg.fault_inject,
     )
     result = session.run(target_fn, write_result=True)
     return result.exit_code

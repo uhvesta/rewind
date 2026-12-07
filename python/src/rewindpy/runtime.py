@@ -53,6 +53,9 @@ class RewindSession:
         unmanaged_block_ms: int | None = None,
         exit_on_hang: bool = False,
         suppress_exceptions: bool = True,
+        detect_external_io: bool = False,
+        fail_on_external_io: bool = False,
+        fault_inject: list[str] | tuple[str, ...] | set[str] | None = None,
     ) -> None:
         ensure_supported_python()
         if get_active_scheduler() is not None:
@@ -80,6 +83,9 @@ class RewindSession:
         self.unmanaged_block_ms = unmanaged_block_ms
         self.exit_on_hang = exit_on_hang
         self.suppress_exceptions = suppress_exceptions
+        self.detect_external_io = bool(detect_external_io)
+        self.fail_on_external_io = bool(fail_on_external_io)
+        self.fault_inject = tuple(fault_inject) if fault_inject else ()
 
         self._schedule_writer: ScheduleWriter | None = None
         self._event_writer: EventWriter | None = None
@@ -105,6 +111,9 @@ class RewindSession:
             parent_schedule_path=self.parent_schedule_path,
             unmanaged_block_ms=self.unmanaged_block_ms,
             exit_on_hang=self.exit_on_hang,
+            detect_external_io=self.detect_external_io,
+            fail_on_external_io=self.fail_on_external_io,
+            fault_inject=self.fault_inject,
         )
         self.monitor = RewindMonitor(
             self.scheduler,

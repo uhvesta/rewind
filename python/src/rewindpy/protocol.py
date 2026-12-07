@@ -230,6 +230,9 @@ class WorkerConfig:
     debug: bool
     unmanaged_block_ms: int
     project_root: Path | None = None
+    detect_external_io: bool = False
+    fail_on_external_io: bool = False
+    fault_inject: list[str] = field(default_factory=list)
 
 
 def read_worker_config(path: str | Path) -> WorkerConfig:
@@ -241,6 +244,16 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
     proj_root = raw.get("projectRoot")
     env_unmanaged = os.environ.get("REWIND_UNMANAGED_BLOCK_MS")
     default_unmanaged = int(env_unmanaged) if env_unmanaged else 2000
+
+    raw_fault_inject = raw.get("faultInject")
+    if raw_fault_inject is None:
+        fault_inject: list[str] = []
+    elif isinstance(raw_fault_inject, str):
+        fault_inject = [part.strip() for part in raw_fault_inject.split(",") if part.strip()]
+    elif isinstance(raw_fault_inject, list):
+        fault_inject = [str(part).strip() for part in raw_fault_inject if str(part).strip()]
+    else:
+        raise ValueError(f"faultInject must be a list of strings, got {type(raw_fault_inject).__name__}")
 
     return WorkerConfig(
         run_id=str(raw["runId"]),
@@ -260,6 +273,9 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
         debug=bool(raw.get("debug", False)),
         unmanaged_block_ms=int(raw.get("unmanagedBlockMs", default_unmanaged)),
         project_root=Path(proj_root) if proj_root else None,
+        detect_external_io=bool(raw.get("detectExternalIo", False)),
+        fail_on_external_io=bool(raw.get("failOnExternalIo", False)),
+        fault_inject=fault_inject,
     )
 
 

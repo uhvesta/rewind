@@ -28,6 +28,9 @@ def check(
     max_steps: int = 100_000,
     timeout_virtual_ns: int = 30_000_000_000,
     preempt_on: str = "line",
+    detect_external_io: bool = False,
+    fail_on_external_io: bool = False,
+    fault_inject: list[str] | tuple[str, ...] | None = None,
 ) -> Callable[[F], F]: ...
 
 
@@ -41,6 +44,9 @@ def check(
     max_steps: int = 100_000,
     timeout_virtual_ns: int = 30_000_000_000,
     preempt_on: str = "line",
+    detect_external_io: bool = False,
+    fail_on_external_io: bool = False,
+    fault_inject: list[str] | tuple[str, ...] | None = None,
 ) -> Any:
     """Decorator/marker configuring deterministic rewind exploration for a test function."""
     cfg = {
@@ -51,6 +57,9 @@ def check(
         "max_steps": max_steps,
         "timeout_virtual_ns": timeout_virtual_ns,
         "preempt_on": preempt_on,
+        "detect_external_io": detect_external_io,
+        "fail_on_external_io": fail_on_external_io,
+        "fault_inject": list(fault_inject) if fault_inject else [],
     }
 
     def decorator(fn: F) -> F:

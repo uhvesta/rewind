@@ -13,7 +13,25 @@ import pytest
 
 from .patch import install_patches
 from .runtime import RewindSession
-from .scheduler import get_active_scheduler
+from .scheduler import VALID_FAULT_INJECT, get_active_scheduler
+
+
+def _parse_fault_inject(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    items: list[str] = []
+    entries = [raw] if isinstance(raw, str) else list(raw)
+    for entry in entries:
+        for part in str(entry).split(","):
+            tok = part.strip()
+            if tok and tok not in items:
+                if tok not in VALID_FAULT_INJECT:
+                    raise pytest.UsageError(
+                        f"Invalid --rewind-fault-inject value {tok!r}; "
+                        f"expected one of {', '.join(sorted(VALID_FAULT_INJECT))}"
+                    )
+                items.append(tok)
+    return items
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -66,13 +84,37 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=None,
         help="Optional directory to persist run artifacts (schedule.bin, events.jsonl)",
     )
+    group.addoption(
+        "--rewind-detect-external-io",
+        action="store_true",
+        default=False,
+        help="Audit and record external network/subprocess I/O as EXTERNAL_IO events",
+    )
+    group.addoption(
+        "--rewind-fail-on-external-io",
+        action="store_true",
+        default=False,
+        help="Fail tests if external network or subprocess I/O is attempted",
+    )
+    group.addoption(
+        "--rewind-fault-inject",
+        action="append",
+        default=None,
+        help="Deterministic external fault/latency injection (net-latency, net-error, proc-latency, proc-error, all)",
+    )
 
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_load_initial_conftests(
     early_config: pytest.Config, parser: pytest.Parser, args: list[str]
 ) -> None:
-    if "--rewind" in args:
+    if any(
+        a == "--rewind"
+        or a.startswith("--rewind-detect-external-io")
+        or a.startswith("--rewind-fail-on-external-io")
+        or a.startswith("--rewind-fault-inject")
+        for a in args
+    ):
         install_patches()
 
 
@@ -81,13 +123,21 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "rewind(seeds=20, seed=0, strategy='pct', depth=3, max_steps=100000): run test under rewindpy scheduler",
     )
-    if config.getoption("--rewind"):
+    if (
+        config.getoption("--rewind")
+        or config.getoption("--rewind-detect-external-io")
+        or config.getoption("--rewind-fail-on-external-io")
+        or config.getoption("--rewind-fault-inject")
+    ):
         install_patches()
 
 
 def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
     config = item.config
-    cli_enabled = bool(config.getoption("--rewind"))
+    cli_detect = bool(config.getoption("--rewind-detect-external-io"))
+    cli_fail = bool(config.getoption("--rewind-fail-on-external-io"))
+    cli_faults = _parse_fault_inject(config.getoption("--rewind-fault-inject"))
+    cli_enabled = bool(config.getoption("--rewind") or cli_detect or cli_fail or cli_faults)
     marker = item.get_closest_marker("rewind")
     dec_cfg = getattr(item.obj, "_rewind_config", None) if hasattr(item, "obj") else None
 
@@ -102,17 +152,51 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
         "max_steps": int(config.getoption("--rewind-max-steps") or 100_000),
         "preempt_on": config.getoption("--rewind-preempt-on") or "line",
         "timeout_virtual_ns": 30_000_000_000,
+        "detect_external_io": False,
+        "fail_on_external_io": False,
+        "fault_inject": [],
     }
 
     if isinstance(dec_cfg, dict):
-        for k in ("seed", "seeds", "strategy", "depth", "max_steps", "preempt_on", "timeout_virtual_ns"):
+        for k in (
+            "seed",
+            "seeds",
+            "strategy",
+            "depth",
+            "max_steps",
+            "preempt_on",
+            "timeout_virtual_ns",
+            "detect_external_io",
+            "fail_on_external_io",
+            "fault_inject",
+        ):
             if k in dec_cfg and dec_cfg[k] is not None:
                 opts[k] = dec_cfg[k]
 
     if marker is not None:
-        for k in ("seed", "seeds", "strategy", "depth", "max_steps", "preempt_on", "timeout_virtual_ns"):
+        for k in (
+            "seed",
+            "seeds",
+            "strategy",
+            "depth",
+            "max_steps",
+            "preempt_on",
+            "timeout_virtual_ns",
+            "detect_external_io",
+            "fail_on_external_io",
+            "fault_inject",
+        ):
             if k in marker.kwargs and marker.kwargs[k] is not None:
                 opts[k] = marker.kwargs[k]
+
+    if cli_detect:
+        opts["detect_external_io"] = True
+    if cli_fail:
+        opts["fail_on_external_io"] = True
+    if cli_faults:
+        opts["fault_inject"] = cli_faults
+    else:
+        opts["fault_inject"] = _parse_fault_inject(opts["fault_inject"])
 
     cli_seed = config.getoption("--rewind-seed")
     cli_seeds = config.getoption("--rewind-seeds")
@@ -193,6 +277,9 @@ def _run_single_seed(
         project_root=root_path,
         exit_on_hang=False,
         suppress_exceptions=True,
+        detect_external_io=bool(opts["detect_external_io"]),
+        fail_on_external_io=bool(opts["fail_on_external_io"]),
+        fault_inject=list(opts["fault_inject"]),
     )
     res = session.run(_wrapped_runtest)
     if outcome_exc:
