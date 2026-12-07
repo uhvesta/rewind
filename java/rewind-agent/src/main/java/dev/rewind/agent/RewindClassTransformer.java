@@ -3,6 +3,7 @@ package dev.rewind.agent;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Handle;
 import org.objectweb.asm.Label;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
@@ -115,16 +116,35 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         dev.rewind.rt.RewindScheduler.touchHeartbeat();
         try {
             ClassReader cr = new ClassReader(classfileBuffer);
-            ClassWriter cw = new LoaderAwareClassWriter(cr, ClassWriter.COMPUTE_FRAMES, loader);
-            RewindClassVisitor cv = new RewindClassVisitor(cw, loader, fieldMetaCache);
-            cr.accept(cv, ClassReader.EXPAND_FRAMES);
-            return cw.toByteArray();
+            try {
+                return transformWithFlags(cr, loader, ClassWriter.COMPUTE_FRAMES);
+            } catch (IllegalArgumentException iae) {
+                if (iae.getMessage() != null && iae.getMessage().contains("JSR/RET")) {
+                    int majorVersion = cr.readUnsignedShort(6);
+                    if (majorVersion < Opcodes.V1_6) {
+                        try {
+                            return transformWithFlags(cr, loader, ClassWriter.COMPUTE_MAXS);
+                        } catch (Throwable ignored) {
+                            return null;
+                        }
+                    }
+                    return null;
+                }
+                throw iae;
+            }
         } catch (Throwable t) {
             System.err.println("[rewind-agent] Warning: failed to transform " + className + ": " + t);
             return null;
         } finally {
             dev.rewind.rt.RewindScheduler.touchHeartbeat();
         }
+    }
+
+    private byte[] transformWithFlags(ClassReader cr, ClassLoader loader, int writerFlags) {
+        ClassWriter cw = new LoaderAwareClassWriter(cr, writerFlags, loader);
+        RewindClassVisitor cv = new RewindClassVisitor(cw, loader, fieldMetaCache);
+        cr.accept(cv, ClassReader.EXPAND_FRAMES);
+        return cw.toByteArray();
     }
 
     private static boolean isRewindInternal(String internalName) {
@@ -148,38 +168,6 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             }
         }
         return false;
-    }
-
-    private static boolean needsComputeFrames(ClassReader cr) {
-        final boolean[] needed = {false};
-        cr.accept(new ClassVisitor(Opcodes.ASM9) {
-            @Override
-            public void visit(int version, int access, String name, String signature, String superName, String[] interfaces) {
-                if ("java/lang/Thread".equals(superName) || "java/util/concurrent/locks/ReentrantLock".equals(superName)) {
-                    needed[0] = true;
-                }
-            }
-
-            @Override
-            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
-                if ((access & Opcodes.ACC_SYNCHRONIZED) != 0) {
-                    needed[0] = true;
-                }
-                if (needed[0]) {
-                    return null;
-                }
-                return new MethodVisitor(Opcodes.ASM9) {
-                    @Override
-                    public void visitTypeInsn(int opcode, String type) {
-                        if (opcode == Opcodes.NEW && ("java/lang/Thread".equals(type)
-                                || "java/util/concurrent/locks/ReentrantLock".equals(type))) {
-                            needed[0] = true;
-                        }
-                    }
-                };
-            }
-        }, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
-        return needed[0];
     }
 
     private static final class TypeInfo {
@@ -438,7 +426,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             if (wrapSynchronized) {
                 pushSynchronizedTarget();
                 mv.visitLdcInsn(sourceFile);
-                pushInt(currentLine);
+                emitInt(mv, currentLine);
                 mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "monitorEnter", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
             }
             if (wrapSynchronized || isThreadRun || isClinit) {
@@ -458,7 +446,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             if (wrapSynchronized) {
                 pushSynchronizedTarget();
                 mv.visitLdcInsn(sourceFile);
-                pushInt(currentLine);
+                emitInt(mv, currentLine);
                 mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "monitorExit", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
             }
             if (isThreadRun) {
@@ -477,7 +465,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 if (wrapSynchronized) {
                     pushSynchronizedTarget();
                     mv.visitLdcInsn(sourceFile);
-                    pushInt(currentLine);
+                    emitInt(mv, currentLine);
                     mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "monitorExit", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
                 }
                 if (isThreadRun) {
@@ -496,11 +484,11 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             this.currentLine = line;
             super.visitLineNumber(line, start);
             if (!isClinit && (!isInit || methodEntered)) {
-                mv.visitLdcInsn(className);
-                mv.visitLdcInsn(sourceFile);
+                super.visitLdcInsn(className);
+                super.visitLdcInsn(sourceFile);
                 pushInt(line);
-                mv.visitLdcInsn("line");
-                mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onStep", "(Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;)V", false);
+                super.visitLdcInsn("line");
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onStep", "(Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;)V", false);
             }
         }
 
@@ -511,12 +499,12 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     && !isRewindInternal(owner)
                     && !fieldMetaCache.shouldSkipField(loader, owner, name)) {
                 boolean isWrite = (opcode == Opcodes.PUTFIELD || opcode == Opcodes.PUTSTATIC);
-                mv.visitLdcInsn(owner);
-                mv.visitLdcInsn(name);
-                mv.visitInsn(isWrite ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
-                mv.visitLdcInsn(sourceFile);
+                super.visitLdcInsn(owner);
+                super.visitLdcInsn(name);
+                super.visitInsn(isWrite ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
+                super.visitLdcInsn(sourceFile);
                 pushInt(currentLine);
-                mv.visitMethodInsn(
+                super.visitMethodInsn(
                         Opcodes.INVOKESTATIC,
                         HOOKS,
                         "onFieldAccess",
@@ -530,15 +518,13 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         @Override
         public void visitInsn(int opcode) {
             if (!isClinit && opcode == Opcodes.MONITORENTER) {
-                mv.visitLdcInsn(sourceFile);
-                pushInt(currentLine);
-                mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "monitorEnter", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
+                pushFileLine();
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "monitorEnter", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
                 return;
             }
             if (!isClinit && opcode == Opcodes.MONITOREXIT) {
-                mv.visitLdcInsn(sourceFile);
-                pushInt(currentLine);
-                mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "monitorExit", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
+                pushFileLine();
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "monitorExit", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
                 return;
             }
             super.visitInsn(opcode);
@@ -561,6 +547,70 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         }
 
         @Override
+        public void visitInvokeDynamicInsn(String name, String descriptor, Handle bsm, Object... bsmArgs) {
+            Object[] effectiveArgs = bsmArgs;
+            if (bsm != null && "java/lang/invoke/LambdaMetafactory".equals(bsm.getOwner()) && bsmArgs != null) {
+                Object[] cloned = null;
+                for (int i = 0; i < bsmArgs.length; i++) {
+                    if (bsmArgs[i] instanceof Handle) {
+                        Handle h = (Handle) bsmArgs[i];
+                        Handle rewritten = rewriteLambdaHandle(h);
+                        if (rewritten != h) {
+                            if (cloned == null) {
+                                cloned = bsmArgs.clone();
+                            }
+                            cloned[i] = rewritten;
+                        }
+                    }
+                }
+                if (cloned != null) {
+                    effectiveArgs = cloned;
+                }
+            }
+            super.visitInvokeDynamicInsn(name, descriptor, bsm, effectiveArgs);
+        }
+
+        private static Handle rewriteLambdaHandle(Handle h) {
+            int tag = h.getTag();
+            String owner = h.getOwner();
+            String name = h.getName();
+            String desc = h.getDesc();
+            if (tag == Opcodes.H_NEWINVOKESPECIAL && "<init>".equals(name)) {
+                if ("java/lang/Thread".equals(owner)) {
+                    return new Handle(Opcodes.H_NEWINVOKESPECIAL, REWIND_THREAD, "<init>", desc, false);
+                }
+                if ("java/util/concurrent/locks/ReentrantLock".equals(owner)) {
+                    return new Handle(Opcodes.H_NEWINVOKESPECIAL, REWIND_LOCK, "<init>", desc, false);
+                }
+                if ("java/util/Random".equals(owner)) {
+                    if ("()V".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "newRandom", "()Ljava/util/Random;", false);
+                    }
+                    if ("(J)V".equals(desc)) {
+                        return new Handle(Opcodes.H_NEWINVOKESPECIAL, REWIND_RANDOM, "<init>", desc, false);
+                    }
+                }
+            }
+            if (tag == Opcodes.H_INVOKESTATIC) {
+                if ("java/lang/System".equals(owner)) {
+                    if ("nanoTime".equals(name) && "()J".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "nanoTime", "()J", false);
+                    }
+                    if ("currentTimeMillis".equals(name) && "()J".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "currentTimeMillis", "()J", false);
+                    }
+                    if ("identityHashCode".equals(name) && "(Ljava/lang/Object;)I".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "identityHashCode", desc, false);
+                    }
+                }
+                if ("java/lang/Math".equals(owner) && "random".equals(name) && "()D".equals(desc)) {
+                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "mathRandom", "()D", false);
+                }
+            }
+            return h;
+        }
+
+        @Override
         public void visitMethodInsn(int opcode, String owner, String name, String descriptor, boolean isInterface) {
             // Constructor rewrites (also active in <clinit> and <init>)
             if (opcode == Opcodes.INVOKESPECIAL && "<init>".equals(name)) {
@@ -577,48 +627,33 @@ public final class RewindClassTransformer implements ClassFileTransformer {
 
             // Executors factory rewrites
             if (opcode == Opcodes.INVOKESTATIC && "java/util/concurrent/Executors".equals(owner)) {
-                if ("newFixedThreadPool".equals(name) && "(I)Ljava/util/concurrent/ExecutorService;".equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "newFixedThreadPool", descriptor, false);
+                if ("newFixedThreadPool".equals(name) && ("(I)Ljava/util/concurrent/ExecutorService;".equals(descriptor)
+                        || "(ILjava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;".equals(descriptor))) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "newFixedThreadPool", descriptor, false);
                     return;
                 }
-                if ("newFixedThreadPool".equals(name) && "(ILjava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;".equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "newFixedThreadPool", descriptor, false);
+                if ("newCachedThreadPool".equals(name) && ("()Ljava/util/concurrent/ExecutorService;".equals(descriptor)
+                        || "(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;".equals(descriptor))) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "newCachedThreadPool", descriptor, false);
                     return;
                 }
-                if ("newCachedThreadPool".equals(name) && "()Ljava/util/concurrent/ExecutorService;".equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "newCachedThreadPool", descriptor, false);
-                    return;
-                }
-                if ("newCachedThreadPool".equals(name) && "(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;".equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "newCachedThreadPool", descriptor, false);
-                    return;
-                }
-                if ("newSingleThreadExecutor".equals(name) && "()Ljava/util/concurrent/ExecutorService;".equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "newSingleThreadExecutor", descriptor, false);
-                    return;
-                }
-                if ("newSingleThreadExecutor".equals(name) && "(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;".equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "newSingleThreadExecutor", descriptor, false);
+                if ("newSingleThreadExecutor".equals(name) && ("()Ljava/util/concurrent/ExecutorService;".equals(descriptor)
+                        || "(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;".equals(descriptor))) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "newSingleThreadExecutor", descriptor, false);
                     return;
                 }
                 if ("newVirtualThreadPerTaskExecutor".equals(name) && "()Ljava/util/concurrent/ExecutorService;".equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "newVirtualThreadPerTaskExecutor", descriptor, false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "newVirtualThreadPerTaskExecutor", descriptor, false);
                     return;
                 }
-                if ("newScheduledThreadPool".equals(name) && "(I)Ljava/util/concurrent/ScheduledExecutorService;".equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "newScheduledThreadPool", descriptor, false);
+                if ("newScheduledThreadPool".equals(name) && ("(I)Ljava/util/concurrent/ScheduledExecutorService;".equals(descriptor)
+                        || "(ILjava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ScheduledExecutorService;".equals(descriptor))) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "newScheduledThreadPool", descriptor, false);
                     return;
                 }
-                if ("newScheduledThreadPool".equals(name) && "(ILjava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ScheduledExecutorService;".equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "newScheduledThreadPool", descriptor, false);
-                    return;
-                }
-                if ("newSingleThreadScheduledExecutor".equals(name) && "()Ljava/util/concurrent/ScheduledExecutorService;".equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "newSingleThreadScheduledExecutor", descriptor, false);
-                    return;
-                }
-                if ("newSingleThreadScheduledExecutor".equals(name) && "(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ScheduledExecutorService;".equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "newSingleThreadScheduledExecutor", descriptor, false);
+                if ("newSingleThreadScheduledExecutor".equals(name) && ("()Ljava/util/concurrent/ScheduledExecutorService;".equals(descriptor)
+                        || "(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ScheduledExecutorService;".equals(descriptor))) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "newSingleThreadScheduledExecutor", descriptor, false);
                     return;
                 }
             }
@@ -626,79 +661,20 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             // CompletableFuture.runAsync(Runnable) / supplyAsync(Supplier) -> cooperative commonPool
             if (opcode == Opcodes.INVOKESTATIC && "java/util/concurrent/CompletableFuture".equals(owner)) {
                 if ("runAsync".equals(name) && "(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;".equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "cfRunAsync", descriptor, false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "cfRunAsync", descriptor, false);
                     return;
                 }
                 if ("supplyAsync".equals(name) && "(Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;".equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "cfSupplyAsync", descriptor, false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "cfSupplyAsync", descriptor, false);
                     return;
                 }
             }
 
             if (isClinit) {
-                // External-boundary auditing & deterministic fault injection (network + subprocess)
-            if (opcode == Opcodes.INVOKEVIRTUAL && "java/net/Socket".equals(owner) && "connect".equals(name)) {
-                if ("(Ljava/net/SocketAddress;)V".equals(descriptor)) {
-                    pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketConnect",
-                            "(Ljava/net/Socket;Ljava/net/SocketAddress;Ljava/lang/String;I)V", false);
+                if (tryRewriteExternalIo(opcode, owner, name, descriptor, isInterface)) {
                     return;
                 }
-                if ("(Ljava/net/SocketAddress;I)V".equals(descriptor)) {
-                    pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketConnect",
-                            "(Ljava/net/Socket;Ljava/net/SocketAddress;ILjava/lang/String;I)V", false);
-                    return;
-                }
-            }
-            if (opcode == Opcodes.INVOKEVIRTUAL && "java/net/URL".equals(owner) && "openConnection".equals(name)) {
-                if ("()Ljava/net/URLConnection;".equals(descriptor)) {
-                    pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "urlOpenConnection",
-                            "(Ljava/net/URL;Ljava/lang/String;I)Ljava/net/URLConnection;", false);
-                    return;
-                }
-                if ("(Ljava/net/Proxy;)Ljava/net/URLConnection;".equals(descriptor)) {
-                    pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "urlOpenConnection",
-                            "(Ljava/net/URL;Ljava/net/Proxy;Ljava/lang/String;I)Ljava/net/URLConnection;", false);
-                    return;
-                }
-            }
-            if (opcode == Opcodes.INVOKEVIRTUAL && "java/net/http/HttpClient".equals(owner) && "send".equals(name)
-                    && "(Ljava/net/http/HttpRequest;Ljava/net/http/HttpResponse$BodyHandler;)Ljava/net/http/HttpResponse;".equals(descriptor)) {
-                mv.visitInsn(Opcodes.SWAP);
-                mv.visitInsn(Opcodes.DUP);
-                pushFileLine();
-                mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onHttpSend",
-                        "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
-                mv.visitInsn(Opcodes.SWAP);
                 super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
-                return;
-            }
-            if (opcode == Opcodes.INVOKEVIRTUAL && "java/lang/ProcessBuilder".equals(owner)
-                    && "start".equals(name) && "()Ljava/lang/Process;".equals(descriptor)) {
-                pushFileLine();
-                mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "processBuilderStart",
-                        "(Ljava/lang/ProcessBuilder;Ljava/lang/String;I)Ljava/lang/Process;", false);
-                return;
-            }
-            if (opcode == Opcodes.INVOKEVIRTUAL && "java/lang/Runtime".equals(owner) && "exec".equals(name)
-                    && ("(Ljava/lang/String;)Ljava/lang/Process;".equals(descriptor)
-                        || "(Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/Process;".equals(descriptor)
-                        || "(Ljava/lang/String;[Ljava/lang/String;Ljava/io/File;)Ljava/lang/Process;".equals(descriptor)
-                        || "([Ljava/lang/String;)Ljava/lang/Process;".equals(descriptor)
-                        || "([Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/Process;".equals(descriptor)
-                        || "([Ljava/lang/String;[Ljava/lang/String;Ljava/io/File;)Ljava/lang/Process;".equals(descriptor))) {
-                pushFileLine();
-                String hookDesc = "(Ljava/lang/Runtime;"
-                        + descriptor.substring(1, descriptor.indexOf(')'))
-                        + "Ljava/lang/String;I)Ljava/lang/Process;";
-                mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "runtimeExec", hookDesc, false);
-                return;
-            }
-
-            super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
                 return;
             }
 
@@ -707,28 +683,28 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 if ("wait".equals(name)) {
                     if ("()V".equals(descriptor)) {
                         pushFileLine();
-                        mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "objectWait", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "objectWait", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
                         return;
                     }
                     if ("(J)V".equals(descriptor)) {
                         pushFileLine();
-                        mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "objectWait", "(Ljava/lang/Object;JLjava/lang/String;I)V", false);
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "objectWait", "(Ljava/lang/Object;JLjava/lang/String;I)V", false);
                         return;
                     }
                     if ("(JI)V".equals(descriptor)) {
                         pushFileLine();
-                        mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "objectWait", "(Ljava/lang/Object;JILjava/lang/String;I)V", false);
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "objectWait", "(Ljava/lang/Object;JILjava/lang/String;I)V", false);
                         return;
                     }
                 }
                 if ("notify".equals(name) && "()V".equals(descriptor)) {
                     pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "objectNotify", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "objectNotify", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
                     return;
                 }
                 if ("notifyAll".equals(name) && "()V".equals(descriptor)) {
                     pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "objectNotifyAll", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "objectNotifyAll", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
                     return;
                 }
             }
@@ -736,25 +712,25 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             // ReentrantLock / Semaphore final query methods
             if (opcode == Opcodes.INVOKEVIRTUAL && "java/util/concurrent/locks/ReentrantLock".equals(owner)) {
                 if ("hasQueuedThreads".equals(name) && "()Z".equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "lockHasQueuedThreads", "(Ljava/util/concurrent/locks/ReentrantLock;)Z", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "lockHasQueuedThreads", "(Ljava/util/concurrent/locks/ReentrantLock;)Z", false);
                     return;
                 }
                 if ("hasQueuedThread".equals(name) && "(Ljava/lang/Thread;)Z".equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "lockHasQueuedThread", "(Ljava/util/concurrent/locks/ReentrantLock;Ljava/lang/Thread;)Z", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "lockHasQueuedThread", "(Ljava/util/concurrent/locks/ReentrantLock;Ljava/lang/Thread;)Z", false);
                     return;
                 }
                 if ("getQueueLength".equals(name) && "()I".equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "lockGetQueueLength", "(Ljava/util/concurrent/locks/ReentrantLock;)I", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "lockGetQueueLength", "(Ljava/util/concurrent/locks/ReentrantLock;)I", false);
                     return;
                 }
             }
             if (opcode == Opcodes.INVOKEVIRTUAL && "java/util/concurrent/Semaphore".equals(owner)) {
                 if ("hasQueuedThreads".equals(name) && "()Z".equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "semaphoreHasQueuedThreads", "(Ljava/util/concurrent/Semaphore;)Z", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "semaphoreHasQueuedThreads", "(Ljava/util/concurrent/Semaphore;)Z", false);
                     return;
                 }
                 if ("getQueueLength".equals(name) && "()I".equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "semaphoreGetQueueLength", "(Ljava/util/concurrent/Semaphore;)I", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "semaphoreGetQueueLength", "(Ljava/util/concurrent/Semaphore;)I", false);
                     return;
                 }
             }
@@ -765,7 +741,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     && fieldMetaCache.isThreadClass(loader, owner)) {
                 pushFileLine();
                 String hookDesc = "(" + "Ljava/lang/Thread;" + descriptor.substring(1, descriptor.indexOf(')')) + "Ljava/lang/String;I)V";
-                mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "threadJoin", hookDesc, false);
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "threadJoin", hookDesc, false);
                 return;
             }
 
@@ -773,17 +749,17 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             if (opcode == Opcodes.INVOKEVIRTUAL && "java/util/concurrent/TimeUnit".equals(owner)) {
                 if ("sleep".equals(name) && "(J)V".equals(descriptor)) {
                     pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "timeUnitSleep", "(Ljava/util/concurrent/TimeUnit;JLjava/lang/String;I)V", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "timeUnitSleep", "(Ljava/util/concurrent/TimeUnit;JLjava/lang/String;I)V", false);
                     return;
                 }
                 if ("timedJoin".equals(name) && "(Ljava/lang/Thread;J)V".equals(descriptor)) {
                     pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "timeUnitTimedJoin", "(Ljava/util/concurrent/TimeUnit;Ljava/lang/Thread;JLjava/lang/String;I)V", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "timeUnitTimedJoin", "(Ljava/util/concurrent/TimeUnit;Ljava/lang/Thread;JLjava/lang/String;I)V", false);
                     return;
                 }
                 if ("timedWait".equals(name) && "(Ljava/lang/Object;J)V".equals(descriptor)) {
                     pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "timeUnitTimedWait", "(Ljava/util/concurrent/TimeUnit;Ljava/lang/Object;JLjava/lang/String;I)V", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "timeUnitTimedWait", "(Ljava/util/concurrent/TimeUnit;Ljava/lang/Object;JLjava/lang/String;I)V", false);
                     return;
                 }
             }
@@ -792,17 +768,17 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             if (opcode == Opcodes.INVOKESTATIC && "java/lang/Thread".equals(owner)) {
                 if ("sleep".equals(name) && "(J)V".equals(descriptor)) {
                     pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "threadSleep", "(JLjava/lang/String;I)V", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "threadSleep", "(JLjava/lang/String;I)V", false);
                     return;
                 }
                 if ("sleep".equals(name) && "(JI)V".equals(descriptor)) {
                     pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "threadSleep", "(JILjava/lang/String;I)V", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "threadSleep", "(JILjava/lang/String;I)V", false);
                     return;
                 }
                 if ("yield".equals(name) && "()V".equals(descriptor)) {
                     pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "threadYield", "(Ljava/lang/String;I)V", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "threadYield", "(Ljava/lang/String;I)V", false);
                     return;
                 }
             }
@@ -811,212 +787,160 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             if (opcode == Opcodes.INVOKESTATIC && "java/util/concurrent/locks/LockSupport".equals(owner)) {
                 if ("park".equals(name) && "()V".equals(descriptor)) {
                     pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "park", "(Ljava/lang/String;I)V", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "park", "(Ljava/lang/String;I)V", false);
                     return;
                 }
                 if ("park".equals(name) && "(Ljava/lang/Object;)V".equals(descriptor)) {
                     pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "park", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "park", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
                     return;
                 }
                 if ("parkNanos".equals(name) && "(J)V".equals(descriptor)) {
                     pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "parkNanos", "(JLjava/lang/String;I)V", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "parkNanos", "(JLjava/lang/String;I)V", false);
                     return;
                 }
                 if ("parkNanos".equals(name) && "(Ljava/lang/Object;J)V".equals(descriptor)) {
                     pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "parkNanos", "(Ljava/lang/Object;JLjava/lang/String;I)V", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "parkNanos", "(Ljava/lang/Object;JLjava/lang/String;I)V", false);
                     return;
                 }
                 if ("parkUntil".equals(name) && "(J)V".equals(descriptor)) {
                     pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "parkUntil", "(JLjava/lang/String;I)V", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "parkUntil", "(JLjava/lang/String;I)V", false);
                     return;
                 }
                 if ("parkUntil".equals(name) && "(Ljava/lang/Object;J)V".equals(descriptor)) {
                     pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "parkUntil", "(Ljava/lang/Object;JLjava/lang/String;I)V", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "parkUntil", "(Ljava/lang/Object;JLjava/lang/String;I)V", false);
                     return;
                 }
                 if ("unpark".equals(name) && "(Ljava/lang/Thread;)V".equals(descriptor)) {
                     pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "unpark", "(Ljava/lang/Thread;Ljava/lang/String;I)V", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "unpark", "(Ljava/lang/Thread;Ljava/lang/String;I)V", false);
                     return;
                 }
             }
 
             // Atomic* pre-access preemption hook
             if (opcode == Opcodes.INVOKEVIRTUAL && ATOMIC_OWNERS.contains(owner) && ATOMIC_METHODS.contains(name)) {
-                mv.visitLdcInsn(owner);
-                mv.visitLdcInsn(name);
+                super.visitLdcInsn(owner);
+                super.visitLdcInsn(name);
                 pushFileLine();
-                mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onAtomicAccess", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V", false);
-                // External-boundary auditing & deterministic fault injection (network + subprocess)
-            if (opcode == Opcodes.INVOKEVIRTUAL && "java/net/Socket".equals(owner) && "connect".equals(name)) {
-                if ("(Ljava/net/SocketAddress;)V".equals(descriptor)) {
-                    pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketConnect",
-                            "(Ljava/net/Socket;Ljava/net/SocketAddress;Ljava/lang/String;I)V", false);
-                    return;
-                }
-                if ("(Ljava/net/SocketAddress;I)V".equals(descriptor)) {
-                    pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketConnect",
-                            "(Ljava/net/Socket;Ljava/net/SocketAddress;ILjava/lang/String;I)V", false);
-                    return;
-                }
-            }
-            if (opcode == Opcodes.INVOKEVIRTUAL && "java/net/URL".equals(owner) && "openConnection".equals(name)) {
-                if ("()Ljava/net/URLConnection;".equals(descriptor)) {
-                    pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "urlOpenConnection",
-                            "(Ljava/net/URL;Ljava/lang/String;I)Ljava/net/URLConnection;", false);
-                    return;
-                }
-                if ("(Ljava/net/Proxy;)Ljava/net/URLConnection;".equals(descriptor)) {
-                    pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "urlOpenConnection",
-                            "(Ljava/net/URL;Ljava/net/Proxy;Ljava/lang/String;I)Ljava/net/URLConnection;", false);
-                    return;
-                }
-            }
-            if (opcode == Opcodes.INVOKEVIRTUAL && "java/net/http/HttpClient".equals(owner) && "send".equals(name)
-                    && "(Ljava/net/http/HttpRequest;Ljava/net/http/HttpResponse$BodyHandler;)Ljava/net/http/HttpResponse;".equals(descriptor)) {
-                mv.visitInsn(Opcodes.SWAP);
-                mv.visitInsn(Opcodes.DUP);
-                pushFileLine();
-                mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onHttpSend",
-                        "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
-                mv.visitInsn(Opcodes.SWAP);
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onAtomicAccess", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V", false);
                 super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
-                return;
-            }
-            if (opcode == Opcodes.INVOKEVIRTUAL && "java/lang/ProcessBuilder".equals(owner)
-                    && "start".equals(name) && "()Ljava/lang/Process;".equals(descriptor)) {
-                pushFileLine();
-                mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "processBuilderStart",
-                        "(Ljava/lang/ProcessBuilder;Ljava/lang/String;I)Ljava/lang/Process;", false);
-                return;
-            }
-            if (opcode == Opcodes.INVOKEVIRTUAL && "java/lang/Runtime".equals(owner) && "exec".equals(name)
-                    && ("(Ljava/lang/String;)Ljava/lang/Process;".equals(descriptor)
-                        || "(Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/Process;".equals(descriptor)
-                        || "(Ljava/lang/String;[Ljava/lang/String;Ljava/io/File;)Ljava/lang/Process;".equals(descriptor)
-                        || "([Ljava/lang/String;)Ljava/lang/Process;".equals(descriptor)
-                        || "([Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/Process;".equals(descriptor)
-                        || "([Ljava/lang/String;[Ljava/lang/String;Ljava/io/File;)Ljava/lang/Process;".equals(descriptor))) {
-                pushFileLine();
-                String hookDesc = "(Ljava/lang/Runtime;"
-                        + descriptor.substring(1, descriptor.indexOf(')'))
-                        + "Ljava/lang/String;I)Ljava/lang/Process;";
-                mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "runtimeExec", hookDesc, false);
-                return;
-            }
-
-            super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
                 return;
             }
 
             // Virtual clock & identityHashCode & Random
             if (opcode == Opcodes.INVOKESTATIC && "java/lang/System".equals(owner)) {
                 if ("nanoTime".equals(name) && "()J".equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "nanoTime", "()J", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "nanoTime", "()J", false);
                     return;
                 }
                 if ("currentTimeMillis".equals(name) && "()J".equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "currentTimeMillis", "()J", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "currentTimeMillis", "()J", false);
                     return;
                 }
                 if ("identityHashCode".equals(name) && "(Ljava/lang/Object;)I".equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "identityHashCode", "(Ljava/lang/Object;)I", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "identityHashCode", "(Ljava/lang/Object;)I", false);
                     return;
                 }
             }
             if (opcode == Opcodes.INVOKESTATIC && "java/lang/Math".equals(owner)
                     && "random".equals(name) && "()D".equals(descriptor)) {
-                mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "mathRandom", "()D", false);
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "mathRandom", "()D", false);
                 return;
             }
             if (opcode == Opcodes.INVOKESTATIC && "java/util/Collections".equals(owner)
                     && "shuffle".equals(name) && "(Ljava/util/List;)V".equals(descriptor)) {
-                mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "shuffle", "(Ljava/util/List;)V", false);
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "shuffle", "(Ljava/util/List;)V", false);
                 return;
             }
             if (opcode == Opcodes.INVOKESTATIC && "java/util/concurrent/ThreadLocalRandom".equals(owner)
                     && "current".equals(name) && "()Ljava/util/concurrent/ThreadLocalRandom;".equals(descriptor)) {
-                mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "threadLocalRandom", "()Ljava/util/concurrent/ThreadLocalRandom;", false);
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "threadLocalRandom", "()Ljava/util/concurrent/ThreadLocalRandom;", false);
                 return;
             }
             if (opcode == Opcodes.INVOKEVIRTUAL && "java/util/concurrent/ThreadLocalRandom".equals(owner)) {
                 if ("nextInt".equals(name) && ("()I".equals(descriptor) || "(I)I".equals(descriptor) || "(II)I".equals(descriptor))) {
                     String hookDesc = "(Ljava/util/concurrent/ThreadLocalRandom;" + descriptor.substring(1);
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "tlrNextInt", hookDesc, false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "tlrNextInt", hookDesc, false);
                     return;
                 }
                 if ("nextLong".equals(name) && ("()J".equals(descriptor) || "(J)J".equals(descriptor))) {
                     String hookDesc = "(Ljava/util/concurrent/ThreadLocalRandom;" + descriptor.substring(1);
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "tlrNextLong", hookDesc, false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "tlrNextLong", hookDesc, false);
                     return;
                 }
                 if ("nextDouble".equals(name) && "()D".equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "tlrNextDouble", "(Ljava/util/concurrent/ThreadLocalRandom;)D", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "tlrNextDouble", "(Ljava/util/concurrent/ThreadLocalRandom;)D", false);
                     return;
                 }
                 if ("nextBoolean".equals(name) && "()Z".equals(descriptor)) {
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "tlrNextBoolean", "(Ljava/util/concurrent/ThreadLocalRandom;)Z", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "tlrNextBoolean", "(Ljava/util/concurrent/ThreadLocalRandom;)Z", false);
                     return;
                 }
             }
 
-            // External-boundary auditing & deterministic fault injection (network + subprocess)
-            if (opcode == Opcodes.INVOKEVIRTUAL && "java/net/Socket".equals(owner) && "connect".equals(name)) {
+            if (tryRewriteExternalIo(opcode, owner, name, descriptor, isInterface)) {
+                return;
+            }
+
+            super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+        }
+
+        private boolean tryRewriteExternalIo(int opcode, String owner, String name, String descriptor, boolean isInterface) {
+            if (opcode != Opcodes.INVOKEVIRTUAL) {
+                return false;
+            }
+            if ("java/net/Socket".equals(owner) && "connect".equals(name)) {
                 if ("(Ljava/net/SocketAddress;)V".equals(descriptor)) {
                     pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketConnect",
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketConnect",
                             "(Ljava/net/Socket;Ljava/net/SocketAddress;Ljava/lang/String;I)V", false);
-                    return;
+                    return true;
                 }
                 if ("(Ljava/net/SocketAddress;I)V".equals(descriptor)) {
                     pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketConnect",
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketConnect",
                             "(Ljava/net/Socket;Ljava/net/SocketAddress;ILjava/lang/String;I)V", false);
-                    return;
+                    return true;
                 }
             }
-            if (opcode == Opcodes.INVOKEVIRTUAL && "java/net/URL".equals(owner) && "openConnection".equals(name)) {
+            if ("java/net/URL".equals(owner) && "openConnection".equals(name)) {
                 if ("()Ljava/net/URLConnection;".equals(descriptor)) {
                     pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "urlOpenConnection",
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "urlOpenConnection",
                             "(Ljava/net/URL;Ljava/lang/String;I)Ljava/net/URLConnection;", false);
-                    return;
+                    return true;
                 }
                 if ("(Ljava/net/Proxy;)Ljava/net/URLConnection;".equals(descriptor)) {
                     pushFileLine();
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "urlOpenConnection",
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "urlOpenConnection",
                             "(Ljava/net/URL;Ljava/net/Proxy;Ljava/lang/String;I)Ljava/net/URLConnection;", false);
-                    return;
+                    return true;
                 }
             }
-            if (opcode == Opcodes.INVOKEVIRTUAL && "java/net/http/HttpClient".equals(owner) && "send".equals(name)
+            if ("java/net/http/HttpClient".equals(owner) && "send".equals(name)
                     && "(Ljava/net/http/HttpRequest;Ljava/net/http/HttpResponse$BodyHandler;)Ljava/net/http/HttpResponse;".equals(descriptor)) {
-                mv.visitInsn(Opcodes.SWAP);
-                mv.visitInsn(Opcodes.DUP);
+                super.visitInsn(Opcodes.SWAP);
+                super.visitInsn(Opcodes.DUP);
                 pushFileLine();
-                mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onHttpSend",
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onHttpSend",
                         "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
-                mv.visitInsn(Opcodes.SWAP);
+                super.visitInsn(Opcodes.SWAP);
                 super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
-                return;
+                return true;
             }
-            if (opcode == Opcodes.INVOKEVIRTUAL && "java/lang/ProcessBuilder".equals(owner)
+            if ("java/lang/ProcessBuilder".equals(owner)
                     && "start".equals(name) && "()Ljava/lang/Process;".equals(descriptor)) {
                 pushFileLine();
-                mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "processBuilderStart",
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "processBuilderStart",
                         "(Ljava/lang/ProcessBuilder;Ljava/lang/String;I)Ljava/lang/Process;", false);
-                return;
+                return true;
             }
-            if (opcode == Opcodes.INVOKEVIRTUAL && "java/lang/Runtime".equals(owner) && "exec".equals(name)
+            if ("java/lang/Runtime".equals(owner) && "exec".equals(name)
                     && ("(Ljava/lang/String;)Ljava/lang/Process;".equals(descriptor)
                         || "(Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/Process;".equals(descriptor)
                         || "(Ljava/lang/String;[Ljava/lang/String;Ljava/io/File;)Ljava/lang/Process;".equals(descriptor)
@@ -1027,11 +951,10 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 String hookDesc = "(Ljava/lang/Runtime;"
                         + descriptor.substring(1, descriptor.indexOf(')'))
                         + "Ljava/lang/String;I)Ljava/lang/Process;";
-                mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "runtimeExec", hookDesc, false);
-                return;
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "runtimeExec", hookDesc, false);
+                return true;
             }
-
-            super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+            return false;
         }
 
         private void pushSynchronizedTarget() {
@@ -1043,19 +966,31 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         }
 
         private void pushFileLine() {
-            mv.visitLdcInsn(sourceFile);
+            super.visitLdcInsn(sourceFile);
             pushInt(currentLine);
         }
 
         private void pushInt(int val) {
             if (val >= -1 && val <= 5) {
-                mv.visitInsn(Opcodes.ICONST_0 + val);
+                super.visitInsn(Opcodes.ICONST_0 + val);
             } else if (val >= Byte.MIN_VALUE && val <= Byte.MAX_VALUE) {
-                mv.visitIntInsn(Opcodes.BIPUSH, val);
+                super.visitIntInsn(Opcodes.BIPUSH, val);
             } else if (val >= Short.MIN_VALUE && val <= Short.MAX_VALUE) {
-                mv.visitIntInsn(Opcodes.SIPUSH, val);
+                super.visitIntInsn(Opcodes.SIPUSH, val);
             } else {
-                mv.visitLdcInsn(val);
+                super.visitLdcInsn(val);
+            }
+        }
+
+        private static void emitInt(MethodVisitor out, int val) {
+            if (val >= -1 && val <= 5) {
+                out.visitInsn(Opcodes.ICONST_0 + val);
+            } else if (val >= Byte.MIN_VALUE && val <= Byte.MAX_VALUE) {
+                out.visitIntInsn(Opcodes.BIPUSH, val);
+            } else if (val >= Short.MIN_VALUE && val <= Short.MAX_VALUE) {
+                out.visitIntInsn(Opcodes.SIPUSH, val);
+            } else {
+                out.visitLdcInsn(val);
             }
         }
     }

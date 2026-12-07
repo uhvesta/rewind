@@ -49,11 +49,11 @@ public class RewindThread extends Thread {
 
     @Override
     public void interrupt() {
+        super.interrupt();
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null && RewindScheduler.isActive()) {
             sched.onThreadInterrupted(this);
         }
-        super.interrupt();
     }
 
     @Override

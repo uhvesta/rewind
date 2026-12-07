@@ -90,7 +90,7 @@ public final class RewindRunner {
         System.exit(failure == null ? 0 : 1);
     }
 
-    private static void runTarget(String target, String targetKind) throws Throwable {
+    static void runTarget(String target, String targetKind) throws Throwable {
         int hashIdx = target.indexOf('#');
         String className = hashIdx >= 0 ? target.substring(0, hashIdx) : target;
         String methodName = hashIdx >= 0 ? target.substring(hashIdx + 1) : null;
@@ -106,34 +106,16 @@ public final class RewindRunner {
             }
         }
 
-        if (isJUnitPlatformAvailable()) {
-            try {
-                if (JUnitPlatformInvoker.tryRun(clazz, methodName)) {
-                    return;
-                }
-            } catch (LinkageError ignored) {
-                // Fall back to direct reflection runner if launcher API is incompatible
-            }
+        if (isJUnitPlatformAvailable() && JUnitPlatformInvoker.tryRun(clazz, methodName)) {
+            return;
         }
 
-        if (isJUnit4Available()) {
-            try {
-                if (JUnit4Invoker.tryRun(clazz, methodName)) {
-                    return;
-                }
-            } catch (LinkageError ignored) {
-                // Fall back to direct reflection runner if JUnit 4 API is incompatible
-            }
+        if (isJUnit4Available() && JUnit4Invoker.tryRun(clazz, methodName)) {
+            return;
         }
 
-        if (isTestNGAvailable()) {
-            try {
-                if (TestNGInvoker.tryRun(clazz, methodName)) {
-                    return;
-                }
-            } catch (LinkageError ignored) {
-                // Fall back if TestNG isn't on the user's classpath or API is incompatible
-            }
+        if (isTestNGAvailable() && TestNGInvoker.tryRun(clazz, methodName)) {
+            return;
         }
 
         if (methodName == null) {
@@ -154,31 +136,39 @@ public final class RewindRunner {
         invokeLifecycleAndTest(clazz, targetMethod);
     }
 
-    private static boolean isJUnitPlatformAvailable() {
-        try {
-            Class.forName("org.junit.platform.launcher.core.LauncherFactory", false, RewindRunner.class.getClassLoader());
-            return true;
-        } catch (Throwable ignored) {
-            return false;
+    private static boolean isRunnerClassAvailable(String... classNames) {
+        ClassLoader cl = RewindRunner.class.getClassLoader();
+        for (String name : classNames) {
+            try {
+                Class.forName(name, false, cl);
+            } catch (ClassNotFoundException | NoClassDefFoundError ignored) {
+                return false;
+            }
         }
+        return true;
+    }
+
+    private static boolean isJUnitPlatformAvailable() {
+        return isRunnerClassAvailable(
+                "org.junit.platform.launcher.core.LauncherFactory",
+                "org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder",
+                "org.junit.platform.launcher.Launcher",
+                "org.junit.platform.launcher.TestPlan"
+        );
     }
 
     private static boolean isJUnit4Available() {
-        try {
-            Class.forName("org.junit.runner.JUnitCore", false, RewindRunner.class.getClassLoader());
-            return true;
-        } catch (Throwable ignored) {
-            return false;
-        }
+        return isRunnerClassAvailable(
+                "org.junit.runner.JUnitCore",
+                "org.junit.runners.BlockJUnit4ClassRunner"
+        );
     }
 
     private static boolean isTestNGAvailable() {
-        try {
-            Class.forName("org.testng.TestNG", false, RewindRunner.class.getClassLoader());
-            return true;
-        } catch (Throwable ignored) {
-            return false;
-        }
+        return isRunnerClassAvailable(
+                "org.testng.TestNG",
+                "org.testng.xml.XmlSuite"
+        );
     }
 
     private static void invokeLifecycleAndTest(Class<?> clazz, Method testMethod) throws Throwable {

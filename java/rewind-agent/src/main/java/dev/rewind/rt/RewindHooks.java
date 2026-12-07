@@ -1,7 +1,11 @@
 package dev.rewind.rt;
 
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -10,7 +14,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.LockSupport;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
 /**
@@ -19,6 +25,85 @@ import java.util.function.Supplier;
  */
 public final class RewindHooks {
     private RewindHooks() {}
+
+    private static final class FallbackMonitor {
+        final ReentrantLock lock = new ReentrantLock();
+        final Condition cond = lock.newCondition();
+    }
+
+    private static final class WeakIdentityKey extends WeakReference<Object> {
+        private final int hash;
+
+        WeakIdentityKey(Object referent, ReferenceQueue<Object> queue) {
+            super(referent, queue);
+            this.hash = System.identityHashCode(referent);
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (this == other) return true;
+            if (!(other instanceof WeakIdentityKey)) return false;
+            Object a = this.get();
+            Object b = ((WeakIdentityKey) other).get();
+            return a != null && a == b;
+        }
+    }
+
+    private static final Object FALLBACK_LOCK = new Object();
+    private static final ReferenceQueue<Object> FALLBACK_QUEUE = new ReferenceQueue<>();
+    private static final Map<WeakIdentityKey, FallbackMonitor> FALLBACK_MONITORS = new HashMap<>();
+    private static final ThreadLocal<Integer> SESSION_MONITOR_DEPTH = ThreadLocal.withInitial(() -> 0);
+
+    private static void expungeStaleMonitorsLocked() {
+        WeakIdentityKey ref;
+        while ((ref = (WeakIdentityKey) FALLBACK_QUEUE.poll()) != null) {
+            FALLBACK_MONITORS.remove(ref);
+        }
+    }
+
+    private static FallbackMonitor getOrCreateFallbackMonitor(Object obj) {
+        synchronized (FALLBACK_LOCK) {
+            expungeStaleMonitorsLocked();
+            WeakIdentityKey lookup = new WeakIdentityKey(obj, null);
+            FallbackMonitor fm = FALLBACK_MONITORS.get(lookup);
+            if (fm == null) {
+                fm = new FallbackMonitor();
+                FALLBACK_MONITORS.put(new WeakIdentityKey(obj, FALLBACK_QUEUE), fm);
+            }
+            return fm;
+        }
+    }
+
+    private static FallbackMonitor getFallbackMonitorIfPresent(Object obj) {
+        synchronized (FALLBACK_LOCK) {
+            expungeStaleMonitorsLocked();
+            return FALLBACK_MONITORS.get(new WeakIdentityKey(obj, null));
+        }
+    }
+
+    static boolean releaseFallbackMonitorIfHeld(Object obj) {
+        if (obj == null) return false;
+        FallbackMonitor fm = getFallbackMonitorIfPresent(obj);
+        if (fm != null && fm.lock.isHeldByCurrentThread()) {
+            fm.lock.unlock();
+            return true;
+        }
+        return false;
+    }
+
+    private static void adjustSessionMonitorDepth(int delta) {
+        int next = Math.max(0, SESSION_MONITOR_DEPTH.get() + delta);
+        if (next == 0) {
+            SESSION_MONITOR_DEPTH.remove();
+        } else {
+            SESSION_MONITOR_DEPTH.set(next);
+        }
+    }
 
     private static String normalizeLoc(String owner, String sourceFile, int line) {
         if (sourceFile == null || sourceFile.isEmpty()) {
@@ -63,46 +148,71 @@ public final class RewindHooks {
     }
 
     public static void monitorEnter(Object obj, String sourceFile, int line) {
-        if (!RewindScheduler.isActive()) return;
+        if (obj == null) {
+            throw new NullPointerException("Cannot enter synchronized block on null");
+        }
+        if (!RewindScheduler.isActive()) {
+            getOrCreateFallbackMonitor(obj).lock.lock();
+            return;
+        }
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
             sched.monitorEnter(obj, fileLoc(sourceFile, line));
+            adjustSessionMonitorDepth(1);
         }
     }
 
     public static void monitorExit(Object obj, String sourceFile, int line) {
-        if (!RewindScheduler.isActive()) return;
+        if (obj == null) {
+            throw new NullPointerException("Cannot exit synchronized block on null");
+        }
+        if (!RewindScheduler.isActive()) {
+            if (!releaseFallbackMonitorIfHeld(obj) && SESSION_MONITOR_DEPTH.get() > 0) {
+                adjustSessionMonitorDepth(-1);
+            }
+            return;
+        }
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
             sched.monitorExit(obj, fileLoc(sourceFile, line));
+            if (SESSION_MONITOR_DEPTH.get() > 0) {
+                adjustSessionMonitorDepth(-1);
+            }
         }
     }
 
     public static void objectWait(Object obj, String sourceFile, int line) throws InterruptedException {
-        if (!RewindScheduler.isActive()) {
-            obj.wait();
-            return;
-        }
-        RewindScheduler sched = RewindScheduler.current();
-        if (sched != null) {
-            sched.objectWait(obj, 0L, 0, fileLoc(sourceFile, line));
-        }
+        objectWait(obj, 0L, 0, sourceFile, line);
     }
 
     public static void objectWait(Object obj, long timeoutMs, String sourceFile, int line) throws InterruptedException {
-        if (!RewindScheduler.isActive()) {
-            obj.wait(timeoutMs);
-            return;
-        }
-        RewindScheduler sched = RewindScheduler.current();
-        if (sched != null) {
-            sched.objectWait(obj, timeoutMs, 0, fileLoc(sourceFile, line));
-        }
+        objectWait(obj, timeoutMs, 0, sourceFile, line);
     }
 
     public static void objectWait(Object obj, long timeoutMs, int nanos, String sourceFile, int line) throws InterruptedException {
+        if (obj == null) {
+            throw new NullPointerException();
+        }
+        if (timeoutMs < 0 || nanos < 0 || nanos > 999999) {
+            throw new IllegalArgumentException("Invalid wait timeout");
+        }
         if (!RewindScheduler.isActive()) {
-            obj.wait(timeoutMs, nanos);
+            FallbackMonitor fm = getFallbackMonitorIfPresent(obj);
+            if (fm == null || !fm.lock.isHeldByCurrentThread()) {
+                if (SESSION_MONITOR_DEPTH.get() > 0) {
+                    if (Thread.interrupted()) {
+                        throw new InterruptedException();
+                    }
+                    return;
+                }
+                throw new IllegalMonitorStateException("Current thread is not owner of monitor");
+            }
+            if (timeoutMs == 0L && nanos == 0) {
+                fm.cond.await();
+            } else {
+                long totalNs = RewindScheduler.satAdd(RewindScheduler.satMul(timeoutMs, 1_000_000L), nanos);
+                fm.cond.awaitNanos(totalNs);
+            }
             return;
         }
         RewindScheduler sched = RewindScheduler.current();
@@ -112,8 +222,18 @@ public final class RewindHooks {
     }
 
     public static void objectNotify(Object obj, String sourceFile, int line) {
+        if (obj == null) {
+            throw new NullPointerException();
+        }
         if (!RewindScheduler.isActive()) {
-            obj.notify();
+            FallbackMonitor fm = getFallbackMonitorIfPresent(obj);
+            if (fm == null || !fm.lock.isHeldByCurrentThread()) {
+                if (SESSION_MONITOR_DEPTH.get() > 0) {
+                    return;
+                }
+                throw new IllegalMonitorStateException("Current thread is not owner of monitor");
+            }
+            fm.cond.signal();
             return;
         }
         RewindScheduler sched = RewindScheduler.current();
@@ -123,8 +243,18 @@ public final class RewindHooks {
     }
 
     public static void objectNotifyAll(Object obj, String sourceFile, int line) {
+        if (obj == null) {
+            throw new NullPointerException();
+        }
         if (!RewindScheduler.isActive()) {
-            obj.notifyAll();
+            FallbackMonitor fm = getFallbackMonitorIfPresent(obj);
+            if (fm == null || !fm.lock.isHeldByCurrentThread()) {
+                if (SESSION_MONITOR_DEPTH.get() > 0) {
+                    return;
+                }
+                throw new IllegalMonitorStateException("Current thread is not owner of monitor");
+            }
+            fm.cond.signalAll();
             return;
         }
         RewindScheduler sched = RewindScheduler.current();
@@ -188,6 +318,15 @@ public final class RewindHooks {
         }
     }
 
+    private static int excessNanos(java.util.concurrent.TimeUnit unit, long timeout, long ms) {
+        long totalNs = unit.toNanos(timeout);
+        if (ms == Long.MAX_VALUE || totalNs == Long.MAX_VALUE) {
+            return 0;
+        }
+        long msNs = RewindScheduler.satMul(ms, 1_000_000L);
+        return (int) Math.max(0L, Math.min(999_999L, totalNs - msNs));
+    }
+
     public static void timeUnitSleep(java.util.concurrent.TimeUnit unit, long timeout, String sourceFile, int line)
             throws InterruptedException {
         if (!RewindScheduler.isActive()) {
@@ -198,8 +337,7 @@ public final class RewindHooks {
             return;
         }
         long ms = unit.toMillis(timeout);
-        long totalNs = unit.toNanos(timeout);
-        int ns = (ms == Long.MAX_VALUE || totalNs == Long.MAX_VALUE) ? 0 : (int) Math.max(0L, Math.min(999_999L, totalNs - ms * 1_000_000L));
+        int ns = excessNanos(unit, timeout, ms);
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
             sched.sleep(ms, ns, fileLoc(sourceFile, line));
@@ -216,8 +354,7 @@ public final class RewindHooks {
             return;
         }
         long ms = unit.toMillis(timeout);
-        long totalNs = unit.toNanos(timeout);
-        int ns = (ms == Long.MAX_VALUE || totalNs == Long.MAX_VALUE) ? 0 : (int) Math.max(0L, Math.min(999_999L, totalNs - ms * 1_000_000L));
+        int ns = excessNanos(unit, timeout, ms);
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
             sched.joinThread(target, ms, ns, fileLoc(sourceFile, line));
@@ -226,16 +363,15 @@ public final class RewindHooks {
 
     public static void timeUnitTimedWait(java.util.concurrent.TimeUnit unit, Object obj, long timeout, String sourceFile, int line)
             throws InterruptedException {
-        if (!RewindScheduler.isActive()) {
-            unit.timedWait(obj, timeout);
-            return;
-        }
         if (timeout <= 0L) {
             return;
         }
         long ms = unit.toMillis(timeout);
-        long totalNs = unit.toNanos(timeout);
-        int ns = (ms == Long.MAX_VALUE || totalNs == Long.MAX_VALUE) ? 0 : (int) Math.max(0L, Math.min(999_999L, totalNs - ms * 1_000_000L));
+        int ns = excessNanos(unit, timeout, ms);
+        if (!RewindScheduler.isActive()) {
+            objectWait(obj, ms, ns, sourceFile, line);
+            return;
+        }
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
             sched.objectWait(obj, ms, ns, fileLoc(sourceFile, line));

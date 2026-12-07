@@ -7,7 +7,14 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Date;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.Condition;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -201,5 +208,553 @@ class CoreRtTest {
         List<EventLog.CanonicalEvent> events = EventLog.readAll(cfg.runDir.resolve("events.jsonl"));
         assertTrue(events.stream().anyMatch(e -> e.op.equals("monitor.enter")));
         assertTrue(events.stream().anyMatch(e -> e.op.equals("monitor.exit")));
+    }
+
+    @Test
+    void interruptBeforeObjectWaitThrowsImmediatelyWithoutDeadlock(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("interrupt-wait");
+        cfg.seed = 101L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            Object mon = new Object();
+            RewindHooks.monitorEnter(mon, "CoreRtTest.java", 215);
+            try {
+                Thread.currentThread().interrupt();
+                assertThrows(InterruptedException.class,
+                        () -> RewindHooks.objectWait(mon, "CoreRtTest.java", 218));
+                assertFalse(Thread.currentThread().isInterrupted());
+
+                Thread.currentThread().interrupt();
+                assertThrows(InterruptedException.class,
+                        () -> RewindHooks.objectWait(mon, 5000L, 500, "CoreRtTest.java", 223));
+                assertFalse(Thread.currentThread().isInterrupted());
+            } finally {
+                RewindHooks.monitorExit(mon, "CoreRtTest.java", 226);
+            }
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            assertEquals("pass", res.status);
+        }
+    }
+
+    @Test
+    void interruptBeforeParkAndJoinThreadRespectsJvmSemantics(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("interrupt-park-join");
+        cfg.seed = 102L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            // 1) Pre-interrupted park / parkNanos / parkUntil return immediately without clearing interrupt status
+            Thread.currentThread().interrupt();
+            RewindHooks.park("CoreRtTest.java", 245);
+            assertTrue(Thread.currentThread().isInterrupted());
+
+            RewindHooks.parkNanos(10_000_000_000L, "CoreRtTest.java", 248);
+            assertTrue(Thread.currentThread().isInterrupted());
+
+            RewindHooks.parkUntil(sched.currentTimeMillis() + 10_000L, "CoreRtTest.java", 251);
+            assertTrue(Thread.currentThread().isInterrupted());
+            assertTrue(Thread.interrupted()); // clear before join test
+
+            // 2) Pre-interrupted joinThread throws InterruptedException immediately before blocking
+            RewindCountDownLatch release = new RewindCountDownLatch(1);
+            RewindThread t1 = new RewindThread(() -> {
+                try {
+                    release.await();
+                } catch (InterruptedException ignored) {
+                }
+            });
+            t1.start();
+
+            Thread.currentThread().interrupt();
+            assertThrows(InterruptedException.class,
+                    () -> RewindHooks.threadJoin(t1, "CoreRtTest.java", 267));
+            assertFalse(Thread.currentThread().isInterrupted());
+
+            release.countDown();
+            RewindHooks.threadJoin(t1, "CoreRtTest.java", 271);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            assertEquals("pass", res.status);
+        }
+    }
+
+    @Test
+    void maxValueTimeoutDeadlinesDoNotOverflowOrWrapNegative(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("max-deadline");
+        cfg.seed = 103L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            // Advance virtualTimeNs > 0 so virtualTimeNs + Long.MAX_VALUE would overflow without saturation
+            RewindHooks.threadSleep(50, "CoreRtTest.java", 288);
+            assertTrue(sched.nanoTime() > 1_000_000_000L);
+
+            // 1) tryLock(Long.MAX_VALUE, NANOSECONDS)
+            RewindReentrantLock lock = new RewindReentrantLock();
+            RewindCountDownLatch t1Locked = new RewindCountDownLatch(1);
+            RewindThread t1 = new RewindThread(() -> {
+                lock.lock();
+                try {
+                    t1Locked.countDown();
+                    RewindHooks.threadSleep(10, "CoreRtTest.java", 297);
+                } catch (InterruptedException e) {
+                    fail(e);
+                } finally {
+                    lock.unlock();
+                }
+            });
+            t1.start();
+            t1Locked.await();
+            assertTrue(lock.tryLock(Long.MAX_VALUE, TimeUnit.NANOSECONDS));
+            lock.unlock();
+            RewindHooks.threadJoin(t1, "CoreRtTest.java", 307);
+
+            // 2) objectWait(mon, Long.MAX_VALUE, 999_999)
+            Object mon = new Object();
+            AtomicBoolean notified = new AtomicBoolean(false);
+            RewindThread t2 = new RewindThread(() -> {
+                try {
+                    RewindHooks.threadSleep(10, "CoreRtTest.java", 314);
+                } catch (InterruptedException e) {
+                    fail(e);
+                }
+                RewindHooks.monitorEnter(mon, "CoreRtTest.java", 318);
+                try {
+                    notified.set(true);
+                    RewindHooks.objectNotify(mon, "CoreRtTest.java", 321);
+                } finally {
+                    RewindHooks.monitorExit(mon, "CoreRtTest.java", 323);
+                }
+            });
+            RewindHooks.monitorEnter(mon, "CoreRtTest.java", 326);
+            try {
+                t2.start();
+                RewindHooks.objectWait(mon, Long.MAX_VALUE, 999_999, "CoreRtTest.java", 329);
+                assertTrue(notified.get());
+            } finally {
+                RewindHooks.monitorExit(mon, "CoreRtTest.java", 332);
+            }
+            RewindHooks.threadJoin(t2, "CoreRtTest.java", 334);
+
+            // 3) conditionAwait with Long.MAX_VALUE nanos and Date(Long.MAX_VALUE)
+            Condition cond = lock.newCondition();
+            AtomicBoolean signaled = new AtomicBoolean(false);
+            RewindThread t3 = new RewindThread(() -> {
+                try {
+                    RewindHooks.threadSleep(10, "CoreRtTest.java", 341);
+                } catch (InterruptedException e) {
+                    fail(e);
+                }
+                lock.lock();
+                try {
+                    signaled.set(true);
+                    cond.signal();
+                } finally {
+                    lock.unlock();
+                }
+            });
+            lock.lock();
+            try {
+                t3.start();
+                assertTrue(cond.await(Long.MAX_VALUE, TimeUnit.NANOSECONDS));
+                assertTrue(signaled.get());
+            } finally {
+                lock.unlock();
+            }
+            RewindHooks.threadJoin(t3, "CoreRtTest.java", 359);
+
+            signaled.set(false);
+            RewindThread t3b = new RewindThread(() -> {
+                try {
+                    RewindHooks.threadSleep(10, "CoreRtTest.java", 364);
+                } catch (InterruptedException e) {
+                    fail(e);
+                }
+                lock.lock();
+                try {
+                    signaled.set(true);
+                    cond.signal();
+                } finally {
+                    lock.unlock();
+                }
+            });
+            lock.lock();
+            try {
+                t3b.start();
+                assertTrue(cond.awaitUntil(new Date(Long.MAX_VALUE)));
+                assertTrue(signaled.get());
+            } finally {
+                lock.unlock();
+            }
+            RewindHooks.threadJoin(t3b, "CoreRtTest.java", 382);
+
+            // 4) joinThread(Long.MAX_VALUE, 0)
+            AtomicBoolean childFinished = new AtomicBoolean(false);
+            RewindThread t4 = new RewindThread(() -> {
+                try {
+                    RewindHooks.threadSleep(10, "CoreRtTest.java", 388);
+                } catch (InterruptedException e) {
+                    fail(e);
+                }
+                childFinished.set(true);
+            });
+            t4.start();
+            RewindHooks.threadJoin(t4, Long.MAX_VALUE, 0, "CoreRtTest.java", 395);
+            assertTrue(childFinished.get());
+
+            // 5) parkNanos(Long.MAX_VALUE) & parkUntil(Long.MAX_VALUE)
+            Thread mainThread = Thread.currentThread();
+            AtomicBoolean unparked = new AtomicBoolean(false);
+            RewindThread t5 = new RewindThread(() -> {
+                try {
+                    RewindHooks.threadSleep(10, "CoreRtTest.java", 403);
+                } catch (InterruptedException e) {
+                    fail(e);
+                }
+                unparked.set(true);
+                RewindHooks.unpark(mainThread, "CoreRtTest.java", 408);
+            });
+            t5.start();
+            RewindHooks.parkNanos(Long.MAX_VALUE, "CoreRtTest.java", 411);
+            assertTrue(unparked.get());
+            RewindHooks.threadJoin(t5, "CoreRtTest.java", 413);
+
+            unparked.set(false);
+            RewindThread t6 = new RewindThread(() -> {
+                try {
+                    RewindHooks.threadSleep(10, "CoreRtTest.java", 418);
+                } catch (InterruptedException e) {
+                    fail(e);
+                }
+                unparked.set(true);
+                RewindHooks.unpark(mainThread, "CoreRtTest.java", 423);
+            });
+            t6.start();
+            RewindHooks.parkUntil(Long.MAX_VALUE, "CoreRtTest.java", 426);
+            assertTrue(unparked.get());
+            RewindHooks.threadJoin(t6, "CoreRtTest.java", 428);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            assertEquals("pass", res.status);
+        }
+    }
+
+    @Test
+    void threadSleepLongMaxValueDoesNotOverflowOrWrapNegative(@TempDir Path dir) throws Exception {
+        // 1) Sleeper blocked in sleep(Long.MAX_VALUE) must not wake up before interrupt
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("sleep-max-interrupt");
+        cfg.seed = 104L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            AtomicBoolean sleeperInterrupted = new AtomicBoolean(false);
+            AtomicBoolean wokePrematurely = new AtomicBoolean(false);
+            long[] sleptVirtualNs = {0L};
+            RewindThread sleeper = new RewindThread(() -> {
+                long start = sched.nanoTime();
+                try {
+                    RewindHooks.threadSleep(Long.MAX_VALUE, 999_999, "CoreRtTest.java", 451);
+                    wokePrematurely.set(true);
+                } catch (InterruptedException e) {
+                    sleeperInterrupted.set(true);
+                    sleptVirtualNs[0] = sched.nanoTime() - start;
+                }
+            });
+            sleeper.start();
+            RewindHooks.threadSleep(20, "CoreRtTest.java", 459);
+            assertFalse(wokePrematurely.get());
+            sleeper.interrupt();
+            RewindHooks.threadJoin(sleeper, "CoreRtTest.java", 462);
+            assertTrue(sleeperInterrupted.get());
+            assertTrue(sleptVirtualNs[0] >= 20_000_000L);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            assertEquals("pass", res.status);
+        }
+
+        // 2) Uninterrupted sleep(Long.MAX_VALUE) alone hits virtual timeout rather than wrapping negative
+        RewindScheduler.SessionConfig cfg2 = new RewindScheduler.SessionConfig();
+        cfg2.runDir = dir.resolve("sleep-max-timeout");
+        cfg2.seed = 105L;
+        cfg2.timeoutVirtualNs = 100_000_000L;
+        RewindScheduler sched2 = RewindScheduler.startSession(cfg2);
+        RewindAbortError aborted = assertThrows(RewindAbortError.class,
+                () -> RewindHooks.threadSleep(Long.MAX_VALUE, "CoreRtTest.java", 480));
+        assertEquals("timeout", aborted.getFailureKind());
+        RewindScheduler.SessionResult res2 = sched2.endSession(aborted);
+        assertEquals("timeout", res2.status);
+    }
+
+    @Test
+    void fallbackMonitorPreservesMutualExclusionAndWaitNotifyOutsideSession(@TempDir Path dir) throws Exception {
+        assertFalse(RewindScheduler.isActive());
+        Object mon = new Object();
+        int[] shared = {0};
+        List<Throwable> errors = Collections.synchronizedList(new ArrayList<>());
+
+        // Real mutual exclusion between raw threads outside an active session
+        Thread t1 = new Thread(() -> {
+            for (int i = 0; i < 2000; i++) {
+                RewindHooks.monitorEnter(mon, "CoreRtTest.java", 498);
+                try {
+                    int v = shared[0];
+                    if ((i & 31) == 0) Thread.yield();
+                    shared[0] = v + 1;
+                } finally {
+                    RewindHooks.monitorExit(mon, "CoreRtTest.java", 504);
+                }
+            }
+        });
+        Thread t2 = new Thread(() -> {
+            for (int i = 0; i < 2000; i++) {
+                RewindHooks.monitorEnter(mon, "CoreRtTest.java", 510);
+                try {
+                    int v = shared[0];
+                    if ((i & 31) == 0) Thread.yield();
+                    shared[0] = v + 1;
+                } finally {
+                    RewindHooks.monitorExit(mon, "CoreRtTest.java", 516);
+                }
+            }
+        });
+        t1.setUncaughtExceptionHandler((t, e) -> errors.add(e));
+        t2.setUncaughtExceptionHandler((t, e) -> errors.add(e));
+        t1.start();
+        t2.start();
+        t1.join(5000);
+        t2.join(5000);
+        assertTrue(errors.isEmpty(), () -> "Unexpected errors: " + errors);
+        assertEquals(4000, shared[0]);
+
+        // wait/notify/notifyAll outside an active session never throw IllegalMonitorStateException
+        Object condMon = new Object();
+        AtomicBoolean ready = new AtomicBoolean(false);
+        AtomicBoolean waiterWoke = new AtomicBoolean(false);
+        Thread waiter = new Thread(() -> {
+            RewindHooks.monitorEnter(condMon, "CoreRtTest.java", 533);
+            try {
+                while (!ready.get()) {
+                    RewindHooks.objectWait(condMon, "CoreRtTest.java", 536);
+                }
+                waiterWoke.set(true);
+            } catch (InterruptedException e) {
+                errors.add(e);
+            } finally {
+                RewindHooks.monitorExit(condMon, "CoreRtTest.java", 542);
+            }
+        });
+        waiter.setUncaughtExceptionHandler((t, e) -> errors.add(e));
+        waiter.start();
+        Thread.sleep(20);
+        RewindHooks.monitorEnter(condMon, "CoreRtTest.java", 548);
+        try {
+            ready.set(true);
+            RewindHooks.objectNotifyAll(condMon, "CoreRtTest.java", 551);
+        } finally {
+            RewindHooks.monitorExit(condMon, "CoreRtTest.java", 553);
+        }
+        waiter.join(5000);
+        assertTrue(waiterWoke.get());
+        assertTrue(errors.isEmpty());
+
+        // Entering a monitor inside a session and exiting/notifying after endSession() must not throw IllegalMonitorStateException
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("leftover-monitor");
+        cfg.seed = 106L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Object sessionMon = new Object();
+        RewindHooks.monitorEnter(sessionMon, "CoreRtTest.java", 565);
+        RewindScheduler.SessionResult res = sched.endSession(null);
+        assertEquals("pass", res.status);
+        assertDoesNotThrow(() -> RewindHooks.objectNotify(sessionMon, "CoreRtTest.java", 568));
+        assertDoesNotThrow(() -> RewindHooks.monitorExit(sessionMon, "CoreRtTest.java", 569));
+    }
+
+    @Test
+    void fairLockPreservesFifoOrderingAndCallerLoc(@TempDir Path dir) throws Exception {
+        for (long seed = 1L; seed <= 10L; seed++) {
+            RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+            cfg.runDir = dir.resolve("fair-" + seed);
+            cfg.seed = seed;
+            cfg.strategy = (seed % 2 == 0) ? RewindScheduler.Strategy.RANDOM : RewindScheduler.Strategy.PCT;
+            RewindScheduler sched = RewindScheduler.startSession(cfg);
+            Throwable err = null;
+            try {
+                RewindReentrantLock fairLock = new RewindReentrantLock(true);
+                List<String> order = Collections.synchronizedList(new ArrayList<>());
+
+                fairLock.lock();
+                try {
+                    RewindCountDownLatch q1 = new RewindCountDownLatch(1);
+                    RewindCountDownLatch q2 = new RewindCountDownLatch(1);
+                    RewindCountDownLatch q3 = new RewindCountDownLatch(1);
+
+                    RewindThread t1 = new RewindThread(() -> {
+                        q1.countDown();
+                        fairLock.lock();
+                        try {
+                            order.add("T1");
+                        } finally {
+                            fairLock.unlock();
+                        }
+                    });
+                    RewindThread t2 = new RewindThread(() -> {
+                        q2.countDown();
+                        fairLock.lock();
+                        try {
+                            order.add("T2");
+                        } finally {
+                            fairLock.unlock();
+                        }
+                    });
+                    RewindThread t3 = new RewindThread(() -> {
+                        q3.countDown();
+                        fairLock.lock();
+                        try {
+                            order.add("T3");
+                        } finally {
+                            fairLock.unlock();
+                        }
+                    });
+
+                    t1.start();
+                    q1.await();
+                    RewindHooks.threadSleep(1, "CoreRtTest.java", 614);
+                    t2.start();
+                    q2.await();
+                    RewindHooks.threadSleep(1, "CoreRtTest.java", 617);
+                    t3.start();
+                    q3.await();
+                    RewindHooks.threadSleep(1, "CoreRtTest.java", 620);
+
+                    // Release and immediately try to barge back in from T0
+                    fairLock.unlock();
+                    fairLock.lock();
+                    order.add("T0-reacquire");
+                    fairLock.unlock();
+
+                    RewindHooks.threadJoin(t1, "CoreRtTest.java", 628);
+                    RewindHooks.threadJoin(t2, "CoreRtTest.java", 629);
+                    RewindHooks.threadJoin(t3, "CoreRtTest.java", 630);
+                } catch (Throwable t) {
+                    if (fairLock.isHeldByCurrentThread()) {
+                        fairLock.unlock();
+                    }
+                    throw t;
+                }
+
+                assertEquals(List.of("T1", "T2", "T3", "T0-reacquire"), order);
+            } catch (Throwable t) {
+                err = t;
+                throw t;
+            } finally {
+                RewindScheduler.SessionResult res = sched.endSession(err);
+                assertEquals("pass", res.status);
+            }
+        }
+
+        // Verify callerLoc() populated real File.java:line on lock/condition events
+        RewindScheduler.SessionConfig locCfg = new RewindScheduler.SessionConfig();
+        locCfg.runDir = dir.resolve("caller-loc");
+        locCfg.seed = 9L;
+        RewindScheduler locSched = RewindScheduler.startSession(locCfg);
+        Throwable locErr = null;
+        try {
+            RewindReentrantLock locLock = new RewindReentrantLock();
+            Condition locCond = locLock.newCondition();
+            RewindThread signaler = new RewindThread(() -> {
+                locLock.lock();
+                try {
+                    locCond.signal();
+                } finally {
+                    locLock.unlock();
+                }
+            });
+            locLock.lock();
+            try {
+                signaler.start();
+                locCond.await();
+            } finally {
+                locLock.unlock();
+            }
+            RewindHooks.threadJoin(signaler, "CoreRtTest.java", 672);
+        } catch (Throwable t) {
+            locErr = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = locSched.endSession(locErr);
+            assertEquals("pass", res.status);
+        }
+
+        List<EventLog.CanonicalEvent> events = EventLog.readAll(locCfg.runDir.resolve("events.jsonl"));
+        assertTrue(events.stream().anyMatch(e -> e.op.equals("lock.acquire") && e.loc.startsWith("CoreRtTest.java:")));
+        assertTrue(events.stream().anyMatch(e -> e.op.equals("lock.unlock") && e.loc.startsWith("CoreRtTest.java:")));
+        assertTrue(events.stream().anyMatch(e -> e.op.equals("cond.await") && e.loc.startsWith("CoreRtTest.java:")));
+        assertTrue(events.stream().anyMatch(e -> e.op.equals("cond.signal") && e.loc.startsWith("CoreRtTest.java:")));
+    }
+
+    @Test
+    void pctChangePointsDoNotDropAcrossClinit(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("pct-clinit");
+        cfg.seed = 3L;
+        cfg.strategy = RewindScheduler.Strategy.PCT;
+        cfg.depth = 3;
+        cfg.maxSteps = 50_000L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            AtomicInteger workerSteps = new AtomicInteger(0);
+            AtomicBoolean stop = new AtomicBoolean(false);
+            RewindThread worker = new RewindThread(() -> {
+                while (!stop.get()) {
+                    workerSteps.incrementAndGet();
+                    RewindHooks.onStep("PctClinit", "CoreRtTest.java", 705, "line");
+                }
+            });
+            worker.start();
+
+            // Burn past the max PCT horizon (16384 steps) inside <clinit> so all change points have step < current step
+            RewindHooks.onClinitEnter();
+            try {
+                for (int i = 0; i < 17_000; i++) {
+                    RewindHooks.onStep("PctClinit", "CoreRtTest.java", 714, "line");
+                }
+            } finally {
+                RewindHooks.onClinitExit();
+            }
+
+            // Once <clinit> exits, change points with step <= current step must fire so worker gets scheduled
+            for (int i = 0; i < 100 && workerSteps.get() == 0; i++) {
+                RewindHooks.onStep("PctClinit", "CoreRtTest.java", 722, "line");
+            }
+            assertTrue(workerSteps.get() > 0, "Expected PCT change point <= step to preempt T0 after <clinit>");
+            stop.set(true);
+            RewindHooks.threadJoin(worker, "CoreRtTest.java", 726);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            assertEquals("pass", res.status);
+        }
     }
 }

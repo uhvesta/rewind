@@ -132,8 +132,27 @@ public class RewindReentrantLock extends ReentrantLock {
         return new RewindCondition(this, super.newCondition());
     }
 
+    private static final StackWalker STACK_WALKER = StackWalker.getInstance();
+
     private static String callerLoc() {
-        return "";
+        if (!RewindScheduler.isActive()) {
+            return "";
+        }
+        return STACK_WALKER.walk(frames -> frames
+                .filter(f -> {
+                    String cls = f.getClassName();
+                    return !cls.startsWith("dev.rewind.rt.") || cls.endsWith("Test") || cls.contains("Test$");
+                })
+                .findFirst()
+                .map(f -> {
+                    String file = f.getFileName();
+                    int line = f.getLineNumber();
+                    if (file != null && !file.isEmpty()) {
+                        return line > 0 ? file + ":" + line : file;
+                    }
+                    return f.getClassName() + (line > 0 ? ":" + line : "");
+                })
+                .orElse(""));
     }
 
     private static final class RewindCondition implements Condition {
@@ -162,7 +181,7 @@ public class RewindReentrantLock extends ReentrantLock {
                 return;
             }
             if (Thread.interrupted()) throw new InterruptedException();
-            sched.conditionAwait(this, -1L, "");
+            sched.conditionAwait(this, -1L, callerLoc());
             if (Thread.interrupted()) throw new InterruptedException();
         }
 
@@ -173,7 +192,7 @@ public class RewindReentrantLock extends ReentrantLock {
                 fallback.awaitUninterruptibly();
                 return;
             }
-            sched.conditionAwait(this, -1L, "");
+            sched.conditionAwait(this, -1L, callerLoc());
         }
 
         @Override
@@ -184,7 +203,7 @@ public class RewindReentrantLock extends ReentrantLock {
             }
             if (Thread.interrupted()) throw new InterruptedException();
             long start = sched.nanoTime();
-            sched.conditionAwait(this, Math.max(0L, nanosTimeout), "");
+            sched.conditionAwait(this, Math.max(0L, nanosTimeout), callerLoc());
             if (Thread.interrupted()) throw new InterruptedException();
             long elapsed = sched.nanoTime() - start;
             return nanosTimeout - elapsed;
@@ -198,7 +217,7 @@ public class RewindReentrantLock extends ReentrantLock {
             }
             if (Thread.interrupted()) throw new InterruptedException();
             long ns = Math.max(0L, unit.toNanos(time));
-            boolean signaled = sched.conditionAwait(this, ns, "");
+            boolean signaled = sched.conditionAwait(this, ns, callerLoc());
             if (Thread.interrupted()) throw new InterruptedException();
             return signaled;
         }
@@ -211,7 +230,7 @@ public class RewindReentrantLock extends ReentrantLock {
             }
             if (Thread.interrupted()) throw new InterruptedException();
             long remainingMs = Math.max(0L, deadline.getTime() - sched.currentTimeMillis());
-            boolean signaled = sched.conditionAwait(this, remainingMs * 1_000_000L, "");
+            boolean signaled = sched.conditionAwait(this, RewindScheduler.satMul(remainingMs, 1_000_000L), callerLoc());
             if (Thread.interrupted()) throw new InterruptedException();
             return signaled;
         }
@@ -223,7 +242,7 @@ public class RewindReentrantLock extends ReentrantLock {
                 fallback.signal();
                 return;
             }
-            sched.conditionSignal(this, false, "");
+            sched.conditionSignal(this, false, callerLoc());
         }
 
         @Override
@@ -233,7 +252,7 @@ public class RewindReentrantLock extends ReentrantLock {
                 fallback.signalAll();
                 return;
             }
-            sched.conditionSignal(this, true, "");
+            sched.conditionSignal(this, true, callerLoc());
         }
     }
 }

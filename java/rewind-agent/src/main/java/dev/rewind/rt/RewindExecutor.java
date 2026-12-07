@@ -270,7 +270,7 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
     @Override
     public <V> ScheduledFuture<V> schedule(Callable<V> callable, long delay, TimeUnit unit) {
         long delayNs = Math.max(0L, unit.toNanos(delay));
-        long deadlineNs = RewindHooks.nanoTime() + delayNs;
+        long deadlineNs = RewindScheduler.satAdd(RewindHooks.nanoTime(), delayNs);
         RewindScheduledFuture<V> future = new RewindScheduledFuture<>(this, callable, deadlineNs, 0L);
         enqueueScheduled(future, deadlineNs);
         return future;
@@ -281,7 +281,7 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
         if (period <= 0L) throw new IllegalArgumentException();
         long initNs = Math.max(0L, unit.toNanos(initialDelay));
         long periodNs = Math.max(1L, unit.toNanos(period));
-        long deadlineNs = RewindHooks.nanoTime() + initNs;
+        long deadlineNs = RewindScheduler.satAdd(RewindHooks.nanoTime(), initNs);
         RewindScheduledFuture<Void> future = new RewindScheduledFuture<>(this, () -> {
             command.run();
             return null;
@@ -295,7 +295,7 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
         if (delay <= 0L) throw new IllegalArgumentException();
         long initNs = Math.max(0L, unit.toNanos(initialDelay));
         long delayNs = Math.max(1L, unit.toNanos(delay));
-        long deadlineNs = RewindHooks.nanoTime() + initNs;
+        long deadlineNs = RewindScheduler.satAdd(RewindHooks.nanoTime(), initNs);
         RewindScheduledFuture<Void> future = new RewindScheduledFuture<>(this, () -> {
             command.run();
             return null;
@@ -396,8 +396,8 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
                     }
                     if (!isCancelled() && !owner.isShutdown() && RewindScheduler.isActive()) {
                         long nextDeadline = periodNs > 0L
-                                ? (deadlineNs + periodNs)
-                                : (RewindHooks.nanoTime() + (-periodNs));
+                                ? RewindScheduler.satAdd(deadlineNs, periodNs)
+                                : RewindScheduler.satAdd(RewindHooks.nanoTime(), -periodNs);
                         deadlineNs = nextDeadline;
                         owner.requeuePeriodic(this, nextDeadline);
                     }

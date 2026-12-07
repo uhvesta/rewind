@@ -1,15 +1,21 @@
 package dev.rewind.agent;
 
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStream;
 import java.lang.instrument.Instrumentation;
 import java.net.URI;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.MessageDigest;
 import java.util.Enumeration;
+import java.util.Set;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.jar.JarOutputStream;
@@ -21,6 +27,13 @@ import java.util.jar.JarOutputStream;
  * then registers RewindClassTransformer.
  */
 public final class RewindAgent {
+    private static final boolean POSIX_SUPPORTED =
+            FileSystems.getDefault().supportedFileAttributeViews().contains("posix");
+    private static final Set<PosixFilePermission> DIR_PERMS =
+            PosixFilePermissions.fromString("rwx------");
+    private static final Set<PosixFilePermission> FILE_PERMS =
+            PosixFilePermissions.fromString("rw-------");
+
     private RewindAgent() {}
 
     public static void premain(String agentArgs, Instrumentation inst) {
@@ -37,17 +50,26 @@ public final class RewindAgent {
         inst.addTransformer(new RewindClassTransformer(), false);
     }
 
-    private static File extractRtBootstrapJar(File agentFile) throws Exception {
-        Path tmpDir = Paths.get(System.getProperty("java.io.tmpdir"));
-        Path cachedJar = tmpDir.resolve(
-                "rewind-rt-boot-" + agentFile.length() + "-" + agentFile.lastModified() + ".jar"
-        );
+    static File extractRtBootstrapJar(File agentFile) throws Exception {
+        String rewindHome = System.getenv("REWIND_HOME");
+        String home = System.getenv("HOME");
+        if (home == null || home.isBlank()) {
+            home = System.getProperty("user.home");
+        }
+        return extractRtBootstrapJar(agentFile, resolveSecureCacheDir(rewindHome, home));
+    }
+
+    static File extractRtBootstrapJar(File agentFile, Path cacheDir) throws Exception {
+        String sha256Hex = sha256Hex(agentFile.toPath());
+        Path cachedJar = cacheDir.resolve("rewind-rt-boot-" + sha256Hex + ".jar");
         if (Files.isRegularFile(cachedJar) && Files.size(cachedJar) > 0) {
             return cachedJar.toFile();
         }
 
-        Files.createDirectories(tmpDir);
-        Path tempFile = Files.createTempFile(tmpDir, "rewind-rt-boot-tmp-", ".jar");
+        Path tempFile = POSIX_SUPPORTED
+                ? Files.createTempFile(cacheDir, "rewind-rt-boot-tmp-", ".jar",
+                        PosixFilePermissions.asFileAttribute(FILE_PERMS))
+                : Files.createTempFile(cacheDir, "rewind-rt-boot-tmp-", ".jar");
         byte[] buf = new byte[8192];
         try {
             try (JarFile src = new JarFile(agentFile);
@@ -69,6 +91,12 @@ public final class RewindAgent {
                     }
                 }
             }
+            if (POSIX_SUPPORTED) {
+                try {
+                    Files.setPosixFilePermissions(tempFile, FILE_PERMS);
+                } catch (UnsupportedOperationException | IOException ignored) {
+                }
+            }
             try {
                 Files.move(
                         tempFile,
@@ -83,5 +111,53 @@ public final class RewindAgent {
             Files.deleteIfExists(tempFile);
         }
         return cachedJar.toFile();
+    }
+
+    static Path resolveSecureCacheDir(String rewindHome, String userHome) throws IOException {
+        Path preferred = null;
+        if (rewindHome != null && !rewindHome.isBlank()) {
+            preferred = Paths.get(rewindHome, "cache");
+        } else if (userHome != null && !userHome.isBlank()) {
+            preferred = Paths.get(userHome, ".rewind", "cache");
+        }
+        if (preferred != null) {
+            try {
+                if (POSIX_SUPPORTED) {
+                    Files.createDirectories(preferred, PosixFilePermissions.asFileAttribute(DIR_PERMS));
+                    Files.setPosixFilePermissions(preferred, DIR_PERMS);
+                } else {
+                    Files.createDirectories(preferred);
+                }
+                if (Files.isDirectory(preferred) && Files.isWritable(preferred)) {
+                    return preferred;
+                }
+            } catch (IOException | SecurityException | UnsupportedOperationException ignored) {
+                // Fall back to private temporary directory below
+            }
+        }
+        if (POSIX_SUPPORTED) {
+            return Files.createTempDirectory("rewind-cache-", PosixFilePermissions.asFileAttribute(DIR_PERMS));
+        }
+        return Files.createTempDirectory("rewind-cache-");
+    }
+
+    static String sha256Hex(Path file) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] buf = new byte[8192];
+        try (InputStream in = Files.newInputStream(file)) {
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                if (n > 0) {
+                    md.update(buf, 0, n);
+                }
+            }
+        }
+        byte[] digest = md.digest();
+        StringBuilder sb = new StringBuilder(digest.length * 2);
+        for (byte b : digest) {
+            sb.append(Character.forDigit((b >>> 4) & 0xF, 16));
+            sb.append(Character.forDigit(b & 0xF, 16));
+        }
+        return sb.toString();
     }
 }

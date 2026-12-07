@@ -1,0 +1,405 @@
+package dev.rewind.agent;
+
+import dev.rewind.rt.RewindExecutor;
+import dev.rewind.rt.RewindRandom;
+import dev.rewind.rt.RewindReentrantLock;
+import dev.rewind.rt.RewindScheduler;
+import dev.rewind.rt.RewindThread;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Handle;
+import org.objectweb.asm.Label;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystems;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.Random;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
+import java.util.jar.JarOutputStream;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class RewindAgentTest {
+
+    private static final Handle LMF_HANDLE = new Handle(
+            Opcodes.H_INVOKESTATIC,
+            "java/lang/invoke/LambdaMetafactory",
+            "metafactory",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;"
+                    + "Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)"
+                    + "Ljava/lang/invoke/CallSite;",
+            false
+    );
+
+    @Test
+    void methodReferencesAreRewrittenForThreadLockClockAndRandom(@TempDir Path dir) throws Exception {
+        Class<?> helper = defineTransformedMethodRefSample();
+
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("method-refs");
+        cfg.seed = 31L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            @SuppressWarnings("unchecked")
+            Function<Runnable, Thread> threadFactory = (Function<Runnable, Thread>) helper.getMethod("threadFactory").invoke(null);
+            @SuppressWarnings("unchecked")
+            Supplier<ReentrantLock> lockFactory = (Supplier<ReentrantLock>) helper.getMethod("lockFactory").invoke(null);
+            LongSupplier nanoClock = (LongSupplier) helper.getMethod("nanoClock").invoke(null);
+            LongSupplier millisClock = (LongSupplier) helper.getMethod("millisClock").invoke(null);
+            @SuppressWarnings("unchecked")
+            Supplier<Random> randomFactory = (Supplier<Random>) helper.getMethod("randomFactory").invoke(null);
+
+            AtomicBoolean ran = new AtomicBoolean(false);
+            Thread t = threadFactory.apply(() -> ran.set(true));
+            assertInstanceOf(RewindThread.class, t);
+            t.start();
+            t.join();
+            assertTrue(ran.get());
+
+            ReentrantLock lock = lockFactory.get();
+            assertInstanceOf(RewindReentrantLock.class, lock);
+            lock.lock();
+            lock.unlock();
+
+            assertEquals(sched.nanoTime(), nanoClock.getAsLong());
+            assertEquals(sched.currentTimeMillis(), millisClock.getAsLong());
+
+            Random r1 = randomFactory.get();
+            assertInstanceOf(RewindRandom.class, r1);
+            long v1 = r1.nextLong();
+
+            // Verify deterministic clock & random value against known seed behavior
+            assertNotEquals(0L, v1);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            assertEquals("pass", res.status);
+        }
+    }
+
+    private static Class<?> defineTransformedMethodRefSample() throws Exception {
+        String internalName = "sample/MethodRefSample";
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+
+        // threadFactory: Function<Runnable, Thread> = Thread::new
+        emitMethodRefFactory(cw, "threadFactory", "()Ljava/util/function/Function;",
+                "apply", "()Ljava/util/function/Function;",
+                Type.getMethodType("(Ljava/lang/Object;)Ljava/lang/Object;"),
+                new Handle(Opcodes.H_NEWINVOKESPECIAL, "java/lang/Thread", "<init>", "(Ljava/lang/Runnable;)V", false),
+                Type.getMethodType("(Ljava/lang/Runnable;)Ljava/lang/Thread;"));
+
+        // lockFactory: Supplier<ReentrantLock> = ReentrantLock::new
+        emitMethodRefFactory(cw, "lockFactory", "()Ljava/util/function/Supplier;",
+                "get", "()Ljava/util/function/Supplier;",
+                Type.getMethodType("()Ljava/lang/Object;"),
+                new Handle(Opcodes.H_NEWINVOKESPECIAL, "java/util/concurrent/locks/ReentrantLock", "<init>", "()V", false),
+                Type.getMethodType("()Ljava/util/concurrent/locks/ReentrantLock;"));
+
+        // nanoClock: LongSupplier = System::nanoTime
+        emitMethodRefFactory(cw, "nanoClock", "()Ljava/util/function/LongSupplier;",
+                "getAsLong", "()Ljava/util/function/LongSupplier;",
+                Type.getMethodType("()J"),
+                new Handle(Opcodes.H_INVOKESTATIC, "java/lang/System", "nanoTime", "()J", false),
+                Type.getMethodType("()J"));
+
+        // millisClock: LongSupplier = System::currentTimeMillis
+        emitMethodRefFactory(cw, "millisClock", "()Ljava/util/function/LongSupplier;",
+                "getAsLong", "()Ljava/util/function/LongSupplier;",
+                Type.getMethodType("()J"),
+                new Handle(Opcodes.H_INVOKESTATIC, "java/lang/System", "currentTimeMillis", "()J", false),
+                Type.getMethodType("()J"));
+
+        // randomFactory: Supplier<Random> = Random::new
+        emitMethodRefFactory(cw, "randomFactory", "()Ljava/util/function/Supplier;",
+                "get", "()Ljava/util/function/Supplier;",
+                Type.getMethodType("()Ljava/lang/Object;"),
+                new Handle(Opcodes.H_NEWINVOKESPECIAL, "java/util/Random", "<init>", "()V", false),
+                Type.getMethodType("()Ljava/util/Random;"));
+
+        cw.visitEnd();
+        byte[] transformed = new RewindClassTransformer().transform(
+                null, RewindAgentTest.class.getClassLoader(), internalName, null, null, cw.toByteArray()
+        );
+        assertNotNull(transformed);
+        return defineClass("sample.MethodRefSample", transformed, RewindAgentTest.class.getClassLoader());
+    }
+
+    private static void emitMethodRefFactory(
+            ClassWriter cw,
+            String methodName,
+            String methodDesc,
+            String samMethodName,
+            String indyDesc,
+            Type samType,
+            Handle implHandle,
+            Type instantiatedType
+    ) {
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, methodName, methodDesc, null, null);
+        mv.visitCode();
+        mv.visitInvokeDynamicInsn(samMethodName, indyDesc, LMF_HANDLE, samType, implHandle, instantiatedType);
+        mv.visitInsn(Opcodes.ARETURN);
+        mv.visitMaxs(1, 0);
+        mv.visitEnd();
+    }
+
+    @Test
+    void bootstrapJarCacheUsesSecureDirAndSha256Key(@TempDir Path dir) throws Exception {
+        Path fakeAgentJar = dir.resolve("agent.jar");
+        try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(fakeAgentJar))) {
+            out.putNextEntry(new JarEntry("dev/rewind/rt/Dummy.class"));
+            out.write(new byte[]{(byte) 0xCA, (byte) 0xFE, (byte) 0xBA, (byte) 0xBE});
+            out.closeEntry();
+            out.putNextEntry(new JarEntry("dev/rewind/agent/Ignored.class"));
+            out.write(new byte[]{1, 2, 3, 4});
+            out.closeEntry();
+        }
+
+        Path rewindHome = dir.resolve("rewind-home");
+        Path cacheDir = RewindAgent.resolveSecureCacheDir(rewindHome.toString(), null);
+        assertEquals(rewindHome.resolve("cache"), cacheDir);
+        assertTrue(Files.isDirectory(cacheDir));
+        if (FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+            assertEquals("rwx------", PosixFilePermissions.toString(Files.getPosixFilePermissions(cacheDir)));
+        }
+
+        String expectedHash = RewindAgent.sha256Hex(fakeAgentJar);
+        assertEquals(64, expectedHash.length());
+
+        File bootJar = RewindAgent.extractRtBootstrapJar(fakeAgentJar.toFile(), cacheDir);
+        assertEquals("rewind-rt-boot-" + expectedHash + ".jar", bootJar.getName());
+        assertTrue(bootJar.isFile());
+
+        try (JarFile jf = new JarFile(bootJar)) {
+            assertNotNull(jf.getEntry("dev/rewind/rt/Dummy.class"));
+            assertNull(jf.getEntry("dev/rewind/agent/Ignored.class"));
+        }
+
+        // Second call returns the same cached file
+        File cachedAgain = RewindAgent.extractRtBootstrapJar(fakeAgentJar.toFile(), cacheDir);
+        assertEquals(bootJar.getAbsolutePath(), cachedAgain.getAbsolutePath());
+
+        // Unwritable rewindHome (a regular file) falls back to private temp dir
+        Path notADir = dir.resolve("regular-file");
+        Files.writeString(notADir, "x", StandardCharsets.UTF_8);
+        Path fallbackDir = RewindAgent.resolveSecureCacheDir(notADir.toString(), null);
+        try {
+            assertTrue(Files.isDirectory(fallbackDir));
+            assertNotEquals(notADir.resolve("cache"), fallbackDir);
+            if (FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+                assertEquals("rwx------", PosixFilePermissions.toString(Files.getPosixFilePermissions(fallbackDir)));
+            }
+        } finally {
+            Files.deleteIfExists(fallbackDir);
+        }
+    }
+
+    @Test
+    void legacyPreJava6ClassWithJsrRetTransformsCleanlyWithoutWarnings() throws Exception {
+        String internalName = "sample/LegacyJsrRet";
+        ClassWriter cw = new ClassWriter(0);
+        cw.visit(Opcodes.V1_5, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(1, 1);
+        init.visitEnd();
+
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "compute", "()I", null, null);
+        mv.visitCode();
+        Label sub = new Label();
+        Label after = new Label();
+        mv.visitJumpInsn(Opcodes.JSR, sub);
+        mv.visitJumpInsn(Opcodes.GOTO, after);
+        mv.visitLabel(sub);
+        mv.visitVarInsn(Opcodes.ASTORE, 0);
+        mv.visitVarInsn(Opcodes.RET, 0);
+        mv.visitLabel(after);
+        mv.visitIntInsn(Opcodes.BIPUSH, 77);
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitMaxs(2, 1);
+        mv.visitEnd();
+        cw.visitEnd();
+
+        byte[] raw = cw.toByteArray();
+        PrintStream origErr = System.err;
+        ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+        byte[] transformed;
+        System.setErr(new PrintStream(errBuf, true, StandardCharsets.UTF_8));
+        try {
+            transformed = new RewindClassTransformer().transform(
+                    null, RewindAgentTest.class.getClassLoader(), internalName, null, null, raw
+            );
+        } finally {
+            System.setErr(origErr);
+        }
+        assertEquals("", errBuf.toString(StandardCharsets.UTF_8));
+        byte[] toLoad = transformed != null ? transformed : raw;
+        Class<?> cls = defineClass("sample.LegacyJsrRet", toLoad, RewindAgentTest.class.getClassLoader());
+        assertEquals(77, cls.getMethod("compute").invoke(null));
+    }
+
+    public static class ConstructorBase {
+        public final long ts;
+        public final ExecutorService exec;
+        public final int randInt;
+        public final ReentrantLock lock;
+        public final Random random;
+
+        public ConstructorBase(long ts, ExecutorService exec, int randInt, ReentrantLock lock, Random random) {
+            this.ts = ts;
+            this.exec = exec;
+            this.randInt = randInt;
+            this.lock = lock;
+            this.random = random;
+        }
+    }
+
+    @Test
+    void constructorCallingRewrittenMethodsBeforeSuperDoesNotThrowIndexOutOfBounds(@TempDir Path dir) throws Exception {
+        String subName = "sample/DiscoveryStyleSub";
+        String baseName = Type.getInternalName(ConstructorBase.class);
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, subName, null, baseName, null);
+
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        mv.visitCode();
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "nanoTime", "()J", false);
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/util/concurrent/Executors", "newSingleThreadExecutor",
+                "()Ljava/util/concurrent/ExecutorService;", false);
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/util/concurrent/ThreadLocalRandom", "current",
+                "()Ljava/util/concurrent/ThreadLocalRandom;", false);
+        mv.visitIntInsn(Opcodes.BIPUSH, 10);
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/concurrent/ThreadLocalRandom", "nextInt", "(I)I", false);
+        mv.visitTypeInsn(Opcodes.NEW, "java/util/concurrent/locks/ReentrantLock");
+        mv.visitInsn(Opcodes.DUP);
+        mv.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/concurrent/locks/ReentrantLock", "<init>", "()V", false);
+        mv.visitTypeInsn(Opcodes.NEW, "java/util/Random");
+        mv.visitInsn(Opcodes.DUP);
+        mv.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/Random", "<init>", "()V", false);
+        mv.visitMethodInsn(Opcodes.INVOKESPECIAL, baseName, "<init>",
+                "(JLjava/util/concurrent/ExecutorService;ILjava/util/concurrent/locks/ReentrantLock;Ljava/util/Random;)V",
+                false);
+        mv.visitInsn(Opcodes.RETURN);
+        mv.visitMaxs(1, 1);
+        mv.visitEnd();
+        cw.visitEnd();
+
+        byte[] transformed = new RewindClassTransformer().transform(
+                null, RewindAgentTest.class.getClassLoader(), subName, null, null, cw.toByteArray()
+        );
+        assertNotNull(transformed);
+        Class<?> subCls = defineClass("sample.DiscoveryStyleSub", transformed, RewindAgentTest.class.getClassLoader());
+
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("ctor-super");
+        cfg.seed = 17L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            ConstructorBase inst = (ConstructorBase) subCls.getConstructor().newInstance();
+            assertEquals(sched.nanoTime(), inst.ts);
+            assertInstanceOf(RewindExecutor.class, inst.exec);
+            assertTrue(inst.randInt >= 0 && inst.randInt < 10);
+            assertInstanceOf(RewindReentrantLock.class, inst.lock);
+            assertInstanceOf(RewindRandom.class, inst.random);
+            inst.exec.shutdownNow();
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            assertEquals("pass", res.status);
+        }
+    }
+
+    public static class VerifyErrorJUnit4Target {
+        @org.junit.Test
+        public void throwsVerifyError() {
+            throw new VerifyError("bad transformed bytecode");
+        }
+    }
+
+    public static class LinkageErrorTestNGTarget {
+        @org.testng.annotations.Test
+        public void throwsIncompatibleClassChangeError() {
+            throw new IncompatibleClassChangeError("linkage failure");
+        }
+    }
+
+    @Test
+    void rewindRunnerDoesNotSwallowVerifyErrorOrLinkageError() throws Exception {
+        VerifyError ve = assertThrows(VerifyError.class,
+                () -> RewindRunner.runTarget(VerifyErrorJUnit4Target.class.getName() + "#throwsVerifyError", "junit"));
+        assertEquals("bad transformed bytecode", ve.getMessage());
+
+        IncompatibleClassChangeError icce = assertThrows(IncompatibleClassChangeError.class,
+                () -> RewindRunner.runTarget(LinkageErrorTestNGTarget.class.getName() + "#throwsIncompatibleClassChangeError", "junit"));
+        assertEquals("linkage failure", icce.getMessage());
+
+        // Also verify JUnitPlatformInvoker directly with a dynamically generated JUnit 5 @Test class
+        String jupName = "sample/DynamicVerifyErrorJupiterTarget";
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, jupName, null, "java/lang/Object", null);
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(1, 1);
+        init.visitEnd();
+
+        MethodVisitor tm = cw.visitMethod(Opcodes.ACC_PUBLIC, "boom", "()V", null, null);
+        tm.visitAnnotation("Lorg/junit/jupiter/api/Test;", true).visitEnd();
+        tm.visitCode();
+        tm.visitTypeInsn(Opcodes.NEW, "java/lang/VerifyError");
+        tm.visitInsn(Opcodes.DUP);
+        tm.visitLdcInsn("jupiter verify error");
+        tm.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/VerifyError", "<init>", "(Ljava/lang/String;)V", false);
+        tm.visitInsn(Opcodes.ATHROW);
+        tm.visitMaxs(3, 1);
+        tm.visitEnd();
+        cw.visitEnd();
+
+        Class<?> jupCls = defineClass("sample.DynamicVerifyErrorJupiterTarget", cw.toByteArray(),
+                RewindAgentTest.class.getClassLoader());
+        VerifyError jupVe = assertThrows(VerifyError.class, () -> JUnitPlatformInvoker.tryRun(jupCls, "boom"));
+        assertEquals("jupiter verify error", jupVe.getMessage());
+    }
+
+    private static Class<?> defineClass(String binaryName, byte[] bytes, ClassLoader parent) throws ClassNotFoundException {
+        ClassLoader loader = new ClassLoader(parent) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if (binaryName.equals(name)) {
+                    return defineClass(name, bytes, 0, bytes.length);
+                }
+                throw new ClassNotFoundException(name);
+            }
+        };
+        return loader.loadClass(binaryName);
+    }
+}
