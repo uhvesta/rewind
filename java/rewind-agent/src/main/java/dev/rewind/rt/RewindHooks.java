@@ -3,12 +3,15 @@ package dev.rewind.rt;
 import java.util.Collections;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.Supplier;
 
 /**
  * Static hook methods called by ASM-instrumented user/test bytecode.
@@ -473,6 +476,59 @@ public final class RewindHooks {
     public static ScheduledExecutorService newSingleThreadScheduledExecutor(java.util.concurrent.ThreadFactory threadFactory) {
         if (!RewindScheduler.isActive()) return Executors.newSingleThreadScheduledExecutor(threadFactory);
         return new RewindExecutor(1, threadFactory);
+    }
+
+    public static RewindExecutor commonPool() {
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null && RewindScheduler.isActive()) {
+            return sched.getOrCreateCommonPool();
+        }
+        return null;
+    }
+
+    public static CompletableFuture<Void> cfRunAsync(Runnable runnable) {
+        RewindExecutor pool = commonPool();
+        if (pool == null) {
+            return CompletableFuture.runAsync(runnable);
+        }
+        if (runnable == null) {
+            throw new NullPointerException();
+        }
+        RewindCompletableFuture<Void> cf = new RewindCompletableFuture<>();
+        pool.execute(() -> {
+            try {
+                runnable.run();
+                cf.complete(null);
+            } catch (RewindAbortError err) {
+                cf.completeExceptionally(err);
+                throw err;
+            } catch (Throwable t) {
+                cf.completeExceptionally(t instanceof CompletionException ? t : new CompletionException(t));
+            }
+        });
+        return cf;
+    }
+
+    public static <U> CompletableFuture<U> cfSupplyAsync(Supplier<U> supplier) {
+        RewindExecutor pool = commonPool();
+        if (pool == null) {
+            return CompletableFuture.supplyAsync(supplier);
+        }
+        if (supplier == null) {
+            throw new NullPointerException();
+        }
+        RewindCompletableFuture<U> cf = new RewindCompletableFuture<>();
+        pool.execute(() -> {
+            try {
+                cf.complete(supplier.get());
+            } catch (RewindAbortError err) {
+                cf.completeExceptionally(err);
+                throw err;
+            } catch (Throwable t) {
+                cf.completeExceptionally(t instanceof CompletionException ? t : new CompletionException(t));
+            }
+        });
+        return cf;
     }
 
     public static void onThreadBodyEnter() {

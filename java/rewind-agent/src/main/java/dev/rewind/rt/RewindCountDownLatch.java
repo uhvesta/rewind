@@ -26,7 +26,9 @@ public class RewindCountDownLatch extends CountDownLatch {
                 cond.await();
             }
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -44,7 +46,9 @@ public class RewindCountDownLatch extends CountDownLatch {
             }
             return true;
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -59,7 +63,9 @@ public class RewindCountDownLatch extends CountDownLatch {
                 }
             }
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -69,7 +75,9 @@ public class RewindCountDownLatch extends CountDownLatch {
         try {
             return count;
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 }

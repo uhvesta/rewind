@@ -623,6 +623,18 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
             }
 
+            // CompletableFuture.runAsync(Runnable) / supplyAsync(Supplier) -> cooperative commonPool
+            if (opcode == Opcodes.INVOKESTATIC && "java/util/concurrent/CompletableFuture".equals(owner)) {
+                if ("runAsync".equals(name) && "(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;".equals(descriptor)) {
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "cfRunAsync", descriptor, false);
+                    return;
+                }
+                if ("supplyAsync".equals(name) && "(Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;".equals(descriptor)) {
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "cfSupplyAsync", descriptor, false);
+                    return;
+                }
+            }
+
             if (isClinit) {
                 // External-boundary auditing & deterministic fault injection (network + subprocess)
             if (opcode == Opcodes.INVOKEVIRTUAL && "java/net/Socket".equals(owner) && "connect".equals(name)) {

@@ -47,7 +47,9 @@ public class RewindLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> {
             notEmpty.signal();
             return true;
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -62,7 +64,9 @@ public class RewindLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> {
             items.addLast(e);
             notEmpty.signal();
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -80,7 +84,9 @@ public class RewindLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> {
             notEmpty.signal();
             return true;
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -93,7 +99,9 @@ public class RewindLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> {
             notFull.signal();
             return v;
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -108,7 +116,9 @@ public class RewindLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> {
             notFull.signal();
             return v;
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -125,7 +135,9 @@ public class RewindLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> {
             notFull.signal();
             return v;
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -135,7 +147,9 @@ public class RewindLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> {
         try {
             return items.peekFirst();
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -145,7 +159,9 @@ public class RewindLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> {
         try {
             return items.size();
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -155,7 +171,9 @@ public class RewindLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> {
         try {
             return capacity - items.size();
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -168,7 +186,9 @@ public class RewindLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> {
             if (removed) notFull.signal();
             return removed;
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -179,7 +199,9 @@ public class RewindLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> {
         try {
             return items.contains(o);
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -190,7 +212,9 @@ public class RewindLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> {
             items.clear();
             notFull.signalAll();
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -214,7 +238,9 @@ public class RewindLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> {
             if (n > 0) notFull.signalAll();
             return n;
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -224,7 +250,9 @@ public class RewindLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> {
         try {
             return new ArrayList<>(items).iterator();
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -234,7 +262,9 @@ public class RewindLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> {
         try {
             return items.toArray();
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -244,7 +274,9 @@ public class RewindLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> {
         try {
             return items.toArray(a);
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 }

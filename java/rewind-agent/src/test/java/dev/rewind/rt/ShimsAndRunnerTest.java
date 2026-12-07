@@ -1,15 +1,22 @@
 package dev.rewind.rt;
 
+import dev.rewind.agent.RewindClassTransformer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
 
 import java.nio.file.Path;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -332,5 +339,222 @@ class ShimsAndRunnerTest {
             RewindScheduler.SessionResult res = sched.endSession(err);
             assertEquals("pass", res.status);
         }
+    }
+
+    @Test
+    void completableFutureRunAndSupplyAsyncUseManagedCooperativePool(@TempDir Path dir) throws Exception {
+        // Verify RewindClassTransformer rewrites CompletableFuture.runAsync/supplyAsync
+        Class<?> transformedCaller = defineTransformedCompletableFutureCaller();
+
+        RewindScheduler.SessionResult rec = runCompletableFutureSession(
+                dir.resolve("cf-record"), 77L, RewindScheduler.Mode.RUN, null, transformedCaller);
+        assertEquals("pass", rec.status);
+
+        RewindScheduler.SessionResult rep = runCompletableFutureSession(
+                dir.resolve("cf-replay"), 77L, RewindScheduler.Mode.REPLAY,
+                dir.resolve("cf-record").resolve("schedule.bin"), transformedCaller);
+        assertEquals("pass", rep.status);
+        assertEquals(rec.eventHash, rep.eventHash);
+    }
+
+    @SuppressWarnings("unchecked")
+    private RewindScheduler.SessionResult runCompletableFutureSession(
+            Path runDir,
+            long seed,
+            RewindScheduler.Mode mode,
+            Path parentSchedule,
+            Class<?> transformedCaller
+    ) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = runDir;
+        cfg.seed = seed;
+        cfg.mode = mode;
+        cfg.parentSchedulePath = parentSchedule;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        RewindScheduler.SessionResult res;
+        try {
+            AtomicBoolean runOnManaged = new AtomicBoolean(false);
+            AtomicBoolean supplyOnManaged = new AtomicBoolean(false);
+            AtomicBoolean chainedOnManaged = new AtomicBoolean(false);
+
+            Runnable runTask = () -> {
+                RewindHooks.onStep("CfTest", "ShimsAndRunnerTest.java", 360, "line");
+                runOnManaged.set(Thread.currentThread() instanceof RewindThread);
+            };
+            Supplier<Integer> supplyTask = () -> {
+                RewindHooks.onStep("CfTest", "ShimsAndRunnerTest.java", 364, "line");
+                supplyOnManaged.set(Thread.currentThread() instanceof RewindThread);
+                return 21;
+            };
+
+            CompletableFuture<Void> f1 = (CompletableFuture<Void>) transformedCaller
+                    .getMethod("callRunAsync", Runnable.class)
+                    .invoke(null, runTask);
+            CompletableFuture<Integer> f2 = (CompletableFuture<Integer>) transformedCaller
+                    .getMethod("callSupplyAsync", Supplier.class)
+                    .invoke(null, supplyTask);
+            CompletableFuture<Integer> f3 = f2.thenApplyAsync(v -> {
+                RewindHooks.onStep("CfTest", "ShimsAndRunnerTest.java", 374, "line");
+                chainedOnManaged.set(Thread.currentThread() instanceof RewindThread);
+                return v * 2;
+            });
+
+            f1.get(2, TimeUnit.SECONDS);
+            assertEquals(42, f3.join());
+            assertTrue(runOnManaged.get());
+            assertTrue(supplyOnManaged.get());
+            assertTrue(chainedOnManaged.get());
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            res = sched.endSession(err);
+            if (err == null) {
+                assertEquals("pass", res.status, () -> "Failure: " + (res.failure != null ? res.failure.message : res.status));
+            }
+        }
+        return res;
+    }
+
+    private static Class<?> defineTransformedCompletableFutureCaller() {
+        String internalName = "sample/CfCaller";
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+
+        MethodVisitor mv1 = cw.visitMethod(
+                Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "callRunAsync",
+                "(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;",
+                null,
+                null
+        );
+        mv1.visitCode();
+        mv1.visitVarInsn(Opcodes.ALOAD, 0);
+        mv1.visitMethodInsn(
+                Opcodes.INVOKESTATIC,
+                "java/util/concurrent/CompletableFuture",
+                "runAsync",
+                "(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;",
+                false
+        );
+        mv1.visitInsn(Opcodes.ARETURN);
+        mv1.visitMaxs(1, 1);
+        mv1.visitEnd();
+
+        MethodVisitor mv2 = cw.visitMethod(
+                Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "callSupplyAsync",
+                "(Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;",
+                null,
+                null
+        );
+        mv2.visitCode();
+        mv2.visitVarInsn(Opcodes.ALOAD, 0);
+        mv2.visitMethodInsn(
+                Opcodes.INVOKESTATIC,
+                "java/util/concurrent/CompletableFuture",
+                "supplyAsync",
+                "(Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;",
+                false
+        );
+        mv2.visitInsn(Opcodes.ARETURN);
+        mv2.visitMaxs(1, 1);
+        mv2.visitEnd();
+
+        cw.visitEnd();
+        byte[] raw = cw.toByteArray();
+        byte[] transformed = new RewindClassTransformer().transform(
+                null,
+                ShimsAndRunnerTest.class.getClassLoader(),
+                internalName,
+                null,
+                null,
+                raw
+        );
+        assertNotNull(transformed);
+        ClassLoader loader = new ClassLoader(ShimsAndRunnerTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) {
+                return defineClass(name, transformed, 0, transformed.length);
+            }
+        };
+        try {
+            return loader.loadClass("sample.CfCaller");
+        } catch (ClassNotFoundException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    @Test
+    void semaphoreAcquireInterruptedDoesNotThrowIllegalMonitorState(@TempDir Path dir) throws Exception {
+        // 1) Normal interrupt while blocked in RewindSemaphore.acquire()
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("sem-interrupt");
+        cfg.seed = 19L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            RewindSemaphore sem = new RewindSemaphore(0);
+            RewindCountDownLatch entered = new RewindCountDownLatch(1);
+            AtomicBoolean sawInterrupted = new AtomicBoolean(false);
+            AtomicReference<Throwable> uncaught = new AtomicReference<>();
+
+            RewindThread waiter = new RewindThread(() -> {
+                entered.countDown();
+                try {
+                    sem.acquire();
+                } catch (InterruptedException e) {
+                    sawInterrupted.set(true);
+                }
+            });
+            waiter.setUncaughtExceptionHandler((t, ex) -> uncaught.set(ex));
+            waiter.start();
+            entered.await();
+            RewindHooks.threadSleep(5, "ShimsAndRunnerTest.java", 480);
+            waiter.interrupt();
+            RewindHooks.threadJoin(waiter, "ShimsAndRunnerTest.java", 482);
+
+            assertNull(uncaught.get());
+            assertTrue(sawInterrupted.get());
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            assertEquals("pass", res.status);
+        }
+
+        // 2) Session abort/endSession while a thread is blocked inside RewindSemaphore.acquire()
+        RewindScheduler.SessionConfig cfg2 = new RewindScheduler.SessionConfig();
+        cfg2.runDir = dir.resolve("sem-abort");
+        cfg2.seed = 23L;
+        RewindScheduler sched2 = RewindScheduler.startSession(cfg2);
+        AtomicReference<Throwable> abortUncaught = new AtomicReference<>();
+        RewindThread blockedWaiter;
+        try {
+            RewindSemaphore sem = new RewindSemaphore(0);
+            RewindCountDownLatch entered = new RewindCountDownLatch(1);
+            blockedWaiter = new RewindThread(() -> {
+                entered.countDown();
+                try {
+                    sem.acquire();
+                } catch (InterruptedException ignored) {
+                }
+            });
+            blockedWaiter.setUncaughtExceptionHandler((t, ex) -> {
+                if (!(ex instanceof RewindAbortError)) {
+                    abortUncaught.set(ex);
+                }
+            });
+            blockedWaiter.start();
+            entered.await();
+            RewindHooks.threadSleep(5, "ShimsAndRunnerTest.java", 510);
+        } finally {
+            RewindScheduler.SessionResult res2 = sched2.endSession(null);
+            assertEquals("pass", res2.status);
+        }
+        blockedWaiter.join(2000);
+        assertNull(abortUncaught.get(), () -> "Unexpected uncaught exception: " + abortUncaught.get());
     }
 }

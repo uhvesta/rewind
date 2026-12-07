@@ -59,8 +59,10 @@ public class RewindSynchronousQueue<E> extends SynchronousQueue<E> {
             }
             Thread.currentThread().interrupt();
         } finally {
-            pendingProducers.remove(slot);
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                pendingProducers.remove(slot);
+                lock.unlock();
+            }
         }
     }
 
@@ -92,8 +94,10 @@ public class RewindSynchronousQueue<E> extends SynchronousQueue<E> {
             Thread.currentThread().interrupt();
             return true;
         } finally {
-            pendingProducers.remove(slot);
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                pendingProducers.remove(slot);
+                lock.unlock();
+            }
         }
     }
 
@@ -110,7 +114,9 @@ public class RewindSynchronousQueue<E> extends SynchronousQueue<E> {
             cond.signalAll();
             return true;
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -130,8 +136,10 @@ public class RewindSynchronousQueue<E> extends SynchronousQueue<E> {
                 cond.await();
             }
         } finally {
-            waitingConsumers--;
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                waitingConsumers--;
+                lock.unlock();
+            }
         }
     }
 
@@ -155,8 +163,10 @@ public class RewindSynchronousQueue<E> extends SynchronousQueue<E> {
                 nanos = cond.awaitNanos(nanos);
             }
         } finally {
-            waitingConsumers--;
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                waitingConsumers--;
+                lock.unlock();
+            }
         }
     }
 
@@ -170,7 +180,9 @@ public class RewindSynchronousQueue<E> extends SynchronousQueue<E> {
             cond.signalAll();
             return slot.value;
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 

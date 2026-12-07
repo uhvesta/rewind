@@ -116,7 +116,9 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                 rejected = true;
             }
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
         if (rejected) {
             rejectedHandler.rejectedExecution(command, this);
@@ -178,7 +180,9 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                             }
                         }
                     } finally {
-                        lock.unlock();
+                        if (lock.isHeldByCurrentThread()) {
+                            lock.unlock();
+                        }
                     }
                 } else {
                     lock.lock();
@@ -186,7 +190,9 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                         activeCount++;
                         countedActive = true;
                     } finally {
-                        lock.unlock();
+                        if (lock.isHeldByCurrentThread()) {
+                            lock.unlock();
+                        }
                     }
                 }
 
@@ -207,7 +213,9 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                     try {
                         completedTaskCount++;
                     } finally {
-                        lock.unlock();
+                        if (lock.isHeldByCurrentThread()) {
+                            lock.unlock();
+                        }
                     }
                 }
             }
@@ -223,7 +231,9 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                     terminated();
                 }
             } finally {
-                lock.unlock();
+                if (lock.isHeldByCurrentThread()) {
+                    lock.unlock();
+                }
             }
         }
     }
@@ -248,7 +258,9 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                 terminatedCond.signalAll();
             }
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -270,7 +282,9 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
             }
             return remaining;
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -280,7 +294,9 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
         try {
             return shutdown;
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -290,7 +306,9 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
         try {
             return shutdown && !(workers.isEmpty() && isQueuesEmptyLocked());
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -300,7 +318,9 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
         try {
             return shutdown && workers.isEmpty() && isQueuesEmptyLocked();
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -315,7 +335,9 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
             }
             return true;
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -331,7 +353,9 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
             boolean removed = handoffQueue.remove(task) || workQueue.remove(task);
             return removed;
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -346,7 +370,9 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
         try {
             return workers.size();
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -356,7 +382,9 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
         try {
             return activeCount;
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -366,7 +394,9 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
         try {
             return largestPoolSize;
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -376,7 +406,9 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
         try {
             return completedTaskCount;
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -386,7 +418,9 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
         try {
             return completedTaskCount + activeCount + handoffQueue.size() + workQueue.size();
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -444,7 +478,9 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
             }
             return false;
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 

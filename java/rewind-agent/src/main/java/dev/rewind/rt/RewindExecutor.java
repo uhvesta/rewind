@@ -51,7 +51,9 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
             }
             enqueueLocked(command, RewindHooks.nanoTime());
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -68,7 +70,9 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
         try {
             notEmpty.signalAll();
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -134,7 +138,9 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
                     }
                     continue;
                 } finally {
-                    lock.unlock();
+                    if (lock.isHeldByCurrentThread()) {
+                        lock.unlock();
+                    }
                 }
                 if (task != null) {
                     task.run();
@@ -148,7 +154,9 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
                     terminatedCond.signalAll();
                 }
             } finally {
-                lock.unlock();
+                if (lock.isHeldByCurrentThread()) {
+                    lock.unlock();
+                }
             }
         }
     }
@@ -163,7 +171,9 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
                 terminatedCond.signalAll();
             }
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -187,7 +197,9 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
             }
             return remaining;
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -197,7 +209,9 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
         try {
             return shutdown;
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -207,7 +221,9 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
         try {
             return shutdown && activeWorkers == 0 && queue.isEmpty();
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -224,7 +240,9 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
             }
             return true;
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -294,7 +312,9 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
             }
             enqueueLocked(future, deadlineNs);
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -306,7 +326,9 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
             }
             enqueueLocked(future, nextDeadlineNs);
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -355,7 +377,9 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
                 if (done || cancelled) return;
                 runner = Thread.currentThread();
             } finally {
-                lock.unlock();
+                if (lock.isHeldByCurrentThread()) {
+                    lock.unlock();
+                }
             }
             boolean wasCancelled = false;
             try {
@@ -366,7 +390,9 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
                     try {
                         runner = null;
                     } finally {
-                        lock.unlock();
+                        if (lock.isHeldByCurrentThread()) {
+                            lock.unlock();
+                        }
                     }
                     if (!isCancelled() && !owner.isShutdown() && RewindScheduler.isActive()) {
                         long nextDeadline = periodNs > 0L
@@ -386,7 +412,9 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
                         doneCond.signalAll();
                     }
                 } finally {
-                    lock.unlock();
+                    if (lock.isHeldByCurrentThread()) {
+                        lock.unlock();
+                    }
                 }
             } catch (Throwable t) {
                 lock.lock();
@@ -398,7 +426,9 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
                         doneCond.signalAll();
                     }
                 } finally {
-                    lock.unlock();
+                    if (lock.isHeldByCurrentThread()) {
+                        lock.unlock();
+                    }
                 }
             } finally {
                 lock.lock();
@@ -406,7 +436,9 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
                     runner = null;
                     wasCancelled = cancelled;
                 } finally {
-                    lock.unlock();
+                    if (lock.isHeldByCurrentThread()) {
+                        lock.unlock();
+                    }
                 }
                 if (wasCancelled) {
                     // Prevent cancellation interrupt from leaking to the next task on this worker thread.
@@ -446,7 +478,9 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
                 }
                 doneCond.signalAll();
             } finally {
-                lock.unlock();
+                if (lock.isHeldByCurrentThread()) {
+                    lock.unlock();
+                }
             }
             if (toInterrupt != null) {
                 toInterrupt.interrupt();
@@ -462,7 +496,9 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
             try {
                 return cancelled;
             } finally {
-                lock.unlock();
+                if (lock.isHeldByCurrentThread()) {
+                    lock.unlock();
+                }
             }
         }
 
@@ -472,7 +508,9 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
             try {
                 return done;
             } finally {
-                lock.unlock();
+                if (lock.isHeldByCurrentThread()) {
+                    lock.unlock();
+                }
             }
         }
 
@@ -487,7 +525,9 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
                 if (error != null) throw new ExecutionException(error);
                 return value;
             } finally {
-                lock.unlock();
+                if (lock.isHeldByCurrentThread()) {
+                    lock.unlock();
+                }
             }
         }
 
@@ -504,7 +544,9 @@ public final class RewindExecutor extends AbstractExecutorService implements Sch
                 if (error != null) throw new ExecutionException(error);
                 return value;
             } finally {
-                lock.unlock();
+                if (lock.isHeldByCurrentThread()) {
+                    lock.unlock();
+                }
             }
         }
     }

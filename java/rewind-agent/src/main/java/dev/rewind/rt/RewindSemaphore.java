@@ -53,13 +53,15 @@ public class RewindSemaphore extends Semaphore {
             }
             this.permits -= permits;
         } finally {
-            if (enqueued) {
+            if (enqueued && lock.isHeldByCurrentThread()) {
                 waiters.remove(me);
                 if (this.permits > 0 && !waiters.isEmpty()) {
                     cond.signalAll();
                 }
             }
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -89,13 +91,15 @@ public class RewindSemaphore extends Semaphore {
             }
             this.permits -= permits;
         } finally {
-            if (enqueued) {
+            if (enqueued && lock.isHeldByCurrentThread()) {
                 waiters.remove(me);
                 if (this.permits > 0 && !waiters.isEmpty()) {
                     cond.signalAll();
                 }
             }
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
             if (interrupted) {
                 Thread.currentThread().interrupt();
             }
@@ -118,7 +122,9 @@ public class RewindSemaphore extends Semaphore {
             }
             return false;
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -149,13 +155,15 @@ public class RewindSemaphore extends Semaphore {
             this.permits -= permits;
             return true;
         } finally {
-            if (enqueued) {
+            if (enqueued && lock.isHeldByCurrentThread()) {
                 waiters.remove(me);
                 if (this.permits > 0 && !waiters.isEmpty()) {
                     cond.signalAll();
                 }
             }
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -174,7 +182,9 @@ public class RewindSemaphore extends Semaphore {
                 cond.signalAll();
             }
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -184,7 +194,9 @@ public class RewindSemaphore extends Semaphore {
         try {
             return permits;
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -196,7 +208,9 @@ public class RewindSemaphore extends Semaphore {
             permits = 0;
             return p;
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -207,7 +221,9 @@ public class RewindSemaphore extends Semaphore {
         try {
             permits -= reduction;
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -221,7 +237,9 @@ public class RewindSemaphore extends Semaphore {
         try {
             return !waiters.isEmpty();
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -230,7 +248,9 @@ public class RewindSemaphore extends Semaphore {
         try {
             return waiters.size();
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 
@@ -240,7 +260,9 @@ public class RewindSemaphore extends Semaphore {
         try {
             return new ArrayList<>(waiters);
         } finally {
-            lock.unlock();
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 }

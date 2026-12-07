@@ -259,6 +259,7 @@ public final class RewindScheduler {
     private volatile Thread activeJavaThread = null;
     private volatile ThreadState activeThreadState = null;
     private Thread watchdogThread = null;
+    private RewindExecutor commonPool = null;
 
     private RewindScheduler(SessionConfig config) {
         this.config = config;
@@ -441,6 +442,15 @@ public final class RewindScheduler {
 
     public boolean isAborted() {
         return aborted;
+    }
+
+    public RewindExecutor getOrCreateCommonPool() {
+        synchronized (schedLock) {
+            if (commonPool == null) {
+                commonPool = new RewindExecutor(4, null);
+            }
+            return commonPool;
+        }
     }
 
     public void checkStep(String loc, String op) {
@@ -1712,8 +1722,11 @@ public final class RewindScheduler {
     public SessionResult endSession(Throwable testFailure) {
         List<Thread> threadsToInterrupt = new ArrayList<>();
         List<Process> processesToDestroy = new ArrayList<>();
+        RewindExecutor poolToShutdown = null;
         SessionResult result;
         synchronized (schedLock) {
+            poolToShutdown = this.commonPool;
+            this.commonPool = null;
             if (!finished) {
                 finished = true;
                 aborted = true;
@@ -1778,6 +1791,13 @@ public final class RewindScheduler {
                 active = false;
                 externalBoundaryActive = false;
                 currentInstance = null;
+            }
+        }
+
+        if (poolToShutdown != null) {
+            try {
+                poolToShutdown.shutdownNow();
+            } catch (Throwable ignored) {
             }
         }
 
