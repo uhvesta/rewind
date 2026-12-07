@@ -10,9 +10,13 @@ initscript {
         }
     } else {
         val scriptDir = sourceFile?.parentFile
+        val rewindHome = System.getenv("REWIND_HOME")?.takeIf { it.isNotBlank() }
+            ?: "${System.getProperty("user.home")}/.rewind"
         val candidates = listOfNotNull(
+            scriptDir?.let { File(it, "../lib/rewind-gradle-plugin.jar") },
             scriptDir?.let { File(it, "../libs/rewind-gradle-plugin-0.1.0.jar") },
-            scriptDir?.let { File(it, "../../../build/libs/rewind-gradle-plugin-0.1.0.jar") }
+            scriptDir?.let { File(it, "../../../build/libs/rewind-gradle-plugin-0.1.0.jar") },
+            File(rewindHome, "lib/rewind-gradle-plugin.jar")
         )
         val found = candidates.firstOrNull { it.isFile }
         if (found != null) {

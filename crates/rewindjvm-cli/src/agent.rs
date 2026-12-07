@@ -100,8 +100,23 @@ pub fn find_agent_jar(cli_agent_jar: Option<&Path>, start_dir: &Path) -> Result<
         }
     }
 
+    // Check standard install.sh home location ($REWIND_HOME/lib or ~/.rewind/lib)
+    let rewind_home = env::var("REWIND_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var("HOME").ok().map(|h| PathBuf::from(h).join(".rewind")));
+    if let Some(home) = rewind_home {
+        for name in ["rewind-agent-all.jar", "rewind-agent.jar"] {
+            let cand = home.join("lib").join(name);
+            if cand.is_file() {
+                return Ok(fs_canon(&cand));
+            }
+        }
+    }
+
     bail!(
-        "could not locate rewind-agent.jar (checked --agent-jar, REWIND_AGENT_JAR, and java/rewind-agent/build/libs/rewind-agent-all.jar)"
+        "could not locate rewind-agent.jar (checked --agent-jar, REWIND_AGENT_JAR, ~/.rewind/lib/rewind-agent-all.jar, and java/rewind-agent/build/libs/rewind-agent-all.jar)"
     )
 }
 

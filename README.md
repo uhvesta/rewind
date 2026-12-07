@@ -4,24 +4,21 @@ Deterministic concurrency testing, virtual-clock simulation, exact SHA-256 `even
 
 ---
 
-## 1. Install the CLIs
+## 1. Install the CLIs & Gradle Init Script
+
+**One-liner (installs `rewindjvm`, `rewindpy`, `rewind-mcp`, the JVM agent jar, and the Gradle plugin + init script into `~/.rewind`):**
 
 ```bash
-# Install Rust CLIs + MCP server onto PATH (~/.cargo/bin)
+curl -fsSL https://raw.githubusercontent.com/uhvesta/rewind/main/install.sh | bash
+source ~/.rewind/env.sh
+```
+
+*(Pass `--with-plugins` via `bash -s -- --with-plugins` to also install plugins for any detected Claude Code / Copilot CLI / Antigravity installations.)*
+
+Or install just the Rust binaries with Cargo:
+
+```bash
 cargo install --git https://github.com/uhvesta/rewind.git rewindjvm-cli rewindpy-cli rewind-mcp
-```
-
-Or from a local clone (also builds the JVM agent jar and Gradle plugin):
-
-```bash
-./scripts/build_all.sh
-cargo install --path crates/rewindjvm-cli --path crates/rewindpy-cli --path crates/rewind-mcp
-```
-
-For JVM projects, build the agent jar (`java/rewind-agent/build/libs/rewind-agent-all.jar`) and point `REWIND_AGENT_JAR` to it (or let the Gradle plugin bundle it automatically):
-
-```bash
-(cd java && ./gradlew build shadowJar)
 ```
 
 ---
@@ -82,19 +79,14 @@ rewindjvm ls
 
 ### Add to a Gradle Project
 
-**Option A — Zero-edit init script (works on any external Gradle 8/9 build):**
+**Option A — Zero-edit init script (works on any external Gradle 8/9 build after `install.sh`):**
 
 ```bash
 # Run Level 2 deterministic task-order shuffling across subprojects
-./gradlew build --rerun-tasks --no-build-cache \
-  -I /path/to/rewind/java/rewind-gradle-plugin/src/main/resources/rewind-init.gradle.kts \
-  -Drewind.pluginJar=/path/to/rewind/java/rewind-gradle-plugin/build/libs/rewind-gradle-plugin-0.1.0.jar \
-  -Prewind.taskOrderSeed=42
+./gradlew -I ~/.rewind/gradle/rewind-init.gradle.kts build --rerun-tasks --no-build-cache -Prewind.taskOrderSeed=42
 
 # Run Level 1 single-test concurrency check
-./gradlew rewindCheck -Prewind.test=com.example.MyTest#myTest -Prewind.seeds=200 \
-  -I /path/to/rewind/java/rewind-gradle-plugin/src/main/resources/rewind-init.gradle.kts \
-  -Drewind.pluginJar=/path/to/rewind/java/rewind-gradle-plugin/build/libs/rewind-gradle-plugin-0.1.0.jar
+./gradlew -I ~/.rewind/gradle/rewind-init.gradle.kts rewindCheck -Prewind.test=com.example.MyTest#myTest -Prewind.seeds=200
 ```
 
 **Option B — Apply the `dev.rewind.jvm` plugin in your build:**
