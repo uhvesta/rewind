@@ -616,16 +616,14 @@ internal object RewindTaskSupport {
                 .sortedBy { it.relativeTo(dir).path }
                 .forEach { clsFile ->
                     val rel = clsFile.relativeTo(dir).path.removeSuffix(".class").replace(File.separatorChar, '.')
-                    if (filter != null) {
-                        if (rel.contains(filter)) {
+                    if (!isAbstractOrInterfaceClass(clsFile)) {
+                        if (filter == null || rel.contains(filter)) {
                             discovered.add(rel)
                         }
-                    } else if (!isAbstractOrInterfaceClass(clsFile)) {
-                        discovered.add(rel)
                     }
                 }
         }
-        if (filter != null) {
+        if (filter != null && !filter.endsWith(".")) {
             return discovered
         }
         val preferred = discovered.filter { fqn ->

@@ -10,6 +10,7 @@ import org.junit.rules.TestRule;
 import org.junit.rules.Timeout;
 import org.junit.runner.Description;
 import org.junit.runner.RunWith;
+import org.junit.runners.BlockJUnit4ClassRunner;
 import org.junit.runners.JUnit4;
 import org.junit.runners.model.Statement;
 
@@ -90,6 +91,19 @@ class JUnit4InvokerTest {
         }
     }
 
+    @RunWith(BlockJUnit4ClassRunner.class)
+    public static class RunWithBlockRunnerAndTimeoutRuleTarget {
+        static Thread executionThread;
+
+        @Rule
+        public Timeout timeout = new Timeout(5, TimeUnit.SECONDS);
+
+        @Test
+        public void runsOnCallerThread() {
+            executionThread = Thread.currentThread();
+        }
+    }
+
     @org.junit.jupiter.api.Test
     void runsJUnit4MethodWithRulesAndStrippedTimeout() throws Throwable {
         SampleJUnit4Target.EVENTS.clear();
@@ -122,5 +136,12 @@ class JUnit4InvokerTest {
         assertTrue(JUnit4Invoker.tryRun(IgnoredJUnit4Target.class, null));
         assertTrue(JUnit4Invoker.tryRun(IgnoredJUnit4Target.class, "shouldNotRunTest"));
         assertTrue(JUnit4Invoker.tryRun(IgnoredRunWithJUnit4Target.class, null));
+    }
+
+    @org.junit.jupiter.api.Test
+    void runsRunWithBlockJUnit4ClassRunnerWithTimeoutRuleOnCallerThread() throws Throwable {
+        RunWithBlockRunnerAndTimeoutRuleTarget.executionThread = null;
+        assertTrue(JUnit4Invoker.tryRun(RunWithBlockRunnerAndTimeoutRuleTarget.class, null));
+        assertSame(Thread.currentThread(), RunWithBlockRunnerAndTimeoutRuleTarget.executionThread);
     }
 }

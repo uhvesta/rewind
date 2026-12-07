@@ -388,7 +388,7 @@ public final class RewindExecutor extends AbstractExecutorService {
         }
     }
 
-    private static final class RewindScheduledFuture<V> implements RunnableScheduledFuture<V> {
+    private static final class RewindScheduledFuture<V> implements RunnableScheduledFuture<V>, RewindCooperativeFuture {
         private final RewindExecutor owner;
         private final Callable<V> callable;
         private volatile long deadlineNs;

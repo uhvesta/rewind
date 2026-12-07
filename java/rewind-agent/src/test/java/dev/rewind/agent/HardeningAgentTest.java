@@ -23,6 +23,7 @@ import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 
+import java.io.InputStream;
 import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -33,11 +34,16 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+
+import org.junit.runners.model.Statement;
+import org.junit.runners.model.TestTimedOutException;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -576,6 +582,198 @@ class HardeningAgentTest {
 
         cw.visitEnd();
         return cw.toByteArray();
+    }
+
+    public static class EmptyTarget {
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void futureGetAndFutureTaskGetAreRewrittenToCooperativeHooks(@TempDir Path dir) throws Exception {
+        String internalName = "sample/FutureGetSample";
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+
+        MethodVisitor ifaceGet = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "ifaceGet", "(Ljava/util/concurrent/Future;)Ljava/lang/Object;", null, null);
+        ifaceGet.visitCode();
+        ifaceGet.visitVarInsn(Opcodes.ALOAD, 0);
+        ifaceGet.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/concurrent/Future", "get", "()Ljava/lang/Object;", true);
+        ifaceGet.visitInsn(Opcodes.ARETURN);
+        ifaceGet.visitMaxs(1, 1);
+        ifaceGet.visitEnd();
+
+        MethodVisitor ifaceTimed = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "ifaceTimedGet", "(Ljava/util/concurrent/Future;JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;", null, null);
+        ifaceTimed.visitCode();
+        ifaceTimed.visitVarInsn(Opcodes.ALOAD, 0);
+        ifaceTimed.visitVarInsn(Opcodes.LLOAD, 1);
+        ifaceTimed.visitVarInsn(Opcodes.ALOAD, 3);
+        ifaceTimed.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/concurrent/Future", "get",
+                "(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;", true);
+        ifaceTimed.visitInsn(Opcodes.ARETURN);
+        ifaceTimed.visitMaxs(4, 4);
+        ifaceTimed.visitEnd();
+
+        MethodVisitor taskGet = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "taskGet", "(Ljava/util/concurrent/FutureTask;)Ljava/lang/Object;", null, null);
+        taskGet.visitCode();
+        taskGet.visitVarInsn(Opcodes.ALOAD, 0);
+        taskGet.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/concurrent/FutureTask", "get", "()Ljava/lang/Object;", false);
+        taskGet.visitInsn(Opcodes.ARETURN);
+        taskGet.visitMaxs(1, 1);
+        taskGet.visitEnd();
+
+        emitMethodRef(cw, "futureGetRef", "()Ljava/util/function/Function;", "apply", "()Ljava/util/function/Function;",
+                Type.getMethodType("(Ljava/lang/Object;)Ljava/lang/Object;"),
+                new Handle(Opcodes.H_INVOKEINTERFACE, "java/util/concurrent/Future", "get", "()Ljava/lang/Object;", true),
+                Type.getMethodType("(Ljava/util/concurrent/Future;)Ljava/lang/Object;"));
+
+        cw.visitEnd();
+
+        byte[] transformed = new RewindClassTransformer().transform(
+                null, HardeningAgentTest.class.getClassLoader(), internalName, null, null, cw.toByteArray()
+        );
+        assertNotNull(transformed);
+        Class<?> sample = defineClass("sample.FutureGetSample", transformed, HardeningAgentTest.class.getClassLoader());
+
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("future-rewrite");
+        cfg.seed = 61L;
+        cfg.unmanagedBlockMs = 120L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            FutureTask<String> t1 = new FutureTask<>(() -> {
+                RewindHooks.threadSleep(30L, "HardeningAgentTest.java", 640);
+                return "v1";
+            });
+            RewindThread w1 = new RewindThread(t1);
+            w1.start();
+            assertEquals("v1", sample.getMethod("ifaceGet", Future.class).invoke(null, t1));
+            RewindHooks.threadJoin(w1, "HardeningAgentTest.java", 646);
+
+            FutureTask<String> t2 = new FutureTask<>(() -> {
+                RewindHooks.threadSleep(15L, "HardeningAgentTest.java", 649);
+                return "v2";
+            });
+            RewindThread w2 = new RewindThread(t2);
+            w2.start();
+            assertEquals("v2", sample.getMethod("ifaceTimedGet", Future.class, long.class, TimeUnit.class)
+                    .invoke(null, t2, 100L, TimeUnit.MILLISECONDS));
+            RewindHooks.threadJoin(w2, "HardeningAgentTest.java", 656);
+
+            FutureTask<String> t3 = new FutureTask<>(() -> "v3");
+            RewindThread w3 = new RewindThread(t3);
+            w3.start();
+            assertEquals("v3", sample.getMethod("taskGet", FutureTask.class).invoke(null, t3));
+            RewindHooks.threadJoin(w3, "HardeningAgentTest.java", 662);
+
+            Function<Future<String>, String> ref = (Function<Future<String>, String>) sample.getMethod("futureGetRef").invoke(null);
+            FutureTask<String> t4 = new FutureTask<>(() -> "v4");
+            RewindThread w4 = new RewindThread(t4);
+            w4.start();
+            assertEquals("v4", ref.apply(t4));
+            RewindHooks.threadJoin(w4, "HardeningAgentTest.java", 668);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    @Test
+    void failOnTimeoutIsInstrumentedAndRunsTimeLimitedTestOnRewindThread(@TempDir Path dir) throws Throwable {
+        RewindClassTransformer transformer = new RewindClassTransformer();
+        ClassLoader parent = HardeningAgentTest.class.getClassLoader();
+        String[] failOnTimeoutInternalNames = {
+                "org/junit/internal/runners/statements/FailOnTimeout",
+                "org/junit/internal/runners/statements/FailOnTimeout$1",
+                "org/junit/internal/runners/statements/FailOnTimeout$Builder",
+                "org/junit/internal/runners/statements/FailOnTimeout$CallableStatement"
+        };
+        java.util.Map<String, byte[]> transformedClasses = new java.util.HashMap<>();
+        for (String internal : failOnTimeoutInternalNames) {
+            try (InputStream in = parent.getResourceAsStream(internal + ".class")) {
+                assertNotNull(in, "Missing class resource: " + internal);
+                byte[] orig = in.readAllBytes();
+                byte[] transformed = transformer.transform(null, parent, internal, null, null, orig);
+                assertNotNull(transformed, "FailOnTimeout must not be excluded from instrumentation: " + internal);
+                transformedClasses.put(internal.replace('/', '.'), transformed);
+            }
+        }
+
+        ClassLoader childFirstLoader = new ClassLoader(parent) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                synchronized (getClassLoadingLock(name)) {
+                    Class<?> loaded = findLoadedClass(name);
+                    if (loaded == null) {
+                        byte[] bytes = transformedClasses.get(name);
+                        if (bytes != null) {
+                            loaded = defineClass(name, bytes, 0, bytes.length);
+                        } else {
+                            return super.loadClass(name, resolve);
+                        }
+                    }
+                    if (resolve) {
+                        resolveClass(loaded);
+                    }
+                    return loaded;
+                }
+            }
+        };
+
+        Class<?> failOnTimeoutCls = Class.forName("org.junit.internal.runners.statements.FailOnTimeout", true, childFirstLoader);
+        Object builder = failOnTimeoutCls.getMethod("builder").invoke(null);
+        builder.getClass().getMethod("withTimeout", long.class, TimeUnit.class).invoke(builder, 50L, TimeUnit.MILLISECONDS);
+        Method buildMethod = builder.getClass().getMethod("build", Statement.class);
+
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("fail-on-timeout");
+        cfg.seed = 67L;
+        cfg.unmanagedBlockMs = 150L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            AtomicReference<Thread> capturedThread = new AtomicReference<>();
+            Statement fastStmt = new Statement() {
+                @Override
+                public void evaluate() throws Throwable {
+                    capturedThread.set(Thread.currentThread());
+                    RewindHooks.threadSleep(10L, "HardeningAgentTest.java", 725);
+                }
+            };
+            Statement fotPass = (Statement) buildMethod.invoke(builder, fastStmt);
+            fotPass.evaluate();
+            assertInstanceOf(RewindThread.class, capturedThread.get());
+
+            Statement slowStmt = new Statement() {
+                @Override
+                public void evaluate() throws Throwable {
+                    try {
+                        RewindHooks.threadSleep(500L, "HardeningAgentTest.java", 735);
+                    } catch (InterruptedException ignored) {
+                    }
+                }
+            };
+            Statement fotTimeout = (Statement) buildMethod.invoke(builder, slowStmt);
+            Throwable thrown = assertThrows(Throwable.class, fotTimeout::evaluate);
+            Throwable root = thrown instanceof java.lang.reflect.InvocationTargetException ? thrown.getCause() : thrown;
+            assertInstanceOf(TestTimedOutException.class, root);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    @Test
+    void runTargetSkipsEmptyJunitClassInJunitModeAndThrowsInAutoMode() {
+        assertDoesNotThrow(() -> RewindRunner.runTarget(EmptyTarget.class.getName(), "junit"));
+        assertThrows(NoSuchMethodException.class, () -> RewindRunner.runTarget(EmptyTarget.class.getName(), "auto"));
     }
 
     private static List<String> collectHookCalls(byte[] classBytes) {

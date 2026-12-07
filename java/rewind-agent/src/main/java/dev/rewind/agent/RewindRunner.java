@@ -100,7 +100,8 @@ public final class RewindRunner {
 
         Class<?> clazz = Class.forName(className);
 
-        if (methodName == null && !"junit".equals(targetKind)) {
+        boolean junitMode = "junit".equals(targetKind);
+        if (methodName == null && !junitMode) {
             try {
                 Method mainMethod = clazz.getMethod("main", String[].class);
                 mainMethod.invoke(null, (Object) new String[0]);
@@ -127,6 +128,10 @@ public final class RewindRunner {
 
         if (methodName == null) {
             if (!runJupiterFallbackClass(clazz)) {
+                if (junitMode) {
+                    System.err.println("[rewind-runner] Skipping JUnit class with 0 tests: " + className);
+                    return;
+                }
                 throw new NoSuchMethodException("No main(String[]) or @Test methods in " + className);
             }
             return;

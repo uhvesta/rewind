@@ -377,15 +377,25 @@ class RewindPluginTest {
 
         writeClassHeader("com/example", "Helper", 0x0021)
         writeClassHeader("com/example", "AbstractFooTest", 0x0421)
+        writeClassHeader("com/example", "FooInterface", 0x0601)
         writeClassHeader("com/example", "FooTest", 0x0021)
         writeClassHeader("com/example", "BarTests", 0x0021)
         writeClassHeader("com/example", "BazSpec", 0x0021)
         writeClassHeader("com/example", "QuxIT", 0x0021)
         writeClassHeader("com/example", "FooTest\$Inner", 0x0021)
+        writeClassHeader("com/other", "OtherTest", 0x0021)
 
         assertEquals(
-            listOf("com.example.BarTests", "com.example.BazSpec", "com.example.FooTest", "com.example.QuxIT"),
+            listOf("com.example.BarTests", "com.example.BazSpec", "com.example.FooTest", "com.example.QuxIT", "com.other.OtherTest"),
             RewindTaskSupport.discoverTargets(listOf(classesDir), null)
+        )
+        assertEquals(
+            listOf("com.example.BarTests", "com.example.BazSpec", "com.example.FooTest", "com.example.QuxIT"),
+            RewindTaskSupport.discoverTargets(listOf(classesDir), "com.example.")
+        )
+        assertEquals(
+            listOf("com.example.FooTest"),
+            RewindTaskSupport.discoverTargets(listOf(classesDir), "Foo")
         )
         assertEquals(
             listOf("com.example.Helper"),

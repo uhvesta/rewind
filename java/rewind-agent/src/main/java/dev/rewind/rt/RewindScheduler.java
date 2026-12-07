@@ -123,6 +123,7 @@ public final class RewindScheduler {
         int clinitDepth = 0;
         int consecutiveSteps = 0;
         int spinStepCount = 0;
+        int nonSpinSteps = 0;
         volatile boolean waitingInScheduler = false;
         volatile boolean yieldedByWatchdog = false;
         final Condition turnCond;
@@ -1316,6 +1317,60 @@ public final class RewindScheduler {
         }
     }
 
+    public boolean hasConditionWaiters(Object lockObj, Object condObj) {
+        schedLock.lock();
+        try {
+            ThreadState me = threadMap.get(Thread.currentThread());
+            VirtualLock lock = locks.get(lockObj);
+            if (me == null || lock == null || lock.owner != me) {
+                throw new IllegalMonitorStateException();
+            }
+            VirtualCondition vc = conditions.get(condObj);
+            return vc != null && !vc.waiters.isEmpty();
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    public int getConditionWaitQueueLength(Object lockObj, Object condObj) {
+        schedLock.lock();
+        try {
+            ThreadState me = threadMap.get(Thread.currentThread());
+            VirtualLock lock = locks.get(lockObj);
+            if (me == null || lock == null || lock.owner != me) {
+                throw new IllegalMonitorStateException();
+            }
+            VirtualCondition vc = conditions.get(condObj);
+            return vc != null ? vc.waiters.size() : 0;
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    public java.util.Collection<Thread> getConditionWaitingThreads(Object lockObj, Object condObj) {
+        schedLock.lock();
+        try {
+            ThreadState me = threadMap.get(Thread.currentThread());
+            VirtualLock lock = locks.get(lockObj);
+            if (me == null || lock == null || lock.owner != me) {
+                throw new IllegalMonitorStateException();
+            }
+            VirtualCondition vc = conditions.get(condObj);
+            if (vc == null || vc.waiters.isEmpty()) {
+                return Collections.emptyList();
+            }
+            List<Thread> result = new ArrayList<>(vc.waiters.size());
+            for (ThreadState ts : vc.waiters) {
+                if (ts.javaThread != null) {
+                    result.add(ts.javaThread);
+                }
+            }
+            return result;
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
     public VirtualCondition createCondition(Object condObj, Object lockObj) {
         schedLock.lock();
         try {
@@ -1708,6 +1763,7 @@ public final class RewindScheduler {
             ThreadState me = requireManagedThreadLocked();
             if (me == null) return;
             checkAbortedLocked();
+            me.nonSpinSteps = 0;
             me.spinStepCount++;
             spinSinceProgress++;
             if (config.strategy == Strategy.PCT && me.clinitDepth == 0) {
@@ -1735,6 +1791,7 @@ public final class RewindScheduler {
             ThreadState me = requireManagedThreadLocked();
             if (me == null) return;
             checkAbortedLocked();
+            me.nonSpinSteps = 0;
             me.spinStepCount++;
             spinSinceProgress++;
             if (config.strategy == Strategy.PCT && me.clinitDepth == 0) {
@@ -1828,6 +1885,7 @@ public final class RewindScheduler {
         if (me == null || aborted || finished) {
             return;
         }
+        me.nonSpinSteps = 0;
         me.spinStepCount++;
         consecutiveClockPolls++;
         if (consecutiveClockPolls >= 32) {
@@ -1835,7 +1893,7 @@ public final class RewindScheduler {
             spinSinceProgress = 0;
             me.spinStepCount = 0;
             long deltaNs = hasAnyTimedWaitersLocked()
-                    ? Math.max(0L, findMinWakeTimeLocked() - virtualTimeNs)
+                    ? Math.min(Math.max(0L, findMinWakeTimeLocked() - virtualTimeNs), 10_000_000L)
                     : 5_000_000L;
             advanceVirtualClockLocked(deltaNs);
             emitEventLocked(step, me.tid, EventKind.CLOCK_JUMP, "advance", "",
@@ -2162,6 +2220,94 @@ public final class RewindScheduler {
         }
     }
 
+    public boolean awaitFuture(
+            java.util.concurrent.Future<?> future,
+            boolean timed,
+            long timeoutNs,
+            boolean interruptible,
+            String loc
+    ) throws InterruptedException {
+        if (!active) return future.isDone();
+        if (interruptible && Thread.interrupted()) {
+            throw new InterruptedException();
+        }
+        schedLock.lock();
+        try {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null) return future.isDone();
+            checkAbortedLocked();
+            if (future.isDone()) {
+                return true;
+            }
+            if (timed && timeoutNs <= 0L) {
+                yieldPointLocked(me, EventKind.STEP, "future.await.expired", loc, "", "", ScheduleCodec.KIND_YIELD);
+                return future.isDone();
+            }
+            long deadline = timed ? satAdd(virtualTimeNs, timeoutNs) : Long.MAX_VALUE;
+            boolean interruptedWhileWaiting = false;
+            while (!future.isDone()) {
+                if (timed && virtualTimeNs >= deadline) {
+                    return false;
+                }
+                if (interruptible && Thread.interrupted()) {
+                    throw new InterruptedException();
+                }
+                List<ThreadState> runnable = collectRunnableLocked();
+                if (runnable.size() > 1) {
+                    if (timed) {
+                        me.nonSpinSteps = 0;
+                        me.spinStepCount++;
+                        spinSinceProgress++;
+                    }
+                    if (config.strategy == Strategy.PCT && me.clinitDepth == 0) {
+                        lowestBand -= 1L;
+                        me.pctBand = lowestBand;
+                        me.pctSubprio = 0L;
+                        me.consecutiveSteps = 0;
+                    }
+                    yieldPointLocked(me, EventKind.STEP, "future.await", loc, "", "", ScheduleCodec.KIND_YIELD);
+                } else if (timed || hasAnyTimedWaitersLocked()) {
+                    long stepNs = timed ? Math.max(1L, deadline - virtualTimeNs) : Long.MAX_VALUE;
+                    if (hasAnyTimedWaitersLocked()) {
+                        long untilWake = Math.max(1L, findMinWakeTimeLocked() - virtualTimeNs);
+                        stepNs = Math.min(stepNs, untilWake);
+                    }
+                    me.status = ThreadStatus.BLOCKED;
+                    me.waitingForResource = "future.wait";
+                    me.hasTimeout = true;
+                    me.wakeTimeNs = satAdd(virtualTimeNs, stepNs);
+                    try {
+                        yieldPointLocked(me, EventKind.SYNC_BLOCK, "future.await", loc, "", "", ScheduleCodec.KIND_YIELD);
+                    } finally {
+                        me.hasTimeout = false;
+                        me.waitingForResource = null;
+                    }
+                } else {
+                    me.status = ThreadStatus.BLOCKED;
+                    me.waitingForResource = "future.wait";
+                    me.hasTimeout = false;
+                    try {
+                        yieldPointLocked(me, EventKind.SYNC_BLOCK, "future.await", loc, "", "", ScheduleCodec.KIND_YIELD);
+                    } finally {
+                        me.waitingForResource = null;
+                    }
+                }
+                if (Thread.interrupted()) {
+                    if (interruptible) {
+                        throw new InterruptedException();
+                    }
+                    interruptedWhileWaiting = true;
+                }
+            }
+            if (interruptedWhileWaiting) {
+                Thread.currentThread().interrupt();
+            }
+            return true;
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
     public long nextUserSeed() {
         if (!active) return System.nanoTime();
         schedLock.lock();
@@ -2321,9 +2467,14 @@ public final class RewindScheduler {
 
         emitEventLocked(step, me.tid, kind, op, loc, res, detail);
 
+        boolean isSpinOp = kind == EventKind.STEP
+                && ("thread.yield".equals(op)
+                || "thread.onSpinWait".equals(op)
+                || "future.await".equals(op));
         if (me.status == ThreadStatus.BLOCKED) {
             me.consecutiveSteps = 0;
             me.spinStepCount = 0;
+            me.nonSpinSteps = 0;
             spinSinceProgress = 0;
             consecutiveClockPolls = 0;
         } else {
@@ -2333,8 +2484,17 @@ public final class RewindScheduler {
                     || kind == EventKind.SLEEP
                     || kind == EventKind.EXTERNAL_IO) {
                 me.spinStepCount = 0;
+                me.nonSpinSteps = 0;
                 spinSinceProgress = 0;
                 consecutiveClockPolls = 0;
+            } else if (isSpinOp) {
+                me.nonSpinSteps = 0;
+            } else if (kind == EventKind.STEP || kind == EventKind.MEM_READ || kind == EventKind.MEM_WRITE) {
+                me.nonSpinSteps++;
+                if (me.nonSpinSteps >= 8) {
+                    me.spinStepCount = 0;
+                    consecutiveClockPolls = 0;
+                }
             }
             me.consecutiveSteps++;
             if (config.strategy == Strategy.PCT
@@ -2487,7 +2647,7 @@ public final class RewindScheduler {
             }
             if (hasAnyTimedWaitersLocked()) {
                 long minWake = findMinWakeTimeLocked();
-                deltaNs = Math.max(0L, minWake - virtualTimeNs);
+                deltaNs = Math.min(Math.max(0L, minWake - virtualTimeNs), 10_000_000L);
                 advanceVirtualClockLocked(deltaNs);
                 decisionKind = ScheduleCodec.KIND_CLOCK_JUMP;
                 emitEventLocked(step, "T" + activeTid, EventKind.CLOCK_JUMP, "advance", "",

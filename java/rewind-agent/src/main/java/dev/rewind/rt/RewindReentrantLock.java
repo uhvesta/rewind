@@ -1,5 +1,6 @@
 package dev.rewind.rt;
 
+import java.util.Collection;
 import java.util.Date;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
@@ -124,6 +125,50 @@ public class RewindReentrantLock extends ReentrantLock {
     @Override
     public Condition newCondition() {
         return new RewindCondition(this, super.newCondition());
+    }
+
+    private RewindCondition requireOwnedCondition(Condition condition) {
+        if (condition == null) {
+            throw new NullPointerException();
+        }
+        if (!(condition instanceof RewindCondition)) {
+            throw new IllegalArgumentException("not owner");
+        }
+        RewindCondition rc = (RewindCondition) condition;
+        if (rc.lock != this) {
+            throw new IllegalArgumentException("not owner");
+        }
+        return rc;
+    }
+
+    @Override
+    public boolean hasWaiters(Condition condition) {
+        RewindCondition rc = requireOwnedCondition(condition);
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null && RewindScheduler.isActive()) {
+            return sched.hasConditionWaiters(this, rc);
+        }
+        return super.hasWaiters(rc.fallback);
+    }
+
+    @Override
+    public int getWaitQueueLength(Condition condition) {
+        RewindCondition rc = requireOwnedCondition(condition);
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null && RewindScheduler.isActive()) {
+            return sched.getConditionWaitQueueLength(this, rc);
+        }
+        return super.getWaitQueueLength(rc.fallback);
+    }
+
+    @Override
+    protected Collection<Thread> getWaitingThreads(Condition condition) {
+        RewindCondition rc = requireOwnedCondition(condition);
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null && RewindScheduler.isActive()) {
+            return sched.getConditionWaitingThreads(this, rc);
+        }
+        return super.getWaitingThreads(rc.fallback);
     }
 
     private static final StackWalker STACK_WALKER = StackWalker.getInstance();

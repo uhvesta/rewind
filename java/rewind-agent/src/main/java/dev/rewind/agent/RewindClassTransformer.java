@@ -87,6 +87,21 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             "kotlin/"
     };
 
+    private static final Set<String> FUTURE_INTERFACE_OWNERS = Set.of(
+            "java/util/concurrent/Future",
+            "java/util/concurrent/ScheduledFuture",
+            "java/util/concurrent/RunnableFuture",
+            "java/util/concurrent/RunnableScheduledFuture"
+    );
+
+    private static final Set<String> FUTURE_CONCRETE_OWNERS = Set.of(
+            "java/util/concurrent/FutureTask",
+            "java/util/concurrent/ForkJoinTask",
+            "java/util/concurrent/RecursiveTask",
+            "java/util/concurrent/RecursiveAction",
+            "java/util/concurrent/CountedCompleter"
+    );
+
     private static final Set<String> ATOMIC_OWNERS = Set.of(
             "java/util/concurrent/atomic/AtomicInteger",
             "java/util/concurrent/atomic/AtomicLong",
@@ -163,6 +178,10 @@ public final class RewindClassTransformer implements ClassFileTransformer {
     }
 
     private static boolean isExcluded(String internalName) {
+        if ("org/junit/internal/runners/statements/FailOnTimeout".equals(internalName)
+                || internalName.startsWith("org/junit/internal/runners/statements/FailOnTimeout$")) {
+            return false;
+        }
         if (internalName.contains("$MockitoMock$")
                 || internalName.contains("$ByteBuddy$")
                 || internalName.contains("$$EnhancerBy")
@@ -769,6 +788,16 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                                 "(Ljava/util/concurrent/CompletableFuture;)Ljava/lang/Object;", false);
                     }
                 }
+                if (FUTURE_CONCRETE_OWNERS.contains(owner)
+                        && "get".equals(name) && "()Ljava/lang/Object;".equals(desc)) {
+                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "futureGet",
+                            "(Ljava/util/concurrent/Future;)Ljava/lang/Object;", false);
+                }
+            }
+            if (tag == Opcodes.H_INVOKEINTERFACE && FUTURE_INTERFACE_OWNERS.contains(owner)
+                    && "get".equals(name) && "()Ljava/lang/Object;".equals(desc)) {
+                return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "futureGet",
+                        "(Ljava/util/concurrent/Future;)Ljava/lang/Object;", false);
             }
             return h;
         }
@@ -915,6 +944,23 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     pushFileLine();
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "cfJoin",
                             "(Ljava/util/concurrent/CompletableFuture;Ljava/lang/String;I)Ljava/lang/Object;", false);
+                    return;
+                }
+            }
+
+            // Future.get() / Future.get(long, TimeUnit) / FutureTask.get(...) -> cooperative parking
+            if ((opcode == Opcodes.INVOKEINTERFACE && FUTURE_INTERFACE_OWNERS.contains(owner))
+                    || (opcode == Opcodes.INVOKEVIRTUAL && FUTURE_CONCRETE_OWNERS.contains(owner))) {
+                if ("get".equals(name) && "()Ljava/lang/Object;".equals(descriptor)) {
+                    pushFileLine();
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "futureGet",
+                            "(Ljava/util/concurrent/Future;Ljava/lang/String;I)Ljava/lang/Object;", false);
+                    return;
+                }
+                if ("get".equals(name) && "(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;".equals(descriptor)) {
+                    pushFileLine();
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "futureGet",
+                            "(Ljava/util/concurrent/Future;JLjava/util/concurrent/TimeUnit;Ljava/lang/String;I)Ljava/lang/Object;", false);
                     return;
                 }
             }

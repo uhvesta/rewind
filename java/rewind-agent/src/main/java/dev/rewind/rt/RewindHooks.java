@@ -24,6 +24,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadLocalRandom;
@@ -1114,6 +1115,68 @@ public final class RewindHooks {
             // interruptible=false never throws InterruptedException
         }
         return cf.join();
+    }
+
+    public static <T> T futureGet(Future<T> future) throws InterruptedException, ExecutionException {
+        return futureGet(future, "", 0);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static <T> T futureGet(Future<T> future, String sourceFile, int line)
+            throws InterruptedException, ExecutionException {
+        if (future instanceof CompletableFuture<?>) {
+            return cfGet((CompletableFuture<T>) future, sourceFile, line);
+        }
+        if (!RewindScheduler.isActive() || future instanceof RewindCooperativeFuture) {
+            return future.get();
+        }
+        if (Thread.interrupted()) {
+            throw new InterruptedException();
+        }
+        if (future.isDone()) {
+            return future.get();
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) {
+            return future.get();
+        }
+        sched.awaitFuture(future, false, 0L, true, fileLoc(sourceFile, line));
+        return future.get();
+    }
+
+    public static <T> T futureGet(Future<T> future, long timeout, TimeUnit unit)
+            throws InterruptedException, ExecutionException, TimeoutException {
+        return futureGet(future, timeout, unit, "", 0);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static <T> T futureGet(Future<T> future, long timeout, TimeUnit unit, String sourceFile, int line)
+            throws InterruptedException, ExecutionException, TimeoutException {
+        if (future instanceof CompletableFuture<?>) {
+            return cfGet((CompletableFuture<T>) future, timeout, unit, sourceFile, line);
+        }
+        if (!RewindScheduler.isActive() || future instanceof RewindCooperativeFuture) {
+            return future.get(timeout, unit);
+        }
+        if (Thread.interrupted()) {
+            throw new InterruptedException();
+        }
+        if (future.isDone()) {
+            return future.get(timeout, unit);
+        }
+        long timeoutNs = unit.toNanos(timeout);
+        if (timeoutNs <= 0L) {
+            throw new TimeoutException();
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) {
+            return future.get(timeout, unit);
+        }
+        boolean done = sched.awaitFuture(future, true, timeoutNs, true, fileLoc(sourceFile, line));
+        if (!done && !future.isDone()) {
+            throw new TimeoutException();
+        }
+        return future.get();
     }
 
     public static void onThreadBodyEnter() {

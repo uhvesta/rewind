@@ -11,11 +11,14 @@ import java.nio.channels.Selector;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Condition;
@@ -287,6 +290,191 @@ class HardeningRtTest {
             // but well under the 10s step-0 startup grace.
             java.util.concurrent.locks.LockSupport.parkNanos(250_000_000L);
             assertFalse(sched.isAborted(), "Step-0 startup grace must prevent unmanaged_blocking during setup");
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    @Test
+    void spinAndPollClockJumpsAreCappedAndNormalStepsDoNotJumpToDaemonTimers(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("clock-jump-cap");
+        cfg.seed = 41L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            long startNs = sched.nanoTime();
+            AtomicBoolean stopDaemon = new AtomicBoolean(false);
+            RewindThread daemonTimer = new RewindThread(() -> {
+                try {
+                    if (!stopDaemon.get()) {
+                        RewindHooks.threadSleep(60_000L, "HardeningRtTest.java", 311);
+                    }
+                } catch (InterruptedException ignored) {
+                }
+            });
+            daemonTimer.setDaemon(true);
+            daemonTimer.start();
+
+            // Let daemonTimer reach its 60s sleep
+            for (int i = 0; i < 4; i++) {
+                RewindHooks.threadYield("HardeningRtTest.java", 320);
+            }
+
+            // 1) Normal non-blocking steps interspersed with occasional nanoTime() calls must NOT advance clock
+            long beforeNormalNs = sched.nanoTime();
+            for (int i = 0; i < 40; i++) {
+                for (int s = 0; s < 10; s++) {
+                    RewindHooks.onFieldAccess("Sample", "value", false, "HardeningRtTest.java", 327);
+                }
+                sched.nanoTime();
+            }
+            assertTrue(sched.nanoTime() - beforeNormalNs < 1_000_000L,
+                    "Normal non-blocking code with occasional nanoTime() must not trigger CLOCK_JUMP");
+
+            // 2) Explicit spin/poll loop must cap each incremental jump to <= 10ms, NOT leap straight to 60s!
+            for (int i = 0; i < 40; i++) {
+                RewindHooks.onSpinWait("HardeningRtTest.java", 335);
+            }
+            long afterSpinNs = sched.nanoTime();
+            long elapsedAfterSpin = afterSpinNs - startNs;
+            assertTrue(elapsedAfterSpin >= 10_000_000L && elapsedAfterSpin < 100_000_000L,
+                    "Spin jump while runnable threads exist must be capped at 10ms increments, got " + elapsedAfterSpin);
+
+            for (int i = 0; i < 40; i++) {
+                sched.nanoTime();
+            }
+            long elapsedAfterPoll = sched.nanoTime() - startNs;
+            assertTrue(elapsedAfterPoll < 200_000_000L,
+                    "Poll jump while runnable threads exist must be capped at 10ms increments, got " + elapsedAfterPoll);
+
+            stopDaemon.set(true);
+            daemonTimer.interrupt();
+            RewindHooks.threadJoin(daemonTimer, "HardeningRtTest.java", 350);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    private static final class InspectableLock extends RewindReentrantLock {
+        Collection<Thread> waitingThreads(Condition c) {
+            return getWaitingThreads(c);
+        }
+    }
+
+    @Test
+    void reentrantLockConditionInspectionMethodsReflectVirtualWaiters(@TempDir Path dir) throws Exception {
+        // Inactive session fallback
+        InspectableLock inactiveLock = new InspectableLock();
+        Condition inactiveCond = inactiveLock.newCondition();
+        inactiveLock.lock();
+        try {
+            assertFalse(inactiveLock.hasWaiters(inactiveCond));
+            assertEquals(0, inactiveLock.getWaitQueueLength(inactiveCond));
+            assertTrue(inactiveLock.waitingThreads(inactiveCond).isEmpty());
+        } finally {
+            inactiveLock.unlock();
+        }
+
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("cond-inspect");
+        cfg.seed = 43L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            InspectableLock lock = new InspectableLock();
+            Condition cond = lock.newCondition();
+            Condition otherCond = new RewindReentrantLock().newCondition();
+
+            assertThrows(NullPointerException.class, () -> lock.hasWaiters(null));
+            assertThrows(IllegalArgumentException.class, () -> lock.hasWaiters(otherCond));
+            assertThrows(IllegalArgumentException.class, () -> lock.getWaitQueueLength(otherCond));
+            assertThrows(IllegalArgumentException.class, () -> lock.waitingThreads(otherCond));
+            assertThrows(IllegalMonitorStateException.class, () -> lock.hasWaiters(cond));
+            assertThrows(IllegalMonitorStateException.class, () -> lock.getWaitQueueLength(cond));
+            assertThrows(IllegalMonitorStateException.class, () -> lock.waitingThreads(cond));
+
+            lock.lock();
+            try {
+                assertFalse(lock.hasWaiters(cond));
+                assertEquals(0, lock.getWaitQueueLength(cond));
+                assertTrue(lock.waitingThreads(cond).isEmpty());
+            } finally {
+                lock.unlock();
+            }
+
+            RewindCountDownLatch enteredAwait = new RewindCountDownLatch(1);
+            RewindThread waiter = new RewindThread(() -> {
+                lock.lock();
+                try {
+                    enteredAwait.countDown();
+                    cond.await();
+                } catch (InterruptedException e) {
+                    fail(e);
+                } finally {
+                    lock.unlock();
+                }
+            });
+            waiter.start();
+            enteredAwait.await();
+
+            lock.lock();
+            try {
+                assertTrue(lock.hasWaiters(cond));
+                assertEquals(1, lock.getWaitQueueLength(cond));
+                Collection<Thread> waiting = lock.waitingThreads(cond);
+                assertEquals(1, waiting.size());
+                assertTrue(waiting.contains(waiter));
+                cond.signalAll();
+            } finally {
+                lock.unlock();
+            }
+            RewindHooks.threadJoin(waiter, "HardeningRtTest.java", 425);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    @Test
+    void futureGetCooperativelyParksWithoutNativeBlockingAndHonorsVirtualTimeout(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("future-get");
+        cfg.seed = 47L;
+        cfg.unmanagedBlockMs = 120L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            FutureTask<String> task = new FutureTask<>(() -> {
+                RewindHooks.threadSleep(50L, "HardeningRtTest.java", 442);
+                return "done";
+            });
+            RewindThread worker = new RewindThread(task);
+            worker.start();
+            assertEquals("done", RewindHooks.futureGet(task, "HardeningRtTest.java", 447));
+            RewindHooks.threadJoin(worker, "HardeningRtTest.java", 448);
+
+            FutureTask<String> slowTask = new FutureTask<>(() -> {
+                try {
+                    RewindHooks.threadSleep(500L, "HardeningRtTest.java", 452);
+                } catch (InterruptedException ignored) {
+                }
+                return "late";
+            });
+            RewindThread slowWorker = new RewindThread(slowTask);
+            slowWorker.start();
+            assertThrows(TimeoutException.class,
+                    () -> RewindHooks.futureGet(slowTask, 20L, TimeUnit.MILLISECONDS, "HardeningRtTest.java", 459));
+            slowWorker.interrupt();
+            RewindHooks.threadJoin(slowWorker, "HardeningRtTest.java", 461);
         } catch (Throwable t) {
             err = t;
             throw t;
