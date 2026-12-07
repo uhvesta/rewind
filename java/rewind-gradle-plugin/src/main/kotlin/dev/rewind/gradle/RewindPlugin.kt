@@ -164,6 +164,8 @@ abstract class RewindPlugin @Inject constructor(
             )
             storeDir.set(storeDirProp)
             reportHtml.set(reportHtmlProp)
+            projectDirProp.set(project.layout.projectDirectory)
+            projectRootDir.set(project.rootProject.layout.projectDirectory)
         }
 
         project.tasks.register("rewindReplay", RewindReplayTask::class.java) {
@@ -173,6 +175,8 @@ abstract class RewindPlugin @Inject constructor(
             runId.set(project.findProperty("rewind.runId")?.toString())
             debug.set(project.findProperty("rewind.debug")?.toString()?.toBoolean() ?: ext.debug.get())
             storeDir.set(storeDirProp)
+            projectDirProp.set(project.layout.projectDirectory)
+            projectRootDir.set(project.rootProject.layout.projectDirectory)
         }
 
         project.tasks.register("rewindFork", RewindForkTask::class.java) {
@@ -186,6 +190,8 @@ abstract class RewindPlugin @Inject constructor(
             depth.set(project.findProperty("rewind.depth")?.toString()?.toIntOrNull() ?: ext.depth.get())
             debug.set(project.findProperty("rewind.debug")?.toString()?.toBoolean() ?: ext.debug.get())
             storeDir.set(storeDirProp)
+            projectDirProp.set(project.layout.projectDirectory)
+            projectRootDir.set(project.rootProject.layout.projectDirectory)
         }
     }
 
@@ -195,12 +201,13 @@ abstract class RewindPlugin @Inject constructor(
             it == "rewindTaskOrder" || it.endsWith(":rewindTaskOrder")
         }
 
+        val taskOrderReportFile = rootProject.layout.buildDirectory.file("reports/rewind/task-order.txt")
         val rewindTaskOrderTask = rootProject.tasks.register("rewindTaskOrder") {
             group = "verification"
             description = "Runs verification tasks in a deterministic seed-shuffled topological order (Level 2)."
             outputs.upToDateWhen { false }
             doLast {
-                val report = rootProject.layout.buildDirectory.file("reports/rewind/task-order.txt").get().asFile
+                val report = taskOrderReportFile.get().asFile
                 logger.lifecycle("[rewind] Task execution order will be written to file://${report.absolutePath}")
             }
         }
@@ -214,6 +221,8 @@ abstract class RewindPlugin @Inject constructor(
             projectRootDir.set(rootProject.layout.projectDirectory)
             taskOrderFile.set(rootProject.layout.buildDirectory.file("reports/rewind/task-order.txt"))
             reportJson.set(rootProject.layout.buildDirectory.file("reports/rewind/build-flakiness.json"))
+            initScripts.set(rootProject.gradle.startParameter.initScripts.map { it.absolutePath })
+            System.getProperty("rewind.pluginJar")?.takeIf { it.isNotBlank() }?.let { pluginJarProp.set(it) }
             outputs.upToDateWhen { false }
             outputs.cacheIf { false }
         }
@@ -423,10 +432,11 @@ abstract class RewindPlugin @Inject constructor(
                 when {
                     arg.startsWith("-javaagent:") ||
                         arg.startsWith("-Xmx") ||
-                        arg.startsWith("-Xms") ||
-                        arg == "-ea" ||
-                        arg == "-enableassertions" -> {
-                        // Excluded duplicates / agent / heap / assertions
+                        arg.startsWith("-Xms") -> {
+                        // Excluded duplicates / agent / heap
+                    }
+                    arg == "-ea" || arg == "-enableassertions" -> {
+                        out.add(arg)
                     }
                     arg.startsWith("--add-opens=") || arg.startsWith("--add-exports=") -> {
                         out.add(arg)

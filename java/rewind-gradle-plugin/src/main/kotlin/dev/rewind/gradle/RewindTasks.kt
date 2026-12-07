@@ -75,9 +75,15 @@ abstract class RewindCheckTask : DefaultTask() {
     @get:OutputFile
     abstract val reportHtml: RegularFileProperty
 
+    @get:Internal
+    abstract val projectDirProp: DirectoryProperty
+
+    @get:Internal
+    abstract val projectRootDir: DirectoryProperty
+
     @TaskAction
     fun runCheck() {
-        val bin = RewindTaskSupport.resolveRewindBinary(rewindBinary.get(), project.rootDir)
+        val bin = RewindTaskSupport.resolveRewindBinary(rewindBinary.get(), projectRootDir.get().asFile)
         val cpEntries = (testClassesDirs.files + testClasspath.files)
             .filter { it.exists() }
             .joinToString(File.pathSeparator) { it.absolutePath }
@@ -116,7 +122,7 @@ abstract class RewindCheckTask : DefaultTask() {
         cmd.addAll(targets)
 
         val pb = ProcessBuilder(cmd)
-        pb.directory(project.projectDir)
+        pb.directory(projectDirProp.get().asFile)
         val proc = pb.start()
         val stdout = proc.inputStream.bufferedReader().readText()
         val stderr = proc.errorStream.bufferedReader().readText()
@@ -139,26 +145,8 @@ abstract class RewindCheckTask : DefaultTask() {
         }
     }
 
-    private fun discoverTargets(): List<String> {
-        val filter = targetFilter.orNull?.takeIf { it.isNotBlank() }
-        if (filter != null && filter.contains("#")) {
-            return listOf(filter)
-        }
-        val discovered = mutableListOf<String>()
-        for (dir in testClassesDirs.files) {
-            if (!dir.isDirectory) continue
-            dir.walkTopDown()
-                .filter { it.isFile && it.name.endsWith(".class") && !it.name.contains('$') }
-                .sortedBy { it.relativeTo(dir).path }
-                .forEach { clsFile ->
-                    val rel = clsFile.relativeTo(dir).path.removeSuffix(".class").replace(File.separatorChar, '.')
-                    if (filter == null || rel.contains(filter)) {
-                        discovered.add(rel)
-                    }
-                }
-        }
-        return discovered
-    }
+    private fun discoverTargets(): List<String> =
+        RewindTaskSupport.discoverTargets(testClassesDirs.files, targetFilter.orNull)
 }
 
 abstract class RewindReplayTask : DefaultTask() {
@@ -175,16 +163,22 @@ abstract class RewindReplayTask : DefaultTask() {
     @get:OutputDirectory
     abstract val storeDir: DirectoryProperty
 
+    @get:Internal
+    abstract val projectDirProp: DirectoryProperty
+
+    @get:Internal
+    abstract val projectRootDir: DirectoryProperty
+
     @TaskAction
     fun runReplay() {
         val id = runId.orNull?.takeIf { it.isNotBlank() }
             ?: throw GradleException("rewindReplay requires -Prewind.runId=<run_id>")
-        val bin = RewindTaskSupport.resolveRewindBinary(rewindBinary.get(), project.rootDir)
+        val bin = RewindTaskSupport.resolveRewindBinary(rewindBinary.get(), projectRootDir.get().asFile)
         val cmd = mutableListOf(bin, "replay", "--store", storeDir.get().asFile.absolutePath)
         if (debug.get()) cmd.add("--debug")
         cmd.add(id)
 
-        val proc = ProcessBuilder(cmd).directory(project.projectDir).inheritIO().start()
+        val proc = ProcessBuilder(cmd).directory(projectDirProp.get().asFile).inheritIO().start()
         val exitCode = proc.waitFor()
         if (exitCode != 0) {
             throw GradleException("rewindReplay exited with code $exitCode for runId=$id")
@@ -220,13 +214,19 @@ abstract class RewindForkTask : DefaultTask() {
     @get:OutputDirectory
     abstract val storeDir: DirectoryProperty
 
+    @get:Internal
+    abstract val projectDirProp: DirectoryProperty
+
+    @get:Internal
+    abstract val projectRootDir: DirectoryProperty
+
     @TaskAction
     fun runFork() {
         val id = runId.orNull?.takeIf { it.isNotBlank() }
             ?: throw GradleException("rewindFork requires -Prewind.runId=<run_id>")
         val from = fromStep.orNull
             ?: throw GradleException("rewindFork requires -Prewind.from=<step>")
-        val bin = RewindTaskSupport.resolveRewindBinary(rewindBinary.get(), project.rootDir)
+        val bin = RewindTaskSupport.resolveRewindBinary(rewindBinary.get(), projectRootDir.get().asFile)
         val cmd = mutableListOf(
             bin, "fork", id,
             "--from", from.toString(),
@@ -237,7 +237,7 @@ abstract class RewindForkTask : DefaultTask() {
         if (seed.isPresent) cmd.addAll(listOf("--seed", seed.get().toString()))
         if (debug.get()) cmd.add("--debug")
 
-        val proc = ProcessBuilder(cmd).directory(project.projectDir).inheritIO().start()
+        val proc = ProcessBuilder(cmd).directory(projectDirProp.get().asFile).inheritIO().start()
         val exitCode = proc.waitFor()
         if (exitCode != 0) {
             throw GradleException("rewindFork exited with code $exitCode for runId=$id from=$from")
@@ -265,6 +265,12 @@ abstract class RewindCheckBuildTask : DefaultTask() {
 
     @get:Internal
     abstract val taskOrderFile: RegularFileProperty
+
+    @get:Internal
+    abstract val initScripts: ListProperty<String>
+
+    @get:Internal
+    abstract val pluginJarProp: Property<String>
 
     @get:OutputFile
     abstract val reportJson: RegularFileProperty
@@ -316,6 +322,13 @@ abstract class RewindCheckBuildTask : DefaultTask() {
 
             val cmd = mutableListOf(gradleCmd)
             cmd.addAll(tasks)
+            for (scriptPath in initScripts.getOrElse(emptyList())) {
+                cmd.add("-I")
+                cmd.add(scriptPath)
+            }
+            pluginJarProp.orNull?.takeIf { it.isNotBlank() }?.let { pj ->
+                cmd.add("-Drewind.pluginJar=$pj")
+            }
             cmd.addAll(
                 listOf(
                     "--rerun-tasks",
@@ -524,6 +537,84 @@ abstract class RewindCheckBuildTask : DefaultTask() {
 }
 
 internal object RewindTaskSupport {
+    private val PREFERRED_TEST_SUFFIXES = listOf("Test", "Tests", "Spec", "IT")
+
+    fun discoverTargets(testClassesDirs: Iterable<File>, targetFilter: String?): List<String> {
+        val filter = targetFilter?.takeIf { it.isNotBlank() }
+        if (filter != null && filter.contains("#")) {
+            return listOf(filter)
+        }
+        val discovered = mutableListOf<String>()
+        for (dir in testClassesDirs) {
+            if (!dir.isDirectory) continue
+            dir.walkTopDown()
+                .filter { it.isFile && it.name.endsWith(".class") && !it.name.contains('$') }
+                .sortedBy { it.relativeTo(dir).path }
+                .forEach { clsFile ->
+                    val rel = clsFile.relativeTo(dir).path.removeSuffix(".class").replace(File.separatorChar, '.')
+                    if (filter != null) {
+                        if (rel.contains(filter)) {
+                            discovered.add(rel)
+                        }
+                    } else if (!isAbstractOrInterfaceClass(clsFile)) {
+                        discovered.add(rel)
+                    }
+                }
+        }
+        if (filter != null) {
+            return discovered
+        }
+        val preferred = discovered.filter { fqn ->
+            val simpleName = fqn.substringAfterLast('.')
+            PREFERRED_TEST_SUFFIXES.any { simpleName.endsWith(it) }
+        }
+        return preferred.ifEmpty { discovered }
+    }
+
+    internal fun isAbstractOrInterfaceClass(clsFile: File): Boolean {
+        return runCatching {
+            java.io.DataInputStream(clsFile.inputStream().buffered()).use { dis ->
+                val magic = dis.readInt()
+                if (magic != 0xCAFEBABE.toInt()) {
+                    return false
+                }
+                dis.readUnsignedShort() // minor_version
+                dis.readUnsignedShort() // major_version
+                val cpCount = dis.readUnsignedShort()
+                var i = 1
+                while (i < cpCount) {
+                    when (dis.readUnsignedByte()) {
+                        1 -> skipFully(dis, dis.readUnsignedShort())
+                        3, 4, 9, 10, 11, 12, 17, 18 -> skipFully(dis, 4)
+                        5, 6 -> {
+                            skipFully(dis, 8)
+                            i++
+                        }
+                        7, 8, 16, 19, 20 -> skipFully(dis, 2)
+                        15 -> skipFully(dis, 3)
+                        else -> return false
+                    }
+                    i++
+                }
+                val accessFlags = dis.readUnsignedShort()
+                (accessFlags and 0x0600) != 0
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun skipFully(dis: java.io.DataInputStream, bytes: Int) {
+        var remaining = bytes
+        while (remaining > 0) {
+            val skipped = dis.skipBytes(remaining)
+            if (skipped <= 0) {
+                dis.readByte()
+                remaining--
+            } else {
+                remaining -= skipped
+            }
+        }
+    }
+
     fun resolveGradleCommand(rootDir: File): String {
         val isWindows = System.getProperty("os.name").lowercase().contains("win")
         val wrapperName = if (isWindows) "gradlew.bat" else "gradlew"

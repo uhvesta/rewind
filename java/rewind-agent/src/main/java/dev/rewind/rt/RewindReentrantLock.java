@@ -35,10 +35,7 @@ public class RewindReentrantLock extends ReentrantLock {
     public void lockInterruptibly() throws InterruptedException {
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null && RewindScheduler.isActive()) {
-            if (Thread.interrupted()) {
-                throw new InterruptedException();
-            }
-            sched.lockAcquire(this, fair, false, -1L, callerLoc());
+            sched.lockAcquireInterruptibly(this, fair, callerLoc());
         } else {
             super.lockInterruptibly();
         }
@@ -57,11 +54,8 @@ public class RewindReentrantLock extends ReentrantLock {
     public boolean tryLock(long timeout, TimeUnit unit) throws InterruptedException {
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null && RewindScheduler.isActive()) {
-            if (Thread.interrupted()) {
-                throw new InterruptedException();
-            }
             long ns = Math.max(0L, unit.toNanos(timeout));
-            return sched.tryLock(this, fair, ns, callerLoc());
+            return sched.tryLockInterruptibly(this, fair, ns, callerLoc());
         }
         return super.tryLock(timeout, unit);
     }
@@ -181,7 +175,7 @@ public class RewindReentrantLock extends ReentrantLock {
                 return;
             }
             if (Thread.interrupted()) throw new InterruptedException();
-            sched.conditionAwait(this, -1L, callerLoc());
+            sched.conditionAwait(this, false, -1L, callerLoc());
             if (Thread.interrupted()) throw new InterruptedException();
         }
 
@@ -192,7 +186,7 @@ public class RewindReentrantLock extends ReentrantLock {
                 fallback.awaitUninterruptibly();
                 return;
             }
-            sched.conditionAwait(this, -1L, callerLoc());
+            sched.conditionAwait(this, false, -1L, callerLoc());
         }
 
         @Override
@@ -202,8 +196,12 @@ public class RewindReentrantLock extends ReentrantLock {
                 return fallback.awaitNanos(nanosTimeout);
             }
             if (Thread.interrupted()) throw new InterruptedException();
+            if (nanosTimeout <= 0L) {
+                sched.conditionAwait(this, true, 0L, callerLoc());
+                return 0L;
+            }
             long start = sched.nanoTime();
-            sched.conditionAwait(this, Math.max(0L, nanosTimeout), callerLoc());
+            sched.conditionAwait(this, true, nanosTimeout, callerLoc());
             if (Thread.interrupted()) throw new InterruptedException();
             long elapsed = sched.nanoTime() - start;
             return nanosTimeout - elapsed;
@@ -216,8 +214,8 @@ public class RewindReentrantLock extends ReentrantLock {
                 return fallback.await(time, unit);
             }
             if (Thread.interrupted()) throw new InterruptedException();
-            long ns = Math.max(0L, unit.toNanos(time));
-            boolean signaled = sched.conditionAwait(this, ns, callerLoc());
+            long ns = unit.toNanos(time);
+            boolean signaled = sched.conditionAwait(this, true, ns, callerLoc());
             if (Thread.interrupted()) throw new InterruptedException();
             return signaled;
         }
@@ -229,8 +227,9 @@ public class RewindReentrantLock extends ReentrantLock {
                 return fallback.awaitUntil(deadline);
             }
             if (Thread.interrupted()) throw new InterruptedException();
-            long remainingMs = Math.max(0L, deadline.getTime() - sched.currentTimeMillis());
-            boolean signaled = sched.conditionAwait(this, RewindScheduler.satMul(remainingMs, 1_000_000L), callerLoc());
+            long remainingMs = deadline.getTime() - sched.currentTimeMillis();
+            long ns = remainingMs <= 0L ? 0L : RewindScheduler.satMul(remainingMs, 1_000_000L);
+            boolean signaled = sched.conditionAwait(this, true, ns, callerLoc());
             if (Thread.interrupted()) throw new InterruptedException();
             return signaled;
         }

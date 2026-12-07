@@ -2,6 +2,12 @@ package dev.rewind.rt;
 
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
+import java.net.ProtocolFamily;
+import java.net.SocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.channels.DatagramChannel;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.Selector;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -9,14 +15,18 @@ import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -389,6 +399,58 @@ public final class RewindHooks {
         }
     }
 
+    public static void onSpinWait() {
+        onSpinWait("", 0);
+    }
+
+    public static void onSpinWait(String sourceFile, int line) {
+        if (!RewindScheduler.isActive()) {
+            Thread.onSpinWait();
+            return;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null) {
+            sched.onSpinWait(fileLoc(sourceFile, line));
+        }
+    }
+
+    public static void threadInterrupt(Thread target) {
+        target.interrupt();
+        if (!RewindScheduler.isActive()) {
+            return;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null) {
+            sched.onThreadInterrupted(target);
+        }
+    }
+
+    public static boolean threadIsAlive(Thread target) {
+        if (target == null) {
+            throw new NullPointerException();
+        }
+        if (!RewindScheduler.isActive()) {
+            return target.isAlive();
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        return sched != null ? sched.isThreadAlive(target) : target.isAlive();
+    }
+
+    public static boolean threadHoldsLock(Object obj) {
+        if (obj == null) {
+            throw new NullPointerException();
+        }
+        if (!RewindScheduler.isActive()) {
+            FallbackMonitor fm = getFallbackMonitorIfPresent(obj);
+            if (fm != null && fm.lock.isHeldByCurrentThread()) {
+                return true;
+            }
+            return Thread.holdsLock(obj);
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        return sched != null ? sched.holdsMonitor(obj) : Thread.holdsLock(obj);
+    }
+
     public static void park(String sourceFile, int line) {
         if (!RewindScheduler.isActive()) {
             LockSupport.park();
@@ -667,6 +729,89 @@ public final class RewindHooks {
         return cf;
     }
 
+    public static <T> T cfGet(CompletableFuture<T> cf) throws InterruptedException, ExecutionException {
+        return cfGet(cf, "", 0);
+    }
+
+    public static <T> T cfGet(CompletableFuture<T> cf, String sourceFile, int line)
+            throws InterruptedException, ExecutionException {
+        if (!RewindScheduler.isActive() || cf instanceof RewindCompletableFuture) {
+            return cf.get();
+        }
+        if (Thread.interrupted()) {
+            throw new InterruptedException();
+        }
+        if (cf.isDone()) {
+            return cf.get();
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) {
+            return cf.get();
+        }
+        final Thread waiter = Thread.currentThread();
+        cf.whenComplete((v, ex) -> sched.wakeCfWaiter(waiter));
+        sched.awaitCompletableFuture(cf, false, 0L, true, fileLoc(sourceFile, line));
+        return cf.get();
+    }
+
+    public static <T> T cfGet(CompletableFuture<T> cf, long timeout, TimeUnit unit)
+            throws InterruptedException, ExecutionException, TimeoutException {
+        return cfGet(cf, timeout, unit, "", 0);
+    }
+
+    public static <T> T cfGet(CompletableFuture<T> cf, long timeout, TimeUnit unit, String sourceFile, int line)
+            throws InterruptedException, ExecutionException, TimeoutException {
+        if (!RewindScheduler.isActive() || cf instanceof RewindCompletableFuture) {
+            return cf.get(timeout, unit);
+        }
+        if (Thread.interrupted()) {
+            throw new InterruptedException();
+        }
+        if (cf.isDone()) {
+            return cf.get(timeout, unit);
+        }
+        long timeoutNs = unit.toNanos(timeout);
+        if (timeoutNs <= 0L) {
+            throw new TimeoutException();
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) {
+            return cf.get(timeout, unit);
+        }
+        final Thread waiter = Thread.currentThread();
+        cf.whenComplete((v, ex) -> sched.wakeCfWaiter(waiter));
+        boolean done = sched.awaitCompletableFuture(cf, true, timeoutNs, true, fileLoc(sourceFile, line));
+        if (!done && !cf.isDone()) {
+            throw new TimeoutException();
+        }
+        return cf.get();
+    }
+
+    public static <T> T cfJoin(CompletableFuture<T> cf) {
+        return cfJoin(cf, "", 0);
+    }
+
+    public static <T> T cfJoin(CompletableFuture<T> cf, String sourceFile, int line) {
+        if (!RewindScheduler.isActive() || cf instanceof RewindCompletableFuture) {
+            return cf.join();
+        }
+        if (cf.isDone()) {
+            return cf.join();
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) {
+            return cf.join();
+        }
+        final Thread waiter = Thread.currentThread();
+        cf.whenComplete((v, ex) -> sched.wakeCfWaiter(waiter));
+        try {
+            sched.awaitCompletableFuture(cf, false, 0L, false, fileLoc(sourceFile, line));
+        } catch (InterruptedException impossible) {
+            // interruptible=false never throws InterruptedException
+        }
+        return cf.join();
+    }
+
     public static void onThreadBodyEnter() {
         if (!RewindScheduler.isActive()) return;
         RewindScheduler sched = RewindScheduler.current();
@@ -830,6 +975,152 @@ public final class RewindHooks {
         if (sched != null) {
             sched.onNetworkIo("http.send", fileLoc(sourceFile, line), String.valueOf(request));
         }
+    }
+
+    public static DatagramChannel datagramChannelOpen(String sourceFile, int line) throws java.io.IOException {
+        if (RewindScheduler.isExternalBoundaryActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.onNetworkIo("datagram.open", fileLoc(sourceFile, line), "");
+            }
+        }
+        return DatagramChannel.open();
+    }
+
+    public static DatagramChannel datagramChannelOpen(ProtocolFamily family, String sourceFile, int line)
+            throws java.io.IOException {
+        if (RewindScheduler.isExternalBoundaryActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.onNetworkIo("datagram.open", fileLoc(sourceFile, line), String.valueOf(family));
+            }
+        }
+        return DatagramChannel.open(family);
+    }
+
+    public static DatagramChannel datagramChannelBind(
+            DatagramChannel ch, SocketAddress local, String sourceFile, int line) throws java.io.IOException {
+        if (RewindScheduler.isExternalBoundaryActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.onNetworkIo("datagram.bind", fileLoc(sourceFile, line), String.valueOf(local));
+            }
+        }
+        return ch.bind(local);
+    }
+
+    public static DatagramChannel datagramChannelConnect(
+            DatagramChannel ch, SocketAddress remote, String sourceFile, int line) throws java.io.IOException {
+        if (RewindScheduler.isExternalBoundaryActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.onNetworkIo("datagram.connect", fileLoc(sourceFile, line), String.valueOf(remote));
+            }
+        }
+        return ch.connect(remote);
+    }
+
+    public static int datagramChannelSend(
+            DatagramChannel ch, ByteBuffer src, SocketAddress target, String sourceFile, int line)
+            throws java.io.IOException {
+        if (RewindScheduler.isExternalBoundaryActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.onNetworkIo("datagram.send", fileLoc(sourceFile, line), String.valueOf(target));
+            }
+        }
+        return ch.send(src, target);
+    }
+
+    public static SocketAddress datagramChannelReceive(
+            DatagramChannel ch, ByteBuffer dst, String sourceFile, int line) throws java.io.IOException {
+        if (RewindScheduler.isExternalBoundaryActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                String detail;
+                try {
+                    detail = String.valueOf(ch.getLocalAddress());
+                } catch (java.io.IOException ignored) {
+                    detail = String.valueOf(ch);
+                }
+                sched.onNetworkIo("datagram.receive", fileLoc(sourceFile, line), detail);
+            }
+        }
+        return ch.receive(dst);
+    }
+
+    public static Selector selectorOpen(String sourceFile, int line) throws java.io.IOException {
+        if (RewindScheduler.isExternalBoundaryActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.onNetworkIo("selector.open", fileLoc(sourceFile, line), "");
+            }
+        }
+        return Selector.open();
+    }
+
+    public static int selectorSelect(Selector sel, String sourceFile, int line) throws java.io.IOException {
+        if (RewindScheduler.isExternalBoundaryActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.onNetworkIo("selector.select", fileLoc(sourceFile, line), "");
+            }
+        }
+        return sel.select();
+    }
+
+    public static int selectorSelect(Selector sel, long timeout, String sourceFile, int line) throws java.io.IOException {
+        if (RewindScheduler.isExternalBoundaryActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.onNetworkIo("selector.select", fileLoc(sourceFile, line), "timeout=" + timeout);
+            }
+        }
+        return sel.select(timeout);
+    }
+
+    public static int selectorSelect(Selector sel, Consumer<SelectionKey> action, String sourceFile, int line)
+            throws java.io.IOException {
+        if (RewindScheduler.isExternalBoundaryActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.onNetworkIo("selector.select", fileLoc(sourceFile, line), "");
+            }
+        }
+        return sel.select(action);
+    }
+
+    public static int selectorSelect(
+            Selector sel, Consumer<SelectionKey> action, long timeout, String sourceFile, int line)
+            throws java.io.IOException {
+        if (RewindScheduler.isExternalBoundaryActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.onNetworkIo("selector.select", fileLoc(sourceFile, line), "timeout=" + timeout);
+            }
+        }
+        return sel.select(action, timeout);
+    }
+
+    public static int selectorSelectNow(Selector sel, String sourceFile, int line) throws java.io.IOException {
+        if (RewindScheduler.isExternalBoundaryActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.onNetworkIo("selector.selectNow", fileLoc(sourceFile, line), "");
+            }
+        }
+        return sel.selectNow();
+    }
+
+    public static int selectorSelectNow(Selector sel, Consumer<SelectionKey> action, String sourceFile, int line)
+            throws java.io.IOException {
+        if (RewindScheduler.isExternalBoundaryActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.onNetworkIo("selector.selectNow", fileLoc(sourceFile, line), "");
+            }
+        }
+        return sel.selectNow(action);
     }
 
     public static Process processBuilderStart(ProcessBuilder pb, String sourceFile, int line) throws java.io.IOException {

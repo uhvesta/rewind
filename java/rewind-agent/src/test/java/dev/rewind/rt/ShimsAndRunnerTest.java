@@ -934,4 +934,116 @@ class ShimsAndRunnerTest {
         assertNotNull(transformed);
         return defineSingleClass("sample.NewCfFactory", transformed);
     }
+
+    @Test
+    void completableFutureAllOfGetJoinTimeoutAndInterruptWorkCooperatively(@TempDir Path dir) throws Exception {
+        // Compile a helper class with plain CompletableFuture.get() / get(long, TimeUnit) / join() calls
+        // so RewindClassTransformer rewrites them to RewindHooks.cfGet / cfJoin.
+        String internalName = "sample/PlainCfCalls";
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+
+        MethodVisitor getMv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "callGet",
+                "(Ljava/util/concurrent/CompletableFuture;)Ljava/lang/Object;",
+                null, new String[]{"java/lang/InterruptedException", "java/util/concurrent/ExecutionException"});
+        getMv.visitCode();
+        getMv.visitVarInsn(Opcodes.ALOAD, 0);
+        getMv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/concurrent/CompletableFuture",
+                "get", "()Ljava/lang/Object;", false);
+        getMv.visitInsn(Opcodes.ARETURN);
+        getMv.visitMaxs(1, 1);
+        getMv.visitEnd();
+
+        MethodVisitor timedGetMv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "callTimedGet",
+                "(Ljava/util/concurrent/CompletableFuture;JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;",
+                null, new String[]{"java/lang/InterruptedException", "java/util/concurrent/ExecutionException",
+                        "java/util/concurrent/TimeoutException"});
+        timedGetMv.visitCode();
+        timedGetMv.visitVarInsn(Opcodes.ALOAD, 0);
+        timedGetMv.visitVarInsn(Opcodes.LLOAD, 1);
+        timedGetMv.visitVarInsn(Opcodes.ALOAD, 3);
+        timedGetMv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/concurrent/CompletableFuture",
+                "get", "(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;", false);
+        timedGetMv.visitInsn(Opcodes.ARETURN);
+        timedGetMv.visitMaxs(4, 4);
+        timedGetMv.visitEnd();
+
+        MethodVisitor joinMv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "callJoin",
+                "(Ljava/util/concurrent/CompletableFuture;)Ljava/lang/Object;", null, null);
+        joinMv.visitCode();
+        joinMv.visitVarInsn(Opcodes.ALOAD, 0);
+        joinMv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/concurrent/CompletableFuture",
+                "join", "()Ljava/lang/Object;", false);
+        joinMv.visitInsn(Opcodes.ARETURN);
+        joinMv.visitMaxs(1, 1);
+        joinMv.visitEnd();
+        cw.visitEnd();
+
+        byte[] transformed = new RewindClassTransformer().transform(
+                null, ShimsAndRunnerTest.class.getClassLoader(), internalName, null, null, cw.toByteArray());
+        assertNotNull(transformed);
+        Class<?> helper = defineSingleClass("sample.PlainCfCalls", transformed);
+
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("cf-allof-coop");
+        cfg.seed = 97L;
+        cfg.unmanagedBlockMs = 200L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            // 1) CompletableFuture.allOf(f1, f2).get() completes cooperatively across worker threads
+            CompletableFuture<String> f1 = RewindHooks.cfSupplyAsync(() -> {
+                try {
+                    RewindHooks.threadSleep(10, "ShimsAndRunnerTest.java", 990);
+                } catch (InterruptedException ignored) {
+                }
+                return "a";
+            });
+            CompletableFuture<String> f2 = RewindHooks.cfSupplyAsync(() -> {
+                try {
+                    RewindHooks.threadSleep(15, "ShimsAndRunnerTest.java", 997);
+                } catch (InterruptedException ignored) {
+                }
+                return "b";
+            });
+            CompletableFuture<Void> all = CompletableFuture.allOf(f1, f2);
+            assertNull(helper.getMethod("callGet", CompletableFuture.class).invoke(null, all));
+            assertEquals("a", helper.getMethod("callJoin", CompletableFuture.class).invoke(null, f1));
+            assertEquals("b", helper.getMethod("callJoin", CompletableFuture.class).invoke(null, f2));
+
+            // 2) Plain CompletableFuture timed get() throws TimeoutException on virtual clock without hanging
+            CompletableFuture<String> neverCompleted = new CompletableFuture<>();
+            CompletableFuture<String> slowTarget = neverCompleted.thenApply(s -> s + "!");
+            var ex = assertThrows(java.lang.reflect.InvocationTargetException.class, () ->
+                    helper.getMethod("callTimedGet", CompletableFuture.class, long.class, TimeUnit.class)
+                            .invoke(null, slowTarget, 15L, TimeUnit.MILLISECONDS));
+            assertInstanceOf(TimeoutException.class, ex.getCause());
+
+            // 3) Plain CompletableFuture get() is interruptible while parked
+            CompletableFuture<String> pending = new CompletableFuture<>();
+            AtomicBoolean interrupted = new AtomicBoolean(false);
+            RewindThread waiter = new RewindThread(() -> {
+                try {
+                    helper.getMethod("callGet", CompletableFuture.class).invoke(null, pending);
+                } catch (java.lang.reflect.InvocationTargetException ite) {
+                    if (ite.getCause() instanceof InterruptedException) {
+                        interrupted.set(true);
+                    }
+                } catch (Throwable t) {
+                    fail(t);
+                }
+            });
+            waiter.start();
+            RewindHooks.threadSleep(5, "ShimsAndRunnerTest.java", 1030);
+            waiter.interrupt();
+            RewindHooks.threadJoin(waiter, "ShimsAndRunnerTest.java", 1032);
+            assertTrue(interrupted.get());
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            assertEquals("pass", res.status, () -> "Failure: " + (res.failure != null ? res.failure.message : res.status));
+        }
+    }
 }

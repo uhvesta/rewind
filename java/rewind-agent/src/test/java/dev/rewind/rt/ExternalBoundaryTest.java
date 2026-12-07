@@ -420,4 +420,80 @@ class ExternalBoundaryTest {
                 .toList();
         assertEquals(List.of("socket.connect", "socket.accept", "socket.accept"), failOps);
     }
+
+    @Test
+    void nioDatagramChannelAndSelectorEmitExternalIoAndRespectFailOnExternalIo(@TempDir Path dir) throws Throwable {
+        Class<?> target = loadTransformedTarget();
+
+        // 1) Default mode: no EXTERNAL_IO events, works normally
+        RewindScheduler.SessionConfig defaultCfg = new RewindScheduler.SessionConfig();
+        defaultCfg.runDir = dir.resolve("dgram-default");
+        defaultCfg.seed = 50L;
+        RewindScheduler defaultSched = RewindScheduler.startSession(defaultCfg);
+        Throwable defaultErr = null;
+        try {
+            invokeStatic(target, "useDatagramChannelSendReceive", new Class<?>[0]);
+            invokeStatic(target, "connectDatagramChannel", new Class<?>[]{int.class}, 65001);
+            invokeStatic(target, "useSelectorSelectNowAndTimed", new Class<?>[0]);
+        } catch (Throwable t) {
+            defaultErr = t;
+            throw t;
+        } finally {
+            assertEquals("pass", defaultSched.endSession(defaultErr).status);
+        }
+        assertTrue(EventLog.readAll(defaultCfg.runDir.resolve("events.jsonl")).stream()
+                .noneMatch(e -> e.kind == EventLog.EventKind.EXTERNAL_IO));
+
+        // 2) detectExternalIo == true emits datagram.* and selector.* events
+        RewindScheduler.SessionConfig detectCfg = new RewindScheduler.SessionConfig();
+        detectCfg.runDir = dir.resolve("dgram-detect");
+        detectCfg.seed = 51L;
+        detectCfg.detectExternalIo = true;
+        RewindScheduler detectSched = RewindScheduler.startSession(detectCfg);
+        Throwable detectErr = null;
+        try {
+            invokeStatic(target, "useDatagramChannelSendReceive", new Class<?>[0]);
+            invokeStatic(target, "connectDatagramChannel", new Class<?>[]{int.class}, 65001);
+            invokeStatic(target, "useSelectorSelectNowAndTimed", new Class<?>[0]);
+        } catch (Throwable t) {
+            detectErr = t;
+            throw t;
+        } finally {
+            assertEquals("pass", detectSched.endSession(detectErr).status);
+        }
+        List<String> detectOps = EventLog.readAll(detectCfg.runDir.resolve("events.jsonl")).stream()
+                .filter(e -> e.kind == EventLog.EventKind.EXTERNAL_IO)
+                .map(e -> e.op)
+                .toList();
+        assertEquals(
+                List.of(
+                        "datagram.open", "datagram.open", "datagram.bind", "datagram.send", "datagram.receive",
+                        "datagram.open", "datagram.connect",
+                        "selector.open", "selector.selectNow", "selector.select"
+                ),
+                detectOps
+        );
+
+        // 3) failOnExternalIo == true blocks DatagramChannel.open and Selector.open
+        RewindScheduler.SessionConfig failCfg = new RewindScheduler.SessionConfig();
+        failCfg.runDir = dir.resolve("dgram-fail");
+        failCfg.seed = 52L;
+        failCfg.failOnExternalIo = true;
+        RewindScheduler failSched = RewindScheduler.startSession(failCfg);
+        Throwable failErr = null;
+        try {
+            IOException dgEx = assertThrows(IOException.class, () ->
+                    invokeStatic(target, "useDatagramChannelSendReceive", new Class<?>[0]));
+            assertTrue(dgEx.getMessage().contains("unexpected external network I/O"));
+
+            IOException selEx = assertThrows(IOException.class, () ->
+                    invokeStatic(target, "useSelectorSelectNowAndTimed", new Class<?>[0]));
+            assertTrue(selEx.getMessage().contains("unexpected external network I/O"));
+        } catch (Throwable t) {
+            failErr = t;
+            throw t;
+        } finally {
+            assertEquals("pass", failSched.endSession(failErr).status);
+        }
+    }
 }

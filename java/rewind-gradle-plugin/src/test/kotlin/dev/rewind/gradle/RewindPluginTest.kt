@@ -1,5 +1,6 @@
 package dev.rewind.gradle
 
+import org.gradle.testfixtures.ProjectBuilder
 import org.gradle.testkit.runner.GradleRunner
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -208,6 +209,8 @@ class RewindPluginTest {
         )
         assertEquals(
             listOf(
+                "-ea",
+                "-enableassertions",
                 "--add-opens=java.base/java.lang=ALL-UNNAMED",
                 "--add-opens=java.base/java.util=ALL-UNNAMED",
                 "--add-exports=java.base/sun.nio.ch=ALL-UNNAMED",
@@ -276,9 +279,188 @@ class RewindPluginTest {
         assertTrue(argsFile.isFile)
         val lines = argsFile.readLines()
         val forwardedPairs = lines.zipWithNext().filter { it.first == "--jvm-arg" }.map { it.second }
+        assertTrue(forwardedPairs.contains("-ea"), "Missing -ea in $lines")
         assertTrue(forwardedPairs.contains("--add-opens=java.base/java.lang=ALL-UNNAMED"), "Missing --add-opens in $lines")
         assertTrue(forwardedPairs.contains("--add-exports=java.base/sun.nio.ch=ALL-UNNAMED"), "Missing --add-exports in $lines")
         assertTrue(forwardedPairs.contains("-Dexample.custom.prop=propVal"), "Missing -D prop in $lines")
-        assertFalse(forwardedPairs.any { it.startsWith("-Xmx") || it.startsWith("-Xms") || it == "-ea" || it.startsWith("-javaagent:") }, "Unexpected excluded arg in $forwardedPairs")
+        assertFalse(forwardedPairs.any { it.startsWith("-Xmx") || it.startsWith("-Xms") || it.startsWith("-javaagent:") }, "Unexpected excluded arg in $forwardedPairs")
+    }
+
+    @Test
+    fun `RewindTaskOrderService formats tab-delimited entries`(@TempDir projectDir: File) {
+        assertEquals(
+            ":sub:compileJava\tSuccess",
+            RewindTaskOrderService.formatTaskOrderEntry(":sub:compileJava", "DefaultTaskSuccessResult")
+        )
+        assertEquals(
+            ":sub:test\tUnknown",
+            RewindTaskOrderService.formatTaskOrderEntry(":sub:test", "DefaultTaskResult")
+        )
+
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"task-order-delim-test\"")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+                id("dev.rewind.jvm")
+            }
+
+            tasks.register("alpha") {
+                doLast { println("ran alpha") }
+            }
+
+            tasks.register("beta") {
+                doLast { println("ran beta") }
+            }
+            """.trimIndent()
+        )
+
+        GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("alpha", "beta", "-Prewind.taskOrderSeed=7")
+            .build()
+
+        val orderFile = File(projectDir, "build/reports/rewind/task-order.txt")
+        assertTrue(orderFile.isFile, "Expected task-order.txt to be written")
+        val taskLines = orderFile.readLines().filter { it.isNotBlank() && !it.startsWith("#") }
+        assertTrue(taskLines.isNotEmpty(), "Expected recorded task lines")
+        assertTrue(taskLines.all { line ->
+            val parts = line.split('\t')
+            parts.size == 2 && parts[0].startsWith(":") && parts[1].isNotBlank()
+        }, "Expected tab-delimited <taskPath>\\t<outcome> lines, got: $taskLines")
+    }
+
+    @Test
+    fun `tasks inject configuration-cache project directories and checkBuild forwards initScripts and pluginJar`(@TempDir tempDir: File) {
+        val rootDir = File(tempDir, "root").apply { mkdirs() }
+        val subDir = File(rootDir, "sub").apply { mkdirs() }
+        val rootProject = ProjectBuilder.builder().withProjectDir(rootDir).build()
+        val subProject = ProjectBuilder.builder().withName("sub").withParent(rootProject).withProjectDir(subDir).build()
+
+        rootProject.plugins.apply(RewindPlugin::class.java)
+        subProject.plugins.apply("java")
+        subProject.plugins.apply(RewindPlugin::class.java)
+
+        val checkTask = subProject.tasks.getByName("rewindCheck") as RewindCheckTask
+        assertEquals(subDir.canonicalFile, checkTask.projectDirProp.get().asFile.canonicalFile)
+        assertEquals(rootDir.canonicalFile, checkTask.projectRootDir.get().asFile.canonicalFile)
+
+        val replayTask = subProject.tasks.getByName("rewindReplay") as RewindReplayTask
+        assertEquals(subDir.canonicalFile, replayTask.projectDirProp.get().asFile.canonicalFile)
+        assertEquals(rootDir.canonicalFile, replayTask.projectRootDir.get().asFile.canonicalFile)
+
+        val forkTask = subProject.tasks.getByName("rewindFork") as RewindForkTask
+        assertEquals(subDir.canonicalFile, forkTask.projectDirProp.get().asFile.canonicalFile)
+        assertEquals(rootDir.canonicalFile, forkTask.projectRootDir.get().asFile.canonicalFile)
+
+        val checkBuildTask = rootProject.tasks.getByName("rewindCheckBuild") as RewindCheckBuildTask
+        assertEquals(rootDir.canonicalFile, checkBuildTask.projectRootDir.get().asFile.canonicalFile)
+        assertTrue(checkBuildTask.initScripts.isPresent)
+    }
+
+    @Test
+    fun `discoverTargets prefers test-suffixed concrete classes when filter is unset`(@TempDir classesDir: File) {
+        fun writeClassHeader(pkgPath: String, name: String, accessFlags: Int) {
+            val file = File(classesDir, "$pkgPath/$name.class").apply { parentFile.mkdirs() }
+            file.writeBytes(
+                byteArrayOf(
+                    0xCA.toByte(), 0xFE.toByte(), 0xBA.toByte(), 0xBE.toByte(),
+                    0x00, 0x00,
+                    0x00, 0x3D,
+                    0x00, 0x01,
+                    ((accessFlags ushr 8) and 0xFF).toByte(),
+                    (accessFlags and 0xFF).toByte()
+                )
+            )
+        }
+
+        writeClassHeader("com/example", "Helper", 0x0021)
+        writeClassHeader("com/example", "AbstractFooTest", 0x0421)
+        writeClassHeader("com/example", "FooTest", 0x0021)
+        writeClassHeader("com/example", "BarTests", 0x0021)
+        writeClassHeader("com/example", "BazSpec", 0x0021)
+        writeClassHeader("com/example", "QuxIT", 0x0021)
+        writeClassHeader("com/example", "FooTest\$Inner", 0x0021)
+
+        assertEquals(
+            listOf("com.example.BarTests", "com.example.BazSpec", "com.example.FooTest", "com.example.QuxIT"),
+            RewindTaskSupport.discoverTargets(listOf(classesDir), null)
+        )
+        assertEquals(
+            listOf("com.example.Helper"),
+            RewindTaskSupport.discoverTargets(listOf(classesDir), "Helper")
+        )
+
+        val fallbackDir = File(classesDir.parentFile, "fallback").apply { mkdirs() }
+        File(fallbackDir, "com/example/OnlyRunner.class").apply {
+            parentFile.mkdirs()
+            writeBytes(
+                byteArrayOf(
+                    0xCA.toByte(), 0xFE.toByte(), 0xBA.toByte(), 0xBE.toByte(),
+                    0x00, 0x00, 0x00, 0x3D, 0x00, 0x01, 0x00, 0x21
+                )
+            )
+        }
+        assertEquals(
+            listOf("com.example.OnlyRunner"),
+            RewindTaskSupport.discoverTargets(listOf(fallbackDir), null)
+        )
+    }
+
+    @Test
+    fun `rewindCheckBuild forwards init-script and rewind pluginJar to child gradlew`(@TempDir projectDir: File) {
+        val initScriptFile = File(projectDir, "custom-init.gradle.kts").apply {
+            writeText("// empty test init script\n")
+        }
+        val fakePluginJar = File(projectDir, "fake-plugin.jar").apply {
+            writeText("not-a-real-jar-just-for-prop")
+        }
+        val capturedChildArgs = File(projectDir, "child-args.txt")
+
+        File(projectDir, "gradlew").apply {
+            writeText(
+                """
+                #!/usr/bin/env sh
+                printf '%s\n' "$@" > "${capturedChildArgs.absolutePath}"
+                mkdir -p build/reports/rewind
+                printf '# rewind task order seed=0\n:assemble\tSuccess\n' > build/reports/rewind/task-order.txt
+                """.trimIndent()
+            )
+            setExecutable(true)
+        }
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"check-build-forward-test\"")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+                id("dev.rewind.jvm")
+            }
+            """.trimIndent()
+        )
+
+        GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                "-I", initScriptFile.absolutePath,
+                "-Drewind.pluginJar=${fakePluginJar.absolutePath}",
+                "rewindCheckBuild",
+                "-Prewind.buildTasks=assemble",
+                "-Prewind.seeds=1"
+            )
+            .build()
+
+        assertTrue(capturedChildArgs.isFile, "Expected fake gradlew to run and write child-args.txt")
+        val childArgs = capturedChildArgs.readLines()
+        val initScriptPairs = childArgs.zipWithNext().filter { it.first == "-I" }.map { it.second }
+        assertTrue(
+            initScriptPairs.any { File(it).canonicalFile == initScriptFile.canonicalFile },
+            "Expected -I ${initScriptFile.absolutePath} in child args: $childArgs"
+        )
+        assertTrue(
+            childArgs.contains("-Drewind.pluginJar=${fakePluginJar.absolutePath}"),
+            "Expected -Drewind.pluginJar=${fakePluginJar.absolutePath} in child args: $childArgs"
+        )
     }
 }

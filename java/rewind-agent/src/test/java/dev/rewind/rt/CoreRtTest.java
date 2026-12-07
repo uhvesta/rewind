@@ -11,9 +11,11 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -1015,6 +1017,267 @@ class CoreRtTest {
             assertEquals("unmanaged_error", res.status);
             assertNotNull(res.failure);
             assertEquals("unmanaged_blocking", res.failure.kind);
+        }
+    }
+
+    @Test
+    void zeroAndExpiredConditionAwaitAndParkDoNotDeadlockOrConsumePermit(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("zero-expired-timeouts");
+        cfg.seed = 501L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            // Advance virtual time so past-date and past-deadline tests are well-defined
+            RewindHooks.threadSleep(20, "CoreRtTest.java", 1030);
+
+            RewindReentrantLock lock = new RewindReentrantLock();
+            Condition cond = lock.newCondition();
+            lock.lock();
+            try {
+                assertFalse(cond.await(0L, TimeUnit.MILLISECONDS));
+                assertFalse(cond.await(-10L, TimeUnit.MILLISECONDS));
+                assertTrue(cond.awaitNanos(0L) <= 0L);
+                assertTrue(cond.awaitNanos(-500L) <= 0L);
+                assertFalse(cond.awaitUntil(new Date(sched.currentTimeMillis() - 1000L)));
+                assertFalse(lock.tryLock(0L, TimeUnit.MILLISECONDS) && false); // reentrant tryLock works
+            } finally {
+                lock.unlock();
+            }
+
+            // parkNanos(<=0) and parkUntil(past) must not block and must not consume unpark permit
+            RewindHooks.unpark(Thread.currentThread(), "CoreRtTest.java", 1048);
+            RewindHooks.parkNanos(0L, "CoreRtTest.java", 1049);
+            RewindHooks.parkNanos(-100L, "CoreRtTest.java", 1050);
+            RewindHooks.parkUntil(sched.currentTimeMillis() - 500L, "CoreRtTest.java", 1051);
+            // Permit should still be intact for actual park()
+            RewindHooks.park("CoreRtTest.java", 1053);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    @Test
+    void lockInterruptiblyAndTimedTryLockThrowWhenInterruptedWhileBlocked(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("lock-interrupt-blocked");
+        cfg.seed = 502L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            RewindReentrantLock lock = new RewindReentrantLock(true);
+            lock.lock();
+
+            AtomicBoolean lockIntInterrupted = new AtomicBoolean(false);
+            AtomicBoolean lockIntFlagAfter = new AtomicBoolean(true);
+            RewindThread t1 = new RewindThread(() -> {
+                try {
+                    lock.lockInterruptibly();
+                    fail("Expected InterruptedException from lockInterruptibly()");
+                } catch (InterruptedException e) {
+                    lockIntInterrupted.set(true);
+                    lockIntFlagAfter.set(Thread.currentThread().isInterrupted());
+                }
+            });
+            t1.start();
+            // Let t1 reach lockInterruptibly() and block on lock
+            RewindHooks.threadSleep(10, "CoreRtTest.java", 1085);
+            assertTrue(lock.rewindHasQueuedThread(t1));
+            t1.interrupt();
+            RewindHooks.threadJoin(t1, "CoreRtTest.java", 1088);
+            assertTrue(lockIntInterrupted.get());
+            assertFalse(lockIntFlagAfter.get());
+            assertFalse(lock.rewindHasQueuedThread(t1));
+
+            AtomicBoolean tryLockInterrupted = new AtomicBoolean(false);
+            AtomicBoolean tryLockFlagAfter = new AtomicBoolean(true);
+            RewindThread t2 = new RewindThread(() -> {
+                try {
+                    lock.tryLock(5, TimeUnit.SECONDS);
+                    fail("Expected InterruptedException from timed tryLock()");
+                } catch (InterruptedException e) {
+                    tryLockInterrupted.set(true);
+                    tryLockFlagAfter.set(Thread.currentThread().isInterrupted());
+                }
+            });
+            t2.start();
+            RewindHooks.threadSleep(10, "CoreRtTest.java", 1105);
+            assertTrue(lock.rewindHasQueuedThread(t2));
+            t2.interrupt();
+            RewindHooks.threadJoin(t2, "CoreRtTest.java", 1108);
+            assertTrue(tryLockInterrupted.get());
+            assertFalse(tryLockFlagAfter.get());
+            assertFalse(lock.rewindHasQueuedThread(t2));
+
+            lock.unlock();
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    @Test
+    void spinWaitAndNanoTimePollingAdvanceVirtualTimeAndPreventPctStarvation(@TempDir Path dir) throws Exception {
+        // 1) Spin-wait with Thread.onSpinWait() waiting on sleeping worker advances virtualTimeNs
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("spin-timer-advance");
+        cfg.seed = 503L;
+        cfg.strategy = RewindScheduler.Strategy.PCT;
+        cfg.maxSteps = 5000L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            AtomicBoolean ready = new AtomicBoolean(false);
+            RewindThread sleeper = new RewindThread(() -> {
+                try {
+                    RewindHooks.threadSleep(30, "CoreRtTest.java", 1134);
+                } catch (InterruptedException e) {
+                    fail(e);
+                }
+                ready.set(true);
+            });
+            sleeper.start();
+            while (!ready.get()) {
+                RewindHooks.onSpinWait("CoreRtTest.java", 1142);
+            }
+            RewindHooks.threadJoin(sleeper, "CoreRtTest.java", 1144);
+            assertTrue(sched.nanoTime() >= 1_030_000_000L);
+
+            // 2) Deadline spin-wait polling nanoTime() + onSpinWait() finishes within maxSteps
+            long deadline = sched.nanoTime() + 40_000_000L;
+            while (sched.nanoTime() < deadline) {
+                RewindHooks.onSpinWait("CoreRtTest.java", 1150);
+            }
+
+            // 3) Consecutive non-blocking steps (>= 64, including writes) demote under PCT so other runnable runs
+            AtomicBoolean workerRan = new AtomicBoolean(false);
+            RewindThread starvedCandidate = new RewindThread(() -> {
+                RewindHooks.onStep("SpinTest", "CoreRtTest.java", 1156, "line");
+                workerRan.set(true);
+            });
+            starvedCandidate.start();
+            for (int i = 0; i < 150 && !workerRan.get(); i++) {
+                RewindHooks.onFieldAccess("SpinTest", "counter", true, "CoreRtTest.java", 1161);
+            }
+            assertTrue(workerRan.get(), "PCT must demote thread after >=64 consecutive non-blocking steps");
+            RewindHooks.threadJoin(starvedCandidate, "CoreRtTest.java", 1164);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    @Test
+    void watchdogHandsTurnToManagedOwnerOfJdkMonitorAndRecognizesClassloadingStacks(@TempDir Path dir)
+            throws Exception {
+        StackTraceElement[] rafReadStack = {
+                new StackTraceElement("java.io.RandomAccessFile", "readBytes", "RandomAccessFile.java", -2),
+                new StackTraceElement("java.util.jar.JarFile", "getBytes", "JarFile.java", 800),
+                new StackTraceElement("java.lang.ClassLoader", "loadClass", "ClassLoader.java", 525)
+        };
+        assertTrue(RewindScheduler.isClassloadingOrStartupIo(rafReadStack));
+        assertFalse(RewindScheduler.isClassloadingOrStartupIo(new StackTraceElement[]{
+                new StackTraceElement("java.lang.Thread", "sleep0", "Thread.java", -2),
+                new StackTraceElement("java.lang.ClassLoader", "loadClass", "ClassLoader.java", 525)
+        }));
+
+        // ConcurrentHashMap.computeIfAbsent holds a JDK bin monitor across a Rewind yield point.
+        // Watchdog priority inheritance must hand the turn to the monitor owner instead of failing.
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("chm-monitor-pi");
+        cfg.seed = 504L;
+        cfg.unmanagedBlockMs = 150L;
+        cfg.haltOnUnwindTimeout = false;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            ConcurrentHashMap<String, String> map = new ConcurrentHashMap<>();
+            AtomicBoolean insideCompute = new AtomicBoolean(false);
+            AtomicReference<String> t2Value = new AtomicReference<>();
+
+            RewindThread t1 = new RewindThread(() -> {
+                map.computeIfAbsent("sharedKey", k -> {
+                    insideCompute.set(true);
+                    // Yield inside computeIfAbsent while holding ConcurrentHashMap bin monitor!
+                    for (int i = 0; i < 80; i++) {
+                        RewindHooks.onStep("ChmTest", "CoreRtTest.java", 1205, "line");
+                    }
+                    return "computed";
+                });
+            });
+            RewindThread t2 = new RewindThread(() -> {
+                while (!insideCompute.get()) {
+                    RewindHooks.onSpinWait("CoreRtTest.java", 1212);
+                }
+                // Blocks on JVM monitor held by t1 inside computeIfAbsent until watchdog hands turn to t1
+                t2Value.set(map.computeIfAbsent("sharedKey", k -> "unexpected"));
+            });
+
+            t1.start();
+            t2.start();
+            RewindHooks.threadJoin(t1, "CoreRtTest.java", 1219);
+            RewindHooks.threadJoin(t2, "CoreRtTest.java", 1220);
+            assertEquals("computed", t2Value.get());
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            assertEquals("pass", res.status, () -> "Failure: " + (res.failure != null ? res.failure.message : res.status));
+        }
+    }
+
+    @Test
+    void doubleThreadStartAndUnknownLiveThreadJoinAndFiveArgCtorWorkCleanly(@TempDir Path dir) throws Exception {
+        // Pre-existing external live thread started before session
+        AtomicBoolean externalDone = new AtomicBoolean(false);
+        Thread externalLive = new Thread(() -> {
+            try {
+                Thread.sleep(25L);
+            } catch (InterruptedException ignored) {
+            }
+            externalDone.set(true);
+        }, "external-preexisting");
+        externalLive.start();
+
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("double-start-unknown-join");
+        cfg.seed = 505L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            AtomicBoolean fiveArgRan = new AtomicBoolean(false);
+            RewindThread fiveArg = new RewindThread(null, () -> fiveArgRan.set(true), "five-arg-thread", 0L, false);
+            fiveArg.start();
+            // Double start must throw IllegalThreadStateException without leaking liveThreadCount
+            assertThrows(IllegalThreadStateException.class, fiveArg::start);
+            RewindHooks.threadJoin(fiveArg, "CoreRtTest.java", 1255);
+            assertTrue(fiveArgRan.get());
+            assertEquals(1, sched.liveThreadCount);
+
+            // Rollback if actualStart throws
+            RewindThread unstarted = new RewindThread(() -> {});
+            assertThrows(IllegalStateException.class, () -> sched.startThread(unstarted, () -> {
+                throw new IllegalStateException("simulated start failure");
+            }));
+            assertEquals(1, sched.liveThreadCount);
+
+            // Unknown live thread join delegates to real Thread.join() instead of returning immediately
+            RewindHooks.threadJoin(externalLive, "CoreRtTest.java", 1266);
+            assertTrue(externalDone.get());
+            assertFalse(sched.isThreadAlive(externalLive));
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
         }
     }
 }

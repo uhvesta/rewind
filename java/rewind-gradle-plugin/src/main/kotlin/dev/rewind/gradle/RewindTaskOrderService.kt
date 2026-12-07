@@ -26,9 +26,19 @@ abstract class RewindTaskOrderService :
 
     override fun onFinish(event: FinishEvent) {
         if (event is TaskFinishEvent) {
-            val path = event.descriptor.taskPath
-            val result = event.result.javaClass.simpleName.removePrefix("DefaultTask").removeSuffix("Result")
-            executedTasks.add("$path\t$result")
+            executedTasks.add(
+                formatTaskOrderEntry(event.descriptor.taskPath, event.result.javaClass.simpleName)
+            )
+        }
+    }
+
+    internal companion object {
+        internal fun formatTaskOrderEntry(taskPath: String, resultClassSimpleName: String): String {
+            val result = resultClassSimpleName
+                .removePrefix("DefaultTask")
+                .removeSuffix("Result")
+                .ifEmpty { "Unknown" }
+            return "$taskPath\t$result"
         }
     }
 

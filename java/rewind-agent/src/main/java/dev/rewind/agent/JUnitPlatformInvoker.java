@@ -62,7 +62,8 @@ final class JUnitPlatformInvoker {
         launcher.execute(plan, new TestExecutionListener() {
             @Override
             public void executionSkipped(TestIdentifier testIdentifier, String reason) {
-                if (testIdentifier.isTest()) {
+                if (testIdentifier.isTest()
+                        || (testIdentifier.isContainer() && testIdentifier.getParentId().isPresent())) {
                     executedOrSkipped.incrementAndGet();
                 }
             }

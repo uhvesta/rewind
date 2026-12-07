@@ -682,4 +682,311 @@ class RewindAgentTest {
             assertEquals("pass", res.status);
         }
     }
+
+    @Test
+    void transitiveThreadSubclassAndFiveArgConstructorAndIsAliveAndHoldsLockWork(@TempDir Path dir) throws Exception {
+        // Define A extends Thread, and B extends A overriding run()
+        String aName = "sample/ThreadMidA";
+        ClassWriter cwA = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cwA.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, aName, null, "java/lang/Thread", null);
+        MethodVisitor initA = cwA.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        initA.visitCode();
+        initA.visitVarInsn(Opcodes.ALOAD, 0);
+        initA.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Thread", "<init>", "()V", false);
+        initA.visitInsn(Opcodes.RETURN);
+        initA.visitMaxs(1, 1);
+        initA.visitEnd();
+        cwA.visitEnd();
+
+        String bName = "sample/ThreadLeafB";
+        ClassWriter cwB = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cwB.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, bName, null, aName, null);
+        cwB.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_VOLATILE, "ran", "Z", null, null).visitEnd();
+        cwB.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_VOLATILE, "heldInside", "Z", null, null).visitEnd();
+        MethodVisitor initB = cwB.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        initB.visitCode();
+        initB.visitVarInsn(Opcodes.ALOAD, 0);
+        initB.visitMethodInsn(Opcodes.INVOKESPECIAL, aName, "<init>", "()V", false);
+        initB.visitInsn(Opcodes.RETURN);
+        initB.visitMaxs(1, 1);
+        initB.visitEnd();
+
+        MethodVisitor runB = cwB.visitMethod(Opcodes.ACC_PUBLIC, "run", "()V", null, null);
+        runB.visitCode();
+        runB.visitVarInsn(Opcodes.ALOAD, 0);
+        runB.visitInsn(Opcodes.DUP);
+        runB.visitInsn(Opcodes.MONITORENTER);
+        runB.visitVarInsn(Opcodes.ALOAD, 0);
+        runB.visitVarInsn(Opcodes.ALOAD, 0);
+        runB.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Thread", "holdsLock", "(Ljava/lang/Object;)Z", false);
+        runB.visitFieldInsn(Opcodes.PUTFIELD, bName, "heldInside", "Z");
+        runB.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Thread", "onSpinWait", "()V", false);
+        runB.visitVarInsn(Opcodes.ALOAD, 0);
+        runB.visitInsn(Opcodes.ICONST_1);
+        runB.visitFieldInsn(Opcodes.PUTFIELD, bName, "ran", "Z");
+        runB.visitVarInsn(Opcodes.ALOAD, 0);
+        runB.visitInsn(Opcodes.MONITOREXIT);
+        runB.visitInsn(Opcodes.RETURN);
+        runB.visitMaxs(2, 1);
+        runB.visitEnd();
+        cwB.visitEnd();
+
+        // Helper class calling 5-arg new Thread(group, runnable, name, stackSize, inheritThreadLocals), isAlive(), holdsLock()
+        String helperName = "sample/ThreadHelper5";
+        ClassWriter cwH = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cwH.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, helperName, null, "java/lang/Object", null);
+        MethodVisitor make5 = cwH.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "makeFiveArg",
+                "(Ljava/lang/Runnable;)Ljava/lang/Thread;", null, null);
+        make5.visitCode();
+        make5.visitTypeInsn(Opcodes.NEW, "java/lang/Thread");
+        make5.visitInsn(Opcodes.DUP);
+        make5.visitInsn(Opcodes.ACONST_NULL);
+        make5.visitVarInsn(Opcodes.ALOAD, 0);
+        make5.visitLdcInsn("five-arg-asm");
+        make5.visitInsn(Opcodes.LCONST_0);
+        make5.visitInsn(Opcodes.ICONST_0);
+        make5.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Thread", "<init>",
+                "(Ljava/lang/ThreadGroup;Ljava/lang/Runnable;Ljava/lang/String;JZ)V", false);
+        make5.visitInsn(Opcodes.ARETURN);
+        make5.visitMaxs(7, 1);
+        make5.visitEnd();
+
+        MethodVisitor checkAlive = cwH.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "checkAlive",
+                "(Ljava/lang/Thread;)Z", null, null);
+        checkAlive.visitCode();
+        checkAlive.visitVarInsn(Opcodes.ALOAD, 0);
+        checkAlive.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Thread", "isAlive", "()Z", false);
+        checkAlive.visitInsn(Opcodes.IRETURN);
+        checkAlive.visitMaxs(1, 1);
+        checkAlive.visitEnd();
+
+        MethodVisitor checkHolds = cwH.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "checkHoldsLock",
+                "(Ljava/lang/Object;)Z", null, null);
+        checkHolds.visitCode();
+        checkHolds.visitVarInsn(Opcodes.ALOAD, 0);
+        checkHolds.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Thread", "holdsLock", "(Ljava/lang/Object;)Z", false);
+        checkHolds.visitInsn(Opcodes.IRETURN);
+        checkHolds.visitMaxs(1, 1);
+        checkHolds.visitEnd();
+        cwH.visitEnd();
+
+        byte[] rawA = cwA.toByteArray();
+        byte[] rawB = cwB.toByteArray();
+        byte[] rawH = cwH.toByteArray();
+
+        ClassLoader baseLoader = new ClassLoader(RewindAgentTest.class.getClassLoader()) {
+            @Override
+            public java.io.InputStream getResourceAsStream(String name) {
+                if ((aName + ".class").equals(name)) return new java.io.ByteArrayInputStream(rawA);
+                if ((bName + ".class").equals(name)) return new java.io.ByteArrayInputStream(rawB);
+                return super.getResourceAsStream(name);
+            }
+        };
+        RewindClassTransformer transformer = new RewindClassTransformer();
+        assertTrue(RewindClassTransformer.isThreadSubclass(baseLoader, aName));
+        assertTrue(RewindClassTransformer.isThreadSubclass(baseLoader, bName));
+        assertFalse(RewindClassTransformer.isThreadSubclass(baseLoader, "java/lang/Object"));
+
+        byte[] txA = transformer.transform(null, baseLoader, aName, null, null, rawA);
+        byte[] txB = transformer.transform(null, baseLoader, bName, null, null, rawB);
+        byte[] txH = transformer.transform(null, baseLoader, helperName, null, null, rawH);
+        assertNotNull(txA);
+        assertNotNull(txB);
+        assertNotNull(txH);
+
+        ClassLoader txLoader = new ClassLoader(baseLoader) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if ("sample.ThreadMidA".equals(name)) return defineClass(name, txA, 0, txA.length);
+                if ("sample.ThreadLeafB".equals(name)) return defineClass(name, txB, 0, txB.length);
+                if ("sample.ThreadHelper5".equals(name)) return defineClass(name, txH, 0, txH.length);
+                throw new ClassNotFoundException(name);
+            }
+        };
+        Class<?> clsB = txLoader.loadClass("sample.ThreadLeafB");
+        Class<?> clsH = txLoader.loadClass("sample.ThreadHelper5");
+
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("transitive-thread");
+        cfg.seed = 601L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            Thread leaf = (Thread) clsB.getConstructor().newInstance();
+            assertInstanceOf(RewindThread.class, leaf);
+            assertFalse((Boolean) clsH.getMethod("checkAlive", Thread.class).invoke(null, leaf));
+            leaf.start();
+            assertTrue((Boolean) clsH.getMethod("checkAlive", Thread.class).invoke(null, leaf));
+            RewindHooks.threadJoin(leaf, "RewindAgentTest.java", 770);
+            assertFalse((Boolean) clsH.getMethod("checkAlive", Thread.class).invoke(null, leaf));
+            assertTrue(clsB.getField("ran").getBoolean(leaf));
+            assertTrue(clsB.getField("heldInside").getBoolean(leaf));
+
+            Object mon = new Object();
+            assertFalse((Boolean) clsH.getMethod("checkHoldsLock", Object.class).invoke(null, mon));
+            RewindHooks.monitorEnter(mon, "RewindAgentTest.java", 778);
+            try {
+                assertTrue((Boolean) clsH.getMethod("checkHoldsLock", Object.class).invoke(null, mon));
+            } finally {
+                RewindHooks.monitorExit(mon, "RewindAgentTest.java", 781);
+            }
+            assertFalse((Boolean) clsH.getMethod("checkHoldsLock", Object.class).invoke(null, mon));
+
+            AtomicBoolean fiveRan = new AtomicBoolean(false);
+            Thread t5 = (Thread) clsH.getMethod("makeFiveArg", Runnable.class)
+                    .invoke(null, (Runnable) () -> fiveRan.set(true));
+            assertInstanceOf(RewindThread.class, t5);
+            t5.start();
+            RewindHooks.threadJoin(t5, "RewindAgentTest.java", 790);
+            assertTrue(fiveRan.get());
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    @Test
+    void invokeInterfaceWaitNotifyAndNotifyAllAreRewritten(@TempDir Path dir) throws Exception {
+        String internalName = "sample/InterfaceWaitNotify";
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+
+        MethodVisitor awaitMv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "awaitOnInterface",
+                "(Ljava/lang/Runnable;[Z)V", null, new String[]{"java/lang/InterruptedException"});
+        awaitMv.visitCode();
+        awaitMv.visitVarInsn(Opcodes.ALOAD, 0);
+        awaitMv.visitInsn(Opcodes.DUP);
+        awaitMv.visitInsn(Opcodes.MONITORENTER);
+        Label loop = new Label();
+        Label exit = new Label();
+        awaitMv.visitLabel(loop);
+        awaitMv.visitVarInsn(Opcodes.ALOAD, 1);
+        awaitMv.visitInsn(Opcodes.ICONST_0);
+        awaitMv.visitInsn(Opcodes.BALOAD);
+        awaitMv.visitJumpInsn(Opcodes.IFNE, exit);
+        awaitMv.visitVarInsn(Opcodes.ALOAD, 0);
+        awaitMv.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/lang/Runnable", "wait", "()V", true);
+        awaitMv.visitJumpInsn(Opcodes.GOTO, loop);
+        awaitMv.visitLabel(exit);
+        awaitMv.visitInsn(Opcodes.MONITOREXIT);
+        awaitMv.visitInsn(Opcodes.RETURN);
+        awaitMv.visitMaxs(2, 2);
+        awaitMv.visitEnd();
+
+        MethodVisitor notifyMv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "notifyOnInterface",
+                "(Ljava/lang/Runnable;[ZZ)V", null, null);
+        notifyMv.visitCode();
+        notifyMv.visitVarInsn(Opcodes.ALOAD, 0);
+        notifyMv.visitInsn(Opcodes.DUP);
+        notifyMv.visitInsn(Opcodes.MONITORENTER);
+        notifyMv.visitVarInsn(Opcodes.ALOAD, 1);
+        notifyMv.visitInsn(Opcodes.ICONST_0);
+        notifyMv.visitInsn(Opcodes.ICONST_1);
+        notifyMv.visitInsn(Opcodes.BASTORE);
+        notifyMv.visitVarInsn(Opcodes.ILOAD, 2);
+        Label doAll = new Label();
+        Label done = new Label();
+        notifyMv.visitJumpInsn(Opcodes.IFNE, doAll);
+        notifyMv.visitVarInsn(Opcodes.ALOAD, 0);
+        notifyMv.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/lang/Runnable", "notify", "()V", true);
+        notifyMv.visitJumpInsn(Opcodes.GOTO, done);
+        notifyMv.visitLabel(doAll);
+        notifyMv.visitVarInsn(Opcodes.ALOAD, 0);
+        notifyMv.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/lang/Runnable", "notifyAll", "()V", true);
+        notifyMv.visitLabel(done);
+        notifyMv.visitInsn(Opcodes.MONITOREXIT);
+        notifyMv.visitInsn(Opcodes.RETURN);
+        notifyMv.visitMaxs(3, 3);
+        notifyMv.visitEnd();
+        cw.visitEnd();
+
+        byte[] transformed = new RewindClassTransformer().transform(
+                null, RewindAgentTest.class.getClassLoader(), internalName, null, null, cw.toByteArray());
+        assertNotNull(transformed);
+        Class<?> cls = defineClass("sample.InterfaceWaitNotify", transformed, RewindAgentTest.class.getClassLoader());
+
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("iface-wait-notify");
+        cfg.seed = 602L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            Runnable ifaceMon = () -> {};
+            boolean[] flag = {false};
+            RewindThread notifier = new RewindThread(() -> {
+                try {
+                    cls.getMethod("notifyOnInterface", Runnable.class, boolean[].class, boolean.class)
+                            .invoke(null, ifaceMon, flag, false);
+                } catch (Throwable t) {
+                    throw new RuntimeException(t);
+                }
+            });
+            notifier.start();
+            cls.getMethod("awaitOnInterface", Runnable.class, boolean[].class).invoke(null, ifaceMon, flag);
+            RewindHooks.threadJoin(notifier, "RewindAgentTest.java", 865);
+            assertTrue(flag[0]);
+
+            flag[0] = false;
+            RewindThread notifierAll = new RewindThread(() -> {
+                try {
+                    cls.getMethod("notifyOnInterface", Runnable.class, boolean[].class, boolean.class)
+                            .invoke(null, ifaceMon, flag, true);
+                } catch (Throwable t) {
+                    throw new RuntimeException(t);
+                }
+            });
+            notifierAll.start();
+            cls.getMethod("awaitOnInterface", Runnable.class, boolean[].class).invoke(null, ifaceMon, flag);
+            RewindHooks.threadJoin(notifierAll, "RewindAgentTest.java", 877);
+            assertTrue(flag[0]);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    public abstract static class AbstractTestTarget {
+        @Test
+        void inheritedTest() {
+            fail("Should not instantiate abstract class");
+        }
+    }
+
+    @Test
+    void disabledContainerAndAbstractTargetAreHandledWithoutErrors() throws Throwable {
+        String disabledName = "sample/DynamicDisabledContainer";
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, disabledName, null, "java/lang/Object", null);
+        cw.visitAnnotation("Lorg/junit/jupiter/api/Disabled;", true).visitEnd();
+
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(1, 1);
+        init.visitEnd();
+
+        MethodVisitor tm = cw.visitMethod(Opcodes.ACC_PUBLIC, "skippedTest", "()V", null, null);
+        tm.visitAnnotation("Lorg/junit/jupiter/api/Test;", true).visitEnd();
+        tm.visitCode();
+        tm.visitTypeInsn(Opcodes.NEW, "java/lang/AssertionError");
+        tm.visitInsn(Opcodes.DUP);
+        tm.visitLdcInsn("Should not execute");
+        tm.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/AssertionError", "<init>", "(Ljava/lang/Object;)V", false);
+        tm.visitInsn(Opcodes.ATHROW);
+        tm.visitMaxs(3, 1);
+        tm.visitEnd();
+        cw.visitEnd();
+
+        Class<?> disabledCls = defineClass("sample.DynamicDisabledContainer", cw.toByteArray(),
+                RewindAgentTest.class.getClassLoader());
+        assertTrue(JUnitPlatformInvoker.tryRun(disabledCls, null));
+        assertDoesNotThrow(() -> RewindRunner.runTarget(AbstractTestTarget.class.getName(), "junit"));
+        assertDoesNotThrow(() -> RewindRunner.runTarget(AbstractTestTarget.class.getName() + "#inheritedTest", "junit"));
+    }
 }

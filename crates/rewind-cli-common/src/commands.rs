@@ -9,6 +9,8 @@ use rewind_core::runner::{
 use rewind_core::schema::{CanonicalEvent, EventKind, RunRecord, RunStatus, RuntimeKind, StrategyKind};
 use rewind_core::store::{resolve_store_dir, RunStore};
 use serde::Serialize;
+use std::io::{ErrorKind, Write};
+use std::path::Path;
 
 pub struct ResolvedRunContext {
     pub runtime: RuntimeKind,
@@ -371,6 +373,91 @@ fn handle_fork(args: &ForkArgs, backend: &dyn CliBackend) -> Result<i32> {
     })
 }
 
+fn write_line_ignoring_broken_pipe(
+    out: &mut impl Write,
+    args: std::fmt::Arguments<'_>,
+) -> Result<bool> {
+    match writeln!(out, "{args}") {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::BrokenPipe => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn flush_ignoring_broken_pipe(out: &mut impl Write) -> Result<()> {
+    match out.flush() {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn write_events_output(
+    events: &[CanonicalEvent],
+    json: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    if json {
+        write_line_ignoring_broken_pipe(
+            out,
+            format_args!("{}", serde_json::to_string_pretty(events)?),
+        )?;
+    } else {
+        for ev in events {
+            if !write_line_ignoring_broken_pipe(
+                out,
+                format_args!("{:>6} t={:<10} {}", ev.step, ev.t, format_event_summary(ev)),
+            )? {
+                break;
+            }
+        }
+    }
+    flush_ignoring_broken_pipe(out)
+}
+
+fn write_ls_output(
+    runs: &[RunRecord],
+    store_root: &Path,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    if json {
+        write_line_ignoring_broken_pipe(
+            out,
+            format_args!("{}", serde_json::to_string_pretty(runs)?),
+        )?;
+    } else if runs.is_empty() {
+        write_line_ignoring_broken_pipe(
+            out,
+            format_args!("no runs in {}", store_root.display()),
+        )?;
+    } else if write_line_ignoring_broken_pipe(
+        out,
+        format_args!(
+            "{:<12} {:<15} {:<8} {:<10} {:<8} {}",
+            "RUN_ID", "STATUS", "STRAT", "SEED", "STEPS", "TARGET"
+        ),
+    )? {
+        for r in runs {
+            if !write_line_ignoring_broken_pipe(
+                out,
+                format_args!(
+                    "{:<12} {:<15} {:<8} {:<10} {:<8} {}",
+                    r.run_id,
+                    r.status.to_string(),
+                    r.strategy.to_string(),
+                    r.seed,
+                    r.steps,
+                    r.target
+                ),
+            )? {
+                break;
+            }
+        }
+    }
+    flush_ignoring_broken_pipe(out)
+}
+
 fn handle_events(args: &EventsArgs) -> Result<i32> {
     let store = RunStore::new(resolve_store_dir(args.store.as_deref()));
     let (_rec, run_dir) = match store.read_run_record(&args.run_id) {
@@ -417,18 +504,9 @@ fn handle_events(args: &EventsArgs) -> Result<i32> {
         })
         .collect();
 
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&filtered)?);
-    } else {
-        for ev in &filtered {
-            println!(
-                "{:>6} t={:<10} {}",
-                ev.step,
-                ev.t,
-                format_event_summary(ev)
-            );
-        }
-    }
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    write_events_output(&filtered, args.json, &mut out)?;
 
     Ok(0)
 }
@@ -444,27 +522,9 @@ fn handle_ls(args: &LsArgs) -> Result<i32> {
     };
 
     let runs = store.list_runs(status_filter, args.target.as_deref(), args.limit)?;
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&runs)?);
-    } else if runs.is_empty() {
-        println!("no runs in {}", store.root().display());
-    } else {
-        println!(
-            "{:<12} {:<15} {:<8} {:<10} {:<8} {}",
-            "RUN_ID", "STATUS", "STRAT", "SEED", "STEPS", "TARGET"
-        );
-        for r in &runs {
-            println!(
-                "{:<12} {:<15} {:<8} {:<10} {:<8} {}",
-                r.run_id,
-                r.status.to_string(),
-                r.strategy.to_string(),
-                r.seed,
-                r.steps,
-                r.target
-            );
-        }
-    }
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    write_ls_output(&runs, store.root(), args.json, &mut out)?;
 
     Ok(0)
 }
@@ -664,5 +724,96 @@ EOF
                 vec!["net-error".to_string(), "proc-latency".to_string()]
             );
         }
+    }
+
+    #[test]
+    fn events_and_ls_exit_cleanly_on_broken_pipe() {
+        struct BrokenPipeAfter {
+            remaining_bytes: usize,
+            writes: usize,
+        }
+        impl Write for BrokenPipeAfter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.writes += 1;
+                if self.remaining_bytes == 0 {
+                    return Err(std::io::Error::from(ErrorKind::BrokenPipe));
+                }
+                let n = buf.len().min(self.remaining_bytes);
+                self.remaining_bytes -= n;
+                if n == 0 {
+                    Err(std::io::Error::from(ErrorKind::BrokenPipe))
+                } else {
+                    Ok(n)
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::from(ErrorKind::BrokenPipe))
+            }
+        }
+
+        let events = vec![
+            CanonicalEvent {
+                step: 0,
+                t: 0,
+                tid: "T0".to_string(),
+                kind: EventKind::RunStart,
+                op: "start".to_string(),
+                loc: String::new(),
+                res: String::new(),
+                detail: "ok".to_string(),
+            },
+            CanonicalEvent {
+                step: 1,
+                t: 10,
+                tid: "T1".to_string(),
+                kind: EventKind::SyncAcquire,
+                op: "lock".to_string(),
+                loc: "App.java:12".to_string(),
+                res: "M1".to_string(),
+                detail: String::new(),
+            },
+        ];
+
+        let mut writer = BrokenPipeAfter {
+            remaining_bytes: 16,
+            writes: 0,
+        };
+        write_events_output(&events, false, &mut writer).unwrap();
+        write_events_output(&events, true, &mut writer).unwrap();
+
+        let rec = RunRecord {
+            format_version: 1,
+            run_id: "run001".to_string(),
+            parent_run_id: None,
+            fork_from_step: None,
+            runtime: RuntimeKind::Jvm,
+            runtime_version: "17".to_string(),
+            target: "SampleTest".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 30_000_000_000,
+            exit_code: 0,
+            steps: 10,
+            virtual_time_ns: 100,
+            status: RunStatus::Pass,
+            failure: None,
+            event_count: 2,
+            event_hash: "sha256:abc".to_string(),
+            inputs_hash: "sha256:def".to_string(),
+            command: vec![],
+            started_at_utc: "2026-01-01T00:00:00Z".to_string(),
+            duration_ms: 5,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: vec![],
+        };
+        let mut ls_writer = BrokenPipeAfter {
+            remaining_bytes: 20,
+            writes: 0,
+        };
+        write_ls_output(&[rec], Path::new("/tmp/runs"), false, &mut ls_writer).unwrap();
+        write_ls_output(&[], Path::new("/tmp/runs"), false, &mut ls_writer).unwrap();
     }
 }

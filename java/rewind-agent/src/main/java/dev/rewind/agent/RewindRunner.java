@@ -107,6 +107,10 @@ public final class RewindRunner {
             }
         }
 
+        if (Modifier.isAbstract(clazz.getModifiers())) {
+            return;
+        }
+
         if (isJUnitPlatformAvailable() && JUnitPlatformInvoker.tryRun(clazz, methodName)) {
             return;
         }
