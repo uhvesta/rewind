@@ -1,0 +1,1975 @@
+"""Single-token cooperative deterministic scheduler with PCT, Random, Replay, Fork, virtual clock, deadlock detection, and unmanaged watchdog."""
+
+from __future__ import annotations
+
+import _thread
+import ctypes
+import math
+import sys
+import threading
+import traceback
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from . import _orig
+from .prng import CLOCK_SEED_MASK, SCHED_SEED_MASK, USER_SEED_MASK, SplitMix64
+from .protocol import (
+    DECISION_CLOCK_JUMP,
+    DECISION_THREAD_EXIT,
+    DECISION_UNBLOCK,
+    DECISION_YIELD,
+    DeadlockEdge,
+    DeadlockInfo,
+    DivergenceInfo,
+    EventWriter,
+    FailureInfo,
+    LocationInfo,
+    ScheduleDecision,
+    ScheduleWriter,
+    normalize_loc,
+    read_schedule_bin,
+)
+
+
+class RewindAbortError(BaseException):
+    """Internal control-flow abort raised when a run terminates early (deadlock/timeout/unmanaged/divergence)."""
+
+
+_active_scheduler: RewindScheduler | None = None
+
+
+def get_active_scheduler() -> RewindScheduler | None:
+    return _active_scheduler
+
+
+def _set_active_scheduler(sched: RewindScheduler | None) -> None:
+    global _active_scheduler
+    _active_scheduler = sched
+
+
+@dataclass
+class ManagedThread:
+    tid: int
+    name: str
+    cond: Any  # _orig.orig_Condition
+    prio: tuple[int, int] = (0, 0)
+    os_thread_ident: int | None = None
+    state: str = "runnable"  # "runnable" | "blocked" | "sleeping" | "finished"
+    blocked_res: str = ""
+    wake_time_ns: int | None = None
+    deadline_ns: int | None = None
+    timed_out: bool = False
+    loc: str = ""
+    holds: list[str] = field(default_factory=list)
+    join_waiters: list[int] = field(default_factory=list)
+    started_emitted: bool = False
+    os_done_event: Any = None
+
+
+@dataclass
+class LockState:
+    res_id: str
+    is_reentrant: bool = False
+    owner: int | None = None
+    count: int = 0
+    waiters: deque[int] = field(default_factory=deque)
+
+
+@dataclass
+class ConditionState:
+    res_id: str
+    waiters: deque[int] = field(default_factory=deque)
+
+
+@dataclass
+class EventState:
+    res_id: str
+    flag: bool = False
+    waiters: deque[int] = field(default_factory=deque)
+
+
+@dataclass
+class SemaphoreState:
+    res_id: str
+    value: int
+    initial_value: int
+    bounded: bool = False
+    waiters: deque[int] = field(default_factory=deque)
+
+
+@dataclass
+class BarrierState:
+    res_id: str
+    parties: int
+    action: Callable[[], Any] | None = None
+    timeout: float | None = None
+    broken: bool = False
+    releasing: bool = False
+    generation: int = 0
+    count: int = 0
+    waiters: deque[int] = field(default_factory=deque)
+    releasing_waiters: deque[int] = field(default_factory=deque)
+    broken_gens: set[int] = field(default_factory=set)
+
+
+class RewindScheduler:
+    """Single-token cooperative scheduler coordinating threads, virtual time, and synchronization."""
+
+    def __init__(
+        self,
+        *,
+        mode: str,
+        strategy: str,
+        seed: int,
+        depth: int,
+        max_steps: int,
+        timeout_virtual_ns: int,
+        schedule_writer: ScheduleWriter,
+        event_writer: EventWriter,
+        project_root: str | None = None,
+        fork_from_step: int | None = None,
+        parent_schedule_path: str | None = None,
+        unmanaged_block_ms: int = 2000,
+        exit_on_hang: bool = False,
+    ) -> None:
+        self.mode = "run" if mode == "check" else mode
+        self.strategy = strategy
+        self.seed = seed
+        self.depth = max(1, depth)
+        self.max_steps = max_steps
+        self.timeout_virtual_ns = timeout_virtual_ns
+        self.schedule_writer = schedule_writer
+        self.event_writer = event_writer
+        self.project_root = project_root
+        self.fork_from_step = fork_from_step
+        self.unmanaged_block_ms = unmanaged_block_ms
+        self.exit_on_hang = exit_on_hang
+
+        self._sched_lock = _orig.orig_Lock()
+        self._threads: dict[int, ManagedThread] = {}
+        self._os_to_managed: dict[int, ManagedThread] = {}
+        self._worker_done_events: list[Any] = []
+        self._next_tid: int = 1
+        self.live_thread_count: int = 1
+        self._next_thread_hash: int = 1
+
+        self.current_step: int = 0
+        self.virtual_time_ns: int = 0
+        self.base_wall_epoch_ns: int = 1_700_000_000_000_000_000
+        self._active_tid: int | None = 0
+        self._abort_requested: bool = False
+        self._finished: bool = False
+        self._last_step_wall_ns: int = _orig.orig_monotonic_ns()
+
+        # Outcome tracking
+        self.result_status: str | None = None
+        self.failure_info: FailureInfo | None = None
+        self._uncaught_thread_error: FailureInfo | None = None
+
+        # Replay / Fork prefix state
+        self._parent_decisions: list[ScheduleDecision] = []
+        self._parent_seed: int = seed
+        self._in_prefix: bool = False
+        if self.mode in ("replay", "fork"):
+            if parent_schedule_path is None:
+                raise ValueError(f"mode={self.mode} requires parent_schedule_path")
+            header, self._parent_decisions = read_schedule_bin(parent_schedule_path)
+            self._parent_seed = header.seed
+            if self.mode == "replay":
+                self._in_prefix = True
+            elif self.mode == "fork":
+                k = 0 if fork_from_step is None else fork_from_step
+                self.fork_from_step = k
+                self._in_prefix = k > 0
+
+        # PRNGs: during replay or fork prefix (1..=K), use parent_seed so sleep jitter
+        # and user RNG calls match the parent run bit-for-bit.
+        init_seed = self._parent_seed if self._in_prefix else self.seed
+        self._init_seed = init_seed
+        self._sched_rng = SplitMix64(init_seed ^ SCHED_SEED_MASK)
+        self._user_rng = SplitMix64(init_seed ^ USER_SEED_MASK)
+        self._clock_rng = SplitMix64(init_seed ^ CLOCK_SEED_MASK)
+
+        # PCT state
+        self._pct_initialized: bool = False
+        self._pct_change_points: list[int] = []
+        self._pct_cursor: int = 0
+        self._pct_lowest_band: int = 0
+
+        # Logical resource registries (deterministic first-touch order)
+        self._res_counters: dict[str, int] = {}
+        self._lock_states: dict[int, LockState] = {}
+        self._cond_states: dict[int, ConditionState] = {}
+        self._event_states: dict[int, EventState] = {}
+        self._sem_states: dict[int, SemaphoreState] = {}
+        self._barrier_states: dict[int, BarrierState] = {}
+        self._lock_objects: list[Any] = []  # keep strong refs while session is active
+
+        # Watchdog state
+        self._watchdog_stop = _orig.orig_Event()
+        self._watchdog_done = _orig.orig_Event()
+        self._watchdog_started = False
+        self.watchdog_ident: int | None = None
+
+        # Register T0 (the main caller thread)
+        t0_prio = (0, self._sched_rng.next_u64()) if (self.strategy == "pct" or self._in_prefix) else (0, 0)
+        t0 = ManagedThread(
+            tid=0,
+            name="T0",
+            cond=_orig.orig_Condition(self._sched_lock),
+            prio=t0_prio,
+            os_thread_ident=_orig.orig_get_ident(),
+            state="runnable",
+            started_emitted=True,
+        )
+        self._threads[0] = t0
+        self._os_to_managed[t0.os_thread_ident] = t0
+
+    # ------------------------------------------------------------------
+    # Lifecycle & Watchdog
+    # ------------------------------------------------------------------
+
+    def start(self) -> None:
+        _set_active_scheduler(self)
+        self.event_writer.emit(
+            step=0,
+            t=0,
+            tid="T0",
+            kind="RUN_START",
+            op="start",
+            loc="",
+            res="",
+            detail=f"seed={self._init_seed}",
+        )
+        self._last_step_wall_ns = _orig.orig_monotonic_ns()
+        if self.unmanaged_block_ms > 0:
+            self._watchdog_started = True
+            _thread.start_new_thread(self._watchdog_loop, ())
+
+    def _watchdog_loop(self) -> None:
+        self.watchdog_ident = _orig.orig_get_ident()
+        try:
+            poll_sec = min(0.05, max(0.01, self.unmanaged_block_ms / 4000.0))
+            threshold_ns = self.unmanaged_block_ms * 1_000_000
+            while not self._watchdog_stop.wait(poll_sec):
+                with self._sched_lock:
+                    if self._finished or self._abort_requested or self._active_tid is None:
+                        return
+                    now_ns = _orig.orig_monotonic_ns()
+                    elapsed_ns = now_ns - self._last_step_wall_ns
+                    if elapsed_ns <= threshold_ns:
+                        continue
+                    active_tid = self._active_tid
+                    mt = self._threads.get(active_tid)
+                    loc_str = mt.loc if mt else ""
+                    loc_info = self._sample_frame_location(mt.os_thread_ident if mt else None, loc_str)
+                    elapsed_ms = elapsed_ns // 1_000_000
+                    self._trigger_unmanaged_locked(
+                        kind="unmanaged_blocking",
+                        tid_name=f"T{active_tid}",
+                        loc_info=loc_info,
+                        message=f"Thread T{active_tid} blocked in unmanaged native/C call for {elapsed_ms}ms (>{self.unmanaged_block_ms}ms)",
+                        detail=f"blocked_ms={elapsed_ms}",
+                    )
+                    target_ident = mt.os_thread_ident if mt else None
+
+                # Try to interrupt blocked Python thread via async exception
+                if target_ident is not None:
+                    self._inject_async_abort(target_ident)
+
+                if self.exit_on_hang:
+                    # Give async exc a brief chance to unwind cleanly, then flush & halt
+                    _orig.orig_sleep(0.08)
+                    self._emergency_flush_and_halt()
+                return
+        finally:
+            self._watchdog_done.set()
+
+    def _sample_frame_location(self, os_ident: int | None, fallback_loc: str) -> LocationInfo | None:
+        if os_ident is not None:
+            try:
+                frame = sys._current_frames().get(os_ident)
+                while frame is not None:
+                    fname = frame.f_code.co_filename
+                    if "rewindpy" not in fname:
+                        rel = normalize_loc(fname, None, self.project_root)
+                        return LocationInfo(file=rel, line=frame.f_lineno, function=frame.f_code.co_name)
+                    frame = frame.f_back
+            except Exception:
+                pass
+        if fallback_loc and ":" in fallback_loc:
+            f, _, lno = fallback_loc.rpartition(":")
+            try:
+                return LocationInfo(file=f, line=int(lno), function="")
+            except ValueError:
+                pass
+        return None
+
+    def _inject_async_abort(self, os_ident: int) -> None:
+        try:
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(
+                ctypes.c_ulong(os_ident),
+                ctypes.py_object(RewindAbortError),
+            )
+        except Exception:
+            pass
+
+    def _emergency_flush_and_halt(self) -> None:
+        # Called only in worker subprocess mode when a C syscall refuses to unwind.
+        try:
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid="T0",
+                kind="RUN_END",
+                op="unmanaged_error",
+                loc="",
+                res="",
+                detail="halted_on_unmanaged_blocking",
+            )
+            event_hash = self.event_writer.close()
+            self.schedule_writer.close()
+            from .protocol import WorkerResult, write_worker_result
+            res = WorkerResult(
+                status="unmanaged_error",
+                exit_code=1,
+                steps=self.current_step,
+                virtual_time_ns=self.virtual_time_ns,
+                event_count=self.event_writer.count,
+                event_hash=event_hash,
+                failure=self.failure_info,
+            )
+            write_worker_result(self.schedule_writer.path.parent / ".worker_result.json", res)
+        except Exception:
+            pass
+        import os
+        os._exit(1)
+
+    def _trigger_unmanaged_locked(
+        self,
+        *,
+        kind: str,
+        tid_name: str,
+        loc_info: LocationInfo | None,
+        message: str,
+        detail: str,
+    ) -> None:
+        if self._abort_requested:
+            return
+        loc_str = f"{loc_info.file}:{loc_info.line}" if loc_info else ""
+        self.event_writer.emit(
+            step=self.current_step,
+            t=self.virtual_time_ns,
+            tid=tid_name,
+            kind="UNMANAGED",
+            op="blocking" if kind == "unmanaged_blocking" else "thread",
+            loc=loc_str,
+            res="",
+            detail=detail,
+        )
+        self.result_status = "unmanaged_error"
+        self.failure_info = FailureInfo(
+            kind=kind,
+            message=message,
+            step=self.current_step,
+            thread=tid_name,
+            location=loc_info,
+        )
+        self._abort_requested = True
+        self._active_tid = None
+        for t in self._threads.values():
+            t.cond.notify_all()
+
+    def report_unmanaged_thread(self, os_ident: int, filename: str, lineno: int, funcname: str) -> None:
+        loc_file = normalize_loc(filename, None, self.project_root)
+        loc_info = LocationInfo(file=loc_file, line=lineno, function=funcname)
+        with self._sched_lock:
+            self._trigger_unmanaged_locked(
+                kind="unmanaged_thread",
+                tid_name=f"unmanaged:{os_ident}",
+                loc_info=loc_info,
+                message=f"Unmanaged OS thread {os_ident} entered monitored code at {loc_file}:{lineno}",
+                detail=f"os_ident={os_ident}",
+            )
+
+    def finish(self, exc: BaseException | None = None) -> tuple[str, int, FailureInfo | None, str, int]:
+        """Finalize run, wake remaining threads, flush artifacts, and return outcome tuple."""
+        self._watchdog_stop.set()
+        if self._watchdog_started and _orig.orig_get_ident() != self.watchdog_ident:
+            self._watchdog_done.wait(timeout=0.5)
+
+        with self._sched_lock:
+            self._finished = True
+            if self.result_status is None:
+                if isinstance(exc, RewindAbortError):
+                    # Status should already be set; fallback to error if not
+                    self.result_status = "error"
+                    self.failure_info = FailureInfo(kind="exception", message="Run aborted", step=self.current_step)
+                elif exc is not None:
+                    self.result_status = "fail"
+                    self.failure_info = self._build_exception_failure(exc, tid_name="T0")
+                elif self._uncaught_thread_error is not None:
+                    self.result_status = "fail"
+                    self.failure_info = self._uncaught_thread_error
+                else:
+                    self.result_status = "pass"
+                    self.failure_info = None
+
+            self._abort_requested = True
+            self._active_tid = None
+            for t in self._threads.values():
+                t.cond.notify_all()
+
+        # Wait briefly for worker OS threads to exit cleanly
+        for done_ev in list(self._worker_done_events):
+            done_ev.wait(timeout=0.25)
+
+        status = self.result_status or "error"
+        exit_code = 0 if status == "pass" else (2 if status == "divergence" else 1)
+
+        self.event_writer.emit(
+            step=self.current_step,
+            t=self.virtual_time_ns,
+            tid="T0",
+            kind="RUN_END",
+            op=status,
+            loc="",
+            res="",
+            detail=f"steps={self.current_step} vtime_ns={self.virtual_time_ns}",
+        )
+        event_hash = self.event_writer.close()
+        event_count = self.event_writer.count
+        self.schedule_writer.close()
+        _set_active_scheduler(None)
+        return status, exit_code, self.failure_info, event_hash, event_count
+
+    def _build_exception_failure(self, exc: BaseException, tid_name: str) -> FailureInfo:
+        kind = "assertion" if isinstance(exc, AssertionError) else "exception"
+        loc_info: LocationInfo | None = None
+        tb = exc.__traceback__
+        frames = traceback.extract_tb(tb) if tb is not None else []
+        for fs in reversed(frames):
+            if "rewindpy" not in fs.filename:
+                loc_info = LocationInfo(
+                    file=normalize_loc(fs.filename, None, self.project_root),
+                    line=fs.lineno or 0,
+                    function=fs.name,
+                )
+                break
+        msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+        return FailureInfo(
+            kind=kind,
+            message=msg,
+            step=self.current_step,
+            thread=tid_name,
+            location=loc_info,
+        )
+
+    # ------------------------------------------------------------------
+    # Thread Management & Identity
+    # ------------------------------------------------------------------
+
+    def get_managed_thread(self, os_ident: int | None = None) -> ManagedThread | None:
+        ident = _orig.orig_get_ident() if os_ident is None else os_ident
+        return self._os_to_managed.get(ident)
+
+    def current_tid_name(self) -> str:
+        mt = self.get_managed_thread()
+        return mt.name if mt is not None else "T0"
+
+    def is_managed_os_thread(self, os_ident: int) -> bool:
+        return os_ident in self._os_to_managed
+
+    def next_thread_hash_id(self) -> int:
+        with self._sched_lock:
+            val = self._next_thread_hash
+            self._next_thread_hash += 1
+            return val
+
+    def start_thread(self, thread_obj: Any, caller_loc: str = "") -> ManagedThread:
+        ready_event = _orig.orig_Event()
+        done_event = _orig.orig_Event()
+        with self._sched_lock:
+            if self._abort_requested:
+                raise RewindAbortError()
+            caller = self.get_managed_thread()
+            if caller is None:
+                raise RewindAbortError()
+
+            tid = self._next_tid
+            self._next_tid += 1
+            prio = (0, self._sched_rng.next_u64()) if (self.strategy == "pct" or self._in_prefix) else (0, 0)
+            mt = ManagedThread(
+                tid=tid,
+                name=f"T{tid}",
+                cond=_orig.orig_Condition(self._sched_lock),
+                prio=prio,
+                state="runnable",
+                loc=self._target_entry_loc(thread_obj, caller_loc),
+                os_done_event=done_event,
+            )
+            self._threads[tid] = mt
+            thread_obj._managed = mt
+            self.live_thread_count += 1
+            self._worker_done_events.append(done_event)
+            _thread.start_new_thread(self._child_thread_entry, (mt, thread_obj, ready_event, done_event))
+
+        # Wait outside _sched_lock for child OS thread to register ident
+        ready_event.wait()
+
+        with self._sched_lock:
+            if self._abort_requested:
+                raise RewindAbortError()
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=caller.name,
+                kind="THREAD_CREATE",
+                op="thread.start",
+                loc=caller_loc or caller.loc,
+                res=mt.name,
+                detail="",
+            )
+            self._schedule_decision_locked(
+                caller=caller,
+                decision_kind=DECISION_YIELD,
+                op="thread.start",
+                loc=caller_loc or caller.loc,
+                res=mt.name,
+            )
+        return mt
+
+    def _target_entry_loc(self, thread_obj: Any, fallback: str) -> str:
+        target = getattr(thread_obj, "_target", None) or getattr(thread_obj, "function", None)
+        code = getattr(target, "__code__", None)
+        if code is not None:
+            return normalize_loc(code.co_filename, code.co_firstlineno, self.project_root)
+        run_fn = getattr(type(thread_obj), "run", None)
+        code = getattr(run_fn, "__code__", None)
+        if code is not None and "rewindpy" not in code.co_filename:
+            return normalize_loc(code.co_filename, code.co_firstlineno, self.project_root)
+        return fallback
+
+    def _deadline_ns(self, timeout: float | None) -> int | None:
+        if timeout is None:
+            return None
+        if timeout <= 0:
+            return self.virtual_time_ns
+        return self.virtual_time_ns + max(1, math.ceil(timeout * 1_000_000_000))
+
+    def _child_thread_entry(self, mt: ManagedThread, thread_obj: Any, ready_event: Any, done_event: Any) -> None:
+        ident = _orig.orig_get_ident()
+        mt.os_thread_ident = ident
+        self._os_to_managed[ident] = mt
+        active_lock = getattr(threading, "_active_limbo_lock", None)
+        active_map = getattr(threading, "_active", None)
+        prev_active = None
+        if active_map is not None:
+            if active_lock is not None:
+                with active_lock:
+                    prev_active = active_map.get(ident)
+                    active_map[ident] = thread_obj
+            else:
+                prev_active = active_map.get(ident)
+                active_map[ident] = thread_obj
+        ready_event.set()
+
+        try:
+            with self._sched_lock:
+                while self._active_tid != mt.tid and not self._abort_requested:
+                    mt.cond.wait()
+                if self._abort_requested:
+                    return
+                self._last_step_wall_ns = _orig.orig_monotonic_ns()
+
+            thread_obj._rewind_run_body()
+        except RewindAbortError:
+            pass
+        except BaseException as exc:
+            with self._sched_lock:
+                if self._uncaught_thread_error is None:
+                    self._uncaught_thread_error = self._build_exception_failure(exc, tid_name=mt.name)
+        finally:
+            if active_map is not None:
+                if active_lock is not None:
+                    with active_lock:
+                        if active_map.get(ident) is thread_obj:
+                            if prev_active is not None:
+                                active_map[ident] = prev_active
+                            else:
+                                active_map.pop(ident, None)
+                else:
+                    if active_map.get(ident) is thread_obj:
+                        if prev_active is not None:
+                            active_map[ident] = prev_active
+                        else:
+                            active_map.pop(ident, None)
+            self._thread_exit(mt)
+            done_event.set()
+
+    def _thread_exit(self, mt: ManagedThread) -> None:
+        with self._sched_lock:
+            if mt.state == "finished":
+                return
+            mt.state = "finished"
+            self.live_thread_count = max(0, self.live_thread_count - 1)
+            # Wake any join() waiters
+            for wtid in mt.join_waiters:
+                w = self._threads.get(wtid)
+                if w is not None and w.state == "blocked" and w.blocked_res == f"join:{mt.name}":
+                    w.state = "runnable"
+                    w.blocked_res = ""
+                    w.deadline_ns = None
+            mt.join_waiters.clear()
+
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=mt.name,
+                kind="THREAD_END",
+                op="thread.exit",
+                loc=mt.loc,
+                res="",
+                detail="",
+            )
+
+            if self._abort_requested or self._finished:
+                if self._active_tid == mt.tid:
+                    self._active_tid = None
+                return
+
+            if self._active_tid == mt.tid:
+                any_remaining = any(t.state != "finished" for t in self._threads.values())
+                if any_remaining:
+                    self._schedule_decision_locked(
+                        caller=mt,
+                        decision_kind=DECISION_THREAD_EXIT,
+                        op="thread.exit",
+                        loc=mt.loc,
+                        wait_for_turn=False,
+                    )
+                else:
+                    self._active_tid = None
+
+    def join_thread(self, mt: ManagedThread, timeout: float | None = None, loc: str = "") -> None:
+        with self._sched_lock:
+            caller = self._require_caller_locked()
+            if mt.state == "finished":
+                return
+            deadline_ns = self._deadline_ns(timeout)
+
+            while mt.state != "finished":
+                if deadline_ns is not None and self.virtual_time_ns >= deadline_ns:
+                    return
+                caller.state = "blocked"
+                caller.blocked_res = f"join:{mt.name}"
+                caller.deadline_ns = deadline_ns
+                caller.timed_out = False
+                if caller.tid not in mt.join_waiters:
+                    mt.join_waiters.append(caller.tid)
+                self.event_writer.emit(
+                    step=self.current_step,
+                    t=self.virtual_time_ns,
+                    tid=caller.name,
+                    kind="SYNC_BLOCK",
+                    op="thread.join",
+                    loc=loc or caller.loc,
+                    res=mt.name,
+                    detail="",
+                )
+                self._schedule_decision_locked(
+                    caller=caller,
+                    decision_kind=DECISION_YIELD,
+                    op="thread.join",
+                    loc=loc or caller.loc,
+                    res=mt.name,
+                )
+                if caller.timed_out:
+                    caller.timed_out = False
+                    return
+
+    # ------------------------------------------------------------------
+    # Preemption & Virtual Clock
+    # ------------------------------------------------------------------
+
+    def yield_point(self, op: str = "line", loc: str = "", kind: str = "STEP", res: str = "") -> None:
+        with self._sched_lock:
+            caller = self._require_caller_locked()
+            if loc:
+                caller.loc = loc
+            self._schedule_decision_locked(
+                caller=caller,
+                decision_kind=DECISION_YIELD,
+                op=op,
+                loc=caller.loc,
+                res=res,
+            )
+
+    def sleep(self, seconds: float, loc: str = "") -> None:
+        with self._sched_lock:
+            caller = self._require_caller_locked()
+            if loc:
+                caller.loc = loc
+            if seconds <= 0:
+                self._schedule_decision_locked(
+                    caller=caller,
+                    decision_kind=DECISION_YIELD,
+                    op="sleep.zero",
+                    loc=caller.loc,
+                )
+                return
+
+            duration_ns = int(seconds * 1_000_000_000)
+            jitter_ns = self._clock_rng.next_bound(max(1, duration_ns // 4))
+            wake_ns = self.virtual_time_ns + duration_ns + jitter_ns
+
+            caller.state = "sleeping"
+            caller.wake_time_ns = wake_ns
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=caller.name,
+                kind="SLEEP",
+                op="sleep",
+                loc=caller.loc,
+                res=f"duration_ns={duration_ns}",
+                detail=f"jitter_ns={jitter_ns}",
+            )
+            self._schedule_decision_locked(
+                caller=caller,
+                decision_kind=DECISION_YIELD,
+                op="sleep",
+                loc=caller.loc,
+            )
+
+    # ------------------------------------------------------------------
+    # Random / User RNG
+    # ------------------------------------------------------------------
+
+    def next_user_seed(self, op: str = "random", loc: str = "") -> int:
+        with self._sched_lock:
+            val = self._user_rng.next_u64()
+            caller = self.get_managed_thread()
+            if caller is not None:
+                self.event_writer.emit(
+                    step=self.current_step,
+                    t=self.virtual_time_ns,
+                    tid=caller.name,
+                    kind="RANDOM",
+                    op=op,
+                    loc=loc or caller.loc,
+                    res="",
+                    detail="",
+                )
+            return val
+
+    def next_user_u64(self) -> int:
+        with self._sched_lock:
+            return self._user_rng.next_u64()
+
+    def next_user_bound(self, bound: int) -> int:
+        with self._sched_lock:
+            return self._user_rng.next_bound(bound)
+
+    def emit_random_event(self, op: str, loc: str = "", detail: str = "") -> None:
+        with self._sched_lock:
+            caller = self.get_managed_thread()
+            if caller is not None:
+                self.event_writer.emit(
+                    step=self.current_step,
+                    t=self.virtual_time_ns,
+                    tid=caller.name,
+                    kind="RANDOM",
+                    op=op,
+                    loc=loc or caller.loc,
+                    res="",
+                    detail=detail,
+                )
+
+    # ------------------------------------------------------------------
+    # Logical Resource Registry
+    # ------------------------------------------------------------------
+
+    def _alloc_res_id(self, prefix: str) -> str:
+        n = self._res_counters.get(prefix, 0) + 1
+        self._res_counters[prefix] = n
+        return f"{prefix}:{n}"
+
+    def _get_lock_state(self, lock_obj: Any, is_reentrant: bool) -> LockState:
+        key = id(lock_obj)
+        st = self._lock_states.get(key)
+        if st is None:
+            self._lock_objects.append(lock_obj)
+            st = LockState(res_id=self._alloc_res_id("lock"), is_reentrant=is_reentrant)
+            self._lock_states[key] = st
+        return st
+
+    def _get_cond_state(self, cond_obj: Any) -> ConditionState:
+        key = id(cond_obj)
+        st = self._cond_states.get(key)
+        if st is None:
+            self._lock_objects.append(cond_obj)
+            st = ConditionState(res_id=self._alloc_res_id("cond"))
+            self._cond_states[key] = st
+        return st
+
+    def _get_event_state(self, event_obj: Any) -> EventState:
+        key = id(event_obj)
+        st = self._event_states.get(key)
+        if st is None:
+            self._lock_objects.append(event_obj)
+            st = EventState(res_id=self._alloc_res_id("event"))
+            self._event_states[key] = st
+        return st
+
+    def _get_sem_state(self, sem_obj: Any, initial_value: int, bounded: bool) -> SemaphoreState:
+        key = id(sem_obj)
+        st = self._sem_states.get(key)
+        if st is None:
+            self._lock_objects.append(sem_obj)
+            st = SemaphoreState(
+                res_id=self._alloc_res_id("sem"),
+                value=initial_value,
+                initial_value=initial_value,
+                bounded=bounded,
+            )
+            self._sem_states[key] = st
+        return st
+
+    def _get_barrier_state(
+        self,
+        barrier_obj: Any,
+        parties: int,
+        action: Callable[[], Any] | None,
+        timeout: float | None,
+    ) -> BarrierState:
+        key = id(barrier_obj)
+        st = self._barrier_states.get(key)
+        if st is None:
+            self._lock_objects.append(barrier_obj)
+            st = BarrierState(
+                res_id=self._alloc_res_id("barrier"),
+                parties=parties,
+                action=action,
+                timeout=timeout,
+            )
+            self._barrier_states[key] = st
+        return st
+
+    # ------------------------------------------------------------------
+    # Cooperative Lock / RLock
+    # ------------------------------------------------------------------
+
+    def lock_acquire(
+        self,
+        lock_obj: Any,
+        *,
+        is_reentrant: bool,
+        blocking: bool = True,
+        timeout: float = -1,
+        loc: str = "",
+    ) -> bool:
+        with self._sched_lock:
+            caller = self._require_caller_locked()
+            st = self._get_lock_state(lock_obj, is_reentrant)
+            eff_loc = loc or caller.loc
+
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=caller.name,
+                kind="SYNC_TRY",
+                op="lock.acquire",
+                loc=eff_loc,
+                res=st.res_id,
+                detail="",
+            )
+
+            # Preemption point on sync attempt
+            self._schedule_decision_locked(
+                caller=caller,
+                decision_kind=DECISION_YIELD,
+                op="lock.try",
+                loc=eff_loc,
+                res=st.res_id,
+            )
+
+            if is_reentrant and st.owner == caller.tid:
+                st.count += 1
+                self.event_writer.emit(
+                    step=self.current_step,
+                    t=self.virtual_time_ns,
+                    tid=caller.name,
+                    kind="SYNC_ACQUIRE",
+                    op="rlock.reenter",
+                    loc=eff_loc,
+                    res=st.res_id,
+                    detail=f"count={st.count}",
+                )
+                return True
+
+            if st.owner is None:
+                st.owner = caller.tid
+                st.count = 1
+                caller.holds.append(st.res_id)
+                self.event_writer.emit(
+                    step=self.current_step,
+                    t=self.virtual_time_ns,
+                    tid=caller.name,
+                    kind="SYNC_ACQUIRE",
+                    op="lock.acquire",
+                    loc=eff_loc,
+                    res=st.res_id,
+                    detail="",
+                )
+                return True
+
+            if not blocking:
+                if timeout is not None and timeout != -1:
+                    raise ValueError("can't specify a timeout for a non-blocking call")
+                return False
+
+            if timeout is not None and timeout < 0 and timeout != -1:
+                raise ValueError("timeout value must be a non-negative number")
+
+            deadline_ns: int | None = None
+            if timeout is not None and timeout >= 0:
+                deadline_ns = self._deadline_ns(timeout)
+
+            while st.owner is not None:
+                if deadline_ns is not None and self.virtual_time_ns >= deadline_ns:
+                    if caller.tid in st.waiters:
+                        st.waiters.remove(caller.tid)
+                    return False
+
+                caller.state = "blocked"
+                caller.blocked_res = st.res_id
+                caller.deadline_ns = deadline_ns
+                caller.timed_out = False
+                if caller.tid not in st.waiters:
+                    st.waiters.append(caller.tid)
+
+                self.event_writer.emit(
+                    step=self.current_step,
+                    t=self.virtual_time_ns,
+                    tid=caller.name,
+                    kind="SYNC_BLOCK",
+                    op="lock.block",
+                    loc=eff_loc,
+                    res=st.res_id,
+                    detail=f"owner=T{st.owner}",
+                )
+                self._schedule_decision_locked(
+                    caller=caller,
+                    decision_kind=DECISION_YIELD,
+                    op="lock.block",
+                    loc=eff_loc,
+                    res=st.res_id,
+                )
+                if caller.timed_out:
+                    caller.timed_out = False
+                    if caller.tid in st.waiters:
+                        st.waiters.remove(caller.tid)
+                    return False
+
+            if caller.tid in st.waiters:
+                st.waiters.remove(caller.tid)
+            st.owner = caller.tid
+            st.count = 1
+            caller.holds.append(st.res_id)
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=caller.name,
+                kind="SYNC_ACQUIRE",
+                op="lock.acquire",
+                loc=eff_loc,
+                res=st.res_id,
+                detail="",
+            )
+            return True
+
+    def lock_release(self, lock_obj: Any, *, is_reentrant: bool, loc: str = "") -> None:
+        with self._sched_lock:
+            caller = self._require_caller_locked()
+            st = self._get_lock_state(lock_obj, is_reentrant)
+            eff_loc = loc or caller.loc
+
+            if st.owner is None:
+                raise RuntimeError("release unlocked lock")
+            if is_reentrant and st.owner != caller.tid:
+                raise RuntimeError("cannot release un-acquired lock")
+
+            st.count -= 1
+            if st.count > 0:
+                return
+
+            owner_mt = self._threads.get(st.owner)
+            if owner_mt is not None and st.res_id in owner_mt.holds:
+                owner_mt.holds.remove(st.res_id)
+            st.owner = None
+
+            woke_tid: int | None = None
+            while st.waiters:
+                cand_tid = st.waiters.popleft()
+                cand = self._threads.get(cand_tid)
+                if cand is not None and cand.state == "blocked" and cand.blocked_res == st.res_id:
+                    cand.state = "runnable"
+                    cand.blocked_res = ""
+                    cand.deadline_ns = None
+                    woke_tid = cand_tid
+                    break
+
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=caller.name,
+                kind="SYNC_RELEASE",
+                op="lock.release",
+                loc=eff_loc,
+                res=st.res_id,
+                detail=f"woke=T{woke_tid}" if woke_tid is not None else "",
+            )
+            self._schedule_decision_locked(
+                caller=caller,
+                decision_kind=DECISION_UNBLOCK if woke_tid is not None else DECISION_YIELD,
+                op="lock.release",
+                loc=eff_loc,
+                res=st.res_id,
+            )
+
+    def lock_locked(self, lock_obj: Any, is_reentrant: bool) -> bool:
+        with self._sched_lock:
+            st = self._get_lock_state(lock_obj, is_reentrant)
+            return st.owner is not None
+
+    def rlock_is_owned(self, lock_obj: Any) -> bool:
+        with self._sched_lock:
+            caller = self.get_managed_thread()
+            if caller is None:
+                return False
+            st = self._get_lock_state(lock_obj, True)
+            return st.owner == caller.tid
+
+    def rlock_recursion_count(self, lock_obj: Any) -> int:
+        with self._sched_lock:
+            caller = self.get_managed_thread()
+            if caller is None:
+                return 0
+            st = self._get_lock_state(lock_obj, True)
+            if st.owner != caller.tid:
+                return 0
+            return st.count
+
+    def rlock_release_save(self, lock_obj: Any, loc: str = "") -> tuple[int, int]:
+        with self._sched_lock:
+            caller = self._require_caller_locked()
+            st = self._get_lock_state(lock_obj, True)
+            if st.owner != caller.tid or st.count <= 0:
+                raise RuntimeError("cannot release un-acquired lock")
+            saved_count = st.count
+            saved_owner = st.owner
+            st.count = 0
+            st.owner = None
+            if st.res_id in caller.holds:
+                caller.holds.remove(st.res_id)
+            while st.waiters:
+                cand_tid = st.waiters.popleft()
+                cand = self._threads.get(cand_tid)
+                if cand is not None and cand.state == "blocked" and cand.blocked_res == st.res_id:
+                    cand.state = "runnable"
+                    cand.blocked_res = ""
+                    cand.deadline_ns = None
+                    break
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=caller.name,
+                kind="SYNC_RELEASE",
+                op="rlock.release_save",
+                loc=loc or caller.loc,
+                res=st.res_id,
+                detail="",
+            )
+            return (saved_count, saved_owner)
+
+    def rlock_acquire_restore(self, lock_obj: Any, state: tuple[int, int], loc: str = "") -> None:
+        saved_count, _ = state
+        self.lock_acquire(lock_obj, is_reentrant=True, blocking=True, timeout=-1, loc=loc)
+        with self._sched_lock:
+            st = self._get_lock_state(lock_obj, True)
+            st.count = saved_count
+
+    # ------------------------------------------------------------------
+    # Cooperative Condition / Event / Semaphore / Barrier
+    # ------------------------------------------------------------------
+
+    def cond_wait(self, cond_obj: Any, lock_obj: Any, timeout: float | None = None, loc: str = "") -> bool:
+        with self._sched_lock:
+            caller = self._require_caller_locked()
+            cst = self._get_cond_state(cond_obj)
+            eff_loc = loc or caller.loc
+
+        has_release_save = hasattr(lock_obj, "_release_save")
+        saved_state = None
+        inline_rewind_lock = False
+        if has_release_save:
+            saved_state = lock_obj._release_save()
+        elif timeout is not None and timeout <= 0:
+            lock_obj.release()
+        else:
+            with self._sched_lock:
+                st = self._lock_states.get(id(lock_obj))
+                if st is not None and not st.is_reentrant:
+                    inline_rewind_lock = True
+                else:
+                    inline_rewind_lock = False
+            if not inline_rewind_lock:
+                lock_obj.release()
+
+        notified = False
+        try:
+            if timeout is not None and timeout <= 0:
+                return False
+            with self._sched_lock:
+                caller = self._require_caller_locked()
+                if inline_rewind_lock:
+                    st = self._lock_states[id(lock_obj)]
+                    if st.owner is None:
+                        raise RuntimeError("release unlocked lock")
+                    st.count = 0
+                    owner_mt = self._threads.get(st.owner)
+                    if owner_mt is not None and st.res_id in owner_mt.holds:
+                        owner_mt.holds.remove(st.res_id)
+                    st.owner = None
+                    woke_tid: int | None = None
+                    while st.waiters:
+                        cand_tid = st.waiters.popleft()
+                        cand = self._threads.get(cand_tid)
+                        if cand is not None and cand.state == "blocked" and cand.blocked_res == st.res_id:
+                            cand.state = "runnable"
+                            cand.blocked_res = ""
+                            cand.deadline_ns = None
+                            woke_tid = cand_tid
+                            break
+                    self.event_writer.emit(
+                        step=self.current_step,
+                        t=self.virtual_time_ns,
+                        tid=caller.name,
+                        kind="SYNC_RELEASE",
+                        op="lock.release",
+                        loc=eff_loc,
+                        res=st.res_id,
+                        detail=f"woke=T{woke_tid}" if woke_tid is not None else "",
+                    )
+                deadline_ns = self._deadline_ns(timeout)
+                caller.state = "blocked"
+                caller.blocked_res = cst.res_id
+                caller.deadline_ns = deadline_ns
+                caller.timed_out = False
+                cst.waiters.append(caller.tid)
+
+                self.event_writer.emit(
+                    step=self.current_step,
+                    t=self.virtual_time_ns,
+                    tid=caller.name,
+                    kind="SYNC_BLOCK",
+                    op="cond.wait",
+                    loc=eff_loc,
+                    res=cst.res_id,
+                    detail="",
+                )
+                self._schedule_decision_locked(
+                    caller=caller,
+                    decision_kind=DECISION_YIELD,
+                    op="cond.wait",
+                    loc=eff_loc,
+                    res=cst.res_id,
+                )
+                if caller.timed_out:
+                    caller.timed_out = False
+                    if caller.tid in cst.waiters:
+                        cst.waiters.remove(caller.tid)
+                    notified = False
+                else:
+                    notified = True
+        finally:
+            if hasattr(lock_obj, "_acquire_restore") and saved_state is not None:
+                lock_obj._acquire_restore(saved_state)
+            else:
+                lock_obj.acquire()
+        return notified
+
+    def cond_notify(self, cond_obj: Any, n: int = 1, loc: str = "") -> None:
+        with self._sched_lock:
+            caller = self._require_caller_locked()
+            cst = self._get_cond_state(cond_obj)
+            woke: list[str] = []
+            while n > 0 and cst.waiters:
+                wtid = cst.waiters.popleft()
+                w = self._threads.get(wtid)
+                if w is not None and w.state == "blocked" and w.blocked_res == cst.res_id:
+                    w.state = "runnable"
+                    w.blocked_res = ""
+                    w.deadline_ns = None
+                    woke.append(w.name)
+                    n -= 1
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=caller.name,
+                kind="SYNC_RELEASE",
+                op="cond.notify",
+                loc=loc or caller.loc,
+                res=cst.res_id,
+                detail=f"woke={','.join(woke)}" if woke else "",
+            )
+            if woke:
+                self._schedule_decision_locked(
+                    caller=caller,
+                    decision_kind=DECISION_UNBLOCK,
+                    op="cond.notify",
+                    loc=loc or caller.loc,
+                    res=cst.res_id,
+                )
+
+    def event_is_set(self, event_obj: Any) -> bool:
+        with self._sched_lock:
+            return self._get_event_state(event_obj).flag
+
+    def event_set(self, event_obj: Any, loc: str = "") -> None:
+        with self._sched_lock:
+            caller = self._require_caller_locked()
+            est = self._get_event_state(event_obj)
+            est.flag = True
+            woke = False
+            while est.waiters:
+                wtid = est.waiters.popleft()
+                w = self._threads.get(wtid)
+                if w is not None and w.state == "blocked" and w.blocked_res == est.res_id:
+                    w.state = "runnable"
+                    w.blocked_res = ""
+                    w.deadline_ns = None
+                    woke = True
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=caller.name,
+                kind="SYNC_RELEASE",
+                op="event.set",
+                loc=loc or caller.loc,
+                res=est.res_id,
+                detail="",
+            )
+            self._schedule_decision_locked(
+                caller=caller,
+                decision_kind=DECISION_UNBLOCK if woke else DECISION_YIELD,
+                op="event.set",
+                loc=loc or caller.loc,
+                res=est.res_id,
+            )
+
+    def event_clear(self, event_obj: Any) -> None:
+        with self._sched_lock:
+            self._get_event_state(event_obj).flag = False
+
+    def event_wait(self, event_obj: Any, timeout: float | None = None, loc: str = "") -> bool:
+        with self._sched_lock:
+            caller = self._require_caller_locked()
+            est = self._get_event_state(event_obj)
+            if est.flag:
+                return True
+            deadline_ns = self._deadline_ns(timeout)
+            while not est.flag:
+                if deadline_ns is not None and self.virtual_time_ns >= deadline_ns:
+                    if caller.tid in est.waiters:
+                        est.waiters.remove(caller.tid)
+                    return False
+                caller.state = "blocked"
+                caller.blocked_res = est.res_id
+                caller.deadline_ns = deadline_ns
+                caller.timed_out = False
+                if caller.tid not in est.waiters:
+                    est.waiters.append(caller.tid)
+                self.event_writer.emit(
+                    step=self.current_step,
+                    t=self.virtual_time_ns,
+                    tid=caller.name,
+                    kind="SYNC_BLOCK",
+                    op="event.wait",
+                    loc=loc or caller.loc,
+                    res=est.res_id,
+                    detail="",
+                )
+                self._schedule_decision_locked(
+                    caller=caller,
+                    decision_kind=DECISION_YIELD,
+                    op="event.wait",
+                    loc=loc or caller.loc,
+                    res=est.res_id,
+                )
+                if caller.timed_out:
+                    caller.timed_out = False
+                    if caller.tid in est.waiters:
+                        est.waiters.remove(caller.tid)
+                    return est.flag
+            return True
+
+    def sem_acquire(
+        self,
+        sem_obj: Any,
+        *,
+        initial_value: int,
+        bounded: bool,
+        blocking: bool = True,
+        timeout: float | None = None,
+        loc: str = "",
+    ) -> bool:
+        with self._sched_lock:
+            caller = self._require_caller_locked()
+            sst = self._get_sem_state(sem_obj, initial_value, bounded)
+            eff_loc = loc or caller.loc
+
+            if sst.value > 0:
+                sst.value -= 1
+                self.event_writer.emit(
+                    step=self.current_step,
+                    t=self.virtual_time_ns,
+                    tid=caller.name,
+                    kind="SYNC_ACQUIRE",
+                    op="sem.acquire",
+                    loc=eff_loc,
+                    res=sst.res_id,
+                    detail=f"value={sst.value}",
+                )
+                return True
+
+            if not blocking:
+                if timeout is not None:
+                    raise ValueError("can't specify a timeout for a non-blocking acquire")
+                return False
+
+            deadline_ns = self._deadline_ns(timeout)
+
+            while sst.value <= 0:
+                if deadline_ns is not None and self.virtual_time_ns >= deadline_ns:
+                    if caller.tid in sst.waiters:
+                        sst.waiters.remove(caller.tid)
+                    return False
+                caller.state = "blocked"
+                caller.blocked_res = sst.res_id
+                caller.deadline_ns = deadline_ns
+                caller.timed_out = False
+                if caller.tid not in sst.waiters:
+                    sst.waiters.append(caller.tid)
+                self.event_writer.emit(
+                    step=self.current_step,
+                    t=self.virtual_time_ns,
+                    tid=caller.name,
+                    kind="SYNC_BLOCK",
+                    op="sem.block",
+                    loc=eff_loc,
+                    res=sst.res_id,
+                    detail="",
+                )
+                self._schedule_decision_locked(
+                    caller=caller,
+                    decision_kind=DECISION_YIELD,
+                    op="sem.block",
+                    loc=eff_loc,
+                    res=sst.res_id,
+                )
+                if caller.timed_out:
+                    caller.timed_out = False
+                    if caller.tid in sst.waiters:
+                        sst.waiters.remove(caller.tid)
+                    return False
+
+            if caller.tid in sst.waiters:
+                sst.waiters.remove(caller.tid)
+            sst.value -= 1
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=caller.name,
+                kind="SYNC_ACQUIRE",
+                op="sem.acquire",
+                loc=eff_loc,
+                res=sst.res_id,
+                detail=f"value={sst.value}",
+            )
+            return True
+
+    def sem_release(self, sem_obj: Any, *, initial_value: int, bounded: bool, n: int = 1, loc: str = "") -> None:
+        if n < 1:
+            raise ValueError("can't release less than 1")
+        with self._sched_lock:
+            caller = self._require_caller_locked()
+            sst = self._get_sem_state(sem_obj, initial_value, bounded)
+            if sst.bounded and sst.value + n > sst.initial_value:
+                raise ValueError("Semaphore released too many times")
+            sst.value += n
+            woke = False
+            to_wake = n
+            while to_wake > 0 and sst.waiters:
+                wtid = sst.waiters.popleft()
+                w = self._threads.get(wtid)
+                if w is not None and w.state == "blocked" and w.blocked_res == sst.res_id:
+                    w.state = "runnable"
+                    w.blocked_res = ""
+                    w.deadline_ns = None
+                    woke = True
+                    to_wake -= 1
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=caller.name,
+                kind="SYNC_RELEASE",
+                op="sem.release",
+                loc=loc or caller.loc,
+                res=sst.res_id,
+                detail=f"value={sst.value}",
+            )
+            if woke:
+                self._schedule_decision_locked(
+                    caller=caller,
+                    decision_kind=DECISION_UNBLOCK,
+                    op="sem.release",
+                    loc=loc or caller.loc,
+                    res=sst.res_id,
+                )
+
+    def _wake_barrier_waiters_locked(self, bst: BarrierState) -> bool:
+        woke = False
+        for q in (bst.waiters, bst.releasing_waiters):
+            while q:
+                wtid = q.popleft()
+                w = self._threads.get(wtid)
+                if w is not None and w.state == "blocked" and w.blocked_res == bst.res_id:
+                    w.state = "runnable"
+                    w.blocked_res = ""
+                    w.deadline_ns = None
+                    woke = True
+        return woke
+
+    def barrier_wait(
+        self,
+        barrier_obj: Any,
+        *,
+        parties: int,
+        action: Callable[[], Any] | None,
+        timeout: float | None,
+        call_timeout: float | None = None,
+        loc: str = "",
+    ) -> int:
+        import threading as _t
+        with self._sched_lock:
+            caller = self._require_caller_locked()
+            bst = self._get_barrier_state(barrier_obj, parties, action, timeout)
+            eff_timeout = bst.timeout if call_timeout is None else call_timeout
+            deadline_ns = self._deadline_ns(eff_timeout)
+
+            while bst.releasing and not bst.broken:
+                if deadline_ns is not None and self.virtual_time_ns >= deadline_ns:
+                    bst.broken = True
+                    bst.broken_gens.add(bst.generation)
+                    self._wake_barrier_waiters_locked(bst)
+                    raise _t.BrokenBarrierError()
+                caller.state = "blocked"
+                caller.blocked_res = bst.res_id
+                caller.deadline_ns = deadline_ns
+                caller.timed_out = False
+                if caller.tid not in bst.releasing_waiters:
+                    bst.releasing_waiters.append(caller.tid)
+                self._schedule_decision_locked(
+                    caller=caller,
+                    decision_kind=DECISION_YIELD,
+                    op="barrier.wait",
+                    loc=loc or caller.loc,
+                    res=bst.res_id,
+                )
+                if caller.timed_out:
+                    caller.timed_out = False
+                    if caller.tid in bst.releasing_waiters:
+                        bst.releasing_waiters.remove(caller.tid)
+                    bst.broken = True
+                    bst.broken_gens.add(bst.generation)
+                    self._wake_barrier_waiters_locked(bst)
+                    raise _t.BrokenBarrierError()
+
+            if bst.broken:
+                raise _t.BrokenBarrierError()
+            gen = bst.generation
+            idx = bst.count
+            bst.count += 1
+            if bst.count == bst.parties:
+                act = bst.action
+                if act is not None:
+                    bst.releasing = True
+                    self._sched_lock.release()
+                    try:
+                        act()
+                    except BaseException:
+                        self._sched_lock.acquire()
+                        bst.releasing = False
+                        bst.broken = True
+                        bst.broken_gens.add(gen)
+                        self._wake_barrier_waiters_locked(bst)
+                        raise
+                    self._sched_lock.acquire()
+                    bst.releasing = False
+
+                if bst.broken or gen in bst.broken_gens:
+                    self._wake_barrier_waiters_locked(bst)
+                    raise _t.BrokenBarrierError()
+
+                if bst.generation == gen:
+                    bst.count = 0
+                    bst.generation += 1
+                woke = self._wake_barrier_waiters_locked(bst)
+                self.event_writer.emit(
+                    step=self.current_step,
+                    t=self.virtual_time_ns,
+                    tid=caller.name,
+                    kind="SYNC_RELEASE",
+                    op="barrier.release",
+                    loc=loc or caller.loc,
+                    res=bst.res_id,
+                    detail=f"gen={bst.generation}",
+                )
+                self._schedule_decision_locked(
+                    caller=caller,
+                    decision_kind=DECISION_UNBLOCK if woke else DECISION_YIELD,
+                    op="barrier.release",
+                    loc=loc or caller.loc,
+                    res=bst.res_id,
+                )
+                return idx
+
+            while bst.generation == gen and not bst.broken:
+                if deadline_ns is not None and self.virtual_time_ns >= deadline_ns:
+                    bst.broken = True
+                    bst.broken_gens.add(gen)
+                    self._wake_barrier_waiters_locked(bst)
+                    raise _t.BrokenBarrierError()
+                caller.state = "blocked"
+                caller.blocked_res = bst.res_id
+                caller.deadline_ns = deadline_ns
+                caller.timed_out = False
+                if caller.tid not in bst.waiters:
+                    bst.waiters.append(caller.tid)
+                self.event_writer.emit(
+                    step=self.current_step,
+                    t=self.virtual_time_ns,
+                    tid=caller.name,
+                    kind="SYNC_BLOCK",
+                    op="barrier.wait",
+                    loc=loc or caller.loc,
+                    res=bst.res_id,
+                    detail=f"gen={gen}",
+                )
+                self._schedule_decision_locked(
+                    caller=caller,
+                    decision_kind=DECISION_YIELD,
+                    op="barrier.wait",
+                    loc=loc or caller.loc,
+                    res=bst.res_id,
+                )
+                if gen in bst.broken_gens or bst.broken:
+                    caller.timed_out = False
+                    if caller.tid in bst.waiters:
+                        bst.waiters.remove(caller.tid)
+                    raise _t.BrokenBarrierError()
+                if caller.timed_out:
+                    caller.timed_out = False
+                    if caller.tid in bst.waiters:
+                        bst.waiters.remove(caller.tid)
+                    if bst.generation == gen:
+                        bst.broken = True
+                        bst.broken_gens.add(gen)
+                        self._wake_barrier_waiters_locked(bst)
+                        raise _t.BrokenBarrierError()
+            if bst.broken or gen in bst.broken_gens:
+                raise _t.BrokenBarrierError()
+            return idx
+
+    def barrier_reset(self, barrier_obj: Any, parties: int, action: Callable[[], Any] | None, timeout: float | None) -> None:
+        with self._sched_lock:
+            caller = self._require_caller_locked()
+            bst = self._get_barrier_state(barrier_obj, parties, action, timeout)
+            if bst.waiters or bst.releasing_waiters or bst.count > 0:
+                bst.broken_gens.add(bst.generation)
+            bst.broken = False
+            bst.count = 0
+            bst.generation += 1
+            woke = self._wake_barrier_waiters_locked(bst)
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=caller.name,
+                kind="SYNC_RELEASE",
+                op="barrier.reset",
+                loc=caller.loc,
+                res=bst.res_id,
+                detail=f"gen={bst.generation}",
+            )
+            if woke:
+                self._schedule_decision_locked(
+                    caller=caller,
+                    decision_kind=DECISION_UNBLOCK,
+                    op="barrier.reset",
+                    loc=caller.loc,
+                    res=bst.res_id,
+                )
+
+    def barrier_abort(self, barrier_obj: Any, parties: int, action: Callable[[], Any] | None, timeout: float | None) -> None:
+        with self._sched_lock:
+            caller = self._require_caller_locked()
+            bst = self._get_barrier_state(barrier_obj, parties, action, timeout)
+            bst.broken = True
+            bst.broken_gens.add(bst.generation)
+            woke = self._wake_barrier_waiters_locked(bst)
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=caller.name,
+                kind="SYNC_RELEASE",
+                op="barrier.abort",
+                loc=caller.loc,
+                res=bst.res_id,
+                detail=f"gen={bst.generation}",
+            )
+            if woke:
+                self._schedule_decision_locked(
+                    caller=caller,
+                    decision_kind=DECISION_UNBLOCK,
+                    op="barrier.abort",
+                    loc=caller.loc,
+                    res=bst.res_id,
+                )
+
+    # ------------------------------------------------------------------
+    # Core Scheduling Decision Engine (called with _sched_lock held!)
+    # ------------------------------------------------------------------
+
+    def _require_caller_locked(self) -> ManagedThread:
+        if self._abort_requested:
+            raise RewindAbortError()
+        caller = self.get_managed_thread()
+        if caller is None:
+            raise RewindAbortError()
+        return caller
+
+    def _init_pct_locked(self, base_step: int) -> None:
+        horizons = [64, 256, 1024, 4096, min(self.max_steps, 16384)]
+        idx = self._sched_rng.next_bound(5)
+        h = min(self.max_steps, horizons[idx])
+        if h < 4:
+            h = 4
+        self._pct_change_points = sorted(
+            base_step + 1 + self._sched_rng.next_bound(h)
+            for _ in range(self.depth - 1)
+        )
+        self._pct_cursor = 0
+        self._pct_lowest_band = 0
+        self._pct_initialized = True
+
+    def _perform_fork_handoff_locked(self, k: int) -> None:
+        self._in_prefix = False
+        self._sched_rng = SplitMix64(self.seed ^ SCHED_SEED_MASK)
+        self._user_rng = SplitMix64(self.seed ^ USER_SEED_MASK)
+        self._clock_rng = SplitMix64(self.seed ^ CLOCK_SEED_MASK)
+        if self.strategy == "pct":
+            for tid in sorted(self._threads.keys()):
+                t = self._threads[tid]
+                if t.state != "finished":
+                    t.prio = (0, self._sched_rng.next_u64())
+            self._init_pct_locked(base_step=k)
+
+    def _schedule_decision_locked(
+        self,
+        *,
+        caller: ManagedThread,
+        decision_kind: int,
+        op: str,
+        loc: str,
+        res: str = "",
+        wait_for_turn: bool = True,
+    ) -> None:
+        if self._abort_requested or self._finished:
+            raise RewindAbortError()
+
+        if self.current_step >= self.max_steps:
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=caller.name,
+                kind="TIMEOUT",
+                op="max_steps",
+                loc=loc,
+                res="",
+                detail=f"max_steps={self.max_steps}",
+            )
+            self.result_status = "timeout"
+            self.failure_info = FailureInfo(
+                kind="timeout",
+                message=f"Exceeded maxSteps ({self.max_steps})",
+                step=self.current_step,
+                thread=caller.name,
+            )
+            self._abort_requested = True
+            self._active_tid = None
+            for t in self._threads.values():
+                t.cond.notify_all()
+            raise RewindAbortError()
+
+        self.current_step += 1
+        step = self.current_step
+
+        if not self._pct_initialized and self.strategy == "pct":
+            self._init_pct_locked(base_step=0)
+
+        runnable = [t for t in sorted(self._threads.values(), key=lambda x: x.tid) if t.state == "runnable"]
+        actual_kind = decision_kind
+        clock_delta_ns: int | None = None
+
+        if not runnable:
+            timed = [
+                t
+                for t in self._threads.values()
+                if (t.state == "sleeping" and t.wake_time_ns is not None)
+                or (t.state == "blocked" and t.deadline_ns is not None)
+            ]
+            if timed:
+                if self._in_prefix:
+                    idx = step - 1
+                    if idx >= len(self._parent_decisions):
+                        self._abort_divergence_locked(step, "end_of_schedule", "clock_jump")
+                    rec = self._parent_decisions[idx]
+                    if rec.decision_kind != DECISION_CLOCK_JUMP or rec.clock_advance_ns is None:
+                        self._abort_divergence_locked(step, f"kind={rec.decision_kind}", "clock_jump")
+                    clock_delta_ns = rec.clock_advance_ns
+                else:
+                    earliest = min(
+                        t.wake_time_ns if t.state == "sleeping" else t.deadline_ns  # type: ignore[arg-type]
+                        for t in timed
+                    )
+                    clock_delta_ns = max(0, earliest - self.virtual_time_ns)
+
+                self.virtual_time_ns += clock_delta_ns
+                actual_kind = DECISION_CLOCK_JUMP
+
+                if self.virtual_time_ns > self.timeout_virtual_ns:
+                    self.event_writer.emit(
+                        step=step,
+                        t=self.virtual_time_ns,
+                        tid=caller.name,
+                        kind="TIMEOUT",
+                        op="virtual_timeout",
+                        loc=loc,
+                        res="",
+                        detail=f"vtime_ns={self.virtual_time_ns} limit_ns={self.timeout_virtual_ns}",
+                    )
+                    self.result_status = "timeout"
+                    self.failure_info = FailureInfo(
+                        kind="timeout",
+                        message=f"Virtual timeout exceeded ({self.virtual_time_ns}ns > {self.timeout_virtual_ns}ns)",
+                        step=step,
+                        thread=caller.name,
+                    )
+                    self._abort_requested = True
+                    self._active_tid = None
+                    for t in self._threads.values():
+                        t.cond.notify_all()
+                    raise RewindAbortError()
+
+                for t in timed:
+                    if t.state == "sleeping" and t.wake_time_ns is not None and t.wake_time_ns <= self.virtual_time_ns:
+                        t.state = "runnable"
+                        t.wake_time_ns = None
+                    elif t.state == "blocked" and t.deadline_ns is not None and t.deadline_ns <= self.virtual_time_ns:
+                        t.state = "runnable"
+                        t.timed_out = True
+                        t.deadline_ns = None
+                        t.blocked_res = ""
+
+                runnable = [t for t in sorted(self._threads.values(), key=lambda x: x.tid) if t.state == "runnable"]
+
+        if not runnable:
+            blocked = [t for t in self._threads.values() if t.state == "blocked"]
+            if blocked:
+                self._abort_deadlock_locked(step, blocked)
+            # Only finished threads remain
+            self._active_tid = None
+            return
+
+        # Thread selection
+        if self._in_prefix:
+            idx = step - 1
+            if idx >= len(self._parent_decisions):
+                self._abort_divergence_locked(step, "end_of_schedule", f"runnable={[t.name for t in runnable]}")
+            rec = self._parent_decisions[idx]
+            if rec.decision_kind != actual_kind:
+                self._abort_divergence_locked(step, f"kind={rec.decision_kind}", f"kind={actual_kind}")
+            chosen = next((t for t in runnable if t.tid == rec.thread_id), None)
+            if chosen is None:
+                self._abort_divergence_locked(
+                    step,
+                    f"T{rec.thread_id}",
+                    ",".join(t.name for t in runnable),
+                )
+        else:
+            chosen = self._select_thread_locked(step, runnable)
+
+        self.schedule_writer.write_decision(chosen.tid, actual_kind, clock_delta_ns)
+
+        # Emit 1-to-1 decision event at step
+        if actual_kind == DECISION_CLOCK_JUMP:
+            self.event_writer.emit(
+                step=step,
+                t=self.virtual_time_ns,
+                tid=chosen.name,
+                kind="CLOCK_JUMP",
+                op="advance",
+                loc=chosen.loc,
+                res=f"delta_ns={clock_delta_ns}",
+                detail="",
+            )
+        elif not chosen.started_emitted and chosen.tid != 0:
+            chosen.started_emitted = True
+            self.event_writer.emit(
+                step=step,
+                t=self.virtual_time_ns,
+                tid=chosen.name,
+                kind="THREAD_START",
+                op="thread.begin",
+                loc=chosen.loc,
+                res=chosen.name,
+                detail="",
+            )
+        else:
+            self.event_writer.emit(
+                step=step,
+                t=self.virtual_time_ns,
+                tid=chosen.name,
+                kind="STEP",
+                op=op,
+                loc=chosen.loc or loc,
+                res=res,
+                detail="",
+            )
+
+        # If in fork mode and we just executed step K, perform handoff for step K + 1
+        if self._in_prefix and self.mode == "fork" and self.fork_from_step is not None and step >= self.fork_from_step:
+            self._perform_fork_handoff_locked(self.fork_from_step)
+
+        self._active_tid = chosen.tid
+        self._last_step_wall_ns = _orig.orig_monotonic_ns()
+
+        if chosen.tid != caller.tid:
+            chosen.cond.notify()
+
+        if not wait_for_turn:
+            return
+
+        while self._active_tid != caller.tid and not self._abort_requested:
+            caller.cond.wait()
+
+        if self._abort_requested:
+            raise RewindAbortError()
+        self._last_step_wall_ns = _orig.orig_monotonic_ns()
+
+    def _select_thread_locked(self, step: int, runnable: list[ManagedThread]) -> ManagedThread:
+        if self.strategy == "random":
+            if len(runnable) == 1:
+                return runnable[0]
+            return runnable[self._sched_rng.next_bound(len(runnable))]
+
+        # PCT strategy (Section 2.7)
+        while self._pct_cursor < len(self._pct_change_points) and self._pct_change_points[self._pct_cursor] == step:
+            t_top = max(runnable, key=lambda t: (t.prio, -t.tid))
+            self._pct_lowest_band -= 1
+            t_top.prio = (self._pct_lowest_band, 0)
+            self._pct_cursor += 1
+
+        return max(runnable, key=lambda t: (t.prio, -t.tid))
+
+    def _abort_divergence_locked(self, step: int, expected: str, actual: str) -> None:
+        self.result_status = "divergence"
+        self.failure_info = FailureInfo(
+            kind="divergence",
+            message=f"Schedule divergence at step {step}: expected {expected}, got {actual}",
+            step=step,
+            divergence=DivergenceInfo(step=step, expected=expected, actual=actual),
+        )
+        self._abort_requested = True
+        self._active_tid = None
+        for t in self._threads.values():
+            t.cond.notify_all()
+        raise RewindAbortError()
+
+    def _abort_deadlock_locked(self, step: int, blocked: list[ManagedThread]) -> None:
+        # Map resource -> holder tid
+        res_holder: dict[str, int] = {}
+        for t in self._threads.values():
+            for h in t.holds:
+                res_holder[h] = t.tid
+
+        def next_holder(t: ManagedThread) -> ManagedThread | None:
+            if t.blocked_res.startswith("join:T"):
+                try:
+                    target_tid = int(t.blocked_res.split("join:T", 1)[1])
+                    return self._threads.get(target_tid)
+                except ValueError:
+                    return None
+            htid = res_holder.get(t.blocked_res)
+            return self._threads.get(htid) if htid is not None else None
+
+        # Find a cycle in wait-for graph
+        cycle_threads: list[ManagedThread] = []
+        for start in sorted(blocked, key=lambda x: x.tid):
+            visited: dict[int, int] = {}
+            path: list[ManagedThread] = []
+            cur: ManagedThread | None = start
+            while cur is not None and cur.state == "blocked":
+                if cur.tid in visited:
+                    cycle_threads = path[visited[cur.tid] :]
+                    break
+                visited[cur.tid] = len(path)
+                path.append(cur)
+                cur = next_holder(cur)
+            if cycle_threads:
+                break
+
+        if not cycle_threads:
+            cycle_threads = sorted(blocked, key=lambda x: x.tid)
+
+        edges = [
+            DeadlockEdge(thread=t.name, holds=list(t.holds), waits_for=t.blocked_res)
+            for t in cycle_threads
+        ]
+        summary = " -> ".join(f"{e.thread}(holds={e.holds}, waits={e.waits_for})" for e in edges)
+        self.event_writer.emit(
+            step=step,
+            t=self.virtual_time_ns,
+            tid=cycle_threads[0].name,
+            kind="DEADLOCK",
+            op="deadlock",
+            loc=cycle_threads[0].loc,
+            res=cycle_threads[0].blocked_res,
+            detail=f"cycle={summary}",
+        )
+        self.result_status = "deadlock"
+        self.failure_info = FailureInfo(
+            kind="deadlock",
+            message=f"Deadlock detected at step {step}: {summary}",
+            step=step,
+            thread=cycle_threads[0].name,
+            deadlock=DeadlockInfo(cycle=edges),
+        )
+        self._abort_requested = True
+        self._active_tid = None
+        for t in self._threads.values():
+            t.cond.notify_all()
+        raise RewindAbortError()

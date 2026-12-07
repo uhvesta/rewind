@@ -1,0 +1,1064 @@
+"""Cooperative & deterministic monkey-patches for threading, queue, concurrent.futures, time, random, uuid, secrets."""
+
+from __future__ import annotations
+
+import base64
+import collections
+import concurrent.futures
+import concurrent.futures._base
+import concurrent.futures.thread
+import heapq
+import inspect
+import queue
+import random
+import secrets
+import threading
+import time
+import types
+import uuid
+from typing import Any, Callable
+
+from . import _orig
+from .protocol import normalize_loc
+from .scheduler import ManagedThread, get_active_scheduler
+
+_PATCHED = False
+
+
+def _caller_loc(sched: Any, depth: int = 2) -> str:
+    try:
+        frame = inspect.currentframe()
+        for _ in range(depth):
+            if frame is None:
+                return ""
+            frame = frame.f_back
+        while frame is not None:
+            fn = frame.f_code.co_filename
+            if "rewindpy" not in fn:
+                return normalize_loc(fn, frame.f_lineno, getattr(sched, "project_root", None))
+            frame = frame.f_back
+    except Exception:
+        pass
+    return ""
+
+
+# ----------------------------------------------------------------------
+# Cooperative Threading Primitives
+# ----------------------------------------------------------------------
+
+
+class RewindThread:
+    """Cooperative replacement for threading.Thread."""
+
+    def __init__(
+        self,
+        group: Any = None,
+        target: Callable[..., Any] | None = None,
+        name: str | None = None,
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+        *,
+        daemon: bool | None = None,
+    ) -> None:
+        if group is not None:
+            raise AssertionError("group argument must be None for now")
+        self._target = target
+        self._args = tuple(args)
+        self._kwargs = dict(kwargs) if kwargs is not None else {}
+        self._name = str(name) if name is not None else "Thread-rewind"
+        self._daemon = bool(daemon) if daemon is not None else False
+        self._managed: ManagedThread | None = None
+        self._orig_thread: _orig.orig_Thread | None = None
+        self._rewind_started = False
+        self._started = _orig.orig_Event()
+        sched = get_active_scheduler()
+        self._rewind_hash = sched.next_thread_hash_id() if sched is not None else id(self)
+
+    def __hash__(self) -> int:
+        return self._rewind_hash
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @name.setter
+    def name(self, value: str) -> None:
+        self._name = str(value)
+        if self._orig_thread is not None:
+            self._orig_thread.name = self._name
+
+    def getName(self) -> str:
+        return self.name
+
+    def setName(self, name: str) -> None:
+        self.name = name
+
+    @property
+    def daemon(self) -> bool:
+        return self._daemon
+
+    @daemon.setter
+    def daemon(self, value: bool) -> None:
+        if self._rewind_started:
+            raise RuntimeError("cannot set daemon status of active thread")
+        self._daemon = bool(value)
+
+    def isDaemon(self) -> bool:
+        return self.daemon
+
+    def setDaemon(self, daemonic: bool) -> None:
+        self.daemon = daemonic
+
+    @property
+    def ident(self) -> int | None:
+        if self._managed is not None:
+            return self._managed.os_thread_ident
+        if self._orig_thread is not None:
+            return self._orig_thread.ident
+        return None
+
+    @property
+    def native_id(self) -> int | None:
+        if self._managed is not None and self._managed.os_thread is not None:
+            return self._managed.os_thread.native_id
+        if self._orig_thread is not None:
+            return self._orig_thread.native_id
+        return None
+
+    def is_alive(self) -> bool:
+        if self._managed is not None:
+            return self._managed.state != "finished"
+        if self._orig_thread is not None:
+            return self._orig_thread.is_alive()
+        return False
+
+    def run(self) -> None:
+        if self._target is not None:
+            try:
+                self._target(*self._args, **self._kwargs)
+            finally:
+                del self._target, self._args, self._kwargs
+
+    def _rewind_run_body(self) -> None:
+        self.run()
+
+    def start(self) -> None:
+        if self._rewind_started:
+            raise RuntimeError("threads can only be started once")
+        self._rewind_started = True
+        self._started.set()
+        sched = get_active_scheduler()
+        if sched is not None:
+            self._managed = sched.start_thread(self, caller_loc=_caller_loc(sched))
+        else:
+            self._orig_thread = _orig.orig_Thread(
+                target=self.run,
+                name=self._name,
+                daemon=self._daemon,
+            )
+            self._orig_thread.start()
+
+    def join(self, timeout: float | None = None) -> None:
+        if not self._rewind_started:
+            raise RuntimeError("cannot join thread before it is started")
+        sched = get_active_scheduler()
+        if sched is not None and self._managed is not None:
+            sched.join_thread(self._managed, timeout=timeout, loc=_caller_loc(sched))
+        elif self._orig_thread is not None:
+            self._orig_thread.join(timeout=timeout)
+
+
+class RewindTimer(RewindThread):
+    """Cooperative replacement for threading.Timer."""
+
+    def __init__(
+        self,
+        interval: float,
+        function: Callable[..., Any],
+        args: Any = None,
+        kwargs: Any = None,
+    ) -> None:
+        super().__init__()
+        self.interval = interval
+        self.function = function
+        self.args = args if args is not None else []
+        self.kwargs = kwargs if kwargs is not None else {}
+        self.finished = RewindEvent()
+
+    def cancel(self) -> None:
+        self.finished.set()
+
+    def run(self) -> None:
+        self.finished.wait(self.interval)
+        if not self.finished.is_set():
+            self.function(*self.args, **self.kwargs)
+        self.finished.set()
+
+
+class RewindLock:
+    """Cooperative replacement for threading.Lock."""
+
+    def __init__(self) -> None:
+        self._fallback: Any = None
+
+    def _get_fallback(self) -> Any:
+        if self._fallback is None:
+            self._fallback = _orig.orig_Lock()
+        return self._fallback
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        sched = get_active_scheduler()
+        if sched is not None:
+            return sched.lock_acquire(
+                self,
+                is_reentrant=False,
+                blocking=blocking,
+                timeout=timeout,
+                loc=_caller_loc(sched),
+            )
+        return self._get_fallback().acquire(blocking=blocking, timeout=timeout)
+
+    def release(self) -> None:
+        sched = get_active_scheduler()
+        if sched is not None:
+            sched.lock_release(self, is_reentrant=False, loc=_caller_loc(sched))
+            return
+        self._get_fallback().release()
+
+    def locked(self) -> bool:
+        sched = get_active_scheduler()
+        if sched is not None:
+            return sched.lock_locked(self, is_reentrant=False)
+        return self._get_fallback().locked()
+
+    def _at_fork_reinit(self) -> None:
+        self._fallback = None
+
+    def __enter__(self, *args: Any) -> bool:
+        return self.acquire()
+
+    def __exit__(self, *args: Any) -> None:
+        self.release()
+
+
+class RewindRLock:
+    """Cooperative replacement for threading.RLock."""
+
+    def __init__(self) -> None:
+        self._fallback: Any = None
+
+    def _get_fallback(self) -> Any:
+        if self._fallback is None:
+            self._fallback = _orig.orig_RLock()
+        return self._fallback
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        sched = get_active_scheduler()
+        if sched is not None:
+            return sched.lock_acquire(
+                self,
+                is_reentrant=True,
+                blocking=blocking,
+                timeout=timeout,
+                loc=_caller_loc(sched),
+            )
+        return self._get_fallback().acquire(blocking=blocking, timeout=timeout)
+
+    def release(self) -> None:
+        sched = get_active_scheduler()
+        if sched is not None:
+            sched.lock_release(self, is_reentrant=True, loc=_caller_loc(sched))
+            return
+        self._get_fallback().release()
+
+    def _is_owned(self) -> bool:
+        sched = get_active_scheduler()
+        if sched is not None:
+            return sched.rlock_is_owned(self)
+        return self._get_fallback()._is_owned()
+
+    def _recursion_count(self) -> int:
+        sched = get_active_scheduler()
+        if sched is not None:
+            return sched.rlock_recursion_count(self)
+        return self._get_fallback()._recursion_count()
+
+    def _release_save(self) -> Any:
+        sched = get_active_scheduler()
+        if sched is not None:
+            return sched.rlock_release_save(self, loc=_caller_loc(sched))
+        return self._get_fallback()._release_save()
+
+    def _acquire_restore(self, state: Any) -> None:
+        sched = get_active_scheduler()
+        if sched is not None:
+            sched.rlock_acquire_restore(self, state, loc=_caller_loc(sched))
+            return
+        self._get_fallback()._acquire_restore(state)
+
+    def _at_fork_reinit(self) -> None:
+        self._fallback = None
+
+    def __enter__(self, *args: Any) -> bool:
+        return self.acquire()
+
+    def __exit__(self, *args: Any) -> None:
+        self.release()
+
+
+class RewindCondition:
+    """Cooperative replacement for threading.Condition."""
+
+    def __init__(self, lock: Any = None) -> None:
+        if lock is None:
+            lock = RewindRLock()
+        self._lock = lock
+        self.acquire = lock.acquire
+        self.release = lock.release
+        self._fallback_waiters: list[Any] = []
+
+    def __enter__(self) -> Any:
+        return self._lock.__enter__()
+
+    def __exit__(self, *args: Any) -> Any:
+        return self._lock.__exit__(*args)
+
+    def _is_owned(self) -> bool:
+        if hasattr(self._lock, "_is_owned"):
+            return bool(self._lock._is_owned())
+        if isinstance(self._lock, RewindLock):
+            return bool(self._lock.locked())
+        if self._lock.acquire(False):
+            self._lock.release()
+            return False
+        return True
+
+    def wait(self, timeout: float | None = None) -> bool:
+        sched = get_active_scheduler()
+        if sched is not None:
+            if not self._is_owned():
+                raise RuntimeError("cannot wait on un-acquired lock")
+            return sched.cond_wait(self, self._lock, timeout=timeout, loc=_caller_loc(sched))
+        # Fallback outside active session
+        if not self._is_owned():
+            raise RuntimeError("cannot wait on un-acquired lock")
+        waiter = _orig.orig_Lock()
+        waiter.acquire()
+        self._fallback_waiters.append(waiter)
+        saved = self._lock._release_save() if hasattr(self._lock, "_release_save") else None
+        if saved is None:
+            self._lock.release()
+        gotit = False
+        try:
+            if timeout is None:
+                waiter.acquire()
+                gotit = True
+            elif timeout > 0:
+                gotit = waiter.acquire(True, timeout)
+            else:
+                gotit = waiter.acquire(False)
+            return gotit
+        finally:
+            if saved is not None:
+                self._lock._acquire_restore(saved)
+            else:
+                self._lock.acquire()
+            if not gotit:
+                try:
+                    self._fallback_waiters.remove(waiter)
+                except ValueError:
+                    pass
+
+    def wait_for(self, predicate: Callable[[], Any], timeout: float | None = None) -> Any:
+        endtime = None
+        waittime = timeout
+        result = predicate()
+        while not result:
+            if waittime is not None:
+                if endtime is None:
+                    endtime = time.monotonic() + waittime
+                else:
+                    waittime = endtime - time.monotonic()
+                    if waittime <= 0:
+                        break
+            self.wait(waittime)
+            result = predicate()
+        return result
+
+    def notify(self, n: int = 1) -> None:
+        sched = get_active_scheduler()
+        if sched is not None:
+            if not self._is_owned():
+                raise RuntimeError("cannot notify on un-acquired lock")
+            sched.cond_notify(self, n=n, loc=_caller_loc(sched))
+            return
+        if not self._is_owned():
+            raise RuntimeError("cannot notify on un-acquired lock")
+        for _ in range(n):
+            if not self._fallback_waiters:
+                break
+            w = self._fallback_waiters.pop(0)
+            w.release()
+
+    def notify_all(self) -> None:
+        sched = get_active_scheduler()
+        if sched is not None:
+            if not self._is_owned():
+                raise RuntimeError("cannot notify on un-acquired lock")
+            sched.cond_notify(self, n=1_000_000_000, loc=_caller_loc(sched))
+            return
+        self.notify(len(self._fallback_waiters))
+
+    notifyAll = notify_all
+
+
+class RewindSemaphore:
+    """Cooperative replacement for threading.Semaphore."""
+
+    _bounded = False
+
+    def __init__(self, value: int = 1) -> None:
+        if value < 0:
+            raise ValueError("semaphore initial value must be >= 0")
+        self._initial_value = value
+        self._fallback: Any = None
+
+    def _get_fallback(self) -> Any:
+        if self._fallback is None:
+            cls = _orig.orig_BoundedSemaphore if self._bounded else _orig.orig_Semaphore
+            self._fallback = cls(self._initial_value)
+        return self._fallback
+
+    def acquire(self, blocking: bool = True, timeout: float | None = None) -> bool:
+        sched = get_active_scheduler()
+        if sched is not None:
+            return sched.sem_acquire(
+                self,
+                initial_value=self._initial_value,
+                bounded=self._bounded,
+                blocking=blocking,
+                timeout=timeout,
+                loc=_caller_loc(sched),
+            )
+        return self._get_fallback().acquire(blocking=blocking, timeout=timeout)
+
+    def release(self, n: int = 1) -> None:
+        sched = get_active_scheduler()
+        if sched is not None:
+            sched.sem_release(
+                self,
+                initial_value=self._initial_value,
+                bounded=self._bounded,
+                n=n,
+                loc=_caller_loc(sched),
+            )
+            return
+        self._get_fallback().release(n)
+
+    def _at_fork_reinit(self) -> None:
+        self._fallback = None
+
+    def __enter__(self, *args: Any) -> bool:
+        return self.acquire()
+
+    def __exit__(self, *args: Any) -> None:
+        self.release()
+
+
+class RewindBoundedSemaphore(RewindSemaphore):
+    """Cooperative replacement for threading.BoundedSemaphore."""
+
+    _bounded = True
+
+
+class RewindEvent:
+    """Cooperative replacement for threading.Event."""
+
+    def __init__(self) -> None:
+        self._fallback: Any = None
+
+    def _get_fallback(self) -> Any:
+        if self._fallback is None:
+            self._fallback = _orig.orig_Event()
+        return self._fallback
+
+    def is_set(self) -> bool:
+        sched = get_active_scheduler()
+        if sched is not None:
+            return sched.event_is_set(self)
+        return self._get_fallback().is_set()
+
+    isSet = is_set
+
+    def set(self) -> None:
+        sched = get_active_scheduler()
+        if sched is not None:
+            sched.event_set(self, loc=_caller_loc(sched))
+            return
+        self._get_fallback().set()
+
+    def clear(self) -> None:
+        sched = get_active_scheduler()
+        if sched is not None:
+            sched.event_clear(self)
+            return
+        self._get_fallback().clear()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        sched = get_active_scheduler()
+        if sched is not None:
+            return sched.event_wait(self, timeout=timeout, loc=_caller_loc(sched))
+        return self._get_fallback().wait(timeout=timeout)
+
+
+class RewindBarrier:
+    """Cooperative replacement for threading.Barrier."""
+
+    def __init__(
+        self,
+        parties: int,
+        action: Callable[[], Any] | None = None,
+        timeout: float | None = None,
+    ) -> None:
+        if parties < 1:
+            raise ValueError("parties must be >= 1")
+        self._parties = parties
+        self._action = action
+        self._timeout = timeout
+        self._fallback: Any = None
+
+    def _get_fallback(self) -> Any:
+        if self._fallback is None:
+            self._fallback = _orig.orig_Barrier(self._parties, self._action, self._timeout)
+        return self._fallback
+
+    @property
+    def parties(self) -> int:
+        return self._parties
+
+    @property
+    def n_waiting(self) -> int:
+        sched = get_active_scheduler()
+        if sched is not None:
+            st = sched._barrier_states.get(id(self))
+            return st.count if st is not None else 0
+        return self._get_fallback().n_waiting
+
+    @property
+    def broken(self) -> bool:
+        sched = get_active_scheduler()
+        if sched is not None:
+            st = sched._barrier_states.get(id(self))
+            return st.broken if st is not None else False
+        return self._get_fallback().broken
+
+    def wait(self, timeout: float | None = None) -> int:
+        sched = get_active_scheduler()
+        if sched is not None:
+            return sched.barrier_wait(
+                self,
+                parties=self._parties,
+                action=self._action,
+                timeout=self._timeout,
+                call_timeout=timeout,
+                loc=_caller_loc(sched),
+            )
+        return self._get_fallback().wait(timeout=timeout)
+
+    def reset(self) -> None:
+        sched = get_active_scheduler()
+        if sched is not None:
+            sched.barrier_reset(self, self._parties, self._action, self._timeout)
+            return
+        self._get_fallback().reset()
+
+    def abort(self) -> None:
+        sched = get_active_scheduler()
+        if sched is not None:
+            sched.barrier_abort(self, self._parties, self._action, self._timeout)
+            return
+        self._get_fallback().abort()
+
+
+def _rewind_current_thread() -> Any:
+    sched = get_active_scheduler()
+    if sched is not None:
+        mt = sched.get_managed_thread()
+        if mt is not None and getattr(mt, "os_thread", None) is not None:
+            # Return the RewindThread object if stored
+            pass
+    return _orig.orig_current_thread()
+
+
+# ----------------------------------------------------------------------
+# Cooperative Queue Primitives
+# ----------------------------------------------------------------------
+
+
+class RewindQueue:
+    """Cooperative replacement for queue.Queue."""
+
+    __class_getitem__ = classmethod(types.GenericAlias)
+
+    def __init__(self, maxsize: int = 0) -> None:
+        self.maxsize = maxsize
+        self._init(maxsize)
+        self.mutex = RewindLock()
+        self.not_empty = RewindCondition(self.mutex)
+        self.not_full = RewindCondition(self.mutex)
+        self.all_tasks_done = RewindCondition(self.mutex)
+        self.unfinished_tasks = 0
+        self.is_shutdown = False
+
+    def _init(self, maxsize: int) -> None:
+        self.queue: Any = collections.deque()
+
+    def _qsize(self) -> int:
+        return len(self.queue)
+
+    def _put(self, item: Any) -> None:
+        self.queue.append(item)
+
+    def _get(self) -> Any:
+        return self.queue.popleft()
+
+    def task_done(self) -> None:
+        with self.all_tasks_done:
+            unfinished = self.unfinished_tasks - 1
+            if unfinished <= 0:
+                if unfinished < 0:
+                    raise ValueError("task_done() called too many times")
+                self.all_tasks_done.notify_all()
+            self.unfinished_tasks = unfinished
+
+    def join(self) -> None:
+        with self.all_tasks_done:
+            while self.unfinished_tasks:
+                self.all_tasks_done.wait()
+
+    def qsize(self) -> int:
+        with self.mutex:
+            return self._qsize()
+
+    def empty(self) -> bool:
+        with self.mutex:
+            return not self._qsize()
+
+    def full(self) -> bool:
+        with self.mutex:
+            return 0 < self.maxsize <= self._qsize()
+
+    def put(self, item: Any, block: bool = True, timeout: float | None = None) -> None:
+        with self.not_full:
+            if self.is_shutdown:
+                raise getattr(queue, "ShutDown", RuntimeError)()
+            if self.maxsize > 0:
+                if not block:
+                    if self._qsize() >= self.maxsize:
+                        raise queue.Full
+                elif timeout is None:
+                    while self._qsize() >= self.maxsize:
+                        self.not_full.wait()
+                elif timeout < 0:
+                    raise ValueError("'timeout' must be a non-negative number")
+                else:
+                    endtime = time.monotonic() + timeout
+                    while self._qsize() >= self.maxsize:
+                        remaining = endtime - time.monotonic()
+                        if remaining <= 0.0:
+                            raise queue.Full
+                        self.not_full.wait(remaining)
+            self._put(item)
+            self.unfinished_tasks += 1
+            self.not_empty.notify()
+
+    def get(self, block: bool = True, timeout: float | None = None) -> Any:
+        with self.not_empty:
+            if not block:
+                if not self._qsize():
+                    raise queue.Empty
+            elif timeout is None:
+                while not self._qsize():
+                    if self.is_shutdown:
+                        raise getattr(queue, "ShutDown", queue.Empty)()
+                    self.not_empty.wait()
+            elif timeout < 0:
+                raise ValueError("'timeout' must be a non-negative number")
+            else:
+                endtime = time.monotonic() + timeout
+                while not self._qsize():
+                    if self.is_shutdown:
+                        raise getattr(queue, "ShutDown", queue.Empty)()
+                    remaining = endtime - time.monotonic()
+                    if remaining <= 0.0:
+                        raise queue.Empty
+                    self.not_empty.wait(remaining)
+            item = self._get()
+            self.not_full.notify()
+            return item
+
+    def put_nowait(self, item: Any) -> None:
+        self.put(item, block=False)
+
+    def get_nowait(self) -> Any:
+        return self.get(block=False)
+
+
+class RewindLifoQueue(RewindQueue):
+    def _init(self, maxsize: int) -> None:
+        self.queue = []
+
+    def _put(self, item: Any) -> None:
+        self.queue.append(item)
+
+    def _get(self) -> Any:
+        return self.queue.pop()
+
+
+class RewindPriorityQueue(RewindQueue):
+    def _init(self, maxsize: int) -> None:
+        self.queue = []
+
+    def _put(self, item: Any) -> None:
+        heapq.heappush(self.queue, item)
+
+    def _get(self) -> Any:
+        return heapq.heappop(self.queue)
+
+
+class RewindSimpleQueue:
+    """Cooperative replacement for queue.SimpleQueue (avoiding C _queue blocking)."""
+
+    __class_getitem__ = classmethod(types.GenericAlias)
+
+    def __init__(self) -> None:
+        self._queue: collections.deque[Any] = collections.deque()
+        self._lock = RewindLock()
+        self._not_empty = RewindCondition(self._lock)
+
+    def put(self, item: Any, block: bool = True, timeout: float | None = None) -> None:
+        with self._not_empty:
+            self._queue.append(item)
+            self._not_empty.notify()
+
+    def put_nowait(self, item: Any) -> None:
+        self.put(item, block=False)
+
+    def get(self, block: bool = True, timeout: float | None = None) -> Any:
+        with self._not_empty:
+            if not block:
+                if not self._queue:
+                    raise queue.Empty
+            elif timeout is None:
+                while not self._queue:
+                    self._not_empty.wait()
+            elif timeout < 0:
+                raise ValueError("'timeout' must be a non-negative number")
+            else:
+                endtime = time.monotonic() + timeout
+                while not self._queue:
+                    remaining = endtime - time.monotonic()
+                    if remaining <= 0.0:
+                        raise queue.Empty
+                    self._not_empty.wait(remaining)
+            return self._queue.popleft()
+
+    def get_nowait(self) -> Any:
+        return self.get(block=False)
+
+    def empty(self) -> bool:
+        with self._lock:
+            return len(self._queue) == 0
+
+    def qsize(self) -> int:
+        with self._lock:
+            return len(self._queue)
+
+
+# ----------------------------------------------------------------------
+# Virtual Time Functions
+# ----------------------------------------------------------------------
+
+
+def _rewind_sleep(seconds: float) -> None:
+    sched = get_active_scheduler()
+    if sched is not None:
+        sched.sleep(seconds, loc=_caller_loc(sched))
+        return
+    _orig.orig_sleep(seconds)
+
+
+def _rewind_monotonic_ns() -> int:
+    sched = get_active_scheduler()
+    if sched is not None:
+        return sched.virtual_time_ns
+    return _orig.orig_monotonic_ns()
+
+
+def _rewind_monotonic() -> float:
+    sched = get_active_scheduler()
+    if sched is not None:
+        return sched.virtual_time_ns / 1_000_000_000.0
+    return _orig.orig_monotonic()
+
+
+def _rewind_perf_counter_ns() -> int:
+    sched = get_active_scheduler()
+    if sched is not None:
+        return sched.virtual_time_ns
+    return _orig.orig_perf_counter_ns()
+
+
+def _rewind_perf_counter() -> float:
+    sched = get_active_scheduler()
+    if sched is not None:
+        return sched.virtual_time_ns / 1_000_000_000.0
+    return _orig.orig_perf_counter()
+
+
+def _rewind_time_ns() -> int:
+    sched = get_active_scheduler()
+    if sched is not None:
+        return sched.base_wall_epoch_ns + sched.virtual_time_ns
+    return _orig.orig_time_ns()
+
+
+def _rewind_time() -> float:
+    sched = get_active_scheduler()
+    if sched is not None:
+        return (sched.base_wall_epoch_ns + sched.virtual_time_ns) / 1_000_000_000.0
+    return _orig.orig_time()
+
+
+# ----------------------------------------------------------------------
+# Deterministic Random, UUID, Secrets
+# ----------------------------------------------------------------------
+
+
+class _RewindGlobalRandom(_orig.orig_Random):
+    """Routes random module calls through active scheduler user_rng when active."""
+
+    def __init__(self) -> None:
+        # Do not advance OS urandom unnecessarily
+        super().__init__(0)
+        self._explicit_rng: _orig.orig_Random | None = None
+
+    def seed(self, a: Any = None, version: int = 2) -> None:
+        sched = get_active_scheduler()
+        if sched is not None:
+            if a is None:
+                setattr(sched, "_explicit_random", None)
+                sched.emit_random_event("random.seed", loc=_caller_loc(sched), detail="seed=auto")
+            else:
+                r = _orig.orig_Random()
+                r.seed(a, version=version)
+                setattr(sched, "_explicit_random", r)
+                sched.emit_random_event("random.seed", loc=_caller_loc(sched), detail="seed=explicit")
+            return
+        _orig.orig_random_inst.seed(a, version=version)
+
+    def random(self) -> float:
+        sched = get_active_scheduler()
+        if sched is not None:
+            exp = getattr(sched, "_explicit_random", None)
+            if exp is not None:
+                return exp.random()
+            val = sched.next_user_u64()
+            return (val >> 11) * (1.0 / (1 << 53))
+        return _orig.orig_random_inst.random()
+
+    def getrandbits(self, k: int) -> int:
+        if k < 0:
+            raise ValueError("number of bits must be non-negative")
+        sched = get_active_scheduler()
+        if sched is not None:
+            exp = getattr(sched, "_explicit_random", None)
+            if exp is not None:
+                return exp.getrandbits(k)
+            if k == 0:
+                return 0
+            words = (k + 63) // 64
+            acc = 0
+            for i in range(words):
+                acc |= sched.next_user_u64() << (64 * i)
+            return acc & ((1 << k) - 1)
+        return _orig.orig_random_inst.getrandbits(k)
+
+    def getstate(self) -> Any:
+        sched = get_active_scheduler()
+        if sched is not None:
+            exp = getattr(sched, "_explicit_random", None)
+            if exp is not None:
+                return exp.getstate()
+            return (3, sched._user_rng.state, None)
+        return _orig.orig_random_inst.getstate()
+
+    def setstate(self, state: Any) -> None:
+        sched = get_active_scheduler()
+        if sched is not None:
+            if isinstance(state, tuple) and len(state) == 3 and isinstance(state[1], int):
+                sched._user_rng.state = state[1]
+                setattr(sched, "_explicit_random", None)
+            else:
+                exp = getattr(sched, "_explicit_random", None)
+                if exp is None:
+                    exp = _orig.orig_Random(0)
+                    setattr(sched, "_explicit_random", exp)
+                exp.setstate(state)
+            return
+        _orig.orig_random_inst.setstate(state)
+
+
+_rewind_random_inst = _RewindGlobalRandom()
+
+
+def _patched_Random_init(self: Any, x: Any = None) -> None:
+    if type(self) is _RewindGlobalRandom:
+        return
+    sched = get_active_scheduler()
+    if sched is not None and x is None:
+        x = sched.next_user_seed(op="Random.__init__", loc=_caller_loc(sched))
+    _orig.orig_Random_init(self, x)
+
+
+def _rewind_uuid4() -> uuid.UUID:
+    sched = get_active_scheduler()
+    if sched is not None:
+        hi = sched.next_user_u64()
+        lo = sched.next_user_u64()
+        raw = hi.to_bytes(8, "big") + lo.to_bytes(8, "big")
+        sched.emit_random_event("uuid.uuid4", loc=_caller_loc(sched))
+        return uuid.UUID(bytes=raw, version=4)
+    return _orig.orig_uuid4()
+
+
+def _rewind_secrets_token_bytes(nbytes: int | None = None) -> bytes:
+    sched = get_active_scheduler()
+    if sched is not None:
+        n = 32 if nbytes is None else nbytes
+        if n < 0:
+            raise ValueError("negative argument not allowed")
+        out = bytearray()
+        while len(out) < n:
+            out.extend(sched.next_user_u64().to_bytes(8, "little"))
+        sched.emit_random_event("secrets.token_bytes", loc=_caller_loc(sched))
+        return bytes(out[:n])
+    return _orig.orig_secrets_token_bytes(nbytes)
+
+
+def _rewind_secrets_token_hex(nbytes: int | None = None) -> str:
+    sched = get_active_scheduler()
+    if sched is not None:
+        return _rewind_secrets_token_bytes(nbytes).hex()
+    return _orig.orig_secrets_token_hex(nbytes)
+
+
+def _rewind_secrets_token_urlsafe(nbytes: int | None = None) -> str:
+    sched = get_active_scheduler()
+    if sched is not None:
+        return base64.urlsafe_b64encode(_rewind_secrets_token_bytes(nbytes)).rstrip(b"=").decode("ascii")
+    return _orig.orig_secrets_token_urlsafe(nbytes)
+
+
+def _rewind_secrets_randbelow(exclusive_upper_bound: int) -> int:
+    sched = get_active_scheduler()
+    if sched is not None:
+        if exclusive_upper_bound <= 0:
+            raise ValueError("Upper bound must be positive.")
+        sched.emit_random_event("secrets.randbelow", loc=_caller_loc(sched))
+        return sched.next_user_bound(exclusive_upper_bound)
+    return _orig.orig_secrets_randbelow(exclusive_upper_bound)
+
+
+def _rewind_secrets_choice(seq: Any) -> Any:
+    sched = get_active_scheduler()
+    if sched is not None:
+        if not seq:
+            raise IndexError("Cannot choose from an empty sequence")
+        sched.emit_random_event("secrets.choice", loc=_caller_loc(sched))
+        return seq[sched.next_user_bound(len(seq))]
+    return _orig.orig_secrets_choice(seq)
+
+
+def _patched_Future_init(self: Any) -> None:
+    _orig.orig_Future_init(self)
+    sched = get_active_scheduler()
+    self._rewind_id = sched.next_thread_hash_id() if sched is not None else id(self)
+
+
+def _patched_Future_hash(self: Any) -> int:
+    rid = getattr(self, "_rewind_id", None)
+    if rid is not None:
+        return rid
+    return _orig.orig_Future_hash(self)
+
+
+def _patched_AcquireFutures_init(self: Any, futures: Any) -> None:
+    self.futures = sorted(futures, key=lambda f: getattr(f, "_rewind_id", id(f)))
+
+
+# ----------------------------------------------------------------------
+# Install / Uninstall
+# ----------------------------------------------------------------------
+
+
+def install_patches() -> None:
+    """Idempotently install cooperative and deterministic stdlib patches."""
+    global _PATCHED
+    if _PATCHED:
+        return
+    _PATCHED = True
+
+    # threading
+    threading.Thread = RewindThread  # type: ignore[misc]
+    threading.Timer = RewindTimer  # type: ignore[misc]
+    threading.Lock = RewindLock  # type: ignore[misc]
+    threading.RLock = RewindRLock  # type: ignore[misc]
+    threading.Condition = RewindCondition  # type: ignore[misc]
+    threading.Semaphore = RewindSemaphore  # type: ignore[misc]
+    threading.BoundedSemaphore = RewindBoundedSemaphore  # type: ignore[misc]
+    threading.Event = RewindEvent  # type: ignore[misc]
+    threading.Barrier = RewindBarrier  # type: ignore[misc]
+
+    # queue
+    queue.Queue = RewindQueue  # type: ignore[misc]
+    queue.LifoQueue = RewindLifoQueue  # type: ignore[misc]
+    queue.PriorityQueue = RewindPriorityQueue  # type: ignore[misc]
+    queue.SimpleQueue = RewindSimpleQueue  # type: ignore[misc]
+
+    # concurrent.futures
+    concurrent.futures.thread.threading = threading  # type: ignore[attr-defined]
+    concurrent.futures.thread.queue = queue  # type: ignore[attr-defined]
+    concurrent.futures.thread._global_shutdown_lock = RewindLock()  # type: ignore[attr-defined]
+    concurrent.futures._base.threading = threading  # type: ignore[attr-defined]
+    concurrent.futures._base.Future.__init__ = _patched_Future_init  # type: ignore[method-assign]
+    concurrent.futures._base.Future.__hash__ = _patched_Future_hash  # type: ignore[method-assign]
+    concurrent.futures._base._AcquireFutures.__init__ = _patched_AcquireFutures_init  # type: ignore[method-assign]
+
+    # time
+    time.sleep = _rewind_sleep
+    time.monotonic = _rewind_monotonic
+    time.monotonic_ns = _rewind_monotonic_ns
+    time.perf_counter = _rewind_perf_counter
+    time.perf_counter_ns = _rewind_perf_counter_ns
+    time.time = _rewind_time
+    time.time_ns = _rewind_time_ns
+
+    # random
+    random.Random.__init__ = _patched_Random_init  # type: ignore[method-assign]
+    random._inst = _rewind_random_inst  # type: ignore[attr-defined]
+    for name in _orig.orig_random_funcs:
+        if hasattr(_rewind_random_inst, name):
+            setattr(random, name, getattr(_rewind_random_inst, name))
+
+    # uuid & secrets
+    uuid.uuid4 = _rewind_uuid4
+    secrets.token_bytes = _rewind_secrets_token_bytes
+    secrets.token_hex = _rewind_secrets_token_hex
+    secrets.token_urlsafe = _rewind_secrets_token_urlsafe
+    secrets.randbelow = _rewind_secrets_randbelow
+    secrets.choice = _rewind_secrets_choice
+
+
+def is_patched() -> bool:
+    return _PATCHED

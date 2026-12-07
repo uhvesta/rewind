@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "rewind": {
+      "type": "stdio",
+      "command": "rewind-mcp",
+      "args": [],
+      "env": {}
+    }
+  }
+}

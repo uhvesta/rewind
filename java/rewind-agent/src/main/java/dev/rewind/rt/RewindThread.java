@@ -1,0 +1,75 @@
+package dev.rewind.rt;
+
+/**
+ * Cooperative Thread subclass wired into RewindScheduler start barrier, join, and exit hooks.
+ */
+public class RewindThread extends Thread {
+
+    public RewindThread() {
+        super();
+    }
+
+    public RewindThread(Runnable target) {
+        super(target);
+    }
+
+    public RewindThread(String name) {
+        super(name);
+    }
+
+    public RewindThread(Runnable target, String name) {
+        super(target, name);
+    }
+
+    public RewindThread(ThreadGroup group, Runnable target) {
+        super(group, target);
+    }
+
+    public RewindThread(ThreadGroup group, String name) {
+        super(group, name);
+    }
+
+    public RewindThread(ThreadGroup group, Runnable target, String name) {
+        super(group, target, name);
+    }
+
+    public RewindThread(ThreadGroup group, Runnable target, String name, long stackSize) {
+        super(group, target, name, stackSize);
+    }
+
+    @Override
+    public void start() {
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null && RewindScheduler.isActive()) {
+            sched.startThread(this, super::start);
+        } else {
+            super.start();
+        }
+    }
+
+    @Override
+    public void interrupt() {
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null && RewindScheduler.isActive()) {
+            sched.onThreadInterrupted(this);
+        }
+        super.interrupt();
+    }
+
+    @Override
+    public void run() {
+        boolean active = RewindScheduler.isActive();
+        if (active) {
+            RewindHooks.onThreadBodyEnter();
+        }
+        try {
+            super.run();
+        } catch (RewindAbortError ignored) {
+            // Unwound cleanly on abort/deadlock/timeout
+        } finally {
+            if (active || RewindScheduler.isActive()) {
+                RewindHooks.onThreadBodyExit();
+            }
+        }
+    }
+}

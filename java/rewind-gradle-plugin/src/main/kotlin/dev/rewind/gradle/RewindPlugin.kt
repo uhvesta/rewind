@@ -1,0 +1,463 @@
+package dev.rewind.gradle
+
+import org.gradle.api.Plugin
+import org.gradle.api.Project
+import org.gradle.api.Task
+import org.gradle.api.plugins.JavaPlugin
+import org.gradle.api.plugins.JavaPluginExtension
+import org.gradle.api.tasks.testing.Test
+import org.gradle.api.tasks.testing.TestDescriptor
+import org.gradle.api.tasks.testing.TestListener
+import org.gradle.api.tasks.testing.TestResult
+import org.gradle.build.event.BuildEventsListenerRegistry
+import java.io.File
+import javax.inject.Inject
+
+/**
+ * Gradle plugin `dev.rewind.jvm` providing:
+ * - Level 1: Deterministic concurrency testing via `Test -Prewind.enabled=true` and `rewindCheck`/`rewindReplay`/`rewindFork`.
+ * - Level 2: Deterministic task execution ordering via `RewindTaskOrderService` and `rewindTaskOrder`.
+ */
+abstract class RewindPlugin @Inject constructor(
+    private val listenerRegistry: BuildEventsListenerRegistry
+) : Plugin<Project> {
+
+    override fun apply(project: Project) {
+        val ext = project.extensions.create("rewind", RewindExtension::class.java)
+
+        val agentJarProvider = project.providers.provider {
+            resolveAgentJar(project, ext)
+        }
+
+        // Level 1: configure Java test tasks and rewindCheck/rewindReplay/rewindFork tasks
+        project.plugins.withType(JavaPlugin::class.java) {
+            configureJavaTestIntegration(project, ext, agentJarProvider)
+        }
+
+        // Level 2: register BuildService + rewindTaskOrder on root project
+        if (project == project.rootProject) {
+            configureLevel2TaskOrdering(project, ext)
+        }
+    }
+
+    private fun configureJavaTestIntegration(
+        project: Project,
+        ext: RewindExtension,
+        agentJarProvider: org.gradle.api.provider.Provider<File>
+    ) {
+        val storeDirProp = project.layout.projectDirectory.dir(".rewind/runs")
+        val reportHtmlProp = project.layout.buildDirectory.file("reports/rewind/index.html")
+        val testReportsRunsDir = project.layout.buildDirectory.dir("reports/rewind/runs")
+
+        val enabled = isRewindEnabled(project)
+        val propStrategy = project.findProperty("rewind.strategy")?.toString()
+        val propSeed = project.findProperty("rewind.seed")?.toString()
+        val propDepth = project.findProperty("rewind.depth")?.toString()
+
+        project.tasks.withType(Test::class.java).configureEach {
+            if (enabled) {
+                val testTask = this
+                val agentFile = agentJarProvider.get()
+                val junitFile = resolveJunitJar(project)
+                val strategy = propStrategy ?: ext.strategy.get()
+                val seed = propSeed ?: "0"
+                val depth = propDepth ?: ext.depth.get().toString()
+                val maxSteps = ext.maxSteps.get().toString()
+                val runsOutDir = testReportsRunsDir.get().asFile
+
+                testTask.forkEvery = 1
+                testTask.maxParallelForks = 1
+                testTask.outputs.upToDateWhen { false }
+                testTask.outputs.cacheIf { false }
+                testTask.classpath = testTask.classpath + project.files(junitFile)
+                testTask.jvmArgs(
+                    "-javaagent:${agentFile.absolutePath}",
+                    "-Djunit.jupiter.extensions.autodetection.enabled=true",
+                    "-Drewind.active=true",
+                    "-Drewind.strategy=$strategy",
+                    "-Drewind.seed=$seed",
+                    "-Drewind.depth=$depth",
+                    "-Drewind.maxSteps=$maxSteps",
+                    "-Drewind.storeDir=${runsOutDir.absolutePath}"
+                )
+
+                val recordedTests = mutableListOf<String>()
+                testTask.addTestListener(object : TestListener {
+                    override fun beforeSuite(suite: TestDescriptor) {}
+                    override fun beforeTest(testDescriptor: TestDescriptor) {}
+                    override fun afterTest(testDescriptor: TestDescriptor, result: TestResult) {
+                        val slug = "${testDescriptor.className}_${testDescriptor.name}_seed$seed"
+                        val runDir = File(runsOutDir, slug)
+                        val eventsFile = File(runDir, "events.jsonl")
+                        val schedFile = File(runDir, "schedule.bin")
+                        recordedTests.add(
+                            "<li><strong>${testDescriptor.className}#${testDescriptor.name}</strong> " +
+                                "(${result.resultType}) " +
+                                "<a href=\"file://${eventsFile.absolutePath}\">events.jsonl</a> " +
+                                "<a href=\"file://${schedFile.absolutePath}\">schedule.bin</a></li>"
+                        )
+                        if (eventsFile.exists()) {
+                            testTask.logger.lifecycle(
+                                "[rewind] ${testDescriptor.className}#${testDescriptor.name} -> " +
+                                    "file://${eventsFile.absolutePath}"
+                            )
+                        }
+                    }
+
+                    override fun afterSuite(suite: TestDescriptor, result: TestResult) {
+                        if (suite.parent == null) {
+                            val htmlFile = reportHtmlProp.get().asFile
+                            htmlFile.parentFile.mkdirs()
+                            val statusClass = if (result.resultType == TestResult.ResultType.SUCCESS) "pass" else "fail"
+                            htmlFile.writeText(
+                                """
+                                <!DOCTYPE html>
+                                <html><head><meta charset="UTF-8"/><title>RewindJVM Test Report</title></head>
+                                <body>
+                                <h1>RewindJVM Instrumented Gradle Test Report ($statusClass)</h1>
+                                <p>Strategy: <code>$strategy</code>, Seed: <code>$seed</code>, Depth: <code>$depth</code></p>
+                                <ul>${recordedTests.joinToString("\n")}</ul>
+                                </body></html>
+                                """.trimIndent()
+                            )
+                            testTask.logger.lifecycle("[rewind] Report: file://${htmlFile.absolutePath}")
+                        }
+                    }
+                })
+            }
+        }
+
+        val javaExt = project.extensions.getByType(JavaPluginExtension::class.java)
+        val testSourceSet = javaExt.sourceSets.findByName("test")
+
+        val propRewindBinary = project.findProperty("rewind.rewindBinary")?.toString()
+            ?: project.findProperty("rewind.binary")?.toString()
+
+        project.tasks.register("rewindCheck", RewindCheckTask::class.java) {
+            group = "verification"
+            description = "Runs rewindjvm deterministic concurrency exploration over test targets."
+            dependsOn("testClasses")
+            if (testSourceSet != null) {
+                testClassesDirs.from(testSourceSet.output.classesDirs)
+                testClasspath.from(testSourceSet.runtimeClasspath)
+            }
+            agentJar.set(project.layout.file(agentJarProvider))
+            rewindBinary.set(propRewindBinary ?: ext.rewindBinary.get())
+            seeds.set(project.findProperty("rewind.seeds")?.toString()?.toIntOrNull() ?: ext.seeds.get())
+            strategy.set(project.findProperty("rewind.strategy")?.toString() ?: ext.strategy.get())
+            depth.set(project.findProperty("rewind.depth")?.toString()?.toIntOrNull() ?: ext.depth.get())
+            maxSteps.set(project.findProperty("rewind.maxSteps")?.toString()?.toLongOrNull() ?: ext.maxSteps.get())
+            timeoutVirtual.set(project.findProperty("rewind.timeoutVirtual")?.toString() ?: ext.timeoutVirtual.get())
+            debug.set(project.findProperty("rewind.debug")?.toString()?.toBoolean() ?: ext.debug.get())
+            keepPassing.set(project.findProperty("rewind.keepPassing")?.toString()?.toBoolean() ?: ext.keepPassing.get())
+            targetFilter.set(project.findProperty("rewind.test")?.toString())
+            project.findProperty("rewind.seed")?.toString()?.toLongOrNull()?.let { baseSeed.set(it) }
+            storeDir.set(storeDirProp)
+            reportHtml.set(reportHtmlProp)
+        }
+
+        project.tasks.register("rewindReplay", RewindReplayTask::class.java) {
+            group = "verification"
+            description = "Replays a stored rewindjvm run deterministically."
+            rewindBinary.set(propRewindBinary ?: ext.rewindBinary.get())
+            runId.set(project.findProperty("rewind.runId")?.toString())
+            debug.set(project.findProperty("rewind.debug")?.toString()?.toBoolean() ?: ext.debug.get())
+            storeDir.set(storeDirProp)
+        }
+
+        project.tasks.register("rewindFork", RewindForkTask::class.java) {
+            group = "verification"
+            description = "Forks execution from a specific step of a stored rewindjvm run."
+            rewindBinary.set(propRewindBinary ?: ext.rewindBinary.get())
+            runId.set(project.findProperty("rewind.runId")?.toString())
+            project.findProperty("rewind.from")?.toString()?.toLongOrNull()?.let { fromStep.set(it) }
+            project.findProperty("rewind.seed")?.toString()?.toLongOrNull()?.let { seed.set(it) }
+            strategy.set(project.findProperty("rewind.strategy")?.toString() ?: ext.strategy.get())
+            depth.set(project.findProperty("rewind.depth")?.toString()?.toIntOrNull() ?: ext.depth.get())
+            debug.set(project.findProperty("rewind.debug")?.toString()?.toBoolean() ?: ext.debug.get())
+            storeDir.set(storeDirProp)
+        }
+    }
+
+    private fun configureLevel2TaskOrdering(rootProject: Project, ext: RewindExtension) {
+        val taskOrderProp = rootProject.findProperty("rewind.taskOrderSeed")?.toString()?.toLongOrNull()
+        val requestedTaskOrder = rootProject.gradle.startParameter.taskNames.any {
+            it == "rewindTaskOrder" || it.endsWith(":rewindTaskOrder")
+        }
+
+        val rewindTaskOrderTask = rootProject.tasks.register("rewindTaskOrder") {
+            group = "verification"
+            description = "Runs verification tasks in a deterministic seed-shuffled topological order (Level 2)."
+            outputs.upToDateWhen { false }
+            doLast {
+                val report = rootProject.layout.buildDirectory.file("reports/rewind/task-order.txt").get().asFile
+                logger.lifecycle("[rewind] Task execution order will be written to file://${report.absolutePath}")
+            }
+        }
+
+        rootProject.tasks.register("rewindCheckBuild", RewindCheckBuildTask::class.java) {
+            group = "verification"
+            description = "Runs Gradle build tasks across multiple task-order seeds to detect flaky task dependencies."
+            buildTasks.set(rootProject.findProperty("rewind.buildTasks")?.toString())
+            seeds.set(rootProject.findProperty("rewind.seeds")?.toString()?.toIntOrNull() ?: 10)
+            baseSeed.set(rootProject.findProperty("rewind.seed")?.toString()?.toLongOrNull() ?: 0L)
+            projectRootDir.set(rootProject.layout.projectDirectory)
+            taskOrderFile.set(rootProject.layout.buildDirectory.file("reports/rewind/task-order.txt"))
+            reportJson.set(rootProject.layout.buildDirectory.file("reports/rewind/build-flakiness.json"))
+            outputs.upToDateWhen { false }
+            outputs.cacheIf { false }
+        }
+
+        rootProject.gradle.projectsEvaluated {
+            val activeSeed = taskOrderProp ?: ext.taskOrderSeed.orNull ?: if (requestedTaskOrder) 0L else null
+
+            // Wire rewindTaskOrder to depend on subproject verification/test tasks (or all test tasks)
+            val subVerificationTasks = rootProject.subprojects.flatMap { sub ->
+                sub.tasks.matching { it.name == "test" || it.name == "check" }
+            }
+            val targetTasks = if (subVerificationTasks.isNotEmpty()) {
+                subVerificationTasks
+            } else {
+                rootProject.allprojects.flatMap { p ->
+                    p.tasks.matching { it.name == "test" }
+                }
+            }
+            rewindTaskOrderTask.configure {
+                dependsOn(targetTasks)
+            }
+
+            if (activeSeed == null) {
+                return@projectsEvaluated
+            }
+
+            val orderFile = rootProject.layout.buildDirectory.file("reports/rewind/task-order.txt")
+            val serviceProvider = rootProject.gradle.sharedServices.registerIfAbsent(
+                "rewindTaskOrderService",
+                RewindTaskOrderService::class.java
+            ) {
+                parameters.outputFile.set(orderFile)
+                parameters.seed.set(activeSeed)
+            }
+            listenerRegistry.onTaskCompletion(serviceProvider)
+
+            applyDeterministicTaskOrder(rootProject, activeSeed)
+        }
+    }
+
+    private fun applyDeterministicTaskOrder(rootProject: Project, seed: Long) {
+        val allTasks = rootProject.allprojects.flatMap { it.tasks }.sortedBy { it.path }
+        if (allTasks.size <= 1) return
+
+        val byPath = allTasks.associateBy { it.path }
+
+        // Build full task DAG (dependsOn + mustRunAfter + finalizedBy) for cycle-free topological shuffle.
+        val predecessors = HashMap<String, MutableSet<String>>(allTasks.size)
+        for (t in allTasks) {
+            predecessors[t.path] = linkedSetOf()
+        }
+        for (t in allTasks) {
+            val deps = runCatching { t.taskDependencies.getDependencies(t) }.getOrDefault(emptySet())
+            val inputDeps = runCatching { t.inputs.files.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
+            val compileDeps = if (t is org.gradle.api.tasks.compile.AbstractCompile) {
+                runCatching { t.classpath.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
+            } else {
+                emptySet()
+            }
+            val mra = runCatching { t.mustRunAfter.getDependencies(t) }.getOrDefault(emptySet())
+            val preds = predecessors.getValue(t.path)
+            for (d in deps + inputDeps + compileDeps + mra) {
+                if (d.path != t.path && d.path in byPath) {
+                    preds.add(d.path)
+                }
+            }
+        }
+        for (t in allTasks) {
+            val finals = runCatching { t.finalizedBy.getDependencies(t) }.getOrDefault(emptySet())
+            for (f in finals) {
+                if (f.path != t.path && f.path in byPath && !reachesTask(predecessors, t.path, f.path)) {
+                    predecessors.getValue(f.path).add(t.path)
+                }
+            }
+        }
+
+        // Assign each task a deterministic u64 priority via SplitMix64(seed) and run Kahn's algorithm.
+        val rng = TaskOrderSplitMix64(seed)
+        val priorities = HashMap<String, Long>(allTasks.size)
+        for (t in allTasks) {
+            priorities[t.path] = rng.nextU64()
+        }
+
+        val inDegree = HashMap<String, Int>(allTasks.size)
+        val dependents = HashMap<String, MutableList<String>>(allTasks.size)
+        for (t in allTasks) {
+            dependents[t.path] = mutableListOf()
+        }
+        for ((node, preds) in predecessors) {
+            inDegree[node] = preds.size
+            for (p in preds) {
+                dependents.getValue(p).add(node)
+            }
+        }
+
+        val ready = java.util.PriorityQueue<Task>(Comparator { a, b ->
+            val cmp = java.lang.Long.compareUnsigned(priorities.getValue(a.path), priorities.getValue(b.path))
+            if (cmp != 0) cmp else a.path.compareTo(b.path)
+        })
+        for (t in allTasks) {
+            if (inDegree.getValue(t.path) == 0) {
+                ready.add(t)
+            }
+        }
+
+        val topoOrder = ArrayList<Task>(allTasks.size)
+        while (ready.isNotEmpty()) {
+            val cur = ready.poll()
+            topoOrder.add(cur)
+            for (dep in dependents.getValue(cur.path)) {
+                val nextDeg = inDegree.getValue(dep) - 1
+                inDegree[dep] = nextDeg
+                if (nextDeg == 0) {
+                    ready.add(byPath.getValue(dep))
+                }
+            }
+        }
+
+        val excludedNames = setOf(
+            "clean", "help", "tasks", "projects", "properties", "dependencies", "dependencyInsight",
+            "components", "dependentComponents", "model", "outgoingVariants", "resolvableConfigurations",
+            "buildEnvironment", "init", "wrapper", "prepareKotlinBuildScriptModel", "kotlinDslAccessorsReport",
+            "rewindTaskOrder", "rewindCheckBuild", "rewindCheck", "rewindReplay", "rewindFork"
+        )
+        val excludedGroups = setOf("help", "build setup", "IDE")
+        val internalBuildNames = setOf(
+            "compileJava", "processResources", "classes",
+            "compileTestJava", "processTestResources", "testClasses",
+            "jar", "javadoc", "assemble", "build", "checkKotlinGradlePluginConfigurationErrors"
+        )
+
+        val candidates = topoOrder.filter { t ->
+            t.name !in excludedNames && t.group !in excludedGroups
+        }
+
+        val requestedNames = rootProject.gradle.startParameter.taskNames.toSet()
+        val targetTasks = candidates.filter { t ->
+            t is Test || t.name == "check" || t.name.startsWith("verify") ||
+                t.path in requestedNames || t.name in requestedNames ||
+                t.name !in internalBuildNames
+        }
+
+        // Enforce pairwise mustRunAfter along the topological order so independent tasks actually
+        // respect the seed order even when intermediate tasks are not scheduled.
+        val toOrder = if (targetTasks.size <= 200) {
+            targetTasks
+        } else {
+            targetTasks.filter { t ->
+                t is Test || t.name == "check" || t.name.startsWith("verify") ||
+                    t.path in requestedNames || t.name in requestedNames
+            }
+        }
+        for (i in 0 until toOrder.size) {
+            val prev = toOrder[i]
+            for (j in (i + 1) until toOrder.size) {
+                toOrder[j].shouldRunAfter(prev)
+            }
+        }
+
+        // Disable up-to-date and caching on verification/requested tasks so task order is always exercised
+        val noCacheTasks = targetTasks.filter { t ->
+            t is Test || t.name == "check" || t.name.startsWith("verify") ||
+                t.path in requestedNames || t.name in requestedNames
+        }
+        for (t in noCacheTasks) {
+            t.outputs.upToDateWhen { false }
+            t.outputs.cacheIf { false }
+        }
+    }
+
+    private fun reachesTask(predecessors: Map<String, Set<String>>, start: String, target: String): Boolean {
+        val visited = HashSet<String>()
+        val stack = ArrayDeque<String>()
+        stack.add(start)
+        while (stack.isNotEmpty()) {
+            val cur = stack.removeLast()
+            if (!visited.add(cur)) continue
+            for (pred in predecessors[cur].orEmpty()) {
+                if (pred == target) return true
+                stack.add(pred)
+            }
+        }
+        return false
+    }
+
+    private fun isRewindEnabled(project: Project): Boolean {
+        val prop = project.findProperty("rewind.enabled")?.toString()
+        if (prop != null) {
+            return prop.toBoolean()
+        }
+        val env = System.getenv("REWIND_ENABLED")
+        return env.equals("true", ignoreCase = true) || env == "1"
+    }
+
+    private fun resolveAgentJar(project: Project, ext: RewindExtension): File {
+        if (ext.agentJar.isPresent) {
+            val f = ext.agentJar.get().asFile
+            if (f.isFile) return f
+        }
+        project.findProperty("rewind.agentJar")?.toString()?.let {
+            val f = File(it)
+            if (f.isFile) return f
+        }
+        System.getenv("REWIND_AGENT_JAR")?.let {
+            val f = File(it)
+            if (f.isFile) return f
+        }
+        val rootDir = project.rootProject.projectDir
+        val candidates = listOf(
+            File(rootDir, "java/rewind-agent/build/libs/rewind-agent-all.jar"),
+            File(rootDir, "../../java/rewind-agent/build/libs/rewind-agent-all.jar"),
+            File(rootDir, "../rewind-agent/build/libs/rewind-agent-all.jar")
+        )
+        for (c in candidates) {
+            if (c.isFile) return c.canonicalFile
+        }
+        // Extract embedded rewind-agent-all.jar resource bundled in plugin JAR
+        val extracted = project.rootProject.layout.buildDirectory.file("rewind/rewind-agent-all.jar").get().asFile
+        extractBundledResourceIfStale("/rewind-agent-all.jar", extracted)
+        if (extracted.isFile) return extracted
+        throw org.gradle.api.GradleException(
+            "Unable to locate rewind-agent-all.jar. Set rewind.agentJar, -Prewind.agentJar, or REWIND_AGENT_JAR."
+        )
+    }
+
+    private fun resolveJunitJar(project: Project): File {
+        val rootDir = project.rootProject.projectDir
+        val candidates = listOf(
+            File(rootDir, "java/rewind-agent/build/libs/rewind-junit.jar"),
+            File(rootDir, "../../java/rewind-agent/build/libs/rewind-junit.jar"),
+            File(rootDir, "../rewind-agent/build/libs/rewind-junit.jar")
+        )
+        for (c in candidates) {
+            if (c.isFile) return c.canonicalFile
+        }
+        val extracted = project.rootProject.layout.buildDirectory.file("rewind/rewind-junit.jar").get().asFile
+        extractBundledResourceIfStale("/rewind-junit.jar", extracted)
+        if (extracted.isFile) return extracted
+        throw org.gradle.api.GradleException("Unable to locate rewind-junit.jar.")
+    }
+
+    private fun extractBundledResourceIfStale(resourcePath: String, target: File) {
+        val pluginTime = runCatching {
+            File(RewindPlugin::class.java.protectionDomain.codeSource.location.toURI()).lastModified()
+        }.getOrDefault(0L)
+        if (target.isFile && target.length() > 0L && (pluginTime == 0L || target.lastModified() >= pluginTime)) {
+            return
+        }
+        val stream = RewindPlugin::class.java.getResourceAsStream(resourcePath) ?: return
+        target.parentFile.mkdirs()
+        stream.use { input ->
+            target.outputStream().use { output ->
+                input.copyTo(output)
+            }
+        }
+    }
+}

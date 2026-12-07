@@ -1,0 +1,7 @@
+common --enable_bzlmod
+
+build:rewind --@rules_rewind//rewind/config:enabled=true
+
+test:rewind --@rules_rewind//rewind/config:enabled=true
+test:rewind --nocache_test_results
+test:rewind --test_output=errors

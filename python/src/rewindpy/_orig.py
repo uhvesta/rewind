@@ -1,0 +1,133 @@
+"""Captured original unpatched stdlib primitives for scheduler/runtime internal use."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import concurrent.futures.thread
+import queue as _queue
+import random as _random
+import secrets as _secrets
+import _thread as _raw_thread
+import threading as _threading
+import time as _time
+import uuid as _uuid
+
+# Original threading primitives
+orig_Thread = _threading.Thread
+orig_Timer = _threading.Timer
+orig_Lock = _raw_thread.allocate_lock
+orig_RLock = _threading.RLock
+orig_Condition = _threading.Condition
+orig_Semaphore = _threading.Semaphore
+orig_BoundedSemaphore = _threading.BoundedSemaphore
+orig_Barrier = _threading.Barrier
+orig_current_thread = _threading.current_thread
+orig_get_ident = _raw_thread.get_ident
+orig_get_native_id = _threading.get_native_id
+orig_main_thread = _threading.main_thread
+orig_enumerate = _threading.enumerate
+orig_active_count = _threading.active_count
+
+
+class RawEvent:
+    """Unpatched OS-level Event using only _thread.allocate_lock and Condition(Lock())."""
+
+    def __init__(self) -> None:
+        self._lock = orig_Lock()
+        self._cond = orig_Condition(self._lock)
+        self._flag = False
+
+    def is_set(self) -> bool:
+        return self._flag
+
+    def set(self) -> None:
+        with self._cond:
+            self._flag = True
+            self._cond.notify_all()
+
+    def clear(self) -> None:
+        with self._cond:
+            self._flag = False
+
+    def wait(self, timeout: float | None = None) -> bool:
+        with self._cond:
+            if self._flag:
+                return True
+            if timeout is None:
+                while not self._flag:
+                    self._cond.wait()
+                return True
+            deadline = orig_monotonic() + timeout
+            while not self._flag:
+                rem = deadline - orig_monotonic()
+                if rem <= 0:
+                    return self._flag
+                self._cond.wait(rem)
+            return self._flag
+
+
+orig_Event = RawEvent
+
+# Original time functions
+orig_sleep = _time.sleep
+orig_time = _time.time
+orig_time_ns = _time.time_ns
+orig_monotonic = _time.monotonic
+orig_monotonic_ns = _time.monotonic_ns
+orig_perf_counter = _time.perf_counter
+orig_perf_counter_ns = _time.perf_counter_ns
+
+# Original queue classes
+orig_Queue = _queue.Queue
+orig_LifoQueue = _queue.LifoQueue
+orig_PriorityQueue = _queue.PriorityQueue
+orig_SimpleQueue = _queue.SimpleQueue
+
+# Original concurrent.futures
+orig_ThreadPoolExecutor = concurrent.futures.ThreadPoolExecutor
+orig_cf_ThreadPoolExecutor = concurrent.futures.thread.ThreadPoolExecutor
+orig_cf_global_shutdown_lock = concurrent.futures.thread._global_shutdown_lock
+orig_Future_init = concurrent.futures._base.Future.__init__
+orig_Future_hash = concurrent.futures._base.Future.__hash__
+orig_AcquireFutures_init = concurrent.futures._base._AcquireFutures.__init__
+
+# Original random
+orig_Random = _random.Random
+orig_Random_init = _random.Random.__init__
+orig_random_inst = _random._inst
+orig_random_funcs: dict[str, object] = {}
+for _name in (
+    "seed",
+    "random",
+    "uniform",
+    "triangular",
+    "randint",
+    "choice",
+    "randrange",
+    "sample",
+    "shuffle",
+    "choices",
+    "normalvariate",
+    "lognormvariate",
+    "expovariate",
+    "vonmisesvariate",
+    "gammavariate",
+    "gauss",
+    "betavariate",
+    "paretovariate",
+    "weibullvariate",
+    "getstate",
+    "setstate",
+    "getrandbits",
+    "randbytes",
+):
+    if hasattr(_random, _name):
+        orig_random_funcs[_name] = getattr(_random, _name)
+
+# Original uuid / secrets
+orig_uuid4 = _uuid.uuid4
+orig_secrets_token_bytes = _secrets.token_bytes
+orig_secrets_token_hex = _secrets.token_hex
+orig_secrets_token_urlsafe = _secrets.token_urlsafe
+orig_secrets_randbelow = _secrets.randbelow
+orig_secrets_choice = _secrets.choice

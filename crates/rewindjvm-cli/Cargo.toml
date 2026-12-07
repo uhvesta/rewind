@@ -1,0 +1,14 @@
+[package]
+name = "rewindjvm-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "rewindjvm"
+path = "src/main.rs"
+
+[dependencies]
+rewind-core = { path = "../rewind-core" }
+rewind-cli-common = { path = "../rewind-cli-common" }
+anyhow = { workspace = true }
+clap = { workspace = true }

@@ -1,0 +1,180 @@
+use anyhow::{bail, Context, Result};
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Clone, Debug)]
+pub struct DiscoveredJvmEnv {
+    pub java_exe: PathBuf,
+    pub java_version: String,
+    pub agent_jar: PathBuf,
+    pub classpath_entries: Vec<PathBuf>,
+    pub classpath_string: String,
+    pub work_dir: PathBuf,
+}
+
+pub fn find_java_executable() -> Result<PathBuf> {
+    if let Ok(java_home) = env::var("JAVA_HOME") {
+        let trimmed = java_home.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed).join("bin").join("java");
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let cand = dir.join("java");
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    bail!("could not locate 'java' executable (checked JAVA_HOME/bin/java and PATH)")
+}
+
+pub fn query_java_version(java_exe: &Path) -> Result<String> {
+    let out = Command::new(java_exe)
+        .arg("-version")
+        .output()
+        .with_context(|| format!("failed to invoke {} -version", java_exe.display()))?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    for line in combined.lines() {
+        if let Some(start) = line.find('"') {
+            if let Some(end) = line[start + 1..].find('"') {
+                return Ok(line[start + 1..start + 1 + end].to_string());
+            }
+        }
+    }
+    Ok("17".to_string())
+}
+
+pub fn find_agent_jar(cli_agent_jar: Option<&Path>, start_dir: &Path) -> Result<PathBuf> {
+    if let Some(p) = cli_agent_jar {
+        if p.is_file() {
+            return Ok(fs_canon(p));
+        }
+        bail!("specified --agent-jar does not exist: {}", p.display());
+    }
+
+    if let Ok(env_jar) = env::var("REWIND_AGENT_JAR") {
+        let trimmed = env_jar.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Ok(fs_canon(&p));
+            }
+            bail!("REWIND_AGENT_JAR does not exist: {}", p.display());
+        }
+    }
+
+    let mut roots = vec![start_dir.to_path_buf()];
+    if let Ok(exe) = env::current_exe() {
+        if let Some(p) = exe.parent() {
+            roots.push(p.to_path_buf());
+        }
+    }
+
+    let rel_candidates = [
+        "java/rewind-agent/build/libs/rewind-agent-all.jar",
+        "java/rewind-agent/build/libs/rewind-agent.jar",
+        "rewind-agent-all.jar",
+        "rewind-agent.jar",
+    ];
+
+    for root in roots {
+        let mut cur = Some(root.as_path());
+        while let Some(dir) = cur {
+            for rel in rel_candidates {
+                let cand = dir.join(rel);
+                if cand.is_file() {
+                    return Ok(fs_canon(&cand));
+                }
+            }
+            cur = dir.parent();
+        }
+    }
+
+    bail!(
+        "could not locate rewind-agent.jar (checked --agent-jar, REWIND_AGENT_JAR, and java/rewind-agent/build/libs/rewind-agent-all.jar)"
+    )
+}
+
+pub fn resolve_classpath(cli_cp: Option<&str>, agent_jar: &Path, work_dir: &Path) -> (Vec<PathBuf>, String) {
+    let raw_cp = cli_cp
+        .map(str::to_string)
+        .or_else(|| env::var("CLASSPATH").ok().filter(|s| !s.trim().is_empty()));
+
+    let mut entries: Vec<PathBuf> = Vec::new();
+    if let Some(cp) = raw_cp {
+        for part in env::split_paths(&cp) {
+            if !part.as_os_str().is_empty() {
+                entries.push(part);
+            }
+        }
+    } else {
+        for default_rel in [
+            "build/classes/java/test",
+            "build/classes/java/main",
+            "target/test-classes",
+            "target/classes",
+            ".",
+        ] {
+            let p = work_dir.join(default_rel);
+            if p.exists() {
+                entries.push(p);
+            }
+        }
+        if entries.is_empty() {
+            entries.push(work_dir.to_path_buf());
+        }
+    }
+
+    let mut full_cp_entries = entries.clone();
+    let agent_canon = fs_canon(agent_jar);
+    if !full_cp_entries.iter().any(|p| fs_canon(p) == agent_canon) {
+        full_cp_entries.push(agent_canon);
+    }
+
+    let cp_str = env::join_paths(&full_cp_entries)
+        .map(|os| os.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| {
+            full_cp_entries
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(":")
+        });
+
+    (entries, cp_str)
+}
+
+pub fn discover_jvm_env(
+    cli_cp: Option<&str>,
+    cli_agent_jar: Option<&Path>,
+) -> Result<DiscoveredJvmEnv> {
+    let work_dir = env::current_dir().context("failed to determine current working directory")?;
+    let java_exe = find_java_executable()?;
+    let java_version = query_java_version(&java_exe)?;
+    let agent_jar = find_agent_jar(cli_agent_jar, &work_dir)?;
+    let (classpath_entries, classpath_string) =
+        resolve_classpath(cli_cp, &agent_jar, &work_dir);
+
+    Ok(DiscoveredJvmEnv {
+        java_exe,
+        java_version,
+        agent_jar,
+        classpath_entries,
+        classpath_string,
+        work_dir,
+    })
+}
+
+fn fs_canon(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}

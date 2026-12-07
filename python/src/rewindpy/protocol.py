@@ -1,0 +1,354 @@
+"""Worker protocol, LEB128 schedule.bin codec, and canonical events.jsonl writer."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import struct
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, BinaryIO, TextIO
+
+SCHEDULE_MAGIC = b"RWND"
+SCHEDULE_VERSION = 1
+SCHEDULE_HEADER_FMT = "<4sHHQ"
+SCHEDULE_HEADER_SIZE = struct.calcsize(SCHEDULE_HEADER_FMT)
+
+DECISION_YIELD = 0
+DECISION_CLOCK_JUMP = 1
+DECISION_UNBLOCK = 2
+DECISION_THREAD_EXIT = 3
+
+
+def encode_uleb128(value: int) -> bytes:
+    """Encode a non-negative integer as unsigned LEB128."""
+    if value < 0:
+        raise ValueError(f"ULEB128 requires non-negative integer, got {value}")
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def decode_uleb128(buf: bytes | memoryview, offset: int) -> tuple[int, int]:
+    """Decode unsigned LEB128 starting at offset, returning (value, next_offset)."""
+    result = 0
+    shift = 0
+    pos = offset
+    length = len(buf)
+    while pos < length:
+        byte = buf[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return result, pos
+        shift += 7
+        if shift > 63:
+            raise ValueError("ULEB128 overflow (>64 bits)")
+    raise EOFError("Truncated ULEB128 varint")
+
+
+@dataclass(slots=True)
+class ScheduleHeader:
+    version: int
+    flags: int
+    seed: int
+
+
+@dataclass(slots=True)
+class ScheduleDecision:
+    thread_id: int
+    decision_kind: int
+    clock_advance_ns: int | None = None
+
+
+class ScheduleWriter:
+    """Streaming writer for binary schedule.bin files."""
+
+    def __init__(self, path: str | Path, seed: int, flags: int = 0) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._fp: BinaryIO = open(self.path, "wb")
+        self._fp.write(struct.pack(SCHEDULE_HEADER_FMT, SCHEDULE_MAGIC, SCHEDULE_VERSION, flags, seed & 0xFFFFFFFFFFFFFFFF))
+        self._fp.flush()
+        self.count = 0
+
+    def write_decision(
+        self,
+        thread_id: int,
+        decision_kind: int,
+        clock_advance_ns: int | None = None,
+    ) -> None:
+        buf = bytearray(encode_uleb128(thread_id))
+        buf.append(decision_kind & 0xFF)
+        if decision_kind == DECISION_CLOCK_JUMP:
+            buf.extend(encode_uleb128(0 if clock_advance_ns is None else clock_advance_ns))
+        self._fp.write(buf)
+        self.count += 1
+
+    def flush(self) -> None:
+        if not self._fp.closed:
+            self._fp.flush()
+
+    def close(self) -> None:
+        if not self._fp.closed:
+            self._fp.flush()
+            self._fp.close()
+
+
+def read_schedule_bin(path: str | Path) -> tuple[ScheduleHeader, list[ScheduleDecision]]:
+    """Read and validate a schedule.bin file."""
+    data = Path(path).read_bytes()
+    if len(data) < SCHEDULE_HEADER_SIZE:
+        raise ValueError(f"schedule.bin too short: {len(data)} bytes")
+    magic, version, flags, seed = struct.unpack(SCHEDULE_HEADER_FMT, data[:SCHEDULE_HEADER_SIZE])
+    if magic != SCHEDULE_MAGIC:
+        raise ValueError(f"Invalid schedule.bin magic: {magic!r}")
+    if version != SCHEDULE_VERSION:
+        raise ValueError(f"Unsupported schedule.bin version: {version}")
+
+    decisions: list[ScheduleDecision] = []
+    pos = SCHEDULE_HEADER_SIZE
+    mv = memoryview(data)
+    while pos < len(data):
+        tid, pos = decode_uleb128(mv, pos)
+        if pos >= len(data):
+            raise EOFError("Truncated schedule decision kind")
+        kind = data[pos]
+        pos += 1
+        clock_adv: int | None = None
+        if kind == DECISION_CLOCK_JUMP:
+            clock_adv, pos = decode_uleb128(mv, pos)
+        decisions.append(ScheduleDecision(thread_id=tid, decision_kind=kind, clock_advance_ns=clock_adv))
+    return ScheduleHeader(version=version, flags=flags, seed=seed), decisions
+
+
+class EventWriter:
+    """Streaming canonical events.jsonl writer computing SHA-256 eventHash."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._fp: TextIO = open(self.path, "w", encoding="utf-8", newline="\n")
+        self._hasher = hashlib.sha256()
+        self.count: int = 0
+
+    def emit(
+        self,
+        step: int,
+        t: int,
+        tid: str,
+        kind: str,
+        op: str = "",
+        loc: str = "",
+        res: str = "",
+        detail: str = "",
+    ) -> None:
+        # Strict field order matching crates/rewind-core/src/events.rs
+        record = {
+            "step": step,
+            "t": t,
+            "tid": tid,
+            "kind": kind,
+            "op": op,
+            "loc": loc,
+            "res": res,
+            "detail": detail,
+        }
+        line = json.dumps(record, separators=(",", ":"), ensure_ascii=False) + "\n"
+        self._fp.write(line)
+        self._hasher.update(line.encode("utf-8"))
+        self.count += 1
+
+    def flush(self) -> None:
+        if not self._fp.closed:
+            self._fp.flush()
+
+    def close(self) -> str:
+        if not self._fp.closed:
+            self._fp.flush()
+            self._fp.close()
+        return f"sha256:{self._hasher.hexdigest()}"
+
+    def current_hash(self) -> str:
+        return f"sha256:{self._hasher.copy().hexdigest()}"
+
+
+def compute_event_hash(path: str | Path) -> str:
+    """Compute canonical SHA-256 eventHash over an events.jsonl file."""
+    h = hashlib.sha256()
+    with open(path, "rb") as fp:
+        while chunk := fp.read(65536):
+            h.update(chunk)
+    return f"sha256:{h.hexdigest()}"
+
+
+def normalize_loc(filename: str | None, lineno: int | None, project_root: str | Path | None = None) -> str:
+    """Normalize a source location to project-relative POSIX path:line."""
+    if not filename:
+        return ""
+    try:
+        abs_file = os.path.abspath(filename)
+        if project_root is not None:
+            root_str = os.path.abspath(os.fspath(project_root))
+            try:
+                rel = os.path.relpath(abs_file, root_str)
+            except ValueError:
+                rel = abs_file
+        else:
+            rel = os.path.relpath(abs_file)
+        posix_path = rel.replace(os.sep, "/")
+    except Exception:
+        posix_path = filename.replace("\\", "/")
+    if lineno is not None and lineno > 0:
+        return f"{posix_path}:{lineno}"
+    return posix_path
+
+
+@dataclass(slots=True)
+class WorkerConfig:
+    run_id: str
+    run_dir: Path
+    mode: str  # "run" | "check" | "replay" | "fork"
+    strategy: str  # "pct" | "random"
+    seed: int
+    depth: int
+    max_steps: int
+    timeout_virtual_ns: int
+    fork_from_step: int | None
+    parent_schedule_path: Path | None
+    parent_events_path: Path | None
+    target: str
+    target_kind: str  # "auto" | "pytest" | "script"
+    preempt_on: str  # "line" | "instruction"
+    debug: bool
+    unmanaged_block_ms: int
+    project_root: Path | None = None
+
+
+def read_worker_config(path: str | Path) -> WorkerConfig:
+    """Load .worker_config.json produced by rewindpy CLI."""
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    run_dir = Path(raw["runDir"])
+    parent_sched = raw.get("parentSchedulePath")
+    parent_ev = raw.get("parentEventsPath")
+    proj_root = raw.get("projectRoot")
+    env_unmanaged = os.environ.get("REWIND_UNMANAGED_BLOCK_MS")
+    default_unmanaged = int(env_unmanaged) if env_unmanaged else 2000
+
+    return WorkerConfig(
+        run_id=str(raw["runId"]),
+        run_dir=run_dir,
+        mode=str(raw.get("mode", "run")),
+        strategy=str(raw.get("strategy", "pct")),
+        seed=int(raw.get("seed", 0)),
+        depth=int(raw.get("depth", 3)),
+        max_steps=int(raw.get("maxSteps", 100_000)),
+        timeout_virtual_ns=int(raw.get("timeoutVirtualNs", 30_000_000_000)),
+        fork_from_step=int(raw["forkFromStep"]) if raw.get("forkFromStep") is not None else None,
+        parent_schedule_path=Path(parent_sched) if parent_sched else None,
+        parent_events_path=Path(parent_ev) if parent_ev else None,
+        target=str(raw["target"]),
+        target_kind=str(raw.get("targetKind", "auto")),
+        preempt_on=str(raw.get("preemptOn", "line")),
+        debug=bool(raw.get("debug", False)),
+        unmanaged_block_ms=int(raw.get("unmanagedBlockMs", default_unmanaged)),
+        project_root=Path(proj_root) if proj_root else None,
+    )
+
+
+@dataclass(slots=True)
+class LocationInfo:
+    file: str
+    line: int
+    function: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"file": self.file, "line": self.line, "function": self.function}
+
+
+@dataclass(slots=True)
+class DeadlockEdge:
+    thread: str
+    holds: list[str]
+    waits_for: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"thread": self.thread, "holds": list(self.holds), "waitsFor": self.waits_for}
+
+
+@dataclass(slots=True)
+class DeadlockInfo:
+    cycle: list[DeadlockEdge] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"cycle": [e.to_dict() for e in self.cycle]}
+
+
+@dataclass(slots=True)
+class DivergenceInfo:
+    step: int
+    expected: str
+    actual: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"step": self.step, "expected": self.expected, "actual": self.actual}
+
+
+@dataclass(slots=True)
+class FailureInfo:
+    kind: str
+    message: str
+    step: int | None = None
+    thread: str | None = None
+    location: LocationInfo | None = None
+    deadlock: DeadlockInfo | None = None
+    divergence: DivergenceInfo | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "message": self.message,
+            "step": self.step,
+            "thread": self.thread,
+            "location": self.location.to_dict() if self.location is not None else None,
+            "deadlock": self.deadlock.to_dict() if self.deadlock is not None else None,
+            "divergence": self.divergence.to_dict() if self.divergence is not None else None,
+        }
+
+
+@dataclass(slots=True)
+class WorkerResult:
+    status: str  # "pass" | "fail" | "deadlock" | "timeout" | "divergence" | "unmanaged_error" | "error"
+    exit_code: int
+    steps: int
+    virtual_time_ns: int
+    event_count: int
+    event_hash: str
+    failure: FailureInfo | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "exitCode": self.exit_code,
+            "steps": self.steps,
+            "virtualTimeNs": self.virtual_time_ns,
+            "eventCount": self.event_count,
+            "eventHash": self.event_hash,
+            "failure": self.failure.to_dict() if self.failure is not None else None,
+        }
+
+
+def write_worker_result(path: str | Path, result: WorkerResult) -> None:
+    """Write .worker_result.json atomically."""
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(result.to_dict(), indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, out)

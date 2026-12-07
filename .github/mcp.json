@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "rewind": {
+      "type": "local",
+      "command": "rewind-mcp",
+      "args": [],
+      "env": {},
+      "tools": ["*"]
+    }
+  }
+}

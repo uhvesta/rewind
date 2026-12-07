@@ -1,0 +1,7 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "java_runner.sh.tpl",
+    "py_runner.sh.tpl",
+    "rules.bzl",
+])

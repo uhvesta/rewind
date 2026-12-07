@@ -1,0 +1,28 @@
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag", "int_flag", "string_flag")
+
+package(default_visibility = ["//visibility:public"])
+
+bool_flag(
+    name = "enabled",
+    build_setting_default = False,
+)
+
+config_setting(
+    name = "is_enabled",
+    flag_values = {":enabled": "true"},
+)
+
+int_flag(
+    name = "seeds",
+    build_setting_default = 0,
+)
+
+string_flag(
+    name = "strategy",
+    build_setting_default = "",
+)
+
+int_flag(
+    name = "depth",
+    build_setting_default = 0,
+)

@@ -1,0 +1,176 @@
+"""Worker entrypoint (`python -m rewindpy.worker`) invoked by rewindpy CLI."""
+
+from __future__ import annotations
+
+import importlib.util
+import inspect
+import os
+import runpy
+import sys
+from pathlib import Path
+from typing import Any, Callable
+
+from .patch import install_patches
+from .protocol import FailureInfo, WorkerConfig, WorkerResult, read_worker_config, write_worker_result
+from .runtime import RewindSession, RewindUnsupportedPythonError, ensure_supported_python
+
+
+def _load_module_from_path(file_path: Path) -> Any:
+    mod_name = f"_rewind_target_{file_path.stem}"
+    spec = importlib.util.spec_from_file_location(mod_name, str(file_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load module spec from {file_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Callable[[], Any], list[Path]]:
+    target = cfg.target
+    if "::" in target or cfg.target_kind == "pytest":
+        parts = target.split("::")
+        file_part = parts[0]
+        file_path = Path(file_part)
+        if not file_path.is_absolute():
+            file_path = (project_root / file_path).resolve()
+        else:
+            file_path = file_path.resolve()
+
+        include_paths = [project_root]
+        if file_path.parent != project_root:
+            include_paths.append(file_path.parent)
+
+        if len(parts) == 1:
+            def run_pytest_file() -> None:
+                import pytest
+                rc = pytest.main(["-q", "--no-header", "--no-summary", "-p", "no:cacheprovider", str(file_path)])
+                if rc != 0:
+                    raise AssertionError(f"pytest exited with code {rc}")
+            return run_pytest_file, include_paths
+
+        if "[" not in parts[-1]:
+            try:
+                mod = _load_module_from_path(file_path)
+                obj: Any = mod
+                if len(parts) == 2:
+                    fn = getattr(obj, parts[1])
+                    sig = inspect.signature(fn)
+                    if len(sig.parameters) == 0:
+                        return fn, include_paths
+                elif len(parts) == 3:
+                    cls = getattr(obj, parts[1])
+                    inst = cls()
+                    method = getattr(inst, parts[2])
+                    sig = inspect.signature(method)
+                    if len(sig.parameters) == 0:
+                        def run_method() -> None:
+                            if hasattr(inst, "setup_method"):
+                                inst.setup_method(method)
+                            try:
+                                method()
+                            finally:
+                                if hasattr(inst, "teardown_method"):
+                                    inst.teardown_method(method)
+                        return run_method, include_paths
+            except ImportError:
+                pass
+
+        # Fallback to pytest for tests requiring fixtures / parametrization
+        node_spec = f"{file_path}::{'::'.join(parts[1:])}"
+
+        def run_pytest_node() -> None:
+            import pytest
+            rc = pytest.main(["-q", "--no-header", "--no-summary", "-p", "no:cacheprovider", node_spec])
+            if rc != 0:
+                raise AssertionError(f"pytest exited with code {rc}")
+        return run_pytest_node, include_paths
+
+    # Script mode
+    script_path = Path(target)
+    if not script_path.is_absolute():
+        script_path = (project_root / script_path).resolve()
+    else:
+        script_path = script_path.resolve()
+    include_paths = [project_root]
+    if script_path.parent != project_root:
+        include_paths.append(script_path.parent)
+
+    def run_script() -> None:
+        runpy.run_path(str(script_path), run_name="__main__")
+
+    return run_script, include_paths
+
+
+def main(argv: list[str] | None = None) -> int:
+    config_path = os.environ.get("REWIND_CONFIG")
+    if not config_path and argv:
+        config_path = argv[0]
+    if not config_path:
+        sys.stderr.write("rewindpy.worker: REWIND_CONFIG environment variable is required\n")
+        return 1
+
+    cfg = read_worker_config(config_path)
+
+    try:
+        ensure_supported_python()
+    except RewindUnsupportedPythonError as exc:
+        sys.stderr.write(f"rewindpy.worker: {exc}\n")
+        res = WorkerResult(
+            status="error",
+            exit_code=1,
+            steps=0,
+            virtual_time_ns=0,
+            event_count=0,
+            event_hash="sha256:" + "0" * 64,
+            failure=FailureInfo(kind="exception", message=str(exc)),
+        )
+        write_worker_result(cfg.run_dir / ".worker_result.json", res)
+        return 1
+
+    # Install patches BEFORE importing any test/target code
+    install_patches()
+
+    project_root = (cfg.project_root or Path.cwd()).resolve()
+    if str(project_root) not in sys.path:
+        sys.path.insert(0, str(project_root))
+
+    try:
+        target_fn, include_paths = _build_target_callable(cfg, project_root)
+    except Exception as exc:
+        sys.stderr.write(f"rewindpy.worker: failed to load target {cfg.target!r}: {exc}\n")
+        res = WorkerResult(
+            status="error",
+            exit_code=1,
+            steps=0,
+            virtual_time_ns=0,
+            event_count=0,
+            event_hash="sha256:" + "0" * 64,
+            failure=FailureInfo(kind="exception", message=f"Target load error: {exc}"),
+        )
+        write_worker_result(cfg.run_dir / ".worker_result.json", res)
+        return 1
+
+    session = RewindSession(
+        run_dir=cfg.run_dir,
+        mode=cfg.mode,
+        strategy=cfg.strategy,
+        seed=cfg.seed,
+        depth=cfg.depth,
+        max_steps=cfg.max_steps,
+        timeout_virtual_ns=cfg.timeout_virtual_ns,
+        preempt_on=cfg.preempt_on,
+        include_paths=include_paths,
+        project_root=project_root,
+        fork_from_step=cfg.fork_from_step,
+        parent_schedule_path=cfg.parent_schedule_path,
+        unmanaged_block_ms=cfg.unmanaged_block_ms,
+        exit_on_hang=True,
+        suppress_exceptions=True,
+    )
+    result = session.run(target_fn, write_result=True)
+    return result.exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

@@ -1,0 +1,311 @@
+use crate::schema::RuntimeKind;
+use anyhow::{Context, Result};
+use rayon::prelude::*;
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
+use walkdir::{DirEntry, WalkDir};
+
+const PYTHON_EXCLUDED_DIRS: &[&str] = &[
+    ".venv",
+    ".rewind",
+    ".rewind-rt",
+    "__pycache__",
+    ".pytest_cache",
+    ".git",
+    "target",
+];
+
+fn hash_file_sha256(path: &Path) -> Result<[u8; 32]> {
+    let file =
+        File::open(path).with_context(|| format!("failed to open {} for hashing", path.display()))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn to_posix_relative(root: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    rel.components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn feed_common_header(
+    hasher: &mut Sha256,
+    runtime: RuntimeKind,
+    runtime_version: &str,
+    target: &str,
+    max_steps: u64,
+    timeout_virtual_ns: u64,
+) {
+    hasher.update(b"rewind-inputs-v1\0");
+    hasher.update(runtime.to_string().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(runtime_version.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(target.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(max_steps.to_le_bytes());
+    hasher.update(b"\0");
+    hasher.update(timeout_virtual_ns.to_le_bytes());
+    hasher.update(b"\0");
+}
+
+fn is_excluded_py_dir(entry: &DirEntry) -> bool {
+    if !entry.file_type().is_dir() {
+        return false;
+    }
+    let Some(name) = entry.file_name().to_str() else {
+        return false;
+    };
+    PYTHON_EXCLUDED_DIRS.contains(&name)
+}
+
+pub fn hash_python_inputs(
+    project_root: &Path,
+    runtime_version: &str,
+    target: &str,
+    max_steps: u64,
+    timeout_virtual_ns: u64,
+    extra_args: &[String],
+) -> Result<String> {
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+
+    for name in ["pyproject.toml", "uv.lock"] {
+        let candidate = project_root.join(name);
+        if candidate.is_file() {
+            files.push((name.to_string(), candidate));
+        }
+    }
+
+    let walker = WalkDir::new(project_root)
+        .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !is_excluded_py_dir(e));
+
+    for entry in walker {
+        let entry = entry?;
+        if entry.file_type().is_file() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("py") {
+                let rel = to_posix_relative(project_root, path);
+                files.push((rel, path.to_path_buf()));
+            }
+        }
+    }
+
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.dedup_by(|a, b| a.0 == b.0);
+
+    let hashed_files: Result<Vec<(String, [u8; 32])>> = files
+        .into_par_iter()
+        .map(|(rel, path)| {
+            let digest = hash_file_sha256(&path)?;
+            Ok((rel, digest))
+        })
+        .collect();
+    let hashed_files = hashed_files?;
+
+    let mut hasher = Sha256::new();
+    feed_common_header(
+        &mut hasher,
+        RuntimeKind::Python,
+        runtime_version,
+        target,
+        max_steps,
+        timeout_virtual_ns,
+    );
+    for arg in extra_args {
+        hasher.update(b"arg\0");
+        hasher.update(arg.as_bytes());
+        hasher.update(b"\0");
+    }
+    for (rel, digest) in hashed_files {
+        hasher.update(b"file\0");
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(digest);
+    }
+
+    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+}
+
+pub fn hash_jvm_inputs(
+    agent_jar: &Path,
+    classpath_entries: &[PathBuf],
+    runtime_version: &str,
+    target: &str,
+    max_steps: u64,
+    timeout_virtual_ns: u64,
+    jvm_args: &[String],
+) -> Result<String> {
+    let agent_digest = hash_file_sha256(agent_jar)
+        .with_context(|| format!("failed to hash agent jar {}", agent_jar.display()))?;
+
+    let mut items: Vec<(String, PathBuf)> = Vec::new();
+    for (idx, entry) in classpath_entries.iter().enumerate() {
+        if entry.is_file() {
+            let name = entry
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| entry.to_string_lossy().into_owned());
+            items.push((format!("cp:{idx}:file:{name}"), entry.clone()));
+        } else if entry.is_dir() {
+            let mut dir_files = Vec::new();
+            for sub in WalkDir::new(entry) {
+                let sub = sub?;
+                if sub.file_type().is_file() {
+                    let rel = to_posix_relative(entry, sub.path());
+                    dir_files.push((format!("cp:{idx}:dir:{rel}"), sub.path().to_path_buf()));
+                }
+            }
+            dir_files.sort_by(|a, b| a.0.cmp(&b.0));
+            items.extend(dir_files);
+        } else {
+            items.push((
+                format!("cp:{idx}:missing:{}", entry.to_string_lossy()),
+                entry.clone(),
+            ));
+        }
+    }
+
+    let hashed_items: Result<Vec<(String, Option<[u8; 32]>)>> = items
+        .into_par_iter()
+        .map(|(label, path)| {
+            if path.is_file() {
+                Ok((label, Some(hash_file_sha256(&path)?)))
+            } else {
+                Ok((label, None))
+            }
+        })
+        .collect();
+    let hashed_items = hashed_items?;
+
+    let mut hasher = Sha256::new();
+    feed_common_header(
+        &mut hasher,
+        RuntimeKind::Jvm,
+        runtime_version,
+        target,
+        max_steps,
+        timeout_virtual_ns,
+    );
+    hasher.update(b"agent\0");
+    hasher.update(agent_digest);
+    for arg in jvm_args {
+        hasher.update(b"jvmarg\0");
+        hasher.update(arg.as_bytes());
+        hasher.update(b"\0");
+    }
+    for (label, digest) in hashed_items {
+        hasher.update(label.as_bytes());
+        hasher.update(b"\0");
+        if let Some(d) = digest {
+            hasher.update(d);
+        }
+    }
+
+    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn python_inputs_hash_changes_on_uv_lock_and_source_mutation_and_ignores_venv() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        fs::write(root.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        fs::write(root.join("uv.lock"), "version = 1\n").unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(root.join("tests/test_a.py"), "def test_a(): assert True\n").unwrap();
+        fs::create_dir_all(root.join(".venv/lib")).unwrap();
+        fs::write(root.join(".venv/lib/ignored.py"), "x = 1\n").unwrap();
+        fs::create_dir_all(root.join(".rewind-rt/runs")).unwrap();
+        fs::write(root.join(".rewind-rt/runs/ignored.py"), "x = 2\n").unwrap();
+
+        let h1 = hash_python_inputs(root, "3.12.0", "tests/test_a.py", 1000, 30_000, &[]).unwrap();
+        let h1_repeat =
+            hash_python_inputs(root, "3.12.0", "tests/test_a.py", 1000, 30_000, &[]).unwrap();
+        assert_eq!(h1, h1_repeat);
+
+        // Excluded directories do not affect inputsHash
+        fs::write(root.join(".venv/lib/ignored.py"), "x = 999\n").unwrap();
+        let h_venv =
+            hash_python_inputs(root, "3.12.0", "tests/test_a.py", 1000, 30_000, &[]).unwrap();
+        assert_eq!(h1, h_venv);
+
+        // Mutating uv.lock alters inputsHash
+        fs::write(root.join("uv.lock"), "version = 2\n").unwrap();
+        let h2 = hash_python_inputs(root, "3.12.0", "tests/test_a.py", 1000, 30_000, &[]).unwrap();
+        assert_ne!(h1, h2);
+
+        // Mutating .py alters inputsHash
+        fs::write(root.join("tests/test_a.py"), "def test_a(): assert False\n").unwrap();
+        let h3 = hash_python_inputs(root, "3.12.0", "tests/test_a.py", 1000, 30_000, &[]).unwrap();
+        assert_ne!(h2, h3);
+    }
+
+    #[test]
+    fn jvm_inputs_hash_changes_on_class_and_agent_mutation() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        let agent = root.join("rewind-agent.jar");
+        let classes = root.join("classes");
+        fs::create_dir_all(&classes).unwrap();
+        fs::write(&agent, b"jar-bytes-1").unwrap();
+        fs::write(classes.join("Counter.class"), b"class-v1").unwrap();
+
+        let h1 = hash_jvm_inputs(
+            &agent,
+            std::slice::from_ref(&classes),
+            "17.0.5",
+            "CounterTest#test",
+            1000,
+            30_000,
+            &[],
+        )
+        .unwrap();
+
+        fs::write(classes.join("Counter.class"), b"class-v2").unwrap();
+        let h2 = hash_jvm_inputs(
+            &agent,
+            std::slice::from_ref(&classes),
+            "17.0.5",
+            "CounterTest#test",
+            1000,
+            30_000,
+            &[],
+        )
+        .unwrap();
+        assert_ne!(h1, h2);
+
+        fs::write(&agent, b"jar-bytes-2").unwrap();
+        let h3 = hash_jvm_inputs(
+            &agent,
+            &[classes],
+            "17.0.5",
+            "CounterTest#test",
+            1000,
+            30_000,
+            &[],
+        )
+        .unwrap();
+        assert_ne!(h2, h3);
+    }
+}

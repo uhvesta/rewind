@@ -1,0 +1,1120 @@
+use crate::gradle::{run_gradle_check_build, GradleCheckBuildParams};
+use crate::where_state::reconstruct_where_from_store;
+use anyhow::{bail, Context, Result};
+use rewind_core::schema::{CanonicalEvent, EventKind, RunRecord, RunStatus, RuntimeKind};
+use rewind_core::store::{resolve_store_dir, RunStore};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub enum ToolDispatchError {
+    UnknownTool(String),
+    InvalidParams(String),
+    ExecutionError(String),
+}
+
+pub fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "rewind_check",
+            "description": "Run deterministic concurrency schedules (PCT depth=3 or random) on a Python (rewindpy) or JVM (rewindjvm) target to reproduce races, deadlocks, virtual-clock timeouts, or unseeded randomness.\nWhen to call: First to capture a failing `runId` and `decidingStep`, and always after editing code with `seeds >= 200` to verify the fix holds across schedules. (For Gradle build task-order flakiness, use `rewind_gradle_check_build`.)\nReturns: `totalSchedules`, `passed`, `failed`, `firstFailure` (`runId`, `seed`, `status`, `failure`), and root-cause analysis (`decidingStep`, `decidingRange`, `decidingEvent`, `firstDivergence`, `passingForkRunId`, `passingForkStep`).\nWhat to do next: If any seed fails, immediately call `rewind_where(run_id=firstFailure.runId, step=decidingStep)` before reading full files or editing code. Never edit code blind without inspecting `decidingStep`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Test or script target. Python: `tests/test_counter.py::test_counter_buggy` or `script.py`. JVM: `dev.rewind.examples.CounterTest#counterBuggy`."
+                    },
+                    "runtime": {
+                        "type": "string",
+                        "enum": ["auto", "python", "jvm"],
+                        "default": "auto",
+                        "description": "Target runtime (`auto` infers from target/working_dir; or explicit `python` / `jvm`)."
+                    },
+                    "working_dir": {
+                        "type": "string",
+                        "description": "Project root directory to execute the check command in."
+                    },
+                    "seeds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10000,
+                        "default": 50,
+                        "description": "Number of deterministic schedules to execute (default: 50; use >= 200 after fixing)."
+                    },
+                    "seed": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0,
+                        "description": "Starting seed (default: 0)."
+                    },
+                    "strategy": {
+                        "type": "string",
+                        "enum": ["pct", "random"],
+                        "default": "pct",
+                        "description": "Scheduling strategy (`pct` or `random`)."
+                    },
+                    "depth": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 16,
+                        "default": 3,
+                        "description": "PCT preemption depth bound (default: 3)."
+                    },
+                    "jobs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Parallel worker job count."
+                    },
+                    "store": {
+                        "type": "string",
+                        "description": "Override run store directory (defaults to .rewind-rt/runs or REWIND_STORE_DIR)."
+                    },
+                    "cp": {
+                        "type": "string",
+                        "description": "JVM only: explicit classpath passed via `--cp`."
+                    },
+                    "junit": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "JVM only: run target via JUnit 5 Launcher (`--junit`)."
+                    }
+                },
+                "required": ["target"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "rewind_replay",
+            "description": "Deterministically replay a recorded `run_id` from its binary `schedule.bin` and verify byte-exact SHA-256 `eventHash` parity.\nWhen to call: When you suspect external/uninstrumented non-determinism (wall clock, native threads, unpatched I/O, shared cross-test static state) or need to confirm a trace is 100% reproducible.\nReturns: `identical` (boolean), `parentRunId`, and `run` (including `eventHash` and `failure.divergence` if parity failed).\nWhat to do next: If `identical=true`, inspect `decidingStep` with `rewind_where`. If `identical=false`, immediately call `rewind_where(run_id=run.runId, step=run.failure.divergence.step)` to isolate the non-determinism leak.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": {
+                        "type": "string",
+                        "description": "Full run ID or unique prefix (>= 4 chars)."
+                    },
+                    "runtime": {
+                        "type": "string",
+                        "enum": ["auto", "python", "jvm"],
+                        "default": "auto",
+                        "description": "Optional runtime override (`auto` infers from stored `run.json`)."
+                    },
+                    "working_dir": {
+                        "type": "string",
+                        "description": "Working directory to execute replay in and resolve `.rewind-rt/runs` or `.rewind/runs`."
+                    },
+                    "store": {
+                        "type": "string",
+                        "description": "Override run store directory."
+                    }
+                },
+                "required": ["run_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "rewind_fork",
+            "description": "Replay a recorded `run_id` deterministically through `step`, then explore a new schedule (`seed`, `strategy`) from `step + 1` onward.\nWhen to call: To prove causality around `decidingStep` (e.g. confirming `step = decidingStep - 1` produces a passing interleaving while `decidingStep` fails), or to branch from a long deterministic prefix.\nReturns: Forked `RunRecord` (`runId`, `parentRunId`, `forkFromStep`, `status`, `seed`, `steps`, `eventHash`, `failure`).\nWhat to do next: Inspect the parent failing run at `forkFromStep + 1` with `rewind_where`, or fix the code and run `rewind_check(seeds >= 200)`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": {
+                        "type": "string",
+                        "description": "Parent run ID or unique prefix (>= 4 chars)."
+                    },
+                    "step": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Replay identically through this step, then diverge at `step + 1`."
+                    },
+                    "runtime": {
+                        "type": "string",
+                        "enum": ["auto", "python", "jvm"],
+                        "default": "auto",
+                        "description": "Optional runtime override (`auto` infers from parent `run.json`)."
+                    },
+                    "seed": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Seed for the forked suffix schedule."
+                    },
+                    "strategy": {
+                        "type": "string",
+                        "enum": ["pct", "random"],
+                        "description": "Scheduling strategy for the forked suffix."
+                    },
+                    "working_dir": {
+                        "type": "string",
+                        "description": "Working directory to execute fork in and resolve `.rewind-rt/runs` or `.rewind/runs`."
+                    },
+                    "store": {
+                        "type": "string",
+                        "description": "Override run store directory."
+                    }
+                },
+                "required": ["run_id", "step"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "rewind_events",
+            "description": "Query filtered, bounded slices of canonical execution events (`events.jsonl`) without loading the full trace into context.\nWhen to call: Only when `rewind_where` lacks sufficient earlier/later context (e.g. tracing all `SYNC_ACQUIRE`/`SYNC_BLOCK` ops on a lock or all `CLOCK_JUMP`/`SLEEP` steps). Always call `rewind_where` first.\nReturns: Bounded `events` array (`limit` default 50, max 200), `totalMatched`, `returned`, and `truncated`.\nWhat to do next: Narrow `[from, to]` or filter by `thread` or `kind` if `truncated=true`. Once you see the bad interleaving, fix the code and verify with `rewind_check(seeds >= 200)`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": {
+                        "type": "string",
+                        "description": "Run ID or unique prefix (>= 4 chars)."
+                    },
+                    "store": {
+                        "type": "string",
+                        "description": "Override run store directory."
+                    },
+                    "working_dir": {
+                        "type": "string",
+                        "description": "Project root for resolving `.rewind-rt/runs` and `.rewind/runs`."
+                    },
+                    "from": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Include events with step >= `from`."
+                    },
+                    "to": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Include events with step <= `to`."
+                    },
+                    "thread": {
+                        "type": "string",
+                        "description": "Filter by logical thread ID (e.g. `T0`, `T1`)."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "description": "Filter by EventKind (e.g. `SYNC_ACQUIRE`, `SYNC_BLOCK`, `STEP`, `MEM_WRITE`, `CLOCK_JUMP`, `SLEEP`, `RANDOM`)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "default": 50,
+                        "description": "Maximum number of matching events to return (default: 50, max: 200)."
+                    }
+                },
+                "required": ["run_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "rewind_where",
+            "description": "Reconstruct a debugger-grade snapshot at `step` (pass `decidingStep` from `rewind_check`, or omit `step` to inspect `failure.step`) showing thread states (`runnable`/`blocked`/`sleeping`/`finished`), `last_loc`, `last_op`, `held_resources`, `waiting_on`, and tight `surrounding_events` (`±context_window`).\nWhen to call: Immediately after `rewind_check` or `rewind_ls` yields a failing `runId` — always call `rewind_where` at `decidingStep` before editing source code.\nReturns: `active_thread`, `virtual_time_ns`, `event_at_step`, `surrounding_events`, `threads`, and `failure`.\nWhat to do next: Identify the unsynchronized read/write, lock-order cycle, sleep race, or unseeded RNG from the interleaving and locations. Use `rewind_fork` from `step - 1` if causality needs confirmation, or fix the code and run `rewind_check(seeds >= 200)`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": {
+                        "type": "string",
+                        "description": "Run ID or unique prefix (>= 4 chars)."
+                    },
+                    "step": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Step number to reconstruct state at (pass `decidingStep`; defaults to `failure.step` or `max_step` when omitted)."
+                    },
+                    "store": {
+                        "type": "string",
+                        "description": "Override run store directory."
+                    },
+                    "working_dir": {
+                        "type": "string",
+                        "description": "Project root for resolving `.rewind-rt/runs` and `.rewind/runs`."
+                    },
+                    "context_window": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 5,
+                        "description": "Half-window around `step` for `surrounding_events` (default: 5)."
+                    }
+                },
+                "required": ["run_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "rewind_ls",
+            "description": "List recorded Rewind runs in `.rewind-rt/runs` or `.rewind/runs` sorted newest-first, optionally filtered by `status` or `target` substring.\nWhen to call: At the start of a session to find existing failing `runId`s (from CLI or `./gradlew rewindCheck`) or locate retained passing runs for comparison.\nReturns: `storeDir`, `count`, and compact `runs` summaries (`runId`, `runtime`, `status`, `strategy`, `seed`, `steps`, `virtualTimeNs`, `target`, `failure`, `startedAtUtc`).\nWhat to do next: Pass a failing `runId` to `rewind_where`, or call `rewind_check` if no failing runs are recorded yet.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "store": {
+                        "type": "string",
+                        "description": "Override run store directory."
+                    },
+                    "working_dir": {
+                        "type": "string",
+                        "description": "Project root for resolving default stores (`.rewind-rt/runs`, `.rewind/runs`)."
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["pass", "fail", "deadlock", "timeout", "divergence", "unmanaged_error", "error"],
+                        "description": "Filter runs by status."
+                    },
+                    "target": {
+                        "type": "string",
+                        "description": "Filter runs whose target contains this substring."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 50,
+                        "description": "Maximum number of runs to return (0 for unlimited, default: 50)."
+                    },
+                    "verbose": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Include full child `command` array per run (default: false)."
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "rewind_gradle_check_build",
+            "description": "Detect Gradle build-order flakiness or nondeterministic build outputs by running `./gradlew <tasks> --rerun-tasks --no-build-cache -Prewind.taskOrderSeed=<seed>` across `seeds`, parsing `build/reports/rewind/task-order.txt`, optionally SHA-256 hashing `output_files`, and pinpointing `conflicting_task_pairs` (`earlier_in_pass`, `later_in_pass`). (For flaky JUnit test concurrency under Gradle, use `rewind_check` or `./gradlew rewindCheck`.)\nWhen to call: When a multi-project Gradle build passes/fails depending on task order or produces inconsistent artifacts across clean builds, and after fixing `build.gradle.kts` with `seeds >= 10` to verify 100% pass rate & deterministic outputs.\nReturns: `total_seeds`, `passed`, `failed`, `output_variants`, `unique_task_orders`, `total_duration_ms`, `first_failure`, `first_passing`, `conflicting_task_pairs`, and `diagnosis`.\nWhat to do next: For each pair `(earlier_in_pass, later_in_pass)` in `conflicting_task_pairs`, inspect both tasks in `build.gradle.kts`, add explicit `dependsOn`/`mustRunAfter` or wire typed outputs-to-inputs (or isolate shared directories), then re-run `rewind_gradle_check_build` with `seeds >= 10`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {
+                        "type": "string",
+                        "description": "Path to the Gradle project root containing `./gradlew`."
+                    },
+                    "tasks": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "description": "Gradle tasks to execute (e.g. `[\":subproject-a:produceSharedArtifact\", \":subproject-b:consumeSharedArtifact\"]` or `[\"check\"]`)."
+                    },
+                    "seeds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 10,
+                        "description": "Number of task-order seeds to test (default: 10; use >= 10 after fixing)."
+                    },
+                    "base_seed": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0,
+                        "description": "Starting task-order seed (default: 0)."
+                    },
+                    "gradle_args": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Additional Gradle CLI arguments."
+                    },
+                    "output_files": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Relative paths under `project_dir` to SHA-256 hash after each seed to detect nondeterministic build outputs."
+                    },
+                    "stop_on_conflict": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Stop early as soon as at least 1 passing seed and 1 failing seed (or 2 distinct output hash variants) are observed (default: false)."
+                    }
+                },
+                "required": ["project_dir", "tasks"],
+                "additionalProperties": false
+            }
+        }
+    ])
+}
+
+pub fn call_tool(name: &str, raw_args: Value) -> std::result::Result<Value, ToolDispatchError> {
+    let args = if raw_args.is_null() {
+        Value::Object(Map::new())
+    } else {
+        raw_args
+    };
+
+    match name {
+        "rewind_check" => {
+            let p: CheckParams = parse_params(args)?;
+            run_rewind_check(p).map_err(err_exec)
+        }
+        "rewind_replay" => {
+            let p: ReplayParams = parse_params(args)?;
+            run_rewind_replay(p).map_err(err_exec)
+        }
+        "rewind_fork" => {
+            let p: ForkParams = parse_params(args)?;
+            run_rewind_fork(p).map_err(err_exec)
+        }
+        "rewind_events" => {
+            let p: EventsParams = parse_params(args)?;
+            run_rewind_events(p).map_err(err_exec)
+        }
+        "rewind_where" => {
+            let p: WhereParams = parse_params(args)?;
+            run_rewind_where(p).map_err(err_exec)
+        }
+        "rewind_ls" => {
+            let p: LsParams = parse_params(args)?;
+            run_rewind_ls(p).map_err(err_exec)
+        }
+        "rewind_gradle_check_build" => {
+            let p: GradleCheckBuildParams = parse_params(args)?;
+            let report = run_gradle_check_build(&p).map_err(err_exec)?;
+            serde_json::to_value(report).map_err(err_exec)
+        }
+        other => Err(ToolDispatchError::UnknownTool(other.to_string())),
+    }
+}
+
+fn parse_params<T: for<'de> Deserialize<'de>>(v: Value) -> std::result::Result<T, ToolDispatchError> {
+    serde_json::from_value(v).map_err(|e| ToolDispatchError::InvalidParams(e.to_string()))
+}
+
+fn err_exec(err: impl std::fmt::Display) -> ToolDispatchError {
+    ToolDispatchError::ExecutionError(format!("{err:#}"))
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum RuntimeParam {
+    #[default]
+    Auto,
+    Python,
+    Jvm,
+}
+
+#[derive(Deserialize)]
+struct CheckParams {
+    #[serde(default)]
+    runtime: RuntimeParam,
+    target: String,
+    working_dir: Option<String>,
+    #[serde(default = "default_check_seeds")]
+    seeds: u64,
+    seed: Option<u64>,
+    strategy: Option<String>,
+    depth: Option<u32>,
+    jobs: Option<usize>,
+    store: Option<String>,
+    cp: Option<String>,
+    junit: Option<bool>,
+}
+
+fn default_check_seeds() -> u64 {
+    50
+}
+
+#[derive(Deserialize)]
+struct ReplayParams {
+    #[serde(default)]
+    runtime: RuntimeParam,
+    run_id: String,
+    working_dir: Option<String>,
+    store: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ForkParams {
+    #[serde(default)]
+    runtime: RuntimeParam,
+    run_id: String,
+    step: u64,
+    seed: Option<u64>,
+    strategy: Option<String>,
+    working_dir: Option<String>,
+    store: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct EventsParams {
+    run_id: String,
+    store: Option<String>,
+    working_dir: Option<String>,
+    from: Option<u64>,
+    to: Option<u64>,
+    thread: Option<String>,
+    kind: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct WhereParams {
+    run_id: String,
+    step: Option<u64>,
+    store: Option<String>,
+    working_dir: Option<String>,
+    #[serde(default = "default_context_window")]
+    context_window: u64,
+}
+
+fn default_context_window() -> u64 {
+    5
+}
+
+#[derive(Deserialize)]
+struct LsParams {
+    store: Option<String>,
+    working_dir: Option<String>,
+    status: Option<String>,
+    target: Option<String>,
+    #[serde(default = "default_ls_limit")]
+    limit: usize,
+    #[serde(default)]
+    verbose: bool,
+}
+
+fn default_ls_limit() -> usize {
+    50
+}
+
+pub fn resolve_runtime_bin(runtime: RuntimeKind) -> Result<PathBuf> {
+    let (env_key, bin_name) = match runtime {
+        RuntimeKind::Python => ("REWIND_PY_BIN", "rewindpy"),
+        RuntimeKind::Jvm => ("REWIND_JVM_BIN", "rewindjvm"),
+    };
+
+    if let Ok(env_val) = std::env::var(env_key) {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+
+    let exe_file_name = if cfg!(windows) {
+        format!("{bin_name}.exe")
+    } else {
+        bin_name.to_string()
+    };
+
+    if let Ok(cur_exe) = std::env::current_exe() {
+        if let Some(exe_dir) = cur_exe.parent() {
+            let sibling = exe_dir.join(&exe_file_name);
+            if sibling.is_file() {
+                return Ok(sibling);
+            }
+            if exe_dir.file_name().and_then(|s| s.to_str()) == Some("deps") {
+                if let Some(parent_dir) = exe_dir.parent() {
+                    let parent_sibling = parent_dir.join(&exe_file_name);
+                    if parent_sibling.is_file() {
+                        return Ok(parent_sibling);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(&exe_file_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    bail!(
+        "could not locate '{bin_name}' binary (checked {env_key}, sibling of current_exe, and PATH)"
+    )
+}
+
+fn infer_check_runtime(
+    runtime: RuntimeParam,
+    target: &str,
+    working_dir: Option<&str>,
+) -> Result<RuntimeKind> {
+    match runtime {
+        RuntimeParam::Python => return Ok(RuntimeKind::Python),
+        RuntimeParam::Jvm => return Ok(RuntimeKind::Jvm),
+        RuntimeParam::Auto => {}
+    }
+
+    if target.contains("::") || target.contains(".py") {
+        return Ok(RuntimeKind::Python);
+    }
+    if target.contains('#') {
+        return Ok(RuntimeKind::Jvm);
+    }
+
+    let base = working_dir.map(Path::new).unwrap_or_else(|| Path::new("."));
+    let has_py_project = base.join("pyproject.toml").is_file();
+    let has_jvm_project = base.join("build.gradle.kts").is_file()
+        || base.join("build.gradle").is_file()
+        || base.join("pom.xml").is_file();
+
+    match (has_py_project, has_jvm_project) {
+        (true, false) => Ok(RuntimeKind::Python),
+        (false, true) => Ok(RuntimeKind::Jvm),
+        _ => bail!(
+            "could not infer runtime for target '{target}'; pass runtime='python' or runtime='jvm'"
+        ),
+    }
+}
+
+fn env_store_dir() -> Option<String> {
+    std::env::var("REWIND_STORE_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_store_with_workdir(store: Option<&str>, working_dir: Option<&str>) -> PathBuf {
+    let base = resolve_store_dir(store.map(Path::new));
+    if base.is_relative() {
+        if let Some(wd) = working_dir {
+            return Path::new(wd).join(base);
+        }
+    }
+    base
+}
+
+fn candidate_store_dirs(working_dir: Option<&str>) -> Vec<PathBuf> {
+    let base = working_dir.map(Path::new).unwrap_or_else(|| Path::new("."));
+    vec![
+        base.join(".rewind-rt/runs"),
+        base.join(".rewind/runs"),
+        base.join("build/reports/rewind/runs"),
+    ]
+}
+
+fn resolve_store_for_run(
+    run_id: &str,
+    store: Option<&str>,
+    working_dir: Option<&str>,
+) -> Result<(RunStore, RunRecord, PathBuf, PathBuf)> {
+    if store.is_some() || env_store_dir().is_some() {
+        let store_dir = resolve_store_with_workdir(store, working_dir);
+        let rs = RunStore::new(store_dir.clone());
+        let (rec, run_dir) = rs.read_run_record(run_id)?;
+        return Ok((rs, rec, run_dir, store_dir));
+    }
+
+    let candidates = candidate_store_dirs(working_dir);
+    let mut matches: Vec<(RunStore, RunRecord, PathBuf, PathBuf)> = Vec::new();
+
+    for dir in &candidates {
+        if !dir.is_dir() {
+            continue;
+        }
+        let rs = RunStore::new(dir.clone());
+        match rs.read_run_record(run_id) {
+            Ok((rec, run_dir)) => {
+                if rec.run_id == run_id {
+                    return Ok((rs, rec, run_dir, dir.clone()));
+                }
+                matches.push((rs, rec, run_dir, dir.clone()));
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if msg.contains("ambiguous run ID prefix") {
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    match matches.len() {
+        1 => Ok(matches.into_iter().next().unwrap()),
+        0 => {
+            let searched: Vec<String> = candidates
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            bail!(
+                "run '{}' not found in checked stores: {}",
+                run_id,
+                searched.join(", ")
+            )
+        }
+        _ => {
+            let ids: Vec<String> = matches
+                .iter()
+                .map(|(_, rec, _, dir)| format!("{} ({})", rec.run_id, dir.display()))
+                .collect();
+            bail!(
+                "ambiguous run ID prefix '{}' across stores; matches: {}",
+                run_id,
+                ids.join(", ")
+            )
+        }
+    }
+}
+
+fn run_cli_json(bin: &Path, args: &[String], working_dir: Option<&str>) -> Result<Value> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    if let Some(wd) = working_dir {
+        let wd_path = Path::new(wd);
+        if !wd_path.is_dir() {
+            bail!("working_dir '{}' does not exist", wd_path.display());
+        }
+        cmd.current_dir(wd_path);
+    }
+
+    let output = cmd
+        .output()
+        .with_context(|| format!("failed to spawn {}", bin.display()))?;
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let trimmed = stdout_str.trim();
+
+    // `check --json`, `replay --json`, and `fork --json` exit non-zero on detected bugs/divergences
+    // while emitting valid structured JSON to stdout.
+    if !trimmed.is_empty() {
+        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            return Ok(parsed);
+        }
+    }
+
+    let stderr_str = String::from_utf8_lossy(&output.stderr);
+    bail!(
+        "{} exited with code {} without valid JSON output.\nstderr: {}\nstdout: {}",
+        bin.display(),
+        output.status.code().unwrap_or(-1),
+        stderr_str.trim(),
+        trimmed
+    );
+}
+
+fn run_rewind_check(p: CheckParams) -> Result<Value> {
+    let runtime = infer_check_runtime(p.runtime, &p.target, p.working_dir.as_deref())?;
+    let bin = resolve_runtime_bin(runtime)?;
+    let mut args = Vec::new();
+
+    if runtime == RuntimeKind::Jvm {
+        if let Some(cp) = p.cp.as_deref() {
+            args.push("--cp".to_string());
+            args.push(cp.to_string());
+        }
+        if p.junit.unwrap_or(false) {
+            args.push("--junit".to_string());
+        }
+    }
+
+    args.push("check".to_string());
+    args.push("--json".to_string());
+    args.push("--seeds".to_string());
+    args.push(p.seeds.to_string());
+
+    if let Some(seed) = p.seed {
+        args.push("--seed".to_string());
+        args.push(seed.to_string());
+    }
+    if let Some(strategy) = p.strategy {
+        validate_strategy(&strategy)?;
+        args.push("--strategy".to_string());
+        args.push(strategy);
+    }
+    if let Some(depth) = p.depth {
+        args.push("--depth".to_string());
+        args.push(depth.to_string());
+    }
+    if let Some(jobs) = p.jobs {
+        args.push("--jobs".to_string());
+        args.push(jobs.to_string());
+    }
+    if let Some(store) = p.store {
+        args.push("--store".to_string());
+        args.push(store);
+    }
+
+    args.push("--".to_string());
+    args.push(p.target);
+
+    let mut val = run_cli_json(&bin, &args, p.working_dir.as_deref())?;
+
+    // Surface key analysis fields at top-level for direct consumption while keeping token output compact.
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(analysis) = obj.get("analysis").and_then(|a| a.as_object()).cloned() {
+            for key in [
+                "decidingStep",
+                "decidingRange",
+                "decidingEvent",
+                "firstDivergence",
+                "passingForkRunId",
+                "passingForkStep",
+            ] {
+                if !obj.contains_key(key) {
+                    if let Some(v) = analysis.get(key) {
+                        obj.insert(key.to_string(), v.clone());
+                    }
+                }
+            }
+        }
+        obj.remove("retainedPassing");
+        if let Some(ff) = obj.get_mut("firstFailure").and_then(|v| v.as_object_mut()) {
+            ff.remove("command");
+        }
+        if let Some(runs) = obj.get_mut("failedRuns").and_then(|v| v.as_array_mut()) {
+            runs.truncate(5);
+            for item in runs.iter_mut() {
+                if let Some(run_obj) = item.as_object() {
+                    let mut compact = Map::new();
+                    for k in ["runId", "seed", "status", "steps", "failure"] {
+                        if let Some(val) = run_obj.get(k) {
+                            compact.insert(k.to_string(), val.clone());
+                        }
+                    }
+                    *item = Value::Object(compact);
+                }
+            }
+        }
+    }
+
+    Ok(val)
+}
+
+fn resolve_runtime_for_existing(param: RuntimeParam, rec: &RunRecord) -> RuntimeKind {
+    match param {
+        RuntimeParam::Auto => rec.runtime,
+        RuntimeParam::Python => RuntimeKind::Python,
+        RuntimeParam::Jvm => RuntimeKind::Jvm,
+    }
+}
+
+fn resolve_cli_store_arg(
+    explicit_store: Option<String>,
+    resolved_store_dir: &Path,
+) -> Option<String> {
+    if explicit_store.is_some() {
+        explicit_store
+    } else if env_store_dir().is_some() {
+        None
+    } else {
+        Some(resolved_store_dir.to_string_lossy().into_owned())
+    }
+}
+
+fn run_rewind_replay(p: ReplayParams) -> Result<Value> {
+    let (_rs, rec, _run_dir, resolved_store_dir) =
+        resolve_store_for_run(&p.run_id, p.store.as_deref(), p.working_dir.as_deref())?;
+    let runtime = resolve_runtime_for_existing(p.runtime, &rec);
+    let bin = resolve_runtime_bin(runtime)?;
+    let mut args = vec!["replay".to_string(), "--json".to_string(), rec.run_id];
+    if let Some(store) = resolve_cli_store_arg(p.store, &resolved_store_dir) {
+        args.push("--store".to_string());
+        args.push(store);
+    }
+    run_cli_json(&bin, &args, p.working_dir.as_deref())
+}
+
+fn run_rewind_fork(p: ForkParams) -> Result<Value> {
+    let (_rs, rec, _run_dir, resolved_store_dir) =
+        resolve_store_for_run(&p.run_id, p.store.as_deref(), p.working_dir.as_deref())?;
+    let runtime = resolve_runtime_for_existing(p.runtime, &rec);
+    let bin = resolve_runtime_bin(runtime)?;
+    let mut args = vec![
+        "fork".to_string(),
+        "--json".to_string(),
+        rec.run_id,
+        "--from".to_string(),
+        p.step.to_string(),
+    ];
+    if let Some(seed) = p.seed {
+        args.push("--seed".to_string());
+        args.push(seed.to_string());
+    }
+    if let Some(strategy) = p.strategy {
+        validate_strategy(&strategy)?;
+        args.push("--strategy".to_string());
+        args.push(strategy);
+    }
+    if let Some(store) = resolve_cli_store_arg(p.store, &resolved_store_dir) {
+        args.push("--store".to_string());
+        args.push(store);
+    }
+    run_cli_json(&bin, &args, p.working_dir.as_deref())
+}
+
+fn run_rewind_events(p: EventsParams) -> Result<Value> {
+    let (store, rec, run_dir, _store_dir) =
+        resolve_store_for_run(&p.run_id, p.store.as_deref(), p.working_dir.as_deref())?;
+
+    let kind_filter = match &p.kind {
+        Some(k) => match EventKind::from_str_name(k) {
+            Some(parsed) => Some(parsed),
+            None => bail!("unknown event kind '{k}'"),
+        },
+        None => None,
+    };
+
+    let (events, _) = store.read_run_events(&run_dir)?;
+    let mut matched: Vec<CanonicalEvent> = events
+        .into_iter()
+        .filter(|ev| {
+            if let Some(from) = p.from {
+                if ev.step < from {
+                    return false;
+                }
+            }
+            if let Some(to) = p.to {
+                if ev.step > to {
+                    return false;
+                }
+            }
+            if let Some(ref tid) = p.thread {
+                if &ev.tid != tid {
+                    return false;
+                }
+            }
+            if let Some(kind) = kind_filter {
+                if ev.kind != kind {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    let total_matched = matched.len();
+    let limit = p.limit.unwrap_or(50).min(200);
+    if matched.len() > limit {
+        matched.truncate(limit);
+    }
+    let truncated = total_matched > matched.len();
+
+    Ok(json!({
+        "runId": rec.run_id,
+        "totalMatched": total_matched,
+        "returned": matched.len(),
+        "truncated": truncated,
+        "events": matched,
+    }))
+}
+
+fn run_rewind_where(p: WhereParams) -> Result<Value> {
+    let (store, rec, _run_dir, _store_dir) =
+        resolve_store_for_run(&p.run_id, p.store.as_deref(), p.working_dir.as_deref())?;
+    let step = p.step.unwrap_or_else(|| {
+        rec.failure
+            .as_ref()
+            .and_then(|f| f.step)
+            .unwrap_or(rec.steps)
+    });
+    let snapshot = reconstruct_where_from_store(&store, &rec.run_id, step, p.context_window)?;
+    Ok(serde_json::to_value(snapshot)?)
+}
+
+fn format_ls_runs(runs: &[RunRecord], verbose: bool) -> Result<Vec<Value>> {
+    let mut out = Vec::with_capacity(runs.len());
+    for rec in runs {
+        let mut val = serde_json::to_value(rec)?;
+        if !verbose {
+            if let Some(obj) = val.as_object_mut() {
+                obj.remove("command");
+            }
+        }
+        out.push(val);
+    }
+    Ok(out)
+}
+
+fn run_rewind_ls(p: LsParams) -> Result<Value> {
+    let status_filter = match &p.status {
+        Some(s) => match RunStatus::from_str_name(s) {
+            Some(parsed) => Some(parsed),
+            None => bail!("unknown status '{s}'"),
+        },
+        None => None,
+    };
+
+    if p.store.is_some() || env_store_dir().is_some() {
+        let store_dir = resolve_store_with_workdir(p.store.as_deref(), p.working_dir.as_deref());
+        let store = RunStore::new(store_dir.clone());
+        let runs = store.list_runs(status_filter, p.target.as_deref(), p.limit)?;
+        let formatted = format_ls_runs(&runs, p.verbose)?;
+        return Ok(json!({
+            "storeDir": store_dir.to_string_lossy(),
+            "count": formatted.len(),
+            "runs": formatted,
+        }));
+    }
+
+    let candidates = candidate_store_dirs(p.working_dir.as_deref());
+    let existing: Vec<PathBuf> = candidates.iter().filter(|d| d.is_dir()).cloned().collect();
+
+    if existing.is_empty() {
+        let default_dir = candidates.into_iter().next().unwrap();
+        return Ok(json!({
+            "storeDir": default_dir.to_string_lossy(),
+            "count": 0,
+            "runs": [],
+        }));
+    }
+
+    let mut combined: Vec<(PathBuf, RunRecord)> = Vec::new();
+    for dir in &existing {
+        let store = RunStore::new(dir.clone());
+        for rec in store.list_runs(status_filter, p.target.as_deref(), 0)? {
+            combined.push((dir.clone(), rec));
+        }
+    }
+
+    combined.sort_by(|a, b| {
+        b.1.started_at_utc
+            .cmp(&a.1.started_at_utc)
+            .then_with(|| a.1.run_id.cmp(&b.1.run_id))
+    });
+
+    if p.limit > 0 && combined.len() > p.limit {
+        combined.truncate(p.limit);
+    }
+
+    let primary_store_dir = combined
+        .first()
+        .map(|(dir, _)| dir.clone())
+        .unwrap_or_else(|| existing[0].clone());
+    let runs: Vec<RunRecord> = combined.into_iter().map(|(_, rec)| rec).collect();
+    let formatted = format_ls_runs(&runs, p.verbose)?;
+
+    let mut payload = json!({
+        "storeDir": primary_store_dir.to_string_lossy(),
+        "count": formatted.len(),
+        "runs": formatted,
+    });
+    if existing.len() > 1 {
+        if let Some(obj) = payload.as_object_mut() {
+            let dirs: Vec<String> = existing
+                .iter()
+                .map(|d| d.to_string_lossy().into_owned())
+                .collect();
+            obj.insert("searchedStores".to_string(), json!(dirs));
+        }
+    }
+    Ok(payload)
+}
+
+fn validate_strategy(s: &str) -> Result<()> {
+    match s {
+        "pct" | "random" => Ok(()),
+        other => bail!("unsupported strategy '{other}' (expected 'pct' or 'random')"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rewind_core::schema::{FailureInfo, StrategyKind};
+    use tempfile::tempdir;
+
+    fn sample_record(run_id: &str, runtime: RuntimeKind, target: &str) -> RunRecord {
+        RunRecord {
+            format_version: 1,
+            run_id: run_id.to_string(),
+            runtime,
+            runtime_version: "17".to_string(),
+            target: target.to_string(),
+            command: vec!["java".to_string(), "-cp".to_string(), "huge".to_string()],
+            inputs_hash: "sha256:test".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 30_000_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Fail,
+            exit_code: 1,
+            steps: 10,
+            virtual_time_ns: 0,
+            event_count: 1,
+            event_hash: "sha256:00".to_string(),
+            failure: Some(FailureInfo {
+                kind: "assertion".to_string(),
+                message: "boom".to_string(),
+                step: Some(8),
+                thread: Some("T0".to_string()),
+                location: None,
+                deadlock: None,
+                divergence: None,
+            }),
+            started_at_utc: "2026-12-07T00:00:00Z".to_string(),
+            duration_ms: 12,
+        }
+    }
+
+    #[test]
+    fn infer_check_runtime_handles_auto_and_explicit() {
+        assert_eq!(
+            infer_check_runtime(RuntimeParam::Auto, "tests/test_counter.py::test_buggy", None)
+                .unwrap(),
+            RuntimeKind::Python
+        );
+        assert_eq!(
+            infer_check_runtime(RuntimeParam::Auto, "script.py", None).unwrap(),
+            RuntimeKind::Python
+        );
+        assert_eq!(
+            infer_check_runtime(
+                RuntimeParam::Auto,
+                "dev.rewind.examples.CounterTest#counterBuggy",
+                None
+            )
+            .unwrap(),
+            RuntimeKind::Jvm
+        );
+        assert_eq!(
+            infer_check_runtime(RuntimeParam::Python, "CustomTarget", None).unwrap(),
+            RuntimeKind::Python
+        );
+        assert_eq!(
+            infer_check_runtime(RuntimeParam::Jvm, "CustomTarget", None).unwrap(),
+            RuntimeKind::Jvm
+        );
+    }
+
+    #[test]
+    fn multi_store_resolution_discovers_gradle_and_cli_runs() {
+        let dir = tempdir().unwrap();
+        let gradle_store_dir = dir.path().join(".rewind/runs");
+        let gradle_store = RunStore::new(gradle_store_dir.clone());
+        let (_id, run_dir) = gradle_store.allocate_run_dir("abcd1234").unwrap();
+        let rec = sample_record(
+            "abcd1234",
+            RuntimeKind::Jvm,
+            "dev.rewind.examples.CounterTest#counterBuggy",
+        );
+        gradle_store.write_run_record(&run_dir, &rec).unwrap();
+        std::fs::write(
+            run_dir.join("events.jsonl"),
+            r#"{"step":8,"t":0,"tid":"T0","kind":"STEP","op":"line","loc":"CounterTest.java:18","res":"","detail":""}"#,
+        )
+        .unwrap();
+
+        let wd = dir.path().to_string_lossy().into_owned();
+        let ls_val = call_tool(
+            "rewind_ls",
+            json!({
+                "working_dir": wd,
+            }),
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(ls_val["count"], 1);
+        assert_eq!(ls_val["runs"][0]["runId"], "abcd1234");
+        assert!(ls_val["runs"][0].get("command").is_none());
+
+        // `rewind_where` finds the run in `.rewind/runs` and defaults `step` to `failure.step` (8).
+        let where_val = call_tool(
+            "rewind_where",
+            json!({
+                "working_dir": wd,
+                "run_id": "abcd",
+            }),
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(where_val["run_id"], "abcd1234");
+        assert_eq!(where_val["step"], 8);
+
+        // `resolve_store_for_run` infers runtime from RunRecord when `runtime: "auto"`.
+        let (_rs, loaded_rec, _dir, found_store) =
+            resolve_store_for_run("abcd", None, Some(&wd)).unwrap();
+        assert_eq!(found_store, gradle_store_dir);
+        assert_eq!(
+            resolve_runtime_for_existing(RuntimeParam::Auto, &loaded_rec),
+            RuntimeKind::Jvm
+        );
+    }
+}

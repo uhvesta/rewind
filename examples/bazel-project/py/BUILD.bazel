@@ -1,0 +1,54 @@
+load("@rules_rewind//rewind:defs.bzl", "rewind_py_binary", "rewind_py_test")
+
+rewind_py_test(
+    name = "counter_test",
+    srcs = ["counter_example.py"],
+    seeds = 20,
+    shard_count = 2,
+    target = "py/counter_example.py::counter_fixed",
+)
+
+rewind_py_test(
+    name = "transfer_test",
+    srcs = ["transfer_example.py"],
+    seeds = 20,
+    target = "py/transfer_example.py::transfer_fixed",
+)
+
+rewind_py_test(
+    name = "timeout_test",
+    srcs = ["timeout_example.py"],
+    seeds = 20,
+    target = "py/timeout_example.py::timeout_fixed",
+)
+
+rewind_py_test(
+    name = "counter_buggy_test",
+    srcs = ["counter_example.py"],
+    seeds = 30,
+    tags = ["manual"],
+    target = "py/counter_example.py::counter_buggy",
+)
+
+rewind_py_test(
+    name = "transfer_buggy_test",
+    srcs = ["transfer_example.py"],
+    seeds = 30,
+    tags = ["manual"],
+    target = "py/transfer_example.py::transfer_buggy",
+)
+
+rewind_py_test(
+    name = "timeout_buggy_test",
+    srcs = ["timeout_example.py"],
+    seeds = 30,
+    tags = ["manual"],
+    target = "py/timeout_example.py::timeout_buggy",
+)
+
+rewind_py_binary(
+    name = "counter_bin",
+    srcs = ["counter_example.py"],
+    seed = 42,
+    target = "py/counter_example.py",
+)

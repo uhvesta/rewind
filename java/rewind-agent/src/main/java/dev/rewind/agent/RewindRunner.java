@@ -1,0 +1,452 @@
+package dev.rewind.agent;
+
+import dev.rewind.rt.RewindScheduler;
+import dev.rewind.rt.RewindScheduler.Mode;
+import dev.rewind.rt.RewindScheduler.SessionConfig;
+import dev.rewind.rt.RewindScheduler.SessionResult;
+import dev.rewind.rt.RewindScheduler.Strategy;
+
+import java.io.IOException;
+import java.lang.annotation.Annotation;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Standalone worker entrypoint invoked by `rewindjvm` CLI:
+ * `java -javaagent:rewind-agent.jar -cp <cp> dev.rewind.agent.RewindRunner`
+ * Reads REWIND_CONFIG JSON, runs ClassName#methodName (JUnit or plain), writes .worker_result.json.
+ */
+public final class RewindRunner {
+    private RewindRunner() {}
+
+    public static void main(String[] args) {
+        boolean forceJunit = false;
+        String cliTarget = null;
+        for (String arg : args) {
+            if ("--junit".equals(arg)) {
+                forceJunit = true;
+            } else if (!arg.startsWith("--") && cliTarget == null) {
+                cliTarget = arg;
+            }
+        }
+
+        String configPathEnv = System.getenv("REWIND_CONFIG");
+        SessionConfig config;
+        String target;
+        String targetKind = forceJunit ? "junit" : "auto";
+        try {
+            if (configPathEnv != null && !configPathEnv.isBlank()) {
+                String json = Files.readString(Path.of(configPathEnv), StandardCharsets.UTF_8);
+                Map<String, Object> map = parseFlatJsonObject(json);
+                config = buildConfig(map);
+                target = strVal(map.get("target"));
+                if (target == null && cliTarget != null) {
+                    target = cliTarget;
+                }
+                String tk = strVal(map.get("targetKind"));
+                if (tk != null && !forceJunit) {
+                    targetKind = tk;
+                }
+            } else {
+                config = buildEnvConfig();
+                target = cliTarget;
+            }
+        } catch (Throwable t) {
+            System.err.println("[rewind-runner] Configuration error: " + t.getMessage());
+            t.printStackTrace(System.err);
+            System.exit(1);
+            return;
+        }
+
+        if (target == null || target.isBlank()) {
+            System.err.println("[rewind-runner] Missing target");
+            System.exit(1);
+            return;
+        }
+
+        RewindScheduler sched = null;
+        Throwable failure = null;
+        try {
+            sched = RewindScheduler.startSession(config);
+            runTarget(target, targetKind);
+        } catch (Throwable t) {
+            failure = unwrap(t);
+            failure.printStackTrace(System.err);
+        } finally {
+            if (sched != null) {
+                SessionResult result = sched.endSession(failure);
+                System.exit(result.exitCode);
+            }
+        }
+        System.exit(failure == null ? 0 : 1);
+    }
+
+    private static void runTarget(String target, String targetKind) throws Throwable {
+        int hashIdx = target.indexOf('#');
+        String className = hashIdx >= 0 ? target.substring(0, hashIdx) : target;
+        String methodName = hashIdx >= 0 ? target.substring(hashIdx + 1) : null;
+
+        Class<?> clazz = Class.forName(className);
+
+        if (methodName == null && !"junit".equals(targetKind)) {
+            try {
+                Method mainMethod = clazz.getMethod("main", String[].class);
+                mainMethod.invoke(null, (Object) new String[0]);
+                return;
+            } catch (NoSuchMethodException ignored) {
+            }
+        }
+
+        if (isJUnitPlatformAvailable()) {
+            try {
+                if (JUnitPlatformInvoker.tryRun(clazz, methodName)) {
+                    return;
+                }
+            } catch (LinkageError ignored) {
+                // Fall back to direct reflection runner if launcher API is incompatible
+            }
+        }
+
+        if (isJUnit4Available()) {
+            try {
+                if (JUnit4Invoker.tryRun(clazz, methodName)) {
+                    return;
+                }
+            } catch (LinkageError ignored) {
+                // Fall back to direct reflection runner if JUnit 4 API is incompatible
+            }
+        }
+
+        if (methodName == null) {
+            List<Method> testMethods = findMethodsWithAnnotation(clazz, "org.junit.jupiter.api.Test");
+            if (testMethods.isEmpty()) {
+                throw new NoSuchMethodException("No main(String[]) or @Test methods in " + className);
+            }
+            for (Method tm : testMethods) {
+                invokeLifecycleAndTest(clazz, tm);
+            }
+            return;
+        }
+
+        Method targetMethod = findMethodByName(clazz, methodName);
+        if (targetMethod == null) {
+            throw new NoSuchMethodException("Method " + methodName + " not found on " + className);
+        }
+        invokeLifecycleAndTest(clazz, targetMethod);
+    }
+
+    private static boolean isJUnitPlatformAvailable() {
+        try {
+            Class.forName("org.junit.platform.launcher.core.LauncherFactory", false, RewindRunner.class.getClassLoader());
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isJUnit4Available() {
+        try {
+            Class.forName("org.junit.runner.JUnitCore", false, RewindRunner.class.getClassLoader());
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void invokeLifecycleAndTest(Class<?> clazz, Method testMethod) throws Throwable {
+        testMethod.setAccessible(true);
+        boolean isStatic = Modifier.isStatic(testMethod.getModifiers());
+        Object instance = null;
+        if (!isStatic) {
+            Constructor<?> ctor = clazz.getDeclaredConstructor();
+            ctor.setAccessible(true);
+            instance = ctor.newInstance();
+        }
+
+        List<Method> beforeEach = findLifecycleMethods(clazz, "org.junit.jupiter.api.BeforeEach");
+        List<Method> afterEach = findLifecycleMethods(clazz, "org.junit.jupiter.api.AfterEach");
+
+        Throwable primaryFailure = null;
+        try {
+            for (Method bm : beforeEach) {
+                bm.setAccessible(true);
+                bm.invoke(Modifier.isStatic(bm.getModifiers()) ? null : instance);
+            }
+            testMethod.invoke(instance);
+        } catch (Throwable t) {
+            primaryFailure = unwrap(t);
+        } finally {
+            for (int i = afterEach.size() - 1; i >= 0; i--) {
+                Method am = afterEach.get(i);
+                try {
+                    am.setAccessible(true);
+                    am.invoke(Modifier.isStatic(am.getModifiers()) ? null : instance);
+                } catch (Throwable t) {
+                    Throwable unwrapped = unwrap(t);
+                    if (primaryFailure == null) {
+                        primaryFailure = unwrapped;
+                    } else {
+                        primaryFailure.addSuppressed(unwrapped);
+                    }
+                }
+            }
+        }
+        if (primaryFailure != null) {
+            throw primaryFailure;
+        }
+    }
+
+    private static Method findMethodByName(Class<?> clazz, String name) {
+        Class<?> cur = clazz;
+        while (cur != null && cur != Object.class) {
+            for (Method m : cur.getDeclaredMethods()) {
+                if (m.getName().equals(name) && m.getParameterCount() == 0) {
+                    return m;
+                }
+            }
+            cur = cur.getSuperclass();
+        }
+        return null;
+    }
+
+    private static List<Method> findMethodsWithAnnotation(Class<?> clazz, String annotationName) {
+        List<Method> result = new ArrayList<>();
+        Class<?> cur = clazz;
+        while (cur != null && cur != Object.class) {
+            for (Method m : cur.getDeclaredMethods()) {
+                if (hasAnnotation(m, annotationName)) {
+                    result.add(m);
+                }
+            }
+            cur = cur.getSuperclass();
+        }
+        return result;
+    }
+
+    private static List<Method> findLifecycleMethods(Class<?> clazz, String annotationName) {
+        List<Class<?>> hierarchy = new ArrayList<>();
+        Class<?> cur = clazz;
+        while (cur != null && cur != Object.class) {
+            hierarchy.add(0, cur);
+            cur = cur.getSuperclass();
+        }
+        List<Method> result = new ArrayList<>();
+        for (Class<?> c : hierarchy) {
+            for (Method m : c.getDeclaredMethods()) {
+                if (hasAnnotation(m, annotationName)) {
+                    result.add(m);
+                }
+            }
+        }
+        return result;
+    }
+
+    private static boolean hasAnnotation(Method m, String annotationName) {
+        for (Annotation ann : m.getAnnotations()) {
+            if (ann.annotationType().getName().equals(annotationName)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Throwable unwrap(Throwable t) {
+        Throwable cur = t;
+        while (cur instanceof InvocationTargetException && cur.getCause() != null) {
+            cur = cur.getCause();
+        }
+        return cur;
+    }
+
+    private static SessionConfig buildConfig(Map<String, Object> m) {
+        SessionConfig cfg = new SessionConfig();
+        String runId = strVal(m.get("runId"));
+        if (runId != null) cfg.runId = runId;
+
+        String runDir = strVal(m.get("runDir"));
+        if (runDir != null) {
+            cfg.runDir = Path.of(runDir);
+            cfg.workerResultPath = cfg.runDir.resolve(".worker_result.json");
+        }
+
+        String mode = strVal(m.get("mode"));
+        if ("replay".equalsIgnoreCase(mode)) cfg.mode = Mode.REPLAY;
+        else if ("fork".equalsIgnoreCase(mode)) cfg.mode = Mode.FORK;
+        else cfg.mode = Mode.RUN;
+
+        String strategy = strVal(m.get("strategy"));
+        if ("random".equalsIgnoreCase(strategy)) cfg.strategy = Strategy.RANDOM;
+        else cfg.strategy = Strategy.PCT;
+
+        Long seed = longVal(m.get("seed"));
+        if (seed != null) cfg.seed = seed;
+
+        Long depth = longVal(m.get("depth"));
+        if (depth != null) cfg.depth = depth.intValue();
+
+        Long maxSteps = longVal(m.get("maxSteps"));
+        if (maxSteps != null) cfg.maxSteps = maxSteps;
+
+        Long timeoutNs = longVal(m.get("timeoutVirtualNs"));
+        if (timeoutNs != null) cfg.timeoutVirtualNs = timeoutNs;
+
+        cfg.forkFromStep = longVal(m.get("forkFromStep"));
+
+        String pSched = strVal(m.get("parentSchedulePath"));
+        if (pSched != null) cfg.parentSchedulePath = Path.of(pSched);
+
+        String pEvents = strVal(m.get("parentEventsPath"));
+        if (pEvents != null) cfg.parentEventsPath = Path.of(pEvents);
+
+        Long uBlock = longVal(m.get("unmanagedBlockMs"));
+        if (uBlock != null) cfg.unmanagedBlockMs = uBlock;
+
+        Boolean dbg = boolVal(m.get("debug"));
+        if (dbg != null) cfg.debug = dbg;
+        return cfg;
+    }
+
+    private static SessionConfig buildEnvConfig() {
+        SessionConfig cfg = new SessionConfig();
+        String seedEnv = System.getenv("REWIND_SEED");
+        if (seedEnv != null && !seedEnv.isBlank()) {
+            cfg.seed = Long.parseUnsignedLong(seedEnv);
+        }
+        String stratEnv = System.getenv("REWIND_STRATEGY");
+        if ("random".equalsIgnoreCase(stratEnv)) {
+            cfg.strategy = Strategy.RANDOM;
+        }
+        String depthEnv = System.getenv("REWIND_DEPTH");
+        if (depthEnv != null && !depthEnv.isBlank()) {
+            cfg.depth = Integer.parseInt(depthEnv);
+        }
+        String blockEnv = System.getenv("REWIND_UNMANAGED_BLOCK_MS");
+        if (blockEnv != null && !blockEnv.isBlank()) {
+            cfg.unmanagedBlockMs = Long.parseLong(blockEnv);
+        }
+        return cfg;
+    }
+
+    private static String strVal(Object o) {
+        return o instanceof String ? (String) o : null;
+    }
+
+    private static Long longVal(Object o) {
+        if (o instanceof Long) return (Long) o;
+        if (o instanceof Integer) return ((Integer) o).longValue();
+        return null;
+    }
+
+    private static Boolean boolVal(Object o) {
+        return o instanceof Boolean ? (Boolean) o : null;
+    }
+
+    private static Map<String, Object> parseFlatJsonObject(String json) throws IOException {
+        Map<String, Object> out = new LinkedHashMap<>();
+        int[] pos = {0};
+        skipWs(json, pos);
+        if (pos[0] >= json.length() || json.charAt(pos[0]) != '{') {
+            throw new IOException("Expected JSON object in REWIND_CONFIG");
+        }
+        pos[0]++;
+        while (pos[0] < json.length()) {
+            skipWs(json, pos);
+            if (pos[0] < json.length() && json.charAt(pos[0]) == '}') {
+                pos[0]++;
+                break;
+            }
+            String key = parseString(json, pos);
+            skipWs(json, pos);
+            if (pos[0] >= json.length() || json.charAt(pos[0]) != ':') {
+                throw new IOException("Expected ':' after key " + key);
+            }
+            pos[0]++;
+            skipWs(json, pos);
+            Object val = parseValue(json, pos);
+            out.put(key, val);
+            skipWs(json, pos);
+            if (pos[0] < json.length() && json.charAt(pos[0]) == ',') {
+                pos[0]++;
+            }
+        }
+        return out;
+    }
+
+    private static void skipWs(String s, int[] pos) {
+        while (pos[0] < s.length() && Character.isWhitespace(s.charAt(pos[0]))) {
+            pos[0]++;
+        }
+    }
+
+    private static String parseString(String s, int[] pos) throws IOException {
+        if (s.charAt(pos[0]) != '"') {
+            throw new IOException("Expected string at " + pos[0]);
+        }
+        pos[0]++;
+        StringBuilder sb = new StringBuilder();
+        while (pos[0] < s.length()) {
+            char c = s.charAt(pos[0]++);
+            if (c == '"') return sb.toString();
+            if (c == '\\') {
+                char esc = s.charAt(pos[0]++);
+                switch (esc) {
+                    case '"': sb.append('"'); break;
+                    case '\\': sb.append('\\'); break;
+                    case '/': sb.append('/'); break;
+                    case 'b': sb.append('\b'); break;
+                    case 'f': sb.append('\f'); break;
+                    case 'n': sb.append('\n'); break;
+                    case 'r': sb.append('\r'); break;
+                    case 't': sb.append('\t'); break;
+                    case 'u':
+                        sb.append((char) Integer.parseInt(s.substring(pos[0], pos[0] + 4), 16));
+                        pos[0] += 4;
+                        break;
+                    default: sb.append(esc); break;
+                }
+            } else {
+                sb.append(c);
+            }
+        }
+        throw new IOException("Unterminated string");
+    }
+
+    private static Object parseValue(String s, int[] pos) throws IOException {
+        char c = s.charAt(pos[0]);
+        if (c == '"') {
+            return parseString(s, pos);
+        }
+        if (s.startsWith("null", pos[0])) {
+            pos[0] += 4;
+            return null;
+        }
+        if (s.startsWith("true", pos[0])) {
+            pos[0] += 4;
+            return Boolean.TRUE;
+        }
+        if (s.startsWith("false", pos[0])) {
+            pos[0] += 5;
+            return Boolean.FALSE;
+        }
+        int start = pos[0];
+        while (pos[0] < s.length()) {
+            char d = s.charAt(pos[0]);
+            if (d == ',' || d == '}' || Character.isWhitespace(d)) break;
+            pos[0]++;
+        }
+        String num = s.substring(start, pos[0]);
+        if (num.startsWith("-")) {
+            return Long.parseLong(num);
+        }
+        return Long.parseUnsignedLong(num);
+    }
+}

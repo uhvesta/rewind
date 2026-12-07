@@ -1,0 +1,696 @@
+use crate::events::find_schedule_divergence;
+use crate::prng::derive_seed;
+use crate::runner::{execute_single_run, RunMode, RunRequest, WorkerAdapter};
+use crate::schema::{CanonicalEvent, RunRecord, StrategyKind};
+use crate::store::RunStore;
+use anyhow::Result;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::Path;
+
+const SEARCH_SAMPLES: usize = 8;
+const CONFIRM_LO_SAMPLES: usize = 24;
+const CONFIRM_HI_SAMPLES: usize = 16;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FirstDivergenceReport {
+    pub passing_run_id: String,
+    pub step: u64,
+    pub expected: String,
+    pub actual: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalysisResult {
+    pub failing_run_id: String,
+    pub deciding_step: Option<u64>,
+    pub deciding_range: Option<(u64, u64)>,
+    pub deciding_event: Option<CanonicalEvent>,
+    pub passing_fork_run_id: Option<String>,
+    pub passing_fork_step: Option<u64>,
+    pub first_divergence: Option<FirstDivergenceReport>,
+    pub samples_executed: usize,
+}
+
+#[derive(Clone, Debug)]
+struct ProbeSummary {
+    all_failed: bool,
+    passing_runs: Vec<RunRecord>,
+    total_samples: usize,
+    all_run_ids: Vec<String>,
+}
+
+pub fn analyze_failure(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    template_req: &RunRequest,
+    failing_run: &RunRecord,
+    failing_dir: &Path,
+    extra_passing_runs: &[RunRecord],
+    jobs: Option<usize>,
+) -> Result<AnalysisResult> {
+    if !failing_dir.join("events.jsonl").is_file() {
+        return Ok(AnalysisResult {
+            failing_run_id: failing_run.run_id.clone(),
+            deciding_step: None,
+            deciding_range: None,
+            deciding_event: None,
+            passing_fork_run_id: None,
+            passing_fork_step: None,
+            first_divergence: None,
+            samples_executed: 0,
+        });
+    }
+    let (failing_events, _) = store.read_run_events(failing_dir)?;
+    let n_steps = failing_run.steps;
+
+    let effective_jobs = jobs
+        .filter(|&j| j > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+        })
+        .max(1);
+    let pool = if effective_jobs > 1 {
+        Some(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(effective_jobs)
+                .build()?,
+        )
+    } else {
+        None
+    };
+
+    let mut samples_executed = 0usize;
+    let mut passing_candidates: Vec<RunRecord> = Vec::new();
+    let mut probe_cache: HashMap<u64, ProbeSummary> = HashMap::new();
+    let mut ephemeral_run_ids: Vec<String> = Vec::new();
+
+    let mut run_probe = |step: u64, target_samples: usize| -> Result<ProbeSummary> {
+        let existing = probe_cache.get(&step).cloned();
+        let already = existing.as_ref().map(|p| p.total_samples).unwrap_or(0);
+        let mut passing_runs = existing
+            .as_ref()
+            .map(|p| p.passing_runs.clone())
+            .unwrap_or_default();
+        let mut all_run_ids = existing
+            .as_ref()
+            .map(|p| p.all_run_ids.clone())
+            .unwrap_or_default();
+        let mut all_failed = existing.as_ref().map(|p| p.all_failed).unwrap_or(true);
+        let mut total = already;
+
+        let build_req = |i: usize| -> RunRequest {
+            let fork_seed = derive_seed(failing_run.seed, step, i);
+            RunRequest {
+                runtime: template_req.runtime,
+                target: failing_run.target.clone(),
+                mode: RunMode::Fork {
+                    parent_run_id: failing_run.run_id.clone(),
+                    parent_dir: failing_dir.to_path_buf(),
+                    from_step: step,
+                },
+                strategy: StrategyKind::Pct,
+                seed: fork_seed,
+                depth: failing_run.depth,
+                max_steps: failing_run.max_steps,
+                timeout_virtual_ns: failing_run.timeout_virtual_ns,
+                debug: false,
+                inputs_hash: failing_run.inputs_hash.clone(),
+                runtime_version: failing_run.runtime_version.clone(),
+                unmanaged_block_ms: template_req.unmanaged_block_ms,
+                target_kind: template_req.target_kind.clone(),
+                preempt_on: template_req.preempt_on.clone(),
+            }
+        };
+
+        let mut cursor = already;
+        while cursor < target_samples {
+            // Stop early as soon as any sample passes:
+            // - SEARCH_SAMPLES (8) & CONFIRM_LO_SAMPLES (24) only need >= 1 passing run.
+            // - CONFIRM_HI_SAMPLES (16) only succeeds when ALL 16 fail.
+            if !passing_runs.is_empty() {
+                break;
+            }
+
+            let wave_end = (cursor + effective_jobs).min(target_samples);
+            let indices: Vec<usize> = (cursor..wave_end).collect();
+            let run_idx = |i: usize| -> Result<(usize, RunRecord)> {
+                let req = build_req(i);
+                let rec = execute_single_run(store, adapter, &req)?;
+                Ok((i, rec))
+            };
+
+            let mut wave_results: Vec<(usize, RunRecord)> = if let Some(ref p) = pool {
+                p.install(|| {
+                    indices
+                        .into_par_iter()
+                        .map(run_idx)
+                        .collect::<Result<Vec<_>>>()
+                })?
+            } else {
+                indices
+                    .into_iter()
+                    .map(run_idx)
+                    .collect::<Result<Vec<_>>>()?
+            };
+
+            // Sort by sample index `i` so passing_fork_run_id and divergence analysis
+            // remain 100% deterministic regardless of wave concurrency.
+            wave_results.sort_by_key(|(i, _)| *i);
+
+            for (_i, rec) in wave_results {
+                samples_executed += 1;
+                total += 1;
+                all_run_ids.push(rec.run_id.clone());
+                ephemeral_run_ids.push(rec.run_id.clone());
+
+                if rec.status.is_pass() {
+                    all_failed = false;
+                    passing_runs.push(rec.clone());
+                    passing_candidates.push(rec);
+                }
+            }
+
+            cursor = wave_end;
+        }
+
+        let summary = ProbeSummary {
+            all_failed,
+            passing_runs,
+            total_samples: total,
+            all_run_ids,
+        };
+        probe_cache.insert(step, summary.clone());
+        Ok(summary)
+    };
+
+    let mut deciding_step: Option<u64> = None;
+    let mut deciding_range: Option<(u64, u64)> = None;
+    let mut passing_fork: Option<(u64, RunRecord)> = None;
+
+    if n_steps == 0 {
+        deciding_step = Some(0);
+    } else {
+        let p0 = run_probe(0, SEARCH_SAMPLES)?;
+        if p0.all_failed {
+            let p0_confirm = run_probe(0, CONFIRM_LO_SAMPLES)?;
+            if p0_confirm.all_failed {
+                deciding_step = Some(0);
+            } else if let Some(pass) = p0_confirm.passing_runs.first() {
+                passing_fork = Some((0, pass.clone()));
+            }
+        }
+
+        if deciding_step.is_none() {
+            let pn = run_probe(n_steps, SEARCH_SAMPLES)?;
+            if pn.all_failed {
+                let mut lo: u64 = 0;
+                let mut hi: u64 = n_steps;
+                while hi - lo > 1 {
+                    let mid = lo + (hi - lo) / 2;
+                    let pm = run_probe(mid, SEARCH_SAMPLES)?;
+                    if pm.all_failed {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+
+                let lo_confirm = run_probe(lo, CONFIRM_LO_SAMPLES)?;
+                let hi_confirm = run_probe(hi, CONFIRM_HI_SAMPLES)?;
+
+                if !lo_confirm.passing_runs.is_empty() && hi_confirm.all_failed {
+                    deciding_step = Some(hi);
+                    passing_fork = Some((lo, lo_confirm.passing_runs[0].clone()));
+                } else {
+                    // Range fallback when noisy/non-monotonic
+                    let start = lo.saturating_sub(4);
+                    let end = (hi + 4).min(n_steps);
+                    let mut last_pass_step = if !lo_confirm.passing_runs.is_empty() {
+                        Some((lo, lo_confirm.passing_runs[0].clone()))
+                    } else {
+                        None
+                    };
+                    let mut first_fail_step = if hi_confirm.all_failed { Some(hi) } else { None };
+
+                    for s in start..=end {
+                        let ps = run_probe(s, SEARCH_SAMPLES)?;
+                        if !ps.passing_runs.is_empty() {
+                            last_pass_step = Some((s, ps.passing_runs[0].clone()));
+                        } else if ps.all_failed && first_fail_step.is_none() {
+                            first_fail_step = Some(s);
+                        }
+                    }
+
+                    if let Some((lp, pass_rec)) = last_pass_step {
+                        passing_fork = Some((lp, pass_rec));
+                        let rf = first_fail_step.unwrap_or(end).max(lp + 1);
+                        deciding_range = Some((lp + 1, rf));
+                    } else {
+                        deciding_range = Some((start.max(1), end));
+                    }
+                }
+            } else if let Some(pass) = pn.passing_runs.first() {
+                passing_fork = Some((n_steps, pass.clone()));
+            }
+        }
+    }
+
+    let deciding_event = deciding_step
+        .and_then(|ds| failing_events.iter().find(|e| e.step == ds).cloned())
+        .or_else(|| {
+            deciding_step.and_then(|ds| {
+                failing_events
+                    .iter()
+                    .rfind(|e| e.step <= ds)
+                    .cloned()
+            })
+        });
+
+    // Retain the verified passing fork run (if any), and clean up other ephemeral probe runs.
+    let keep_fork_id = passing_fork.as_ref().map(|(_, r)| r.run_id.clone());
+    for id in ephemeral_run_ids {
+        if keep_fork_id.as_deref() != Some(id.as_str()) {
+            let _ = store.delete_run(&id);
+        }
+    }
+
+    // Collect all candidate passing runs for first-divergence analysis.
+    let mut all_passing: Vec<RunRecord> = store.find_passing_runs_for(&failing_run.target, &failing_run.inputs_hash)?;
+    for r in extra_passing_runs {
+        if r.status.is_pass() && !all_passing.iter().any(|x| x.run_id == r.run_id) {
+            all_passing.push(r.clone());
+        }
+    }
+    if let Some((_, ref r)) = passing_fork {
+        if !all_passing.iter().any(|x| x.run_id == r.run_id) {
+            all_passing.push(r.clone());
+        }
+    }
+    for r in passing_candidates {
+        if keep_fork_id.as_deref() == Some(r.run_id.as_str())
+            && !all_passing.iter().any(|x| x.run_id == r.run_id)
+        {
+            all_passing.push(r);
+        }
+    }
+
+    let mut best_div: Option<(usize, FirstDivergenceReport)> = None;
+    for pass_rec in all_passing {
+        let Ok((_, pass_dir)) = store.resolve_run(&pass_rec.run_id) else {
+            continue;
+        };
+        let Ok((pass_events, _)) = store.read_run_events(&pass_dir) else {
+            continue;
+        };
+        let (shared_prefix, div_opt) = find_schedule_divergence(&pass_events, &failing_events);
+        if let Some(div) = div_opt {
+            let replace = match &best_div {
+                None => true,
+                Some((best_len, _)) => shared_prefix > *best_len,
+            };
+            if replace {
+                best_div = Some((
+                    shared_prefix,
+                    FirstDivergenceReport {
+                        passing_run_id: pass_rec.run_id.clone(),
+                        step: div.step,
+                        expected: div.expected,
+                        actual: div.actual,
+                    },
+                ));
+            }
+        }
+    }
+
+    Ok(AnalysisResult {
+        failing_run_id: failing_run.run_id.clone(),
+        deciding_step,
+        deciding_range,
+        deciding_event,
+        passing_fork_run_id: passing_fork.as_ref().map(|(_, r)| r.run_id.clone()),
+        passing_fork_step: passing_fork.as_ref().map(|(s, _)| *s),
+        first_divergence: best_div.map(|(_, d)| d),
+        samples_executed,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::serialize_events;
+    use crate::runner::WorkerCommand;
+    use crate::schedule::{DecisionKind, Schedule, ScheduleStep};
+    use crate::schema::{EventKind, FailureInfo, RunStatus, RuntimeKind};
+    use tempfile::tempdir;
+
+    /// Deterministic mock worker:
+    /// - Fresh run (`mode == "run"`): seed 42 fails at step 6; seed 0 passes.
+    /// - Fork (`mode == "fork"`):
+    ///   - If `fork_from_step < 5`: passes if `seed % 2 == 0` (so `fails(k)` is false for k < 5!).
+    ///   - If `fork_from_step >= 5`: always fails (deterministic once step 5 decision is taken!).
+    /// Therefore `decidingStep` must be `5`!
+    struct MockRaceAdapter;
+
+    impl WorkerAdapter for MockRaceAdapter {
+        fn build_command(
+            &self,
+            _req: &RunRequest,
+            _run_dir: &Path,
+            config_path: &Path,
+        ) -> Result<WorkerCommand> {
+            // We invoke `/bin/sh -c` or `/usr/bin/env python3`? Even faster: we shouldn't depend on python3 in unit test,
+            // Wait: on macOS `/bin/sh` is always present and fast, or we can run a tiny `sh` script!
+            let script = r#"
+cfg="$REWIND_CONFIG"
+# Parse seed, mode, forkFromStep, runDir using sed/grep (POSIX shell)
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+mode=$(sed -n 's/.*"mode": *"\([^"]*\)".*/\1/p' "$cfg")
+seed=$(sed -n 's/.*"seed": *\([0-9]*\).*/\1/p' "$cfg")
+fork_step=$(sed -n 's/.*"forkFromStep": *\([0-9]*\).*/\1/p' "$cfg")
+if [ -z "$fork_step" ]; then fork_step=0; fi
+
+will_fail=0
+if [ "$mode" = "run" ]; then
+  if [ "$seed" -eq 42 ]; then will_fail=1; fi
+elif [ "$mode" = "fork" ]; then
+  if [ "$fork_step" -ge 5 ]; then
+    will_fail=1
+  else
+    # deterministic pass when seed is even, fail when odd (50% fail rate -> fails(k) is false!)
+    rem=$((seed % 2))
+    if [ "$rem" -eq 1 ]; then will_fail=1; fi
+  fi
+fi
+
+# Emit 6 canonical events
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"seed=$seed"}
+{"step":1,"t":0,"tid":"T0","kind":"STEP","op":"line","loc":"app.py:10","res":"","detail":""}
+{"step":2,"t":0,"tid":"T1","kind":"STEP","op":"line","loc":"app.py:20","res":"","detail":""}
+{"step":3,"t":0,"tid":"T0","kind":"MEM_READ","op":"read","loc":"app.py:11","res":"count","detail":""}
+{"step":4,"t":0,"tid":"T1","kind":"MEM_READ","op":"read","loc":"app.py:21","res":"count","detail":""}
+EOF
+
+if [ "$will_fail" -eq 1 ]; then
+  cat >> "$run_dir/events.jsonl" <<EOF
+{"step":5,"t":0,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"app.py:22","res":"count","detail":"race"}
+{"step":6,"t":0,"tid":"T0","kind":"RUN_END","op":"end","loc":"app.py:15","res":"","detail":"assertion failed"}
+EOF
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":6,"virtualTimeNs":0,"failure":{"kind":"assertion","message":"count mismatch","step":6,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+  exit 1
+else
+  cat >> "$run_dir/events.jsonl" <<EOF
+{"step":5,"t":0,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"app.py:12","res":"count","detail":"safe"}
+{"step":6,"t":0,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"app.py:22","res":"count","detail":"safe"}
+{"step":7,"t":0,"tid":"T0","kind":"RUN_END","op":"end","loc":"app.py:15","res":"","detail":"ok"}
+EOF
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":7,"virtualTimeNs":0,"failure":null}
+EOF
+  exit 0
+fi
+"#;
+            let _ = config_path;
+            Ok(WorkerCommand {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), script.to_string()],
+                env: Vec::new(),
+                cwd: None,
+            })
+        }
+    }
+
+    #[test]
+    fn deciding_step_finder_and_first_divergence() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = MockRaceAdapter;
+
+        let base_req = RunRequest {
+            runtime: RuntimeKind::Python,
+            target: "app.py::test_race".to_string(),
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 1_000_000_000,
+            debug: false,
+            inputs_hash: "sha256:testinputs".to_string(),
+            runtime_version: "3.12.0".to_string(),
+            unmanaged_block_ms: 2000,
+            target_kind: "pytest".to_string(),
+            preempt_on: "line".to_string(),
+        };
+
+        let mut pass_req = base_req.clone();
+        pass_req.seed = 0;
+        let pass_rec = execute_single_run(&store, &adapter, &pass_req).unwrap();
+        assert_eq!(pass_rec.status, RunStatus::Pass);
+
+        let mut fail_req = base_req.clone();
+        fail_req.seed = 42;
+        let fail_rec = execute_single_run(&store, &adapter, &fail_req).unwrap();
+        assert_eq!(fail_rec.status, RunStatus::Fail);
+
+        let (_, fail_dir) = store.resolve_run(&fail_rec.run_id).unwrap();
+        let analysis = analyze_failure(
+            &store,
+            &adapter,
+            &base_req,
+            &fail_rec,
+            &fail_dir,
+            &[pass_rec.clone()],
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(analysis.deciding_step, Some(5));
+        assert_eq!(analysis.passing_fork_step, Some(4));
+        assert!(analysis.passing_fork_run_id.is_some());
+        let ev = analysis.deciding_event.expect("deciding_event");
+        assert_eq!(ev.step, 5);
+        assert_eq!(ev.tid, "T1");
+        assert_eq!(ev.loc, "app.py:22");
+
+        let div = analysis.first_divergence.expect("first_divergence");
+        assert_eq!(div.step, 5);
+        assert!(div.expected.contains("T0"));
+        assert!(div.actual.contains("T1"));
+    }
+
+    #[test]
+    fn parallel_waves_produce_deterministic_analysis_results() {
+        let adapter = MockRaceAdapter;
+        let base_req = RunRequest {
+            runtime: RuntimeKind::Python,
+            target: "app.py::test_race".to_string(),
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 1_000_000_000,
+            debug: false,
+            inputs_hash: "sha256:testinputs".to_string(),
+            runtime_version: "3.12.0".to_string(),
+            unmanaged_block_ms: 2000,
+            target_kind: "pytest".to_string(),
+            preempt_on: "line".to_string(),
+        };
+
+        let run_with_jobs = |jobs: Option<usize>| -> AnalysisResult {
+            let dir = tempdir().unwrap();
+            let store = RunStore::new(dir.path().join("runs"));
+            let mut pass_req = base_req.clone();
+            pass_req.seed = 0;
+            let pass_rec = execute_single_run(&store, &adapter, &pass_req).unwrap();
+
+            let mut fail_req = base_req.clone();
+            fail_req.seed = 42;
+            let fail_rec = execute_single_run(&store, &adapter, &fail_req).unwrap();
+            let (_, fail_dir) = store.resolve_run(&fail_rec.run_id).unwrap();
+
+            analyze_failure(
+                &store,
+                &adapter,
+                &base_req,
+                &fail_rec,
+                &fail_dir,
+                &[pass_rec],
+                jobs,
+            )
+            .unwrap()
+        };
+
+        let seq = run_with_jobs(Some(1));
+        let par4 = run_with_jobs(Some(4));
+        let par_default = run_with_jobs(None);
+
+        for par in [&par4, &par_default] {
+            assert_eq!(par.deciding_step, seq.deciding_step);
+            assert_eq!(par.deciding_range, seq.deciding_range);
+            assert_eq!(par.passing_fork_step, seq.passing_fork_step);
+            assert_eq!(par.passing_fork_run_id, seq.passing_fork_run_id);
+            assert_eq!(
+                par.deciding_event.as_ref().map(|e| (&e.step, &e.tid, &e.loc)),
+                seq.deciding_event.as_ref().map(|e| (&e.step, &e.tid, &e.loc))
+            );
+            assert_eq!(
+                par.first_divergence.as_ref().map(|d| (&d.passing_run_id, d.step)),
+                seq.first_divergence.as_ref().map(|d| (&d.passing_run_id, d.step))
+            );
+        }
+    }
+
+    #[test]
+    fn first_divergence_helper_identifies_exact_step() {
+        let pass = vec![
+            CanonicalEvent {
+                step: 0,
+                t: 0,
+                tid: "T0".into(),
+                kind: EventKind::RunStart,
+                op: "start".into(),
+                loc: "".into(),
+                res: "".into(),
+                detail: "".into(),
+            },
+            CanonicalEvent {
+                step: 1,
+                t: 0,
+                tid: "T0".into(),
+                kind: EventKind::Step,
+                op: "line".into(),
+                loc: "a.py:1".into(),
+                res: "".into(),
+                detail: "".into(),
+            },
+            CanonicalEvent {
+                step: 2,
+                t: 0,
+                tid: "T0".into(),
+                kind: EventKind::MemWrite,
+                op: "write".into(),
+                loc: "a.py:2".into(),
+                res: "x".into(),
+                detail: "".into(),
+            },
+        ];
+        let mut fail = pass.clone();
+        fail[2].tid = "T1".into();
+        fail[2].loc = "a.py:9".into();
+
+        let (shared, div) = find_schedule_divergence(&pass, &fail);
+        assert_eq!(shared, 1);
+        let div = div.unwrap();
+        assert_eq!(div.step, 2);
+        assert!(div.expected.contains("T0"));
+        assert!(div.actual.contains("T1"));
+    }
+
+    #[test]
+    fn dummy_types_compile_and_serialize() {
+        let _ = serialize_events(&[]).unwrap();
+        let _ = Schedule::new(
+            1,
+            vec![ScheduleStep {
+                thread_id: 0,
+                kind: DecisionKind::Run,
+                clock_advance_ns: None,
+            }],
+        );
+        let _ = FailureInfo {
+            kind: "assertion".into(),
+            message: "bad".into(),
+            step: Some(1),
+            thread: Some("T0".into()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        };
+    }
+
+    #[test]
+    fn analyze_failure_handles_missing_events_jsonl_cleanly() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = MockRaceAdapter;
+        let run_id = "missing-events-run".to_string();
+        let run_dir = store.root().join(&run_id);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let fail_rec = RunRecord {
+            format_version: 1,
+            run_id: run_id.clone(),
+            runtime: RuntimeKind::Jvm,
+            runtime_version: "21".to_string(),
+            target: "com.example.Missing#test".to_string(),
+            command: vec![],
+            inputs_hash: "sha256:00".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual_ns: 1_000_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Error,
+            exit_code: 1,
+            steps: 0,
+            virtual_time_ns: 0,
+            event_count: 0,
+            event_hash: crate::events::compute_event_hash(b""),
+            failure: Some(FailureInfo {
+                kind: "nonzero_exit".into(),
+                message: "ClassNotFoundException".into(),
+                step: None,
+                thread: None,
+                location: None,
+                deadlock: None,
+                divergence: None,
+            }),
+            started_at_utc: "2026-01-01T00:00:00Z".to_string(),
+            duration_ms: 1,
+        };
+        store.write_run_record(&run_dir, &fail_rec).unwrap();
+
+        let template_req = RunRequest {
+            runtime: RuntimeKind::Jvm,
+            target: fail_rec.target.clone(),
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual_ns: 1_000_000_000,
+            debug: false,
+            inputs_hash: fail_rec.inputs_hash.clone(),
+            runtime_version: fail_rec.runtime_version.clone(),
+            unmanaged_block_ms: 2000,
+            target_kind: "junit".to_string(),
+            preempt_on: "line".to_string(),
+        };
+
+        let analysis = analyze_failure(
+            &store,
+            &adapter,
+            &template_req,
+            &fail_rec,
+            &run_dir,
+            &[],
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(analysis.failing_run_id, run_id);
+        assert_eq!(analysis.deciding_step, None);
+        assert_eq!(analysis.samples_executed, 0);
+    }
+}

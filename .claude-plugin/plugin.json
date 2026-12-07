@@ -1,0 +1,24 @@
+{
+  "name": "rewind",
+  "displayName": "Rewind Deterministic Concurrency Debugger",
+  "version": "0.1.0",
+  "description": "Deterministic concurrency testing, exact eventHash replay, deciding-step localization, and Gradle task-order verification for JVM and Python/uv.",
+  "author": {
+    "name": "Rewind Contributors"
+  },
+  "keywords": [
+    "concurrency",
+    "deterministic",
+    "flaky-tests",
+    "jvm",
+    "gradle",
+    "python",
+    "uv",
+    "mcp"
+  ],
+  "skills": [
+    "./skills/rewind-debug",
+    "./skills/rewind-gradle-build"
+  ],
+  "mcpServers": "./.mcp.json"
+}

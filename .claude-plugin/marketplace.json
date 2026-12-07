@@ -1,0 +1,16 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "rewind-local",
+  "description": "Local plugin marketplace for Rewind deterministic concurrency debugging.",
+  "owner": {
+    "name": "Rewind Contributors"
+  },
+  "plugins": [
+    {
+      "name": "rewind",
+      "description": "Deterministic concurrency exploration, deciding-step analysis, replay, forking, and Gradle build-order verification via rewind-mcp.",
+      "category": "testing",
+      "source": "./"
+    }
+  ]
+}

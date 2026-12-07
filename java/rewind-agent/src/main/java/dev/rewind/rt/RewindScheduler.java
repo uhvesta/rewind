@@ -1,0 +1,1758 @@
+package dev.rewind.rt;
+
+import dev.rewind.rt.EventLog.CanonicalEvent;
+import dev.rewind.rt.EventLog.EventKind;
+import dev.rewind.rt.ScheduleCodec.ScheduleData;
+import dev.rewind.rt.ScheduleCodec.StepRecord;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.IdentityHashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+
+/**
+ * Single-token cooperative deterministic scheduler for JVM concurrency testing.
+ * Zero external dependencies (java.base only).
+ */
+public final class RewindScheduler {
+
+    public enum Mode {
+        RUN, REPLAY, FORK
+    }
+
+    public enum Strategy {
+        PCT, RANDOM
+    }
+
+    public enum ThreadStatus {
+        RUNNABLE, BLOCKED, EXITED
+    }
+
+    public static final class SessionConfig {
+        public String runId = "local";
+        public Path runDir;
+        public Mode mode = Mode.RUN;
+        public Strategy strategy = Strategy.PCT;
+        public long seed = 0L;
+        public int depth = 3;
+        public long maxSteps = 100_000L;
+        public long timeoutVirtualNs = 30_000_000_000L;
+        public Long forkFromStep = null;
+        public Path parentSchedulePath = null;
+        public Path parentEventsPath = null;
+        public long unmanagedBlockMs = 2000L;
+        public Path workerResultPath = null;
+        public boolean debug = false;
+    }
+
+    public static final class DeadlockEdge {
+        public final String thread;
+        public final List<String> holds;
+        public final String waitsFor;
+
+        public DeadlockEdge(String thread, List<String> holds, String waitsFor) {
+            this.thread = thread;
+            this.holds = holds;
+            this.waitsFor = waitsFor;
+        }
+    }
+
+    public static final class FailureInfo {
+        public String kind;
+        public String message;
+        public Long step;
+        public String thread;
+        public String locFile;
+        public Integer locLine;
+        public String locFunction;
+        public List<DeadlockEdge> deadlockCycle;
+        public Long divStep;
+        public String divExpected;
+        public String divActual;
+    }
+
+    public static final class SessionResult {
+        public String status = "pass";
+        public int exitCode = 0;
+        public long steps = 0;
+        public long virtualTimeNs = 0;
+        public long eventCount = 0;
+        public String eventHash = "";
+        public FailureInfo failure = null;
+        public long durationMs = 0;
+        public Path runDir;
+    }
+
+    static final class ThreadState {
+        final int id;
+        final String tid;
+        final Thread javaThread;
+        ThreadStatus status = ThreadStatus.RUNNABLE;
+        boolean started = false;
+        boolean exited = false;
+        boolean hasTimeout = false;
+        long wakeTimeNs = 0L;
+        boolean unparkPermit = false;
+        String waitingForResource = null;
+        final Set<String> heldResources = new LinkedHashSet<>();
+        long pctBand = 0L;
+        long pctSubprio = 0L;
+
+        ThreadState(int id, Thread javaThread) {
+            this.id = id;
+            this.tid = "T" + id;
+            this.javaThread = javaThread;
+        }
+    }
+
+    static final class VirtualMonitor {
+        final String id;
+        ThreadState owner = null;
+        int recursion = 0;
+        final List<ThreadState> entryWaiters = new ArrayList<>();
+        final List<ThreadState> condWaiters = new ArrayList<>();
+
+        VirtualMonitor(String id) {
+            this.id = id;
+        }
+    }
+
+    static final class VirtualLock {
+        final String id;
+        final boolean fair;
+        ThreadState owner = null;
+        int holdCount = 0;
+        final List<ThreadState> waiters = new ArrayList<>();
+
+        VirtualLock(String id, boolean fair) {
+            this.id = id;
+            this.fair = fair;
+        }
+    }
+
+    static final class VirtualCondition {
+        final String id;
+        final VirtualLock lock;
+        final List<ThreadState> waiters = new ArrayList<>();
+
+        VirtualCondition(String id, VirtualLock lock) {
+            this.id = id;
+            this.lock = lock;
+        }
+    }
+
+    private static final long BASE_EPOCH_MS = 1_700_000_000_000L;
+
+    private static final Set<String> INTERNAL_THREAD_NAMES = Set.of(
+            "Finalizer",
+            "Reference Handler",
+            "Signal Dispatcher",
+            "Notification Thread",
+            "Common-Cleaner",
+            "Attach Listener",
+            "rewind-watchdog",
+            "DestroyJavaVM"
+    );
+
+    private static volatile boolean active = false;
+    private static RewindScheduler currentInstance = null;
+
+    public static boolean isActive() {
+        return active;
+    }
+
+    public static void touchHeartbeat() {
+        RewindScheduler sched = currentInstance;
+        if (sched != null) {
+            sched.lastStepWallNs = System.nanoTime();
+        }
+    }
+
+    public static RewindScheduler current() {
+        return currentInstance;
+    }
+
+    private final SessionConfig config;
+    private final Object schedLock = new Object();
+
+    private final IdentityHashMap<Thread, ThreadState> threadMap = new IdentityHashMap<>();
+    private final TreeMap<Integer, ThreadState> threadsById = new TreeMap<>();
+    private final IdentityHashMap<Object, VirtualMonitor> monitors = new IdentityHashMap<>();
+    private final IdentityHashMap<Object, VirtualLock> locks = new IdentityHashMap<>();
+    private final IdentityHashMap<Object, VirtualCondition> conditions = new IdentityHashMap<>();
+    private final IdentityHashMap<Object, Integer> identityHashes = new IdentityHashMap<>();
+
+    private int nextThreadId = 0;
+    private int nextMonitorId = 1;
+    private int nextLockId = 1;
+    private int nextCondId = 1;
+    private int nextIdentityHash = 1;
+
+    private int activeTid = 0;
+    volatile int liveThreadCount = 1;
+    private long step = 0L;
+    private long virtualTimeNs = 0L;
+
+    private SplitMix64 schedRng;
+    private SplitMix64 userRng;
+    private SplitMix64 clockRng;
+    private boolean forkSwitched = false;
+
+    private boolean pctInitialized = false;
+    private long[] changePoints = new long[0];
+    private int cpCursor = 0;
+    private long lowestBand = 0L;
+
+    private ScheduleData parentSchedule = null;
+    private ScheduleCodec.Writer scheduleWriter = null;
+    private EventLog eventLog = null;
+
+    private boolean aborted = false;
+    private boolean finished = false;
+    private String abortStatus = "error";
+    private FailureInfo abortFailure = null;
+
+    private final long wallStartNs = System.nanoTime();
+    private volatile long lastStepWallNs = System.nanoTime();
+    private volatile Thread activeJavaThread = null;
+    private volatile boolean inSchedulerWait = false;
+    private Thread watchdogThread = null;
+
+    private RewindScheduler(SessionConfig config) {
+        this.config = config;
+    }
+
+    public static synchronized RewindScheduler startSession(SessionConfig config) throws IOException {
+        if (active) {
+            throw new IllegalStateException("RewindScheduler session already active");
+        }
+        RewindScheduler sched = new RewindScheduler(config);
+        sched.init();
+        currentInstance = sched;
+        active = true;
+        return sched;
+    }
+
+    private void init() throws IOException {
+        // Preload RewindAbortError before any worker threads or dynamic agents attach to avoid ClassCircularityError on abort/endSession.
+        try {
+            Class.forName("dev.rewind.rt.RewindAbortError", true, RewindScheduler.class.getClassLoader());
+        } catch (ClassNotFoundException ignored) {
+        }
+        if (config.runDir != null) {
+            Files.createDirectories(config.runDir);
+            scheduleWriter = new ScheduleCodec.Writer(config.runDir.resolve("schedule.bin"), config.seed);
+            eventLog = new EventLog(config.runDir.resolve("events.jsonl"));
+        }
+
+        if (config.mode == Mode.REPLAY || config.mode == Mode.FORK) {
+            if (config.parentSchedulePath == null) {
+                throw new IOException("parentSchedulePath is required for replay/fork");
+            }
+            parentSchedule = ScheduleCodec.read(config.parentSchedulePath);
+        }
+
+        long initialSeed = (config.mode == Mode.FORK && parentSchedule != null)
+                ? parentSchedule.seed
+                : config.seed;
+        schedRng = new SplitMix64(initialSeed ^ SplitMix64.SCHED_XOR);
+        userRng = new SplitMix64(initialSeed ^ SplitMix64.USER_XOR);
+        clockRng = new SplitMix64(initialSeed ^ 0x524557494E44434CL);
+
+        Thread mainThread = Thread.currentThread();
+        ThreadState t0 = new ThreadState(nextThreadId++, mainThread);
+        t0.started = true;
+        t0.pctBand = 0L;
+        t0.pctSubprio = schedRng.nextU64();
+        threadMap.put(mainThread, t0);
+        threadsById.put(t0.id, t0);
+        activeTid = t0.id;
+        activeJavaThread = mainThread;
+        lastStepWallNs = System.nanoTime();
+
+        emitEventLocked(0L, t0.tid, EventKind.RUN_START, "session.start", "", "",
+                "strategy=" + config.strategy.name().toLowerCase() + " seed=" + config.seed);
+
+        if (config.unmanagedBlockMs > 0) {
+            startWatchdog();
+        }
+    }
+
+    private void startWatchdog() {
+        watchdogThread = new Thread(this::watchdogLoop, "rewind-watchdog");
+        watchdogThread.setDaemon(true);
+        watchdogThread.start();
+    }
+
+    private void watchdogLoop() {
+        long thresholdNs = config.unmanagedBlockMs * 1_000_000L;
+        while (active && !finished && !aborted) {
+            try {
+                Thread.sleep(50L);
+            } catch (InterruptedException e) {
+                return;
+            }
+            if (!active || finished || aborted) {
+                return;
+            }
+            if (inSchedulerWait) {
+                continue;
+            }
+            Thread target = activeJavaThread;
+            long elapsed = System.nanoTime() - lastStepWallNs;
+            if (target != null && elapsed > thresholdNs) {
+                handleUnmanagedBlocking(target, elapsed / 1_000_000L);
+                return;
+            }
+        }
+    }
+
+    private void handleUnmanagedBlocking(Thread blockedThread, long elapsedMs) {
+        StackTraceElement[] stack = blockedThread.getStackTrace();
+        String loc = "";
+        String fn = "";
+        for (StackTraceElement el : stack) {
+            String cls = el.getClassName();
+            if (!cls.startsWith("dev.rewind.rt.")) {
+                loc = cls.replace('.', '/') + ":" + el.getLineNumber();
+                fn = cls + "." + el.getMethodName();
+                break;
+            }
+        }
+
+        FailureInfo info = new FailureInfo();
+        info.kind = "unmanaged_blocking";
+        info.message = "unmanaged blocking detected after " + elapsedMs + "ms (limit "
+                + config.unmanagedBlockMs + "ms) at " + fn;
+        info.step = step;
+        info.locFile = loc.contains(":") ? loc.substring(0, loc.indexOf(':')) : loc;
+        int rawLine = stack.length > 0 ? stack[0].getLineNumber() : 0;
+        info.locLine = rawLine > 0 ? rawLine : 0;
+        info.locFunction = fn;
+
+        synchronized (schedLock) {
+            if (finished || aborted) {
+                return;
+            }
+            ThreadState st = threadMap.get(blockedThread);
+            String tid = st != null ? st.tid : "T" + activeTid;
+            info.thread = tid;
+            emitEventLocked(step, tid, EventKind.UNMANAGED, "blocking", loc, "", info.message);
+            abortLocked("unmanaged_error", info);
+            flushLogsQuietly();
+            if (config.workerResultPath != null) {
+                SessionResult partial = buildResultLocked(null);
+                writeWorkerResultQuietly(config.workerResultPath, partial);
+            }
+        }
+
+        blockedThread.interrupt();
+
+        if (config.workerResultPath != null) {
+            try {
+                Thread.sleep(100L);
+            } catch (InterruptedException ignored) {
+            }
+            if (!finished) {
+                Runtime.getRuntime().halt(1);
+            }
+        }
+    }
+
+    private ThreadState requireManagedThreadLocked() {
+        Thread curr = Thread.currentThread();
+        ThreadState st = threadMap.get(curr);
+        if (st == null) {
+            String name = curr.getName();
+            if (INTERNAL_THREAD_NAMES.contains(name)) {
+                return null;
+            }
+            FailureInfo info = new FailureInfo();
+            info.kind = "unmanaged_thread";
+            info.message = "unmanaged thread entered instrumented code: " + name;
+            info.step = step;
+            info.thread = name;
+            emitEventLocked(step, name, EventKind.UNMANAGED, "thread", "", "", info.message);
+            abortLocked("unmanaged_error", info);
+            throw new RewindAbortError("unmanaged_thread", info.message);
+        }
+        return st;
+    }
+
+    public boolean isAborted() {
+        return aborted;
+    }
+
+    public void checkStep(String loc, String op) {
+        if (!active || liveThreadCount <= 1) return;
+        synchronized (schedLock) {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null) return;
+            checkAbortedLocked();
+            yieldPointLocked(me, EventKind.STEP, op, loc, "", "", ScheduleCodec.KIND_YIELD);
+        }
+    }
+
+    public void onFieldAccess(String owner, String name, boolean isWrite, String loc) {
+        if (!active || liveThreadCount <= 1) return;
+        synchronized (schedLock) {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null) return;
+            checkAbortedLocked();
+            yieldPointLocked(
+                    me,
+                    isWrite ? EventKind.MEM_WRITE : EventKind.MEM_READ,
+                    isWrite ? "putfield" : "getfield",
+                    loc,
+                    owner + "." + name,
+                    "",
+                    ScheduleCodec.KIND_YIELD
+            );
+        }
+    }
+
+    public void onAtomicAccess(String owner, String methodName, String loc) {
+        if (!active) return;
+        boolean isWrite = !"get".equals(methodName);
+        synchronized (schedLock) {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null) return;
+            checkAbortedLocked();
+            yieldPointLocked(
+                    me,
+                    isWrite ? EventKind.MEM_WRITE : EventKind.MEM_READ,
+                    "atomic." + methodName,
+                    loc,
+                    owner,
+                    "",
+                    ScheduleCodec.KIND_YIELD
+            );
+        }
+    }
+
+    public void monitorEnter(Object obj, String loc) {
+        if (obj == null) {
+            throw new NullPointerException("Cannot enter synchronized block on null");
+        }
+        if (!active) return;
+        synchronized (schedLock) {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null) return;
+            checkAbortedLocked();
+            VirtualMonitor mon = monitors.computeIfAbsent(obj, k -> new VirtualMonitor("mon:" + (nextMonitorId++)));
+            if (mon.owner == me) {
+                mon.recursion++;
+                return;
+            }
+            yieldPointLocked(me, EventKind.SYNC_TRY, "monitor.try", loc, mon.id, "", ScheduleCodec.KIND_YIELD);
+            while (mon.owner != null && mon.owner != me) {
+                me.status = ThreadStatus.BLOCKED;
+                me.waitingForResource = mon.id;
+                mon.entryWaiters.add(me);
+                yieldPointLocked(me, EventKind.SYNC_BLOCK, "monitor.block", loc, mon.id, "", ScheduleCodec.KIND_YIELD);
+                mon.entryWaiters.remove(me);
+                me.waitingForResource = null;
+            }
+            mon.owner = me;
+            mon.recursion = 1;
+            me.heldResources.add(mon.id);
+            emitEventLocked(step, me.tid, EventKind.SYNC_ACQUIRE, "monitor.enter", loc, mon.id, "");
+        }
+    }
+
+    public void monitorExit(Object obj, String loc) {
+        if (obj == null) {
+            throw new NullPointerException("Cannot exit synchronized block on null");
+        }
+        if (!active) return;
+        synchronized (schedLock) {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null) return;
+            VirtualMonitor mon = monitors.get(obj);
+            if (mon == null || mon.owner != me) {
+                if (aborted) {
+                    return;
+                }
+                throw new IllegalMonitorStateException("Current thread is not owner of monitor");
+            }
+            mon.recursion--;
+            if (mon.recursion == 0) {
+                mon.owner = null;
+                me.heldResources.remove(mon.id);
+                emitEventLocked(step, me.tid, EventKind.SYNC_RELEASE, "monitor.exit", loc, mon.id, "");
+                wakeAllMonitorEntryWaitersLocked(mon);
+            }
+            if (!aborted) {
+                yieldPointLocked(me, EventKind.STEP, "monitor.yield", loc, mon.id, "", ScheduleCodec.KIND_YIELD);
+            }
+        }
+    }
+
+    public void objectWait(Object obj, long timeoutMs, int nanos, String loc) throws InterruptedException {
+        if (obj == null) {
+            throw new NullPointerException();
+        }
+        if (timeoutMs < 0 || nanos < 0 || nanos > 999999) {
+            throw new IllegalArgumentException("Invalid wait timeout");
+        }
+        if (!active) {
+            obj.wait(timeoutMs, nanos);
+            return;
+        }
+        synchronized (schedLock) {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null) return;
+            checkAbortedLocked();
+            VirtualMonitor mon = monitors.get(obj);
+            if (mon == null || mon.owner != me) {
+                throw new IllegalMonitorStateException("Current thread is not owner of monitor");
+            }
+
+            int savedRec = mon.recursion;
+            mon.recursion = 0;
+            mon.owner = null;
+            me.heldResources.remove(mon.id);
+            wakeAllMonitorEntryWaitersLocked(mon);
+
+            me.status = ThreadStatus.BLOCKED;
+            me.waitingForResource = mon.id + ".wait";
+            if (timeoutMs > 0 || nanos > 0) {
+                me.hasTimeout = true;
+                me.wakeTimeNs = virtualTimeNs + timeoutMs * 1_000_000L + nanos;
+            } else {
+                me.hasTimeout = false;
+            }
+            mon.condWaiters.add(me);
+            boolean interrupted = false;
+            try {
+                yieldPointLocked(me, EventKind.SYNC_BLOCK, "object.wait", loc, mon.id, "", ScheduleCodec.KIND_YIELD);
+                interrupted = Thread.interrupted();
+            } finally {
+                mon.condWaiters.remove(me);
+                me.hasTimeout = false;
+                me.waitingForResource = null;
+            }
+
+            while (mon.owner != null && mon.owner != me) {
+                me.status = ThreadStatus.BLOCKED;
+                me.waitingForResource = mon.id;
+                mon.entryWaiters.add(me);
+                yieldPointLocked(me, EventKind.SYNC_BLOCK, "monitor.reacquire", loc, mon.id, "", ScheduleCodec.KIND_YIELD);
+                mon.entryWaiters.remove(me);
+                me.waitingForResource = null;
+            }
+            mon.owner = me;
+            mon.recursion = savedRec;
+            me.heldResources.add(mon.id);
+            emitEventLocked(step, me.tid, EventKind.SYNC_ACQUIRE, "object.wait.resume", loc, mon.id, "");
+            if (interrupted) {
+                throw new InterruptedException();
+            }
+        }
+    }
+
+    public void objectNotify(Object obj, boolean all, String loc) {
+        if (obj == null) {
+            throw new NullPointerException();
+        }
+        if (!active) {
+            if (all) obj.notifyAll(); else obj.notify();
+            return;
+        }
+        synchronized (schedLock) {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null) return;
+            checkAbortedLocked();
+            VirtualMonitor mon = monitors.get(obj);
+            if (mon == null || mon.owner != me) {
+                throw new IllegalMonitorStateException("Current thread is not owner of monitor");
+            }
+            if (all) {
+                for (ThreadState w : new ArrayList<>(mon.condWaiters)) {
+                    w.status = ThreadStatus.RUNNABLE;
+                    w.hasTimeout = false;
+                    w.waitingForResource = null;
+                }
+                mon.condWaiters.clear();
+            } else if (!mon.condWaiters.isEmpty()) {
+                int idx = mon.condWaiters.size() == 1 ? 0 : schedRng.nextIntBound(mon.condWaiters.size());
+                ThreadState w = mon.condWaiters.remove(idx);
+                w.status = ThreadStatus.RUNNABLE;
+                w.hasTimeout = false;
+                w.waitingForResource = null;
+            }
+            yieldPointLocked(me, EventKind.STEP, all ? "object.notifyAll" : "object.notify", loc, mon.id, "", ScheduleCodec.KIND_YIELD);
+        }
+    }
+
+    private void wakeAllMonitorEntryWaitersLocked(VirtualMonitor mon) {
+        for (ThreadState w : mon.entryWaiters) {
+            if (w.status != ThreadStatus.EXITED) {
+                w.status = ThreadStatus.RUNNABLE;
+                w.waitingForResource = null;
+            }
+        }
+    }
+
+    public void lockAcquire(Object lockObj, boolean fair, boolean tryOnly, long timeoutNs, String loc) {
+        if (!active) return;
+        synchronized (schedLock) {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null) return;
+            checkAbortedLocked();
+            VirtualLock lock = locks.computeIfAbsent(lockObj, k -> new VirtualLock("lock:" + (nextLockId++), fair));
+            if (lock.owner == me) {
+                lock.holdCount++;
+                return;
+            }
+            yieldPointLocked(me, EventKind.SYNC_TRY, "lock.try", loc, lock.id, "", ScheduleCodec.KIND_YIELD);
+            if (tryOnly && timeoutNs <= 0L) {
+                if (lock.owner == null) {
+                    lock.owner = me;
+                    lock.holdCount = 1;
+                    me.heldResources.add(lock.id);
+                    emitEventLocked(step, me.tid, EventKind.SYNC_ACQUIRE, "lock.trylock", loc, lock.id, "acquired=true");
+                }
+                return;
+            }
+            long deadline = timeoutNs > 0L ? virtualTimeNs + timeoutNs : Long.MAX_VALUE;
+            while (lock.owner != null && lock.owner != me) {
+                if (timeoutNs > 0L && virtualTimeNs >= deadline) {
+                    return;
+                }
+                me.status = ThreadStatus.BLOCKED;
+                me.waitingForResource = lock.id;
+                if (timeoutNs > 0L) {
+                    me.hasTimeout = true;
+                    me.wakeTimeNs = deadline;
+                }
+                lock.waiters.add(me);
+                yieldPointLocked(me, EventKind.SYNC_BLOCK, "lock.block", loc, lock.id, "", ScheduleCodec.KIND_YIELD);
+                lock.waiters.remove(me);
+                me.hasTimeout = false;
+                me.waitingForResource = null;
+            }
+            lock.owner = me;
+            lock.holdCount = 1;
+            me.heldResources.add(lock.id);
+            emitEventLocked(step, me.tid, EventKind.SYNC_ACQUIRE, "lock.acquire", loc, lock.id, "");
+        }
+    }
+
+    public boolean tryLock(Object lockObj, boolean fair, long timeoutNs, String loc) {
+        if (!active) return false;
+        synchronized (schedLock) {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null) return false;
+            checkAbortedLocked();
+            VirtualLock lock = locks.computeIfAbsent(lockObj, k -> new VirtualLock("lock:" + (nextLockId++), fair));
+            if (lock.owner == me) {
+                lock.holdCount++;
+                return true;
+            }
+            yieldPointLocked(me, EventKind.SYNC_TRY, "lock.try", loc, lock.id, "", ScheduleCodec.KIND_YIELD);
+            if (lock.owner == null) {
+                lock.owner = me;
+                lock.holdCount = 1;
+                me.heldResources.add(lock.id);
+                emitEventLocked(step, me.tid, EventKind.SYNC_ACQUIRE, "lock.trylock", loc, lock.id, "acquired=true");
+                return true;
+            }
+            if (timeoutNs <= 0L) {
+                return false;
+            }
+            long deadline = virtualTimeNs + timeoutNs;
+            while (lock.owner != null && lock.owner != me) {
+                if (virtualTimeNs >= deadline) {
+                    return false;
+                }
+                me.status = ThreadStatus.BLOCKED;
+                me.waitingForResource = lock.id;
+                me.hasTimeout = true;
+                me.wakeTimeNs = deadline;
+                lock.waiters.add(me);
+                yieldPointLocked(me, EventKind.SYNC_BLOCK, "lock.block", loc, lock.id, "", ScheduleCodec.KIND_YIELD);
+                lock.waiters.remove(me);
+                me.hasTimeout = false;
+                me.waitingForResource = null;
+            }
+            lock.owner = me;
+            lock.holdCount = 1;
+            me.heldResources.add(lock.id);
+            emitEventLocked(step, me.tid, EventKind.SYNC_ACQUIRE, "lock.trylock", loc, lock.id, "acquired=true");
+            return true;
+        }
+    }
+
+    public void lockRelease(Object lockObj, String loc) {
+        if (!active) return;
+        synchronized (schedLock) {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null) return;
+            VirtualLock lock = locks.get(lockObj);
+            if (lock == null || lock.owner != me) {
+                if (aborted) return;
+                throw new IllegalMonitorStateException("Current thread does not hold ReentrantLock");
+            }
+            lock.holdCount--;
+            if (lock.holdCount == 0) {
+                lock.owner = null;
+                me.heldResources.remove(lock.id);
+                emitEventLocked(step, me.tid, EventKind.SYNC_RELEASE, "lock.unlock", loc, lock.id, "");
+                for (ThreadState w : lock.waiters) {
+                    if (w.status != ThreadStatus.EXITED) {
+                        w.status = ThreadStatus.RUNNABLE;
+                        w.hasTimeout = false;
+                        w.waitingForResource = null;
+                    }
+                }
+            }
+            if (!aborted) {
+                yieldPointLocked(me, EventKind.STEP, "lock.yield", loc, lock.id, "", ScheduleCodec.KIND_YIELD);
+            }
+        }
+    }
+
+    public boolean isLockHeldByCurrentThread(Object lockObj) {
+        synchronized (schedLock) {
+            VirtualLock lock = locks.get(lockObj);
+            ThreadState me = threadMap.get(Thread.currentThread());
+            return lock != null && me != null && lock.owner == me;
+        }
+    }
+
+    public int getLockHoldCount(Object lockObj) {
+        synchronized (schedLock) {
+            VirtualLock lock = locks.get(lockObj);
+            ThreadState me = threadMap.get(Thread.currentThread());
+            return (lock != null && me != null && lock.owner == me) ? lock.holdCount : 0;
+        }
+    }
+
+    public boolean isLocked(Object lockObj) {
+        synchronized (schedLock) {
+            VirtualLock lock = locks.get(lockObj);
+            return lock != null && lock.owner != null;
+        }
+    }
+
+    public boolean hasQueuedLockThreads(Object lockObj) {
+        synchronized (schedLock) {
+            VirtualLock lock = locks.get(lockObj);
+            return lock != null && !lock.waiters.isEmpty();
+        }
+    }
+
+    public boolean hasQueuedLockThread(Object lockObj, Thread thread) {
+        synchronized (schedLock) {
+            VirtualLock lock = locks.get(lockObj);
+            ThreadState ts = threadMap.get(thread);
+            return lock != null && ts != null && lock.waiters.contains(ts);
+        }
+    }
+
+    public int getLockQueueLength(Object lockObj) {
+        synchronized (schedLock) {
+            VirtualLock lock = locks.get(lockObj);
+            return lock != null ? lock.waiters.size() : 0;
+        }
+    }
+
+    public VirtualCondition createCondition(Object condObj, Object lockObj) {
+        synchronized (schedLock) {
+            VirtualLock lock = locks.computeIfAbsent(lockObj, k -> new VirtualLock("lock:" + (nextLockId++), false));
+            return conditions.computeIfAbsent(condObj, k -> new VirtualCondition("cond:" + (nextCondId++), lock));
+        }
+    }
+
+    public boolean conditionAwait(Object condObj, long timeoutNs, String loc) {
+        synchronized (schedLock) {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null) return false;
+            checkAbortedLocked();
+            VirtualCondition vc = conditions.get(condObj);
+            if (vc == null || vc.lock.owner != me) {
+                throw new IllegalMonitorStateException("Current thread does not hold lock for Condition.await");
+            }
+            VirtualLock lock = vc.lock;
+            int savedHold = lock.holdCount;
+            lock.holdCount = 0;
+            lock.owner = null;
+            me.heldResources.remove(lock.id);
+            for (ThreadState w : lock.waiters) {
+                if (w.status != ThreadStatus.EXITED) {
+                    w.status = ThreadStatus.RUNNABLE;
+                    w.hasTimeout = false;
+                    w.waitingForResource = null;
+                }
+            }
+
+            long deadline = timeoutNs > 0L ? virtualTimeNs + timeoutNs : Long.MAX_VALUE;
+            me.status = ThreadStatus.BLOCKED;
+            me.waitingForResource = vc.id;
+            if (timeoutNs > 0L) {
+                me.hasTimeout = true;
+                me.wakeTimeNs = deadline;
+            }
+            vc.waiters.add(me);
+            yieldPointLocked(me, EventKind.SYNC_BLOCK, "cond.await", loc, vc.id, "", ScheduleCodec.KIND_YIELD);
+            boolean timedOut = vc.waiters.remove(me) && timeoutNs > 0L && virtualTimeNs >= deadline;
+            me.hasTimeout = false;
+            me.waitingForResource = null;
+
+            while (lock.owner != null && lock.owner != me) {
+                me.status = ThreadStatus.BLOCKED;
+                me.waitingForResource = lock.id;
+                lock.waiters.add(me);
+                yieldPointLocked(me, EventKind.SYNC_BLOCK, "cond.reacquire", loc, lock.id, "", ScheduleCodec.KIND_YIELD);
+                lock.waiters.remove(me);
+                me.waitingForResource = null;
+            }
+            lock.owner = me;
+            lock.holdCount = savedHold;
+            me.heldResources.add(lock.id);
+            return !timedOut;
+        }
+    }
+
+    public void conditionSignal(Object condObj, boolean all, String loc) {
+        synchronized (schedLock) {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null) return;
+            checkAbortedLocked();
+            VirtualCondition vc = conditions.get(condObj);
+            if (vc == null || vc.lock.owner != me) {
+                throw new IllegalMonitorStateException("Current thread does not hold lock for Condition.signal");
+            }
+            if (all) {
+                for (ThreadState w : new ArrayList<>(vc.waiters)) {
+                    w.status = ThreadStatus.RUNNABLE;
+                    w.hasTimeout = false;
+                    w.waitingForResource = null;
+                }
+                vc.waiters.clear();
+            } else if (!vc.waiters.isEmpty()) {
+                ThreadState w = vc.waiters.remove(0);
+                w.status = ThreadStatus.RUNNABLE;
+                w.hasTimeout = false;
+                w.waitingForResource = null;
+            }
+            yieldPointLocked(me, EventKind.STEP, all ? "cond.signalAll" : "cond.signal", loc, vc.id, "", ScheduleCodec.KIND_YIELD);
+        }
+    }
+
+    public void startThread(RewindThread child, Runnable actualStart) {
+        if (!active) {
+            actualStart.run();
+            return;
+        }
+        synchronized (schedLock) {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null) return;
+            checkAbortedLocked();
+
+            int tid = nextThreadId++;
+            ThreadState childState = new ThreadState(tid, child);
+            childState.pctBand = 0L;
+            childState.pctSubprio = schedRng.nextU64();
+            threadMap.put(child, childState);
+            threadsById.put(tid, childState);
+            liveThreadCount++;
+
+            actualStart.run();
+
+            yieldPointLocked(me, EventKind.THREAD_CREATE, "thread.start", "", childState.tid, "", ScheduleCodec.KIND_YIELD);
+        }
+    }
+
+    public void onThreadBodyEnter() {
+        if (!active) return;
+        synchronized (schedLock) {
+            Thread curr = Thread.currentThread();
+            ThreadState me = threadMap.get(curr);
+            if (me == null) {
+                return;
+            }
+            if (me.started) {
+                return; // Idempotent for Thread subclasses calling super.run()
+            }
+            while (activeTid != me.id && !aborted && !finished) {
+                inSchedulerWait = true;
+                try {
+                    schedLock.wait();
+                } catch (InterruptedException ignored) {
+                } finally {
+                    inSchedulerWait = false;
+                }
+            }
+            checkAbortedLocked();
+            me.started = true;
+            activeJavaThread = curr;
+            lastStepWallNs = System.nanoTime();
+            emitEventLocked(step, me.tid, EventKind.THREAD_START, "thread.enter", "", me.tid, "");
+        }
+    }
+
+    public void onThreadBodyExit() {
+        if (!active) return;
+        synchronized (schedLock) {
+            ThreadState me = threadMap.get(Thread.currentThread());
+            if (me == null || me.exited) {
+                return;
+            }
+            me.exited = true;
+            me.status = ThreadStatus.EXITED;
+            liveThreadCount--;
+            me.waitingForResource = null;
+            me.heldResources.clear();
+
+            if (!aborted && !finished) {
+                emitEventLocked(step, me.tid, EventKind.THREAD_END, "thread.exit", "", me.tid, "");
+            }
+
+            // Wake any threads joining on me
+            for (ThreadState other : threadsById.values()) {
+                if (me.tid.equals(other.waitingForResource) && other.status == ThreadStatus.BLOCKED) {
+                    other.status = ThreadStatus.RUNNABLE;
+                    other.hasTimeout = false;
+                    other.waitingForResource = null;
+                }
+            }
+
+            if (!aborted && !finished) {
+                scheduleNextOnExitLocked(me);
+            }
+            schedLock.notifyAll();
+        }
+    }
+
+    public void joinThread(Thread target, long timeoutMs, int nanos, String loc) throws InterruptedException {
+        if (!active) {
+            target.join(timeoutMs, nanos);
+            return;
+        }
+        synchronized (schedLock) {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null) return;
+            checkAbortedLocked();
+            ThreadState targetState = threadMap.get(target);
+            if (targetState == null) {
+                // Unstarted RewindThread: in Java join() on unstarted thread returns immediately
+                yieldPointLocked(me, EventKind.STEP, "thread.join.unstarted", loc, "", "", ScheduleCodec.KIND_YIELD);
+                return;
+            }
+            long deadline = (timeoutMs > 0 || nanos > 0)
+                    ? virtualTimeNs + timeoutMs * 1_000_000L + nanos
+                    : Long.MAX_VALUE;
+            while (!targetState.exited) {
+                if ((timeoutMs > 0 || nanos > 0) && virtualTimeNs >= deadline) {
+                    break;
+                }
+                me.status = ThreadStatus.BLOCKED;
+                me.waitingForResource = targetState.tid;
+                if (timeoutMs > 0 || nanos > 0) {
+                    me.hasTimeout = true;
+                    me.wakeTimeNs = deadline;
+                }
+                yieldPointLocked(me, EventKind.SYNC_BLOCK, "thread.join", loc, targetState.tid, "", ScheduleCodec.KIND_YIELD);
+                me.hasTimeout = false;
+                me.waitingForResource = null;
+                if (Thread.interrupted()) {
+                    throw new InterruptedException();
+                }
+            }
+        }
+    }
+
+    public void sleep(long millis, int nanos, String loc) throws InterruptedException {
+        if (millis < 0 || nanos < 0 || nanos > 999999) {
+            throw new IllegalArgumentException("Invalid sleep duration");
+        }
+        if (!active) {
+            Thread.sleep(millis, nanos);
+            return;
+        }
+        if (Thread.interrupted()) {
+            throw new InterruptedException();
+        }
+        synchronized (schedLock) {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null) return;
+            checkAbortedLocked();
+            long requestedNs = millis * 1_000_000L + nanos;
+            if (requestedNs == 0L) {
+                yieldPointLocked(me, EventKind.SLEEP, "sleep", loc, "delta_ns=0", "", ScheduleCodec.KIND_YIELD);
+                if (Thread.interrupted()) {
+                    throw new InterruptedException();
+                }
+                return;
+            }
+            // Deterministic seeded wakeup jitter so racing sleeps (e.g. 90ms vs 100ms) vary across seeds.
+            long maxJitter = Math.max(5_000_000L, requestedNs / 3L);
+            long jitter = clockRng.nextBound(maxJitter + 1L);
+            long effectiveNs = requestedNs + jitter;
+
+            me.status = ThreadStatus.BLOCKED;
+            me.hasTimeout = true;
+            me.wakeTimeNs = virtualTimeNs + effectiveNs;
+            me.waitingForResource = null;
+            yieldPointLocked(me, EventKind.SLEEP, "sleep", loc, "delta_ns=" + requestedNs, "jitter_ns=" + jitter, ScheduleCodec.KIND_YIELD);
+            me.hasTimeout = false;
+            if (Thread.interrupted()) {
+                throw new InterruptedException();
+            }
+        }
+    }
+
+    public void onThreadInterrupted(Thread target) {
+        if (!active || target == null) return;
+        synchronized (schedLock) {
+            if (aborted || finished) return;
+            ThreadState ts = threadMap.get(target);
+            if (ts != null && !ts.exited && ts.status == ThreadStatus.BLOCKED) {
+                ts.status = ThreadStatus.RUNNABLE;
+                ts.hasTimeout = false;
+                ts.waitingForResource = null;
+                schedLock.notifyAll();
+            }
+        }
+    }
+
+    public void yieldThread(String loc) {
+        if (!active) {
+            Thread.yield();
+            return;
+        }
+        synchronized (schedLock) {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null) return;
+            checkAbortedLocked();
+            if (config.strategy == Strategy.PCT) {
+                List<ThreadState> runnable = collectRunnableLocked();
+                if (runnable.size() > 1) {
+                    lowestBand -= 1L;
+                    me.pctBand = lowestBand;
+                    me.pctSubprio = 0L;
+                }
+            }
+            yieldPointLocked(me, EventKind.STEP, "thread.yield", loc, "", "", ScheduleCodec.KIND_YIELD);
+        }
+    }
+
+    public void park(long timeoutNs, boolean isDeadlineMs, String loc) {
+        if (!active) return;
+        synchronized (schedLock) {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null) return;
+            checkAbortedLocked();
+            if (me.unparkPermit) {
+                me.unparkPermit = false;
+                yieldPointLocked(me, EventKind.STEP, "park.permit", loc, "", "", ScheduleCodec.KIND_YIELD);
+                return;
+            }
+            me.status = ThreadStatus.BLOCKED;
+            me.waitingForResource = "park:" + me.tid;
+            if (timeoutNs >= 0L) {
+                me.hasTimeout = true;
+                me.wakeTimeNs = isDeadlineMs
+                        ? Math.max(virtualTimeNs, (timeoutNs - BASE_EPOCH_MS) * 1_000_000L)
+                        : virtualTimeNs + timeoutNs;
+            }
+            yieldPointLocked(me, EventKind.SYNC_BLOCK, "park", loc, me.tid, "", ScheduleCodec.KIND_YIELD);
+            me.hasTimeout = false;
+            me.waitingForResource = null;
+            me.unparkPermit = false;
+        }
+    }
+
+    public void unpark(Thread target, String loc) {
+        if (!active || target == null) return;
+        synchronized (schedLock) {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null) return;
+            checkAbortedLocked();
+            ThreadState targetState = threadMap.get(target);
+            if (targetState != null && !targetState.exited) {
+                targetState.unparkPermit = true;
+                if (targetState.status == ThreadStatus.BLOCKED
+                        && ("park:" + targetState.tid).equals(targetState.waitingForResource)) {
+                    targetState.status = ThreadStatus.RUNNABLE;
+                    targetState.hasTimeout = false;
+                    targetState.waitingForResource = null;
+                }
+            }
+            yieldPointLocked(me, EventKind.STEP, "unpark", loc, targetState != null ? targetState.tid : "", "", ScheduleCodec.KIND_YIELD);
+        }
+    }
+
+    public long nanoTime() {
+        if (!active) return System.nanoTime();
+        synchronized (schedLock) {
+            return 1_000_000_000L + virtualTimeNs;
+        }
+    }
+
+    public long currentTimeMillis() {
+        if (!active) return System.currentTimeMillis();
+        synchronized (schedLock) {
+            return BASE_EPOCH_MS + (virtualTimeNs / 1_000_000L);
+        }
+    }
+
+    public long nextUserSeed() {
+        if (!active) return System.nanoTime();
+        synchronized (schedLock) {
+            return userRng.nextU64();
+        }
+    }
+
+    public double nextUserDouble() {
+        if (!active) return Math.random();
+        synchronized (schedLock) {
+            long bits = userRng.nextU64() >>> 11;
+            return bits * 0x1.0p-53d;
+        }
+    }
+
+    public int nextUserInt(int bound) {
+        synchronized (schedLock) {
+            return userRng.nextIntBound(bound);
+        }
+    }
+
+    public long nextUserLong() {
+        synchronized (schedLock) {
+            return userRng.nextU64();
+        }
+    }
+
+    public long nextUserLongBound(long bound) {
+        synchronized (schedLock) {
+            return userRng.nextBound(bound);
+        }
+    }
+
+    public int identityHashCode(Object obj) {
+        if (obj == null) return 0;
+        if (!active) return System.identityHashCode(obj);
+        synchronized (schedLock) {
+            return identityHashes.computeIfAbsent(obj, k -> nextIdentityHash++);
+        }
+    }
+
+    private void yieldPointLocked(
+            ThreadState me,
+            EventKind kind,
+            String op,
+            String loc,
+            String res,
+            String detail,
+            byte defaultDecisionKind
+    ) {
+        step++;
+        if (step > config.maxSteps) {
+            FailureInfo info = new FailureInfo();
+            info.kind = "timeout";
+            info.message = "max_steps exceeded (" + config.maxSteps + ")";
+            info.step = step;
+            info.thread = me.tid;
+            emitEventLocked(step, me.tid, EventKind.TIMEOUT, "max_steps", loc, "", info.message);
+            abortLocked("timeout", info);
+            throw new RewindAbortError("timeout", info.message);
+        }
+
+        emitEventLocked(step, me.tid, kind, op, loc, res, detail);
+
+        ThreadState chosen = selectAndRecordDecisionLocked(defaultDecisionKind);
+        activeTid = chosen.id;
+        activeJavaThread = chosen.javaThread;
+        lastStepWallNs = System.nanoTime();
+        schedLock.notifyAll();
+
+        boolean wasInterrupted = false;
+        while ((activeTid != me.id || me.status != ThreadStatus.RUNNABLE) && !aborted && !finished) {
+            inSchedulerWait = true;
+            try {
+                schedLock.wait();
+            } catch (InterruptedException e) {
+                if (aborted || finished) {
+                    break;
+                }
+                wasInterrupted = true;
+            } finally {
+                inSchedulerWait = false;
+            }
+        }
+        if (wasInterrupted && !aborted && !finished) {
+            Thread.currentThread().interrupt();
+        }
+        checkAbortedLocked();
+        activeJavaThread = Thread.currentThread();
+        lastStepWallNs = System.nanoTime();
+    }
+
+    private void scheduleNextOnExitLocked(ThreadState exiting) {
+        List<ThreadState> runnable = collectRunnableLocked();
+        if (runnable.isEmpty() && !hasAnyTimedWaitersLocked()) {
+            // Check if any non-exited threads remain (deadlock!)
+            if (hasAnyLiveThreadsLocked()) {
+                detectAndAbortDeadlockLocked(exiting.tid);
+            }
+            return;
+        }
+        step++;
+        ThreadState chosen = selectAndRecordDecisionLocked(ScheduleCodec.KIND_THREAD_EXIT);
+        activeTid = chosen.id;
+        activeJavaThread = chosen.javaThread;
+        lastStepWallNs = System.nanoTime();
+    }
+
+    private ThreadState selectAndRecordDecisionLocked(byte defaultDecisionKind) {
+        // Handle FORK transition right before step K + 1
+        if (config.mode == Mode.FORK && !forkSwitched && config.forkFromStep != null && step > config.forkFromStep) {
+            forkSwitched = true;
+            schedRng = new SplitMix64(config.seed ^ SplitMix64.SCHED_XOR);
+            userRng = new SplitMix64(config.seed ^ SplitMix64.USER_XOR);
+            clockRng = new SplitMix64(config.seed ^ 0x524557494E44434CL);
+            pctInitialized = false;
+            for (ThreadState ts : threadsById.values()) {
+                if (!ts.exited) {
+                    ts.pctBand = 0L;
+                    ts.pctSubprio = schedRng.nextU64();
+                }
+            }
+        }
+
+        boolean inReplayPrefix = config.mode == Mode.REPLAY
+                || (config.mode == Mode.FORK && config.forkFromStep != null && step <= config.forkFromStep);
+
+        if (inReplayPrefix) {
+            int idx = (int) (step - 1);
+            if (idx >= parentSchedule.records.size()) {
+                if (collectRunnableLocked().isEmpty() && !hasAnyTimedWaitersLocked()) {
+                    detectAndAbortDeadlockLocked("T" + activeTid);
+                    throw new RewindAbortError("deadlock", abortFailure.message);
+                }
+                FailureInfo info = new FailureInfo();
+                info.kind = "divergence";
+                info.message = "replay schedule exhausted at step " + step;
+                info.step = step;
+                info.divStep = step;
+                info.divExpected = "end_of_schedule";
+                info.divActual = "step=" + step;
+                abortLocked("divergence", info);
+                throw new RewindAbortError("divergence", info.message);
+            }
+            StepRecord rec = parentSchedule.records.get(idx);
+            long deltaNs = 0L;
+            if (rec.decisionKind == ScheduleCodec.KIND_CLOCK_JUMP) {
+                deltaNs = rec.clockAdvanceNs;
+                advanceVirtualClockLocked(deltaNs);
+                emitEventLocked(step, "T" + activeTid, EventKind.CLOCK_JUMP, "advance", "",
+                        "delta_ns=" + deltaNs, "vtime_ns=" + virtualTimeNs);
+            }
+            ThreadState target = threadsById.get(rec.threadId);
+            if (target == null || target.status != ThreadStatus.RUNNABLE) {
+                FailureInfo info = new FailureInfo();
+                info.kind = "divergence";
+                info.message = "divergence at step " + step + ": expected T" + rec.threadId + " runnable";
+                info.step = step;
+                info.divStep = step;
+                info.divExpected = "T" + rec.threadId + " runnable";
+                info.divActual = target == null ? "missing" : target.status.name();
+                abortLocked("divergence", info);
+                throw new RewindAbortError("divergence", info.message);
+            }
+            writeScheduleRecord(target.id, rec.decisionKind, deltaNs);
+            return target;
+        }
+
+        byte decisionKind = defaultDecisionKind;
+        long deltaNs = 0L;
+
+        List<ThreadState> runnable = collectRunnableLocked();
+        if (runnable.isEmpty()) {
+            long minWake = findMinWakeTimeLocked();
+            if (minWake != Long.MAX_VALUE) {
+                deltaNs = Math.max(0L, minWake - virtualTimeNs);
+                advanceVirtualClockLocked(deltaNs);
+                decisionKind = ScheduleCodec.KIND_CLOCK_JUMP;
+                emitEventLocked(step, "T" + activeTid, EventKind.CLOCK_JUMP, "advance", "",
+                        "delta_ns=" + deltaNs, "vtime_ns=" + virtualTimeNs);
+                runnable = collectRunnableLocked();
+            }
+        }
+
+        if (runnable.isEmpty()) {
+            detectAndAbortDeadlockLocked("T" + activeTid);
+            throw new RewindAbortError("deadlock", abortFailure.message);
+        }
+
+        ThreadState chosen;
+        if (config.strategy == Strategy.RANDOM) {
+            if (runnable.size() == 1) {
+                chosen = runnable.get(0);
+            } else {
+                chosen = runnable.get(schedRng.nextIntBound(runnable.size()));
+            }
+        } else {
+            chosen = selectPctLocked(runnable);
+        }
+
+        writeScheduleRecord(chosen.id, decisionKind, deltaNs);
+        return chosen;
+    }
+
+    private ThreadState selectPctLocked(List<ThreadState> runnable) {
+        if (!pctInitialized) {
+            pctInitialized = true;
+            long baseStep = (config.mode == Mode.FORK && config.forkFromStep != null)
+                    ? config.forkFromStep
+                    : 0L;
+            long[] horizons = {64L, 256L, 1024L, 4096L, Math.min(config.maxSteps, 16384L)};
+            int hIdx = schedRng.nextIntBound(5);
+            long h = Math.min(config.maxSteps, horizons[hIdx]);
+            if (h < 4L) h = 4L;
+            int numCp = Math.max(0, config.depth - 1);
+            changePoints = new long[numCp];
+            for (int i = 0; i < numCp; i++) {
+                changePoints[i] = baseStep + 1L + schedRng.nextBound(h);
+            }
+            Arrays.sort(changePoints);
+            lowestBand = 0L;
+            cpCursor = 0;
+        }
+
+        while (cpCursor < changePoints.length && changePoints[cpCursor] == step) {
+            ThreadState top = maxPctThread(runnable);
+            lowestBand -= 1L;
+            top.pctBand = lowestBand;
+            top.pctSubprio = 0L;
+            cpCursor++;
+        }
+        return maxPctThread(runnable);
+    }
+
+    private static ThreadState maxPctThread(List<ThreadState> runnable) {
+        ThreadState best = runnable.get(0);
+        for (int i = 1; i < runnable.size(); i++) {
+            ThreadState cand = runnable.get(i);
+            if (comparePct(cand, best) > 0) {
+                best = cand;
+            }
+        }
+        return best;
+    }
+
+    private static int comparePct(ThreadState a, ThreadState b) {
+        int c = Long.compare(a.pctBand, b.pctBand);
+        if (c != 0) return c;
+        c = Long.compareUnsigned(a.pctSubprio, b.pctSubprio);
+        if (c != 0) return c;
+        // Smaller numeric ID wins ties (Reverse(T.id))
+        return Integer.compare(b.id, a.id);
+    }
+
+    private void advanceVirtualClockLocked(long deltaNs) {
+        virtualTimeNs += deltaNs;
+        if (virtualTimeNs > config.timeoutVirtualNs) {
+            FailureInfo info = new FailureInfo();
+            info.kind = "timeout";
+            info.message = "virtual timeout exceeded (" + config.timeoutVirtualNs + "ns)";
+            info.step = step;
+            info.thread = "T" + activeTid;
+            emitEventLocked(step, info.thread, EventKind.TIMEOUT, "virtual_timeout", "", "", info.message);
+            abortLocked("timeout", info);
+            throw new RewindAbortError("timeout", info.message);
+        }
+        for (ThreadState ts : threadsById.values()) {
+            if (ts.status == ThreadStatus.BLOCKED && ts.hasTimeout && ts.wakeTimeNs <= virtualTimeNs) {
+                ts.status = ThreadStatus.RUNNABLE;
+                ts.hasTimeout = false;
+            }
+        }
+    }
+
+    private List<ThreadState> collectRunnableLocked() {
+        List<ThreadState> list = new ArrayList<>();
+        for (ThreadState ts : threadsById.values()) {
+            if (ts.status == ThreadStatus.RUNNABLE && !ts.exited) {
+                list.add(ts);
+            }
+        }
+        return list;
+    }
+
+    private boolean hasAnyTimedWaitersLocked() {
+        for (ThreadState ts : threadsById.values()) {
+            if (ts.status == ThreadStatus.BLOCKED && ts.hasTimeout && !ts.exited) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasAnyLiveThreadsLocked() {
+        for (ThreadState ts : threadsById.values()) {
+            if (!ts.exited) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private long findMinWakeTimeLocked() {
+        long min = Long.MAX_VALUE;
+        for (ThreadState ts : threadsById.values()) {
+            if (ts.status == ThreadStatus.BLOCKED && ts.hasTimeout && !ts.exited) {
+                if (ts.wakeTimeNs < min) {
+                    min = ts.wakeTimeNs;
+                }
+            }
+        }
+        return min;
+    }
+
+    private void detectAndAbortDeadlockLocked(String reporterTid) {
+        Map<String, ThreadState> resourceOwners = new LinkedHashMap<>();
+        for (VirtualMonitor mon : monitors.values()) {
+            if (mon.owner != null) {
+                resourceOwners.put(mon.id, mon.owner);
+            }
+        }
+        for (VirtualLock lock : locks.values()) {
+            if (lock.owner != null) {
+                resourceOwners.put(lock.id, lock.owner);
+            }
+        }
+        for (ThreadState ts : threadsById.values()) {
+            if (!ts.exited) {
+                resourceOwners.put(ts.tid, ts);
+            }
+        }
+
+        List<DeadlockEdge> cycle = new ArrayList<>();
+        for (ThreadState start : threadsById.values()) {
+            if (start.exited || start.waitingForResource == null) continue;
+            List<ThreadState> path = new ArrayList<>();
+            Set<Integer> seen = new LinkedHashSet<>();
+            ThreadState cur = start;
+            while (cur != null && !seen.contains(cur.id)) {
+                seen.add(cur.id);
+                path.add(cur);
+                cur = cur.waitingForResource != null ? resourceOwners.get(cur.waitingForResource) : null;
+            }
+            if (cur != null) {
+                int idx = path.indexOf(cur);
+                if (idx >= 0) {
+                    for (int i = idx; i < path.size(); i++) {
+                        ThreadState node = path.get(i);
+                        List<String> holds = new ArrayList<>(node.heldResources);
+                        Collections.sort(holds);
+                        cycle.add(new DeadlockEdge(node.tid, holds, node.waitingForResource));
+                    }
+                    break;
+                }
+            }
+        }
+
+        if (cycle.isEmpty()) {
+            for (ThreadState ts : threadsById.values()) {
+                if (!ts.exited) {
+                    List<String> holds = new ArrayList<>(ts.heldResources);
+                    Collections.sort(holds);
+                    String waits = ts.waitingForResource != null ? ts.waitingForResource : "blocked";
+                    cycle.add(new DeadlockEdge(ts.tid, holds, waits));
+                }
+            }
+        }
+
+        StringBuilder msg = new StringBuilder("deadlock detected: ");
+        for (int i = 0; i < cycle.size(); i++) {
+            if (i > 0) msg.append(" -> ");
+            DeadlockEdge e = cycle.get(i);
+            msg.append(e.thread).append(" (holds ").append(e.holds).append(", waits for ").append(e.waitsFor).append(")");
+        }
+
+        FailureInfo info = new FailureInfo();
+        info.kind = "deadlock";
+        info.message = msg.toString();
+        info.step = step;
+        info.thread = reporterTid;
+        info.deadlockCycle = cycle;
+
+        emitEventLocked(step, reporterTid, EventKind.DEADLOCK, "deadlock", "", "", info.message);
+        abortLocked("deadlock", info);
+    }
+
+    private void abortLocked(String status, FailureInfo failure) {
+        if (!aborted) {
+            aborted = true;
+            abortStatus = status;
+            abortFailure = failure;
+            schedLock.notifyAll();
+        }
+    }
+
+    private void checkAbortedLocked() {
+        if (aborted) {
+            String kind = abortFailure != null ? abortFailure.kind : abortStatus;
+            String msg = abortFailure != null ? abortFailure.message : "Run aborted";
+            throw new RewindAbortError(kind, msg);
+        }
+    }
+
+    private void writeScheduleRecord(int threadId, byte decisionKind, long clockAdvanceNs) {
+        if (scheduleWriter != null) {
+            try {
+                scheduleWriter.writeRecord(threadId, decisionKind, clockAdvanceNs);
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private void emitEventLocked(
+            long eventStep,
+            String tid,
+            EventKind kind,
+            String op,
+            String loc,
+            String res,
+            String detail
+    ) {
+        if (eventLog != null) {
+            try {
+                eventLog.append(new CanonicalEvent(eventStep, virtualTimeNs, tid, kind, op, loc, res, detail));
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private void flushLogsQuietly() {
+        try {
+            if (scheduleWriter != null) scheduleWriter.flush();
+            if (eventLog != null) eventLog.flush();
+        } catch (IOException ignored) {
+        }
+    }
+
+    public SessionResult endSession(Throwable testFailure) {
+        List<Thread> threadsToInterrupt = new ArrayList<>();
+        SessionResult result;
+        synchronized (schedLock) {
+            if (!finished) {
+                finished = true;
+                aborted = true;
+
+                // Ensure any leftover threads wake up and exit cleanly
+                for (ThreadState ts : threadsById.values()) {
+                    if (ts.id != 0 && !ts.exited) {
+                        threadsToInterrupt.add(ts.javaThread);
+                    }
+                }
+
+                String endStatus = (testFailure != null && abortFailure == null)
+                        ? classifyThrowableStatus(testFailure)
+                        : (abortFailure != null ? abortStatus : "pass");
+
+                emitEventLocked(step, "T0", EventKind.RUN_END, "session.end", "", "", "status=" + endStatus);
+                flushLogsQuietly();
+                result = buildResultLocked(testFailure);
+                closeLogsQuietly();
+                active = false;
+                currentInstance = null;
+                schedLock.notifyAll();
+            } else {
+                result = buildResultLocked(testFailure);
+                active = false;
+                currentInstance = null;
+            }
+        }
+
+        if (watchdogThread != null) {
+            watchdogThread.interrupt();
+        }
+        for (Thread t : threadsToInterrupt) {
+            t.interrupt();
+        }
+        for (Thread t : threadsToInterrupt) {
+            try {
+                t.join(200L);
+            } catch (InterruptedException ignored) {
+            }
+        }
+
+        if (config.workerResultPath != null) {
+            writeWorkerResultQuietly(config.workerResultPath, result);
+        }
+        return result;
+    }
+
+    private static String classifyThrowableStatus(Throwable t) {
+        if (t instanceof RewindAbortError) {
+            String k = ((RewindAbortError) t).getFailureKind();
+            if ("deadlock".equals(k)) return "deadlock";
+            if ("timeout".equals(k)) return "timeout";
+            if ("divergence".equals(k)) return "divergence";
+            if ("unmanaged_thread".equals(k) || "unmanaged_blocking".equals(k)) return "unmanaged_error";
+            return "error";
+        }
+        return "fail";
+    }
+
+    private SessionResult buildResultLocked(Throwable testFailure) {
+        SessionResult r = new SessionResult();
+        r.runDir = config.runDir;
+        r.steps = step;
+        r.virtualTimeNs = virtualTimeNs;
+        r.eventCount = eventLog != null ? eventLog.getEventCount() : 0L;
+        r.eventHash = eventLog != null ? eventLog.getEventHash() : "";
+        r.durationMs = Math.max(0L, (System.nanoTime() - wallStartNs) / 1_000_000L);
+
+        if (abortFailure != null) {
+            r.status = abortStatus;
+            r.exitCode = "divergence".equals(abortStatus) ? 2 : 1;
+            r.failure = abortFailure;
+        } else if (testFailure != null) {
+            r.status = classifyThrowableStatus(testFailure);
+            r.exitCode = "divergence".equals(r.status) ? 2 : 1;
+            r.failure = failureFromThrowable(testFailure);
+        } else {
+            r.status = "pass";
+            r.exitCode = 0;
+        }
+        return r;
+    }
+
+    private FailureInfo failureFromThrowable(Throwable t) {
+        FailureInfo info = new FailureInfo();
+        info.kind = (t instanceof AssertionError) ? "assertion" : "exception";
+        info.message = t.getClass().getName() + (t.getMessage() != null ? ": " + t.getMessage() : "");
+        info.step = step;
+        info.thread = "T0";
+        StackTraceElement[] stack = t.getStackTrace();
+        for (StackTraceElement el : stack) {
+            String cls = el.getClassName();
+            if (!cls.startsWith("dev.rewind.rt.")
+                    && !cls.startsWith("dev.rewind.agent.")
+                    && !cls.startsWith("dev.rewind.junit.")
+                    && !cls.startsWith("java.")
+                    && !cls.startsWith("jdk.")) {
+                info.locFile = el.getFileName() != null ? el.getFileName() : cls;
+                int lineNum = el.getLineNumber();
+                info.locLine = lineNum > 0 ? lineNum : 0;
+                info.locFunction = cls + "." + el.getMethodName();
+                break;
+            }
+        }
+        return info;
+    }
+
+    private void closeLogsQuietly() {
+        try {
+            if (scheduleWriter != null) scheduleWriter.close();
+        } catch (IOException ignored) {
+        }
+        try {
+            if (eventLog != null) eventLog.close();
+        } catch (IOException ignored) {
+        }
+    }
+
+    public static void writeWorkerResultQuietly(Path path, SessionResult result) {
+        try {
+            String json = formatWorkerResultJson(result);
+            Path parent = path.getParent();
+            if (parent != null) Files.createDirectories(parent);
+            Files.writeString(path, json, StandardCharsets.UTF_8);
+        } catch (IOException ignored) {
+        }
+    }
+
+    public static String formatWorkerResultJson(SessionResult r) {
+        StringBuilder sb = new StringBuilder(256);
+        sb.append("{");
+        sb.append("\"status\":");
+        EventLog.appendJsonString(sb, r.status);
+        sb.append(",\"exitCode\":").append(r.exitCode);
+        sb.append(",\"steps\":").append(Long.toUnsignedString(r.steps));
+        sb.append(",\"virtualTimeNs\":").append(Long.toUnsignedString(r.virtualTimeNs));
+        sb.append(",\"eventCount\":").append(Long.toUnsignedString(r.eventCount));
+        sb.append(",\"eventHash\":");
+        EventLog.appendJsonString(sb, r.eventHash);
+        sb.append(",\"durationMs\":").append(r.durationMs);
+        sb.append(",\"failure\":");
+        if (r.failure == null) {
+            sb.append("null");
+        } else {
+            FailureInfo f = r.failure;
+            sb.append("{");
+            sb.append("\"kind\":");
+            EventLog.appendJsonString(sb, f.kind);
+            sb.append(",\"message\":");
+            EventLog.appendJsonString(sb, f.message);
+            sb.append(",\"step\":").append(f.step == null ? "null" : Long.toUnsignedString(f.step));
+            sb.append(",\"thread\":");
+            if (f.thread == null) sb.append("null"); else EventLog.appendJsonString(sb, f.thread);
+            sb.append(",\"location\":");
+            if (f.locFile == null && f.locFunction == null) {
+                sb.append("null");
+            } else {
+                sb.append("{");
+                sb.append("\"file\":");
+                EventLog.appendJsonString(sb, f.locFile == null ? "" : f.locFile);
+                sb.append(",\"line\":").append(f.locLine == null ? 0 : f.locLine);
+                sb.append(",\"function\":");
+                EventLog.appendJsonString(sb, f.locFunction == null ? "" : f.locFunction);
+                sb.append("}");
+            }
+            sb.append(",\"deadlock\":");
+            if (f.deadlockCycle == null) {
+                sb.append("null");
+            } else {
+                sb.append("{\"cycle\":[");
+                for (int i = 0; i < f.deadlockCycle.size(); i++) {
+                    if (i > 0) sb.append(",");
+                    DeadlockEdge e = f.deadlockCycle.get(i);
+                    sb.append("{\"thread\":");
+                    EventLog.appendJsonString(sb, e.thread);
+                    sb.append(",\"holds\":[");
+                    for (int j = 0; j < e.holds.size(); j++) {
+                        if (j > 0) sb.append(",");
+                        EventLog.appendJsonString(sb, e.holds.get(j));
+                    }
+                    sb.append("],\"waitsFor\":");
+                    EventLog.appendJsonString(sb, e.waitsFor);
+                    sb.append("}");
+                }
+                sb.append("]}");
+            }
+            sb.append(",\"divergence\":");
+            if (f.divStep == null) {
+                sb.append("null");
+            } else {
+                sb.append("{\"step\":").append(f.divStep);
+                sb.append(",\"expected\":");
+                EventLog.appendJsonString(sb, f.divExpected == null ? "" : f.divExpected);
+                sb.append(",\"actual\":");
+                EventLog.appendJsonString(sb, f.divActual == null ? "" : f.divActual);
+                sb.append("}");
+            }
+            sb.append("}");
+        }
+        sb.append("}\n");
+        return sb.toString();
+    }
+}

@@ -1,0 +1,25 @@
+# Rust / Cargo
+target/
+
+# Rewind stores & runtimes
+.rewind/
+.rewind-rt/
+**/.rewind/
+**/.rewind-rt/
+
+# Gradle / JVM
+**/build/
+**/.gradle/
+**/.kotlin/
+
+# Python / uv / pytest
+**/.venv/
+**/__pycache__/
+**/.pytest_cache/
+**/*.egg-info/
+
+# Bazel convenience symlinks
+examples/bazel-project/bazel-*
+
+# OS
+.DS_Store

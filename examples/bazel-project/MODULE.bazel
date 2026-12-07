@@ -1,0 +1,18 @@
+module(
+    name = "rewind_bazel_example",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rules_rewind", version = "0.1.0")
+bazel_dep(name = "rules_python", version = "1.7.0")
+
+local_path_override(
+    module_name = "rules_rewind",
+    path = "../../bazel/rules_rewind",
+)
+
+python = use_extension("@rules_python//python/extensions:python.bzl", "python")
+python.toolchain(
+    is_default = True,
+    python_version = "3.12",
+)

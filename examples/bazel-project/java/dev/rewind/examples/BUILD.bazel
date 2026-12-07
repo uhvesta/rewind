@@ -1,0 +1,54 @@
+load("@rules_rewind//rewind:defs.bzl", "rewind_java_binary", "rewind_java_test")
+
+rewind_java_test(
+    name = "counter_test",
+    srcs = ["CounterExample.java"],
+    seeds = 20,
+    shard_count = 2,
+    target = "dev.rewind.examples.CounterExample#counterFixed",
+)
+
+rewind_java_test(
+    name = "transfer_test",
+    srcs = ["TransferExample.java"],
+    seeds = 20,
+    target = "dev.rewind.examples.TransferExample#transferFixed",
+)
+
+rewind_java_test(
+    name = "timeout_test",
+    srcs = ["TimeoutExample.java"],
+    seeds = 20,
+    target = "dev.rewind.examples.TimeoutExample#timeoutFixed",
+)
+
+rewind_java_test(
+    name = "counter_buggy_test",
+    srcs = ["CounterExample.java"],
+    seeds = 30,
+    tags = ["manual"],
+    target = "dev.rewind.examples.CounterExample#counterBuggy",
+)
+
+rewind_java_test(
+    name = "transfer_buggy_test",
+    srcs = ["TransferExample.java"],
+    seeds = 50,
+    tags = ["manual"],
+    target = "dev.rewind.examples.TransferExample#transferBuggy",
+)
+
+rewind_java_test(
+    name = "timeout_buggy_test",
+    srcs = ["TimeoutExample.java"],
+    seeds = 30,
+    tags = ["manual"],
+    target = "dev.rewind.examples.TimeoutExample#timeoutBuggy",
+)
+
+rewind_java_binary(
+    name = "counter_bin",
+    srcs = ["CounterExample.java"],
+    seed = 42,
+    target = "dev.rewind.examples.CounterExample",
+)

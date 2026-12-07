@@ -1,0 +1,26 @@
+[project]
+name = "py-uv-example"
+version = "0.1.0"
+description = "Hermetic uv + pytest examples for rewindpy"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "rewindpy",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.uv.sources]
+rewindpy = { path = "../../python", editable = true }
+
+[tool.rewindpy]
+runner = "pytest"
+preempt_on = "line"
+strategy = "pct"
+depth = 3
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

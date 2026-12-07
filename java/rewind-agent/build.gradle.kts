@@ -1,0 +1,69 @@
+plugins {
+    `java-library`
+    id("com.gradleup.shadow") version "8.3.6"
+}
+
+java {
+    toolchain {
+        languageVersion.set(JavaLanguageVersion.of(17))
+    }
+}
+
+dependencies {
+    implementation("org.ow2.asm:asm:9.7")
+    implementation("org.ow2.asm:asm-commons:9.7")
+    implementation("org.ow2.asm:asm-tree:9.7")
+
+    compileOnly("org.junit.jupiter:junit-jupiter-api:5.11.3")
+    compileOnly("org.junit.platform:junit-platform-launcher:1.11.3")
+    compileOnly("junit:junit:4.13.2")
+
+    testImplementation("org.junit.jupiter:junit-jupiter:5.11.3")
+    testImplementation("junit:junit:4.13.2")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+}
+
+tasks.jar {
+    manifest {
+        attributes(
+            "Premain-Class" to "dev.rewind.agent.RewindAgent",
+            "Can-Redefine-Classes" to "false",
+            "Can-Retransform-Classes" to "false"
+        )
+    }
+}
+
+tasks.shadowJar {
+    archiveBaseName.set("rewind-agent")
+    archiveVersion.set("")
+    archiveClassifier.set("all")
+    exclude("dev/rewind/junit/**")
+    exclude("META-INF/services/org.junit.jupiter.api.extension.Extension")
+    relocate("org.objectweb.asm", "dev.rewind.shaded.asm")
+    manifest {
+        attributes(
+            "Premain-Class" to "dev.rewind.agent.RewindAgent",
+            "Can-Redefine-Classes" to "false",
+            "Can-Retransform-Classes" to "false"
+        )
+    }
+}
+
+val junitJar by tasks.registering(Jar::class) {
+    dependsOn(tasks.classes)
+    archiveBaseName.set("rewind-junit")
+    archiveVersion.set("")
+    archiveClassifier.set("")
+    from(sourceSets.main.get().output) {
+        include("dev/rewind/junit/**")
+        include("META-INF/services/org.junit.jupiter.api.extension.Extension")
+    }
+}
+
+tasks.build {
+    dependsOn(tasks.shadowJar, junitJar)
+}
+
+tasks.test {
+    useJUnitPlatform()
+}

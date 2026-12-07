@@ -1,0 +1,459 @@
+package dev.rewind.rt;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.List;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionHandler;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Condition;
+
+/**
+ * Cooperative ThreadPoolExecutor subclass backed by RewindThread workers and
+ * RewindReentrantLock/Condition so thread pools execute deterministically under RewindScheduler.
+ */
+public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
+    private final RewindReentrantLock lock = new RewindReentrantLock();
+    private final Condition taskAvailable = lock.newCondition();
+    private final Condition terminatedCond = lock.newCondition();
+    private final BlockingQueue<Runnable> workQueue;
+    private final Deque<Runnable> handoffQueue = new ArrayDeque<>();
+    private final List<Thread> workers = new ArrayList<>();
+
+    private volatile int corePoolSize;
+    private volatile int maximumPoolSize;
+    private volatile ThreadFactory threadFactory;
+    private volatile RejectedExecutionHandler rejectedHandler;
+
+    private boolean shutdown = false;
+    private boolean shutdownNow = false;
+    private int activeCount = 0;
+    private int idleWorkers = 0;
+    private int largestPoolSize = 0;
+    private long completedTaskCount = 0L;
+
+    public RewindThreadPoolExecutor(
+            int corePoolSize,
+            int maximumPoolSize,
+            long keepAliveTime,
+            TimeUnit unit,
+            BlockingQueue<Runnable> workQueue) {
+        this(corePoolSize, maximumPoolSize, keepAliveTime, unit, workQueue,
+                Executors.defaultThreadFactory(), new AbortPolicy());
+    }
+
+    public RewindThreadPoolExecutor(
+            int corePoolSize,
+            int maximumPoolSize,
+            long keepAliveTime,
+            TimeUnit unit,
+            BlockingQueue<Runnable> workQueue,
+            ThreadFactory threadFactory) {
+        this(corePoolSize, maximumPoolSize, keepAliveTime, unit, workQueue,
+                threadFactory, new AbortPolicy());
+    }
+
+    public RewindThreadPoolExecutor(
+            int corePoolSize,
+            int maximumPoolSize,
+            long keepAliveTime,
+            TimeUnit unit,
+            BlockingQueue<Runnable> workQueue,
+            RejectedExecutionHandler handler) {
+        this(corePoolSize, maximumPoolSize, keepAliveTime, unit, workQueue,
+                Executors.defaultThreadFactory(), handler);
+    }
+
+    public RewindThreadPoolExecutor(
+            int corePoolSize,
+            int maximumPoolSize,
+            long keepAliveTime,
+            TimeUnit unit,
+            BlockingQueue<Runnable> workQueue,
+            ThreadFactory threadFactory,
+            RejectedExecutionHandler handler) {
+        super(corePoolSize, maximumPoolSize, keepAliveTime, unit, workQueue, threadFactory, handler);
+        this.corePoolSize = corePoolSize;
+        this.maximumPoolSize = maximumPoolSize;
+        this.workQueue = workQueue;
+        this.threadFactory = threadFactory;
+        this.rejectedHandler = handler;
+    }
+
+    @Override
+    public void execute(Runnable command) {
+        if (command == null) throw new NullPointerException();
+        boolean rejected = false;
+        lock.lock();
+        try {
+            if (shutdown) {
+                rejected = true;
+            } else if (workers.size() < corePoolSize) {
+                spawnWorkerLocked(command);
+            } else if (workQueue instanceof SynchronousQueue) {
+                if (idleWorkers > 0) {
+                    handoffQueue.addLast(command);
+                    taskAvailable.signal();
+                } else if (workers.size() < maximumPoolSize) {
+                    spawnWorkerLocked(command);
+                } else {
+                    rejected = true;
+                }
+            } else if (workQueue.offer(command)) {
+                if (workers.isEmpty() && maximumPoolSize > 0) {
+                    spawnWorkerLocked(null);
+                } else {
+                    taskAvailable.signal();
+                }
+            } else if (workers.size() < maximumPoolSize) {
+                spawnWorkerLocked(command);
+            } else {
+                rejected = true;
+            }
+        } finally {
+            lock.unlock();
+        }
+        if (rejected) {
+            rejectedHandler.rejectedExecution(command, this);
+        }
+    }
+
+    private void spawnWorkerLocked(Runnable firstTask) {
+        final Runnable initial = firstTask;
+        Runnable loop = () -> workerLoop(initial);
+        Thread t = threadFactory != null ? threadFactory.newThread(loop) : null;
+        if (t == null) {
+            t = new RewindThread(loop, "rewind-tpe-" + (workers.size() + 1));
+        } else if (!(t instanceof RewindThread)) {
+            RewindThread rt = new RewindThread(loop, t.getName());
+            rt.setDaemon(t.isDaemon());
+            if (t.getUncaughtExceptionHandler() != null) {
+                rt.setUncaughtExceptionHandler(t.getUncaughtExceptionHandler());
+            }
+            t = rt;
+        }
+        workers.add(t);
+        if (workers.size() > largestPoolSize) {
+            largestPoolSize = workers.size();
+        }
+        t.start();
+    }
+
+    private void workerLoop(Runnable firstTask) {
+        Runnable task = firstTask;
+        boolean countedActive = false;
+        try {
+            while (true) {
+                if (task == null) {
+                    lock.lock();
+                    try {
+                        if (countedActive) {
+                            activeCount--;
+                            countedActive = false;
+                        }
+                        while (true) {
+                            task = pollTaskLocked();
+                            if (task != null) {
+                                activeCount++;
+                                countedActive = true;
+                                break;
+                            }
+                            if (shutdownNow || (shutdown && isQueuesEmptyLocked())) {
+                                return;
+                            }
+                            idleWorkers++;
+                            try {
+                                taskAvailable.await();
+                            } catch (InterruptedException e) {
+                                if (shutdownNow || (shutdown && isQueuesEmptyLocked())) {
+                                    return;
+                                }
+                            } finally {
+                                idleWorkers--;
+                            }
+                        }
+                    } finally {
+                        lock.unlock();
+                    }
+                } else {
+                    lock.lock();
+                    try {
+                        activeCount++;
+                        countedActive = true;
+                    } finally {
+                        lock.unlock();
+                    }
+                }
+
+                Throwable thrown = null;
+                try {
+                    beforeExecute(Thread.currentThread(), task);
+                    try {
+                        task.run();
+                    } catch (Throwable t) {
+                        thrown = t;
+                        throw t;
+                    } finally {
+                        afterExecute(task, thrown);
+                    }
+                } finally {
+                    task = null;
+                    lock.lock();
+                    try {
+                        completedTaskCount++;
+                    } finally {
+                        lock.unlock();
+                    }
+                }
+            }
+        } finally {
+            lock.lock();
+            try {
+                if (countedActive) {
+                    activeCount--;
+                }
+                workers.remove(Thread.currentThread());
+                if (shutdown && workers.isEmpty() && isQueuesEmptyLocked()) {
+                    terminatedCond.signalAll();
+                    terminated();
+                }
+            } finally {
+                lock.unlock();
+            }
+        }
+    }
+
+    private Runnable pollTaskLocked() {
+        Runnable r = handoffQueue.pollFirst();
+        if (r != null) return r;
+        return workQueue.poll();
+    }
+
+    private boolean isQueuesEmptyLocked() {
+        return handoffQueue.isEmpty() && workQueue.isEmpty();
+    }
+
+    @Override
+    public void shutdown() {
+        lock.lock();
+        try {
+            shutdown = true;
+            taskAvailable.signalAll();
+            if (workers.isEmpty() && isQueuesEmptyLocked()) {
+                terminatedCond.signalAll();
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public List<Runnable> shutdownNow() {
+        lock.lock();
+        try {
+            shutdown = true;
+            shutdownNow = true;
+            List<Runnable> remaining = new ArrayList<>(handoffQueue);
+            handoffQueue.clear();
+            workQueue.drainTo(remaining);
+            taskAvailable.signalAll();
+            for (Thread w : workers) {
+                w.interrupt();
+            }
+            if (workers.isEmpty()) {
+                terminatedCond.signalAll();
+            }
+            return remaining;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public boolean isShutdown() {
+        lock.lock();
+        try {
+            return shutdown;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public boolean isTerminating() {
+        lock.lock();
+        try {
+            return shutdown && !(workers.isEmpty() && isQueuesEmptyLocked());
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public boolean isTerminated() {
+        lock.lock();
+        try {
+            return shutdown && workers.isEmpty() && isQueuesEmptyLocked();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+        long nanos = unit.toNanos(timeout);
+        lock.lock();
+        try {
+            while (!(shutdown && workers.isEmpty() && isQueuesEmptyLocked())) {
+                if (nanos <= 0L) return false;
+                nanos = terminatedCond.awaitNanos(nanos);
+            }
+            return true;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public BlockingQueue<Runnable> getQueue() {
+        return workQueue;
+    }
+
+    @Override
+    public boolean remove(Runnable task) {
+        lock.lock();
+        try {
+            boolean removed = handoffQueue.remove(task) || workQueue.remove(task);
+            return removed;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public void purge() {
+        // No-op: FutureTasks are cleaned up directly on execution
+    }
+
+    @Override
+    public int getPoolSize() {
+        lock.lock();
+        try {
+            return workers.size();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public int getActiveCount() {
+        lock.lock();
+        try {
+            return activeCount;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public int getLargestPoolSize() {
+        lock.lock();
+        try {
+            return largestPoolSize;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public long getCompletedTaskCount() {
+        lock.lock();
+        try {
+            return completedTaskCount;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public long getTaskCount() {
+        lock.lock();
+        try {
+            return completedTaskCount + activeCount + handoffQueue.size() + workQueue.size();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public int getCorePoolSize() {
+        return corePoolSize;
+    }
+
+    @Override
+    public void setCorePoolSize(int corePoolSize) {
+        if (corePoolSize < 0) throw new IllegalArgumentException();
+        this.corePoolSize = corePoolSize;
+    }
+
+    @Override
+    public int getMaximumPoolSize() {
+        return maximumPoolSize;
+    }
+
+    @Override
+    public void setMaximumPoolSize(int maximumPoolSize) {
+        if (maximumPoolSize <= 0 || maximumPoolSize < corePoolSize) throw new IllegalArgumentException();
+        this.maximumPoolSize = maximumPoolSize;
+    }
+
+    @Override
+    public ThreadFactory getThreadFactory() {
+        return threadFactory;
+    }
+
+    @Override
+    public void setThreadFactory(ThreadFactory threadFactory) {
+        if (threadFactory == null) throw new NullPointerException();
+        this.threadFactory = threadFactory;
+    }
+
+    @Override
+    public RejectedExecutionHandler getRejectedExecutionHandler() {
+        return rejectedHandler;
+    }
+
+    @Override
+    public void setRejectedExecutionHandler(RejectedExecutionHandler handler) {
+        if (handler == null) throw new NullPointerException();
+        this.rejectedHandler = handler;
+    }
+
+    @Override
+    public boolean prestartCoreThread() {
+        lock.lock();
+        try {
+            if (workers.size() < corePoolSize && !shutdown) {
+                spawnWorkerLocked(null);
+                return true;
+            }
+            return false;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public int prestartAllCoreThreads() {
+        int n = 0;
+        while (prestartCoreThread()) {
+            n++;
+        }
+        return n;
+    }
+}

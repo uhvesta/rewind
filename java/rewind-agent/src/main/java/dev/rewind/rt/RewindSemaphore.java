@@ -1,0 +1,246 @@
+package dev.rewind.rt;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Deque;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Condition;
+
+/**
+ * Cooperative Semaphore subclass backed by RewindReentrantLock and Condition
+ * so permit acquisition and release execute deterministically under RewindScheduler.
+ */
+public class RewindSemaphore extends Semaphore {
+    private final RewindReentrantLock lock;
+    private final Condition cond;
+    private final boolean fair;
+    private int permits;
+    private final Deque<Thread> waiters = new ArrayDeque<>();
+
+    public RewindSemaphore(int permits) {
+        this(permits, false);
+    }
+
+    public RewindSemaphore(int permits, boolean fair) {
+        super(Math.max(0, permits), fair);
+        this.fair = fair;
+        this.permits = permits;
+        this.lock = new RewindReentrantLock(fair);
+        this.cond = lock.newCondition();
+    }
+
+    @Override
+    public void acquire() throws InterruptedException {
+        acquire(1);
+    }
+
+    @Override
+    public void acquire(int permits) throws InterruptedException {
+        if (permits < 0) throw new IllegalArgumentException();
+        if (Thread.interrupted()) throw new InterruptedException();
+        lock.lockInterruptibly();
+        Thread me = Thread.currentThread();
+        boolean enqueued = false;
+        try {
+            while (this.permits < permits || (fair && !waiters.isEmpty() && waiters.peekFirst() != me)) {
+                if (!enqueued) {
+                    waiters.addLast(me);
+                    enqueued = true;
+                }
+                cond.await();
+            }
+            this.permits -= permits;
+        } finally {
+            if (enqueued) {
+                waiters.remove(me);
+                if (this.permits > 0 && !waiters.isEmpty()) {
+                    cond.signalAll();
+                }
+            }
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public void acquireUninterruptibly() {
+        acquireUninterruptibly(1);
+    }
+
+    @Override
+    public void acquireUninterruptibly(int permits) {
+        if (permits < 0) throw new IllegalArgumentException();
+        boolean interrupted = false;
+        lock.lock();
+        Thread me = Thread.currentThread();
+        boolean enqueued = false;
+        try {
+            while (this.permits < permits || (fair && !waiters.isEmpty() && waiters.peekFirst() != me)) {
+                if (!enqueued) {
+                    waiters.addLast(me);
+                    enqueued = true;
+                }
+                try {
+                    cond.await();
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+            this.permits -= permits;
+        } finally {
+            if (enqueued) {
+                waiters.remove(me);
+                if (this.permits > 0 && !waiters.isEmpty()) {
+                    cond.signalAll();
+                }
+            }
+            lock.unlock();
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    @Override
+    public boolean tryAcquire() {
+        return tryAcquire(1);
+    }
+
+    @Override
+    public boolean tryAcquire(int permits) {
+        if (permits < 0) throw new IllegalArgumentException();
+        lock.lock();
+        try {
+            if (this.permits >= permits) {
+                this.permits -= permits;
+                return true;
+            }
+            return false;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public boolean tryAcquire(long timeout, TimeUnit unit) throws InterruptedException {
+        return tryAcquire(1, timeout, unit);
+    }
+
+    @Override
+    public boolean tryAcquire(int permits, long timeout, TimeUnit unit) throws InterruptedException {
+        if (permits < 0) throw new IllegalArgumentException();
+        if (Thread.interrupted()) throw new InterruptedException();
+        long nanos = unit.toNanos(timeout);
+        lock.lockInterruptibly();
+        Thread me = Thread.currentThread();
+        boolean enqueued = false;
+        try {
+            while (this.permits < permits || (fair && !waiters.isEmpty() && waiters.peekFirst() != me)) {
+                if (nanos <= 0L) {
+                    return false;
+                }
+                if (!enqueued) {
+                    waiters.addLast(me);
+                    enqueued = true;
+                }
+                nanos = cond.awaitNanos(nanos);
+            }
+            this.permits -= permits;
+            return true;
+        } finally {
+            if (enqueued) {
+                waiters.remove(me);
+                if (this.permits > 0 && !waiters.isEmpty()) {
+                    cond.signalAll();
+                }
+            }
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public void release() {
+        release(1);
+    }
+
+    @Override
+    public void release(int permits) {
+        if (permits < 0) throw new IllegalArgumentException();
+        lock.lock();
+        try {
+            this.permits += permits;
+            if (!waiters.isEmpty()) {
+                cond.signalAll();
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public int availablePermits() {
+        lock.lock();
+        try {
+            return permits;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public int drainPermits() {
+        lock.lock();
+        try {
+            int p = permits;
+            permits = 0;
+            return p;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    protected void reducePermits(int reduction) {
+        if (reduction < 0) throw new IllegalArgumentException();
+        lock.lock();
+        try {
+            permits -= reduction;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public boolean isFair() {
+        return fair;
+    }
+
+    public boolean rewindHasQueuedThreads() {
+        lock.lock();
+        try {
+            return !waiters.isEmpty();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public int rewindGetQueueLength() {
+        lock.lock();
+        try {
+            return waiters.size();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    protected Collection<Thread> getQueuedThreads() {
+        lock.lock();
+        try {
+            return new ArrayList<>(waiters);
+        } finally {
+            lock.unlock();
+        }
+    }
+}

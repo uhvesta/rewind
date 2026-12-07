@@ -1,0 +1,141 @@
+use anyhow::Result;
+use rewind_core::runner::{RunRequest, WorkerAdapter, WorkerCommand};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug)]
+pub struct JvmWorker {
+    pub java_exe: PathBuf,
+    pub agent_jar: PathBuf,
+    pub classpath: String,
+    pub jvm_args: Vec<String>,
+    pub junit_mode: bool,
+    pub work_dir: PathBuf,
+}
+
+impl WorkerAdapter for JvmWorker {
+    fn build_command(
+        &self,
+        _req: &RunRequest,
+        _run_dir: &Path,
+        _config_path: &Path,
+    ) -> Result<WorkerCommand> {
+        let mut args = Vec::new();
+        args.push(format!("-javaagent:{}", self.agent_jar.display()));
+        if self.junit_mode {
+            args.push("-Drewind.junit=true".to_string());
+        }
+        let has_tiered_flag = self.jvm_args.iter().any(|arg| {
+            arg.starts_with("-XX:Tiered")
+                || arg.starts_with("-XX:+Tiered")
+                || arg.starts_with("-XX:-Tiered")
+        });
+        if !has_tiered_flag {
+            args.push("-XX:TieredStopAtLevel=1".to_string());
+        }
+        for jvm_arg in &self.jvm_args {
+            args.push(jvm_arg.clone());
+        }
+        args.push("-cp".to_string());
+        args.push(self.classpath.clone());
+        args.push("dev.rewind.agent.RewindRunner".to_string());
+
+        Ok(WorkerCommand {
+            program: self.java_exe.to_string_lossy().into_owned(),
+            args,
+            env: Vec::new(),
+            cwd: Some(self.work_dir.clone()),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rewind_core::runner::RunMode;
+    use rewind_core::schema::{RuntimeKind, StrategyKind};
+
+    #[test]
+    fn jvm_worker_builds_javaagent_and_rewind_runner_cmd() {
+        let worker = JvmWorker {
+            java_exe: PathBuf::from("/usr/bin/java"),
+            agent_jar: PathBuf::from("/opt/rewind-agent-all.jar"),
+            classpath: "/tmp/classes:/opt/rewind-agent-all.jar".to_string(),
+            jvm_args: vec!["-Xmx256m".to_string()],
+            junit_mode: false,
+            work_dir: PathBuf::from("/tmp/proj"),
+        };
+        let req = RunRequest {
+            runtime: RuntimeKind::Jvm,
+            target: "dev.rewind.examples.CounterTest#test".to_string(),
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 7,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 30_000_000_000,
+            debug: false,
+            inputs_hash: "sha256:00".to_string(),
+            runtime_version: "17.0.5".to_string(),
+            unmanaged_block_ms: 2000,
+            target_kind: "method".to_string(),
+            preempt_on: "line".to_string(),
+        };
+        let cmd = worker
+            .build_command(&req, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .unwrap();
+        assert_eq!(cmd.program, "/usr/bin/java");
+        assert_eq!(
+            cmd.args,
+            vec![
+                "-javaagent:/opt/rewind-agent-all.jar",
+                "-XX:TieredStopAtLevel=1",
+                "-Xmx256m",
+                "-cp",
+                "/tmp/classes:/opt/rewind-agent-all.jar",
+                "dev.rewind.agent.RewindRunner",
+            ]
+        );
+    }
+
+    #[test]
+    fn jvm_worker_respects_user_tiered_flag() {
+        let worker = JvmWorker {
+            java_exe: PathBuf::from("/usr/bin/java"),
+            agent_jar: PathBuf::from("/opt/rewind-agent-all.jar"),
+            classpath: "/tmp/classes:/opt/rewind-agent-all.jar".to_string(),
+            jvm_args: vec!["-XX:TieredStopAtLevel=4".to_string(), "-Xmx256m".to_string()],
+            junit_mode: false,
+            work_dir: PathBuf::from("/tmp/proj"),
+        };
+        let req = RunRequest {
+            runtime: RuntimeKind::Jvm,
+            target: "dev.rewind.examples.CounterTest#test".to_string(),
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 7,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 30_000_000_000,
+            debug: false,
+            inputs_hash: "sha256:00".to_string(),
+            runtime_version: "17.0.5".to_string(),
+            unmanaged_block_ms: 2000,
+            target_kind: "method".to_string(),
+            preempt_on: "line".to_string(),
+        };
+        let cmd = worker
+            .build_command(&req, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .unwrap();
+        assert_eq!(
+            cmd.args,
+            vec![
+                "-javaagent:/opt/rewind-agent-all.jar",
+                "-XX:TieredStopAtLevel=4",
+                "-Xmx256m",
+                "-cp",
+                "/tmp/classes:/opt/rewind-agent-all.jar",
+                "dev.rewind.agent.RewindRunner",
+            ]
+        );
+    }
+}

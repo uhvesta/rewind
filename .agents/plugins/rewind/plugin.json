@@ -1,0 +1,26 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "rewind",
+  "displayName": "Rewind Deterministic Concurrency Debugger",
+  "version": "0.1.0",
+  "description": "Deterministic replay, deciding-step binary search, and Gradle build-order search for Java/JVM/Gradle and Python/uv projects.",
+  "author": {
+    "name": "Rewind Contributors"
+  },
+  "keywords": [
+    "concurrency",
+    "deterministic",
+    "flaky-tests",
+    "jvm",
+    "gradle",
+    "python",
+    "uv",
+    "pytest",
+    "mcp"
+  ],
+  "suggestedPrompts": [
+    "Reproduce this flaky test with rewind_check and pinpoint its decidingStep with rewind_where.",
+    "Check this multi-project Gradle build across 10 task-order seeds using rewind_gradle_check_build.",
+    "Verify my concurrency fix across 200 PCT seeds and confirm exact SHA-256 eventHash replay."
+  ]
+}
