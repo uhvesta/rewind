@@ -4,7 +4,8 @@ use clap::Args;
 use rewind_core::analysis::{analyze_failure, AnalysisResult};
 use rewind_core::events::format_event_summary;
 use rewind_core::runner::{
-    execute_check_batch, execute_single_run, write_junit_xml, RunMode, RunRequest, WorkerAdapter,
+    execute_check_batch, execute_single_run, write_junit_xml, CheckBatchResult, RunMode,
+    RunRequest, WorkerAdapter,
 };
 use rewind_core::schema::{CanonicalEvent, EventKind, RunRecord, RunStatus, RuntimeKind, StrategyKind};
 use rewind_core::store::{resolve_store_dir, RunStore};
@@ -128,13 +129,10 @@ fn handle_check(args: &CheckArgs, backend: &dyn CliBackend) -> Result<i32> {
         write_junit_xml(junit_path, &ctx.target, &batch.records)?;
     }
 
-    let total = batch.records.len();
     let failed_count = batch.failed_runs.len();
-    let passed_count = total - failed_count;
 
-    let first_failure = batch.failed_runs.first();
     let analysis = if !args.no_analyze {
-        if let Some(fail_rec) = first_failure {
+        if let Some(fail_rec) = batch.failed_runs.first() {
             let (_, fail_dir) = store.resolve_run(&fail_rec.run_id)?;
             Some(analyze_failure(
                 &store,
@@ -152,72 +150,152 @@ fn handle_check(args: &CheckArgs, backend: &dyn CliBackend) -> Result<i32> {
         None
     };
 
-    if args.json {
+    {
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        write_check_output(
+            &batch,
+            analysis.as_ref(),
+            backend.tool_name(),
+            args.json,
+            &mut out,
+        )?;
+    }
+
+    Ok(if failed_count == 0 { 0 } else { 1 })
+}
+
+fn write_check_output(
+    batch: &CheckBatchResult,
+    analysis: Option<&AnalysisResult>,
+    tool_name: &str,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    let total = batch.records.len();
+    let failed_count = batch.failed_runs.len();
+    let passed_count = total - failed_count;
+    let first_failure = batch.failed_runs.first();
+
+    if json {
         let payload = CheckJsonOutput {
             total_schedules: total,
             passed: passed_count,
             failed: failed_count,
             first_failure,
-            analysis: analysis.as_ref(),
+            analysis,
             retained_passing: &batch.retained_passing,
             failed_runs: &batch.failed_runs,
         };
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        write_line_ignoring_broken_pipe(
+            out,
+            format_args!("{}", serde_json::to_string_pretty(&payload)?),
+        )?;
     } else if let Some(fail_rec) = first_failure {
-        println!(
-            "{total} schedules: {passed_count} passed, {failed_count} failed (first failure: seed {}, run {})",
-            fail_rec.seed, fail_rec.run_id
-        );
-        if let Some(failure) = &fail_rec.failure {
-            println!("failure [{}]: {}", failure.kind, failure.message);
-            if let Some(dl) = &failure.deadlock {
-                let chain: Vec<String> = dl
-                    .cycle
-                    .iter()
-                    .map(|e| format!("{} (holds [{}], waits_for {})", e.thread, e.holds.join(","), e.waits_for))
-                    .collect();
-                println!("deadlock cycle: {}", chain.join(" -> "));
-            }
-        }
-        if let Some(an) = &analysis {
-            if let Some(ds) = an.deciding_step {
-                if let Some(ev) = &an.deciding_event {
-                    let loc = if ev.loc.is_empty() { "<unknown>" } else { &ev.loc };
-                    let detail = if ev.detail.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" {}", ev.detail)
-                    };
-                    println!(
-                        "step {} decides it: {} at {} {}{}",
-                        ds, ev.tid, loc, ev.op, detail
-                    );
-                } else {
-                    println!("step {ds} decides it");
+        let mut keep_writing = write_line_ignoring_broken_pipe(
+            out,
+            format_args!(
+                "{total} schedules: {passed_count} passed, {failed_count} failed (first failure: seed {}, run {})",
+                fail_rec.seed, fail_rec.run_id
+            ),
+        )?;
+        if keep_writing {
+            if let Some(failure) = &fail_rec.failure {
+                keep_writing = write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!("failure [{}]: {}", failure.kind, failure.message),
+                )?;
+                if keep_writing {
+                    if let Some(dl) = &failure.deadlock {
+                        let chain: Vec<String> = dl
+                            .cycle
+                            .iter()
+                            .map(|e| {
+                                format!(
+                                    "{} (holds [{}], waits_for {})",
+                                    e.thread,
+                                    e.holds.join(","),
+                                    e.waits_for
+                                )
+                            })
+                            .collect();
+                        keep_writing = write_line_ignoring_broken_pipe(
+                            out,
+                            format_args!("deadlock cycle: {}", chain.join(" -> ")),
+                        )?;
+                    }
                 }
-            } else if let Some((lo, hi)) = an.deciding_range {
-                println!("steps {lo}..={hi} decide it");
-            }
-            if let Some(div) = &an.first_divergence {
-                println!(
-                    "first divergence from passing run {} at step {}: expected [{}], actual [{}]",
-                    div.passing_run_id, div.step, div.expected, div.actual
-                );
-            }
-            if let (Some(pid), Some(pstep)) = (&an.passing_fork_run_id, an.passing_fork_step) {
-                println!(
-                    "passing fork at step {pstep}: run {pid} ({} fork {} --from {pstep})",
-                    backend.tool_name(),
-                    fail_rec.run_id
-                );
             }
         }
-        println!("replay with: {} replay {}", backend.tool_name(), fail_rec.run_id);
+        if keep_writing {
+            if let Some(an) = analysis {
+                if let Some(ds) = an.deciding_step {
+                    if let Some(ev) = &an.deciding_event {
+                        let loc = if ev.loc.is_empty() { "<unknown>" } else { &ev.loc };
+                        let detail = if ev.detail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" {}", ev.detail)
+                        };
+                        keep_writing = write_line_ignoring_broken_pipe(
+                            out,
+                            format_args!(
+                                "step {} decides it: {} at {} {}{}",
+                                ds, ev.tid, loc, ev.op, detail
+                            ),
+                        )?;
+                    } else {
+                        keep_writing = write_line_ignoring_broken_pipe(
+                            out,
+                            format_args!("step {ds} decides it"),
+                        )?;
+                    }
+                } else if let Some((lo, hi)) = an.deciding_range {
+                    keep_writing = write_line_ignoring_broken_pipe(
+                        out,
+                        format_args!("steps {lo}..={hi} decide it"),
+                    )?;
+                }
+                if keep_writing {
+                    if let Some(div) = &an.first_divergence {
+                        keep_writing = write_line_ignoring_broken_pipe(
+                            out,
+                            format_args!(
+                                "first divergence from passing run {} at step {}: expected [{}], actual [{}]",
+                                div.passing_run_id, div.step, div.expected, div.actual
+                            ),
+                        )?;
+                    }
+                }
+                if keep_writing {
+                    if let (Some(pid), Some(pstep)) =
+                        (&an.passing_fork_run_id, an.passing_fork_step)
+                    {
+                        keep_writing = write_line_ignoring_broken_pipe(
+                            out,
+                            format_args!(
+                                "passing fork at step {pstep}: run {pid} ({} fork {} --from {pstep})",
+                                tool_name, fail_rec.run_id
+                            ),
+                        )?;
+                    }
+                }
+            }
+        }
+        if keep_writing {
+            write_line_ignoring_broken_pipe(
+                out,
+                format_args!("replay with: {} replay {}", tool_name, fail_rec.run_id),
+            )?;
+        }
     } else {
-        println!("{total} schedules: {passed_count} passed, 0 failed");
+        write_line_ignoring_broken_pipe(
+            out,
+            format_args!("{total} schedules: {passed_count} passed, 0 failed"),
+        )?;
     }
 
-    Ok(if failed_count == 0 { 0 } else { 1 })
+    flush_ignoring_broken_pipe(out)
 }
 
 #[derive(Serialize)]
@@ -284,29 +362,15 @@ fn handle_replay(args: &ReplayArgs, backend: &dyn CliBackend) -> Result<i32> {
         && rec.status != RunStatus::Error
         && rec.event_hash == parent.event_hash;
 
-    if args.json {
-        let payload = ReplayJsonOutput {
-            identical,
-            parent_run_id: &parent.run_id,
-            run: &rec,
-        };
-        println!("{}", serde_json::to_string_pretty(&payload)?);
-    } else if identical {
-        println!(
-            "identical: {} events over {} steps (run {}, {})",
-            rec.event_count, rec.steps, rec.run_id, rec.event_hash
-        );
-    } else if rec.status == RunStatus::Divergence {
-        if let Some(div) = rec.failure.as_ref().and_then(|f| f.divergence.as_ref()) {
-            println!(
-                "divergence at step {} (run {}): expected [{}], actual [{}]",
-                div.step, rec.run_id, div.expected, div.actual
-            );
-        } else {
-            println!("divergence detected (run {})", rec.run_id);
+    {
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        write_replay_output(&parent.run_id, &rec, identical, args.json, &mut out)?;
+    }
+    if !args.json && !identical && rec.status != RunStatus::Divergence {
+        if let Some(failure) = &rec.failure {
+            eprintln!("replay error (run {}): {}", rec.run_id, failure.message);
         }
-    } else if let Some(failure) = &rec.failure {
-        eprintln!("replay error (run {}): {}", rec.run_id, failure.message);
     }
 
     if identical {
@@ -316,6 +380,51 @@ fn handle_replay(args: &ReplayArgs, backend: &dyn CliBackend) -> Result<i32> {
     } else {
         Ok(1)
     }
+}
+
+fn write_replay_output(
+    parent_run_id: &str,
+    rec: &RunRecord,
+    identical: bool,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    if json {
+        let payload = ReplayJsonOutput {
+            identical,
+            parent_run_id,
+            run: rec,
+        };
+        write_line_ignoring_broken_pipe(
+            out,
+            format_args!("{}", serde_json::to_string_pretty(&payload)?),
+        )?;
+    } else if identical {
+        write_line_ignoring_broken_pipe(
+            out,
+            format_args!(
+                "identical: {} events over {} steps (run {}, {})",
+                rec.event_count, rec.steps, rec.run_id, rec.event_hash
+            ),
+        )?;
+    } else if rec.status == RunStatus::Divergence {
+        if let Some(div) = rec.failure.as_ref().and_then(|f| f.divergence.as_ref()) {
+            write_line_ignoring_broken_pipe(
+                out,
+                format_args!(
+                    "divergence at step {} (run {}): expected [{}], actual [{}]",
+                    div.step, rec.run_id, div.expected, div.actual
+                ),
+            )?;
+        } else {
+            write_line_ignoring_broken_pipe(
+                out,
+                format_args!("divergence detected (run {})", rec.run_id),
+            )?;
+        }
+    }
+
+    flush_ignoring_broken_pipe(out)
 }
 
 fn handle_fork(args: &ForkArgs, backend: &dyn CliBackend) -> Result<i32> {
@@ -375,16 +484,10 @@ fn handle_fork(args: &ForkArgs, backend: &dyn CliBackend) -> Result<i32> {
 
     let rec = execute_single_run(&store, adapter.as_ref(), &req)?;
 
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&rec)?);
-    } else {
-        println!(
-            "fork {} from {}@{}: status={} seed={} steps={} events={}",
-            rec.run_id, parent.run_id, from_step, rec.status, rec.seed, rec.steps, rec.event_count
-        );
-        if let Some(failure) = &rec.failure {
-            println!("failure [{}]: {}", failure.kind, failure.message);
-        }
+    {
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        write_fork_output(&parent.run_id, from_step, &rec, args.json, &mut out)?;
     }
 
     Ok(match rec.status {
@@ -392,6 +495,36 @@ fn handle_fork(args: &ForkArgs, backend: &dyn CliBackend) -> Result<i32> {
         RunStatus::Divergence => 2,
         _ => 1,
     })
+}
+
+fn write_fork_output(
+    parent_run_id: &str,
+    from_step: u64,
+    rec: &RunRecord,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    if json {
+        write_line_ignoring_broken_pipe(
+            out,
+            format_args!("{}", serde_json::to_string_pretty(rec)?),
+        )?;
+    } else if write_line_ignoring_broken_pipe(
+        out,
+        format_args!(
+            "fork {} from {}@{}: status={} seed={} steps={} events={}",
+            rec.run_id, parent_run_id, from_step, rec.status, rec.seed, rec.steps, rec.event_count
+        ),
+    )? {
+        if let Some(failure) = &rec.failure {
+            write_line_ignoring_broken_pipe(
+                out,
+                format_args!("failure [{}]: {}", failure.kind, failure.message),
+            )?;
+        }
+    }
+
+    flush_ignoring_broken_pipe(out)
 }
 
 fn write_line_ignoring_broken_pipe(
@@ -840,7 +973,57 @@ EOF
             remaining_bytes: 20,
             writes: 0,
         };
-        write_ls_output(&[rec], Path::new("/tmp/runs"), false, &mut ls_writer).unwrap();
+        write_ls_output(std::slice::from_ref(&rec), Path::new("/tmp/runs"), false, &mut ls_writer).unwrap();
         write_ls_output(&[], Path::new("/tmp/runs"), false, &mut ls_writer).unwrap();
+
+        let mut fail_rec = rec.clone();
+        fail_rec.run_id = "fail001".to_string();
+        fail_rec.status = RunStatus::Fail;
+        fail_rec.exit_code = 1;
+        fail_rec.failure = Some(rewind_core::schema::FailureInfo {
+            kind: "assertion_failed".to_string(),
+            message: "expected 1".to_string(),
+            step: Some(2),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: Some(rewind_core::schema::DivergenceInfo {
+                step: 2,
+                expected: "a".to_string(),
+                actual: "b".to_string(),
+            }),
+        });
+        let batch = CheckBatchResult {
+            records: vec![rec.clone(), fail_rec.clone()],
+            retained_passing: vec![rec.clone()],
+            failed_runs: vec![fail_rec.clone()],
+        };
+        let mut check_text_writer = BrokenPipeAfter {
+            remaining_bytes: 24,
+            writes: 0,
+        };
+        write_check_output(&batch, None, "rewindjvm", false, &mut check_text_writer).unwrap();
+        let mut check_json_writer = BrokenPipeAfter {
+            remaining_bytes: 24,
+            writes: 0,
+        };
+        write_check_output(&batch, None, "rewindjvm", true, &mut check_json_writer).unwrap();
+
+        let mut replay_writer = BrokenPipeAfter {
+            remaining_bytes: 16,
+            writes: 0,
+        };
+        write_replay_output("run001", &rec, true, false, &mut replay_writer).unwrap();
+        write_replay_output("run001", &rec, true, true, &mut replay_writer).unwrap();
+        let mut div_rec = fail_rec.clone();
+        div_rec.status = RunStatus::Divergence;
+        write_replay_output("run001", &div_rec, false, false, &mut replay_writer).unwrap();
+
+        let mut fork_writer = BrokenPipeAfter {
+            remaining_bytes: 16,
+            writes: 0,
+        };
+        write_fork_output("run001", 2, &fail_rec, false, &mut fork_writer).unwrap();
+        write_fork_output("run001", 2, &fail_rec, true, &mut fork_writer).unwrap();
     }
 }

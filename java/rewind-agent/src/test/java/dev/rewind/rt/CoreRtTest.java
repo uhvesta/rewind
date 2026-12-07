@@ -826,6 +826,9 @@ class CoreRtTest {
         assertTrue(RewindScheduler.isJvmInternalThread("SIGTERM handler"));
         assertTrue(RewindScheduler.isJvmInternalThread("Cleaner-0"));
         assertTrue(RewindScheduler.isJvmInternalThread("com.google.common.base.internal.Finalizer"));
+        assertTrue(RewindScheduler.isJvmInternalThread("Native reference cleanup thread"));
+        assertTrue(RewindScheduler.isJvmInternalThread("com.amazon.corretto.crypto.provider.Janitor"));
+        assertTrue(RewindScheduler.isJvmInternalThread("com.amazon.corretto.crypto.provider.Janitor$1"));
 
         assertFalse(RewindScheduler.isJvmInternalThread(null));
         assertFalse(RewindScheduler.isJvmInternalThread(""));

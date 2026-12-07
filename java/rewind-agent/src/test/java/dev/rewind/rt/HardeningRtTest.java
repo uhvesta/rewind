@@ -11,9 +11,14 @@ import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Iterator;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
@@ -704,5 +709,124 @@ class HardeningRtTest {
             }
         };
         return cl.loadClass(binaryName);
+    }
+
+    @Test
+    void currentInstantAdvancesByOneMicrosecondPerRead(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("instant-micros");
+        cfg.seed = 31L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            Clock utc = RewindHooks.clockSystemUTC();
+            Instant a = utc.instant();
+            Instant b = utc.instant();
+            Instant c = RewindHooks.instantNow();
+            assertEquals(1_000L, Duration.between(a, b).toNanos());
+            assertEquals(1_000L, Duration.between(b, c).toNanos());
+            assertTrue(Duration.between(a, b).toNanos() >= 1_000L);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    @Test
+    void rewindLinkedBlockingDequeSupportsDequeAndCooperativeBlockingOperations(@TempDir Path dir) throws Exception {
+        // Inactive session: delegates cleanly through RewindReentrantLock fallback
+        assertFalse(RewindScheduler.isActive());
+        RewindLinkedBlockingDeque<String> inactive = new RewindLinkedBlockingDeque<>(2);
+        assertTrue(inactive.offerFirst("b"));
+        assertTrue(inactive.offerLast("c"));
+        assertFalse(inactive.offer("d"));
+        assertEquals("b", inactive.peekFirst());
+        assertEquals("c", inactive.peekLast());
+        assertEquals("b", inactive.pollFirst());
+        assertEquals("c", inactive.pollLast());
+        assertNull(inactive.poll());
+        assertThrows(NoSuchElementException.class, inactive::removeFirst);
+
+        // Active session: cooperative blocking put/take/offer/poll with virtual timeout and drain/iterators
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("lbd-coop");
+        cfg.seed = 77L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            RewindLinkedBlockingDeque<String> deque = new RewindLinkedBlockingDeque<>(2);
+            List<String> consumed = new ArrayList<>();
+
+            // Timeout on empty deque returns null without real wall-clock wait
+            long realBefore = System.nanoTime();
+            assertNull(deque.pollFirst(50L, TimeUnit.MILLISECONDS));
+            assertNull(deque.pollLast(50L, TimeUnit.MILLISECONDS));
+            long realElapsedMs = (System.nanoTime() - realBefore) / 1_000_000L;
+            assertTrue(realElapsedMs < 1000L, "Virtual timeout should not block in wall clock: " + realElapsedMs);
+
+            // Fill to capacity (2) so producer blocks on 3rd putFirst until consumer takes
+            deque.putLast("first");
+            deque.putFirst("zero"); // order: ["zero", "first"]
+            assertEquals(2, deque.size());
+            assertEquals(0, deque.remainingCapacity());
+            assertFalse(deque.offerLast("overflow", 10L, TimeUnit.MILLISECONDS));
+
+            RewindThread producer = new RewindThread(() -> {
+                try {
+                    deque.putLast("second"); // blocks until space opens
+                } catch (InterruptedException e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            RewindThread consumer = new RewindThread(() -> {
+                try {
+                    consumed.add(deque.takeFirst()); // "zero"
+                    consumed.add(deque.takeLast());  // "second" or "first"
+                    consumed.add(deque.take());      // remaining
+                } catch (InterruptedException e) {
+                    throw new RuntimeException(e);
+                }
+            });
+
+            producer.start();
+            consumer.start();
+            RewindHooks.threadJoin(producer, "HardeningRtTest.java", 770);
+            RewindHooks.threadJoin(consumer, "HardeningRtTest.java", 771);
+
+            assertTrue(deque.isEmpty());
+            assertEquals(3, consumed.size());
+            assertEquals("zero", consumed.get(0));
+            assertTrue(consumed.contains("first"));
+            assertTrue(consumed.contains("second"));
+
+            // Check iterator, descendingIterator, removeFirstOccurrence, removeLastOccurrence, drainTo, clear
+            RewindLinkedBlockingDeque<String> unbounded = new RewindLinkedBlockingDeque<>();
+            unbounded.addAll(List.of("a", "b", "a", "c"));
+            Iterator<String> fwd = unbounded.iterator();
+            List<String> fwdList = new ArrayList<>();
+            fwd.forEachRemaining(fwdList::add);
+            assertEquals(List.of("a", "b", "a", "c"), fwdList);
+
+            Iterator<String> rev = unbounded.descendingIterator();
+            List<String> revList = new ArrayList<>();
+            rev.forEachRemaining(revList::add);
+            assertEquals(List.of("c", "a", "b", "a"), revList);
+
+            assertTrue(unbounded.removeLastOccurrence("a"));
+            assertTrue(unbounded.removeFirstOccurrence("b"));
+            List<String> drained = new ArrayList<>();
+            assertEquals(2, unbounded.drainTo(drained));
+            assertEquals(List.of("a", "c"), drained);
+            unbounded.offer("x");
+            unbounded.clear();
+            assertTrue(unbounded.isEmpty());
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
     }
 }

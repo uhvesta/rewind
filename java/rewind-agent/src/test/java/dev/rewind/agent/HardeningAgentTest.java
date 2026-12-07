@@ -2,6 +2,7 @@ package dev.rewind.agent;
 
 import dev.rewind.rt.RewindCountDownLatch;
 import dev.rewind.rt.RewindHooks;
+import dev.rewind.rt.RewindLinkedBlockingDeque;
 import dev.rewind.rt.RewindScheduler;
 import dev.rewind.rt.RewindThread;
 import org.junit.jupiter.api.AfterAll;
@@ -39,10 +40,14 @@ import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinTask;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.RecursiveTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.IntSupplier;
+import java.util.function.ToIntFunction;
+import java.util.function.ToLongFunction;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -98,17 +103,20 @@ class HardeningAgentTest {
             assertEquals(baseMs, t0.toEpochMilli());
             assertEquals(baseMs, utc.millis());
             assertEquals(baseMs, staticUtcClock.millis());
-            assertEquals(t0, utc.instant());
+            Instant utcInst = utc.instant();
+            assertEquals(t0.plusNanos(1_000L), utcInst);
             assertEquals(ZoneOffset.UTC, utc.getZone());
             assertEquals(ZoneId.systemDefault(), def.getZone());
             assertEquals(nyZone, ny.getZone());
-            assertEquals(t0, ny.instant());
+            Instant nyInst = ny.instant();
+            assertEquals(utcInst.plusNanos(1_000L), nyInst);
 
             // Advance virtual time via cooperative sleep
             RewindHooks.threadSleep(25L, "HardeningAgentTest.java", 99);
             Instant t1 = (Instant) sample.getMethod("directInstantNow").invoke(null);
             assertTrue(t1.toEpochMilli() >= baseMs + 25L);
-            assertEquals(t1, staticUtcClock.instant());
+            Instant staticUtcInst = staticUtcClock.instant();
+            assertEquals(t1.plusNanos(1_000L), staticUtcInst);
 
             // Method references
             @SuppressWarnings("unchecked")
@@ -120,11 +128,14 @@ class HardeningAgentTest {
             @SuppressWarnings("unchecked")
             Function<ZoneId, Clock> zoneRef = (Function<ZoneId, Clock>) sample.getMethod("systemZoneRef").invoke(null);
 
-            assertEquals(t1, instantRef.get());
-            assertEquals(t1, utcRef.get().instant());
-            assertEquals(t1, defRef.get().instant());
+            Instant refInst = instantRef.get();
+            assertEquals(staticUtcInst.plusNanos(1_000L), refInst);
+            Instant utcRefInst = utcRef.get().instant();
+            assertEquals(refInst.plusNanos(1_000L), utcRefInst);
+            Instant defRefInst = defRef.get().instant();
+            assertEquals(utcRefInst.plusNanos(1_000L), defRefInst);
             assertEquals(nyZone, zoneRef.apply(nyZone).getZone());
-            assertEquals(t1, zoneRef.apply(nyZone).instant());
+            assertEquals(defRefInst.plusNanos(1_000L), zoneRef.apply(nyZone).instant());
         } catch (Throwable t) {
             err = t;
             throw t;
@@ -1129,5 +1140,400 @@ class HardeningAgentTest {
             }
         };
         return cl.loadClass(binaryName);
+    }
+
+    @Test
+    void threadGetIdAndThreadIdReturnDeterministicSessionIds(@TempDir Path dir) throws Exception {
+        String binName = "dev.rewind.testgen.ThreadIdSample";
+        String intName = binName.replace('.', '/');
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL, intName, null, "java/lang/Object", null);
+
+        // directGetId(Thread t) -> long
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "directGetId", "(Ljava/lang/Thread;)J", null, null);
+        mv.visitCode();
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Thread", "getId", "()J", false);
+        mv.visitInsn(Opcodes.LRETURN);
+        mv.visitMaxs(2, 1);
+        mv.visitEnd();
+
+        // directThreadId(Thread t) -> long (Java 19+ Thread.threadId() bytecode call)
+        mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "directThreadId", "(Ljava/lang/Thread;)J", null, null);
+        mv.visitCode();
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Thread", "threadId", "()J", false);
+        mv.visitInsn(Opcodes.LRETURN);
+        mv.visitMaxs(2, 1);
+        mv.visitEnd();
+
+        // getIdRef() -> ToLongFunction<Thread>
+        emitMethodRef(cw, "getIdRef", "()Ljava/util/function/ToLongFunction;", "applyAsLong",
+                "()Ljava/util/function/ToLongFunction;",
+                Type.getMethodType("(Ljava/lang/Object;)J"),
+                new Handle(Opcodes.H_INVOKEVIRTUAL, "java/lang/Thread", "getId", "()J", false),
+                Type.getMethodType("(Ljava/lang/Thread;)J"));
+
+        // threadIdRef() -> ToLongFunction<Thread>
+        emitMethodRef(cw, "threadIdRef", "()Ljava/util/function/ToLongFunction;", "applyAsLong",
+                "()Ljava/util/function/ToLongFunction;",
+                Type.getMethodType("(Ljava/lang/Object;)J"),
+                new Handle(Opcodes.H_INVOKEVIRTUAL, "java/lang/Thread", "threadId", "()J", false),
+                Type.getMethodType("(Ljava/lang/Thread;)J"));
+
+        // rewindThreadGetIdRef() -> ToLongFunction<RewindThread>
+        emitMethodRef(cw, "rewindThreadGetIdRef", "()Ljava/util/function/ToLongFunction;", "applyAsLong",
+                "()Ljava/util/function/ToLongFunction;",
+                Type.getMethodType("(Ljava/lang/Object;)J"),
+                new Handle(Opcodes.H_INVOKEVIRTUAL, "dev/rewind/rt/RewindThread", "getId", "()J", false),
+                Type.getMethodType("(Ldev/rewind/rt/RewindThread;)J"));
+
+        cw.visitEnd();
+        byte[] transformed = new RewindClassTransformer().transform(
+                null, HardeningAgentTest.class.getClassLoader(), intName, null, null, cw.toByteArray());
+        Class<?> sample = defineClass(binName, transformed, HardeningAgentTest.class.getClassLoader());
+
+        Method directGetId = sample.getMethod("directGetId", Thread.class);
+        Method directThreadId = sample.getMethod("directThreadId", Thread.class);
+        @SuppressWarnings("unchecked")
+        ToLongFunction<Thread> getIdRef = (ToLongFunction<Thread>) sample.getMethod("getIdRef").invoke(null);
+        @SuppressWarnings("unchecked")
+        ToLongFunction<Thread> threadIdRef = (ToLongFunction<Thread>) sample.getMethod("threadIdRef").invoke(null);
+        @SuppressWarnings("unchecked")
+        ToLongFunction<RewindThread> rtRef = (ToLongFunction<RewindThread>) sample.getMethod("rewindThreadGetIdRef").invoke(null);
+
+        // Inactive: returns real JVM Thread.getId()
+        Thread main = Thread.currentThread();
+        assertEquals(main.getId(), (long) directGetId.invoke(null, main));
+        assertEquals(main.getId(), (long) directThreadId.invoke(null, main));
+        assertEquals(main.getId(), getIdRef.applyAsLong(main));
+        assertEquals(main.getId(), threadIdRef.applyAsLong(main));
+
+        // Active: deterministic session-scoped IDs (1000 + st.id) across independent sessions
+        long[] run1ChildIds = new long[2];
+        long[] run2ChildIds = new long[2];
+        for (int run = 0; run < 2; run++) {
+            // Allocate extra OS threads before session 2 so raw JVM thread IDs differ!
+            if (run == 1) {
+                new Thread(() -> {}).getId();
+                new Thread(() -> {}).getId();
+            }
+            RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+            cfg.runDir = dir.resolve("tid-run-" + run);
+            cfg.seed = 42L;
+            RewindScheduler sched = RewindScheduler.startSession(cfg);
+            Throwable err = null;
+            try {
+                assertEquals(1000L, (long) directGetId.invoke(null, main));
+                assertEquals(1000L, (long) directThreadId.invoke(null, main));
+                assertEquals(1000L, getIdRef.applyAsLong(main));
+                assertEquals(1000L, threadIdRef.applyAsLong(main));
+
+                long[] targetArr = (run == 0) ? run1ChildIds : run2ChildIds;
+                RewindThread t1 = new RewindThread(() -> {
+                    try {
+                        targetArr[0] = (long) directThreadId.invoke(null, Thread.currentThread());
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                });
+                RewindThread t2 = new RewindThread(() -> {
+                    targetArr[1] = rtRef.applyAsLong((RewindThread) Thread.currentThread());
+                });
+                t1.start();
+                t2.start();
+                assertEquals(1001L, (long) directGetId.invoke(null, t1));
+                assertEquals(1002L, (long) directGetId.invoke(null, t2));
+                assertEquals(1002L, rtRef.applyAsLong(t2));
+                RewindHooks.threadJoin(t1, "HardeningAgentTest.java", 1);
+                RewindHooks.threadJoin(t2, "HardeningAgentTest.java", 2);
+                assertEquals(1001L, targetArr[0]);
+                assertEquals(1002L, targetArr[1]);
+            } catch (Throwable t) {
+                err = t;
+                throw t;
+            } finally {
+                assertEquals("pass", sched.endSession(err).status);
+            }
+        }
+        assertEquals(run1ChildIds[0], run2ChildIds[0]);
+        assertEquals(run1ChildIds[1], run2ChildIds[1]);
+    }
+
+    public interface HashableIface {
+        int hashCode();
+    }
+
+    public static class PlainHashTarget implements HashableIface {
+    }
+
+    public static class CustomHashTarget {
+        @Override
+        public int hashCode() {
+            return 123456;
+        }
+    }
+
+    @Test
+    void objectHashCodeMatchesIdentityHashCodeForDefaultHashCodeClassesAndAvoidsSuperRecursion(@TempDir Path dir)
+            throws Exception {
+        String binName = "dev.rewind.testgen.HashCodeSample";
+        String intName = binName.replace('.', '/');
+        String ifaceInt = HashableIface.class.getName().replace('.', '/');
+        String plainInt = PlainHashTarget.class.getName().replace('.', '/');
+        String customInt = CustomHashTarget.class.getName().replace('.', '/');
+
+        // Generate a subclass in the same classloader calling INVOKESPECIAL java/lang/Object.hashCode()I
+        String superCallerBin = "dev.rewind.testgen.SuperHashCaller";
+        String superCallerInt = superCallerBin.replace('.', '/');
+        ClassWriter scw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        scw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, superCallerInt, null, "java/lang/Object", null);
+        MethodVisitor scInit = scw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        scInit.visitCode();
+        scInit.visitVarInsn(Opcodes.ALOAD, 0);
+        scInit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        scInit.visitInsn(Opcodes.RETURN);
+        scInit.visitMaxs(1, 1);
+        scInit.visitEnd();
+
+        MethodVisitor scHash = scw.visitMethod(Opcodes.ACC_PUBLIC, "hashCode", "()I", null, null);
+        scHash.visitCode();
+        scHash.visitVarInsn(Opcodes.ALOAD, 0);
+        scHash.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "hashCode", "()I", false);
+        scHash.visitInsn(Opcodes.IRETURN);
+        scHash.visitMaxs(1, 1);
+        scHash.visitEnd();
+        scw.visitEnd();
+
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL, intName, null, "java/lang/Object", null);
+
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "callObjectHash", "(Ljava/lang/Object;)I", null, null);
+        mv.visitCode();
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Object", "hashCode", "()I", false);
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitMaxs(1, 1);
+        mv.visitEnd();
+
+        mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "callPlainHash", "(L" + plainInt + ";)I", null, null);
+        mv.visitCode();
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, plainInt, "hashCode", "()I", false);
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitMaxs(1, 1);
+        mv.visitEnd();
+
+        mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "callIfaceHash", "(L" + ifaceInt + ";)I", null, null);
+        mv.visitCode();
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, ifaceInt, "hashCode", "()I", true);
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitMaxs(1, 1);
+        mv.visitEnd();
+
+        mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "callCustomHash", "(L" + customInt + ";)I", null, null);
+        mv.visitCode();
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, customInt, "hashCode", "()I", false);
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitMaxs(1, 1);
+        mv.visitEnd();
+
+        mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "callIdentityHash", "(Ljava/lang/Object;)I", null, null);
+        mv.visitCode();
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "identityHashCode", "(Ljava/lang/Object;)I", false);
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitMaxs(1, 1);
+        mv.visitEnd();
+
+        emitMethodRef(cw, "objectHashRef", "()Ljava/util/function/ToIntFunction;", "applyAsInt",
+                "()Ljava/util/function/ToIntFunction;",
+                Type.getMethodType("(Ljava/lang/Object;)I"),
+                new Handle(Opcodes.H_INVOKEVIRTUAL, "java/lang/Object", "hashCode", "()I", false),
+                Type.getMethodType("(Ljava/lang/Object;)I"));
+
+        mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "boundHashRef", "(Ljava/lang/Object;)Ljava/util/function/IntSupplier;", null, null);
+        mv.visitCode();
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitInvokeDynamicInsn("getAsInt", "(Ljava/lang/Object;)Ljava/util/function/IntSupplier;", LMF_HANDLE,
+                Type.getMethodType("()I"),
+                new Handle(Opcodes.H_INVOKEVIRTUAL, "java/lang/Object", "hashCode", "()I", false),
+                Type.getMethodType("()I"));
+        mv.visitInsn(Opcodes.ARETURN);
+        mv.visitMaxs(1, 1);
+        mv.visitEnd();
+
+        cw.visitEnd();
+        RewindClassTransformer transformer = new RewindClassTransformer();
+        byte[] tSample = transformer.transform(null, HardeningAgentTest.class.getClassLoader(), intName, null, null, cw.toByteArray());
+        byte[] tSuperCaller = transformer.transform(null, HardeningAgentTest.class.getClassLoader(), superCallerInt, null, null, scw.toByteArray());
+        ClassLoader cl = new ClassLoader(HardeningAgentTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if (name.equals(binName)) return defineClass(name, tSample, 0, tSample.length);
+                if (name.equals(superCallerBin)) return defineClass(name, tSuperCaller, 0, tSuperCaller.length);
+                throw new ClassNotFoundException(name);
+            }
+        };
+        Class<?> sample = cl.loadClass(binName);
+        Class<?> superCallerCls = cl.loadClass(superCallerBin);
+
+        Method callObjectHash = sample.getMethod("callObjectHash", Object.class);
+        Method callPlainHash = sample.getMethod("callPlainHash", PlainHashTarget.class);
+        Method callIfaceHash = sample.getMethod("callIfaceHash", HashableIface.class);
+        Method callCustomHash = sample.getMethod("callCustomHash", CustomHashTarget.class);
+        Method callIdentityHash = sample.getMethod("callIdentityHash", Object.class);
+        @SuppressWarnings("unchecked")
+        ToIntFunction<Object> hashRef = (ToIntFunction<Object>) sample.getMethod("objectHashRef").invoke(null);
+
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("hash-session");
+        cfg.seed = 99L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            Object obj = new Object();
+            PlainHashTarget plain = new PlainHashTarget();
+            CustomHashTarget custom = new CustomHashTarget();
+            Object superCaller = superCallerCls.getConstructor().newInstance();
+
+            int objId = (int) callIdentityHash.invoke(null, obj);
+            assertEquals(objId, (int) callObjectHash.invoke(null, obj));
+            assertEquals(objId, hashRef.applyAsInt(obj));
+            assertEquals(objId, ((IntSupplier) sample.getMethod("boundHashRef", Object.class).invoke(null, obj)).getAsInt());
+
+            int plainId = (int) callIdentityHash.invoke(null, plain);
+            assertEquals(plainId, (int) callObjectHash.invoke(null, plain));
+            assertEquals(plainId, (int) callPlainHash.invoke(null, plain));
+            assertEquals(plainId, (int) callIfaceHash.invoke(null, plain));
+
+            // Custom hashCode() override is preserved
+            assertEquals(123456, (int) callCustomHash.invoke(null, custom));
+            assertEquals(123456, (int) callObjectHash.invoke(null, custom));
+
+            // super.hashCode() (INVOKESPECIAL java/lang/Object.hashCode()I) does not recurse and matches identityHashCode
+            int scId = (int) callIdentityHash.invoke(null, superCaller);
+            assertEquals(scId, (int) callObjectHash.invoke(null, superCaller));
+            assertEquals(scId, superCaller.hashCode());
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    @Test
+    void linkedBlockingDequeIsRewrittenToRewindLinkedBlockingDequeAndSupportsLambdas(@TempDir Path dir)
+            throws Exception {
+        String binName = "dev.rewind.testgen.DequeSample";
+        String intName = binName.replace('.', '/');
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL, intName, null, "java/lang/Object", null);
+
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "createBounded",
+                "(I)Ljava/util/concurrent/LinkedBlockingDeque;", null, null);
+        mv.visitCode();
+        mv.visitTypeInsn(Opcodes.NEW, "java/util/concurrent/LinkedBlockingDeque");
+        mv.visitInsn(Opcodes.DUP);
+        mv.visitVarInsn(Opcodes.ILOAD, 0);
+        mv.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/concurrent/LinkedBlockingDeque", "<init>", "(I)V", false);
+        mv.visitInsn(Opcodes.ARETURN);
+        mv.visitMaxs(3, 1);
+        mv.visitEnd();
+
+        emitMethodRef(cw, "dequeSupplier", "()Ljava/util/function/Supplier;", "get",
+                "()Ljava/util/function/Supplier;",
+                Type.getMethodType("()Ljava/lang/Object;"),
+                new Handle(Opcodes.H_NEWINVOKESPECIAL, "java/util/concurrent/LinkedBlockingDeque", "<init>", "()V", false),
+                Type.getMethodType("()Ljava/util/concurrent/LinkedBlockingDeque;"));
+
+        cw.visitEnd();
+        byte[] transformed = new RewindClassTransformer().transform(
+                null, HardeningAgentTest.class.getClassLoader(), intName, null, null, cw.toByteArray());
+        Class<?> sample = defineClass(binName, transformed, HardeningAgentTest.class.getClassLoader());
+
+        LinkedBlockingDeque<?> bounded = (LinkedBlockingDeque<?>) sample.getMethod("createBounded", int.class).invoke(null, 1);
+        assertTrue(bounded instanceof RewindLinkedBlockingDeque);
+        @SuppressWarnings("unchecked")
+        Supplier<LinkedBlockingDeque<String>> supplier = (Supplier<LinkedBlockingDeque<String>>) sample.getMethod("dequeSupplier").invoke(null);
+        assertTrue(supplier.get() instanceof RewindLinkedBlockingDeque);
+    }
+
+    @Test
+    void classFileV14StaticSynchronizedUsesClassForMonitorWithoutVerifyError(@TempDir Path dir) throws Exception {
+        String binName = "dev.rewind.testgen.LegacyV14Sync";
+        String intName = binName.replace('.', '/');
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V1_4, Opcodes.ACC_PUBLIC, intName, null, "java/lang/Object", null);
+
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_SYNCHRONIZED,
+                "syncAdd", "(I)I", null, null);
+        mv.visitCode();
+        mv.visitVarInsn(Opcodes.ILOAD, 0);
+        mv.visitInsn(Opcodes.ICONST_1);
+        mv.visitInsn(Opcodes.IADD);
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitMaxs(2, 1);
+        mv.visitEnd();
+
+        mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_SYNCHRONIZED,
+                "syncThrow", "()V", null, null);
+        mv.visitCode();
+        mv.visitTypeInsn(Opcodes.NEW, "java/lang/IllegalStateException");
+        mv.visitInsn(Opcodes.DUP);
+        mv.visitLdcInsn("boom");
+        mv.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/IllegalStateException", "<init>", "(Ljava/lang/String;)V", false);
+        mv.visitInsn(Opcodes.ATHROW);
+        mv.visitMaxs(3, 0);
+        mv.visitEnd();
+
+        cw.visitEnd();
+        byte[] transformed = new RewindClassTransformer().transform(
+                null, HardeningAgentTest.class.getClassLoader(), intName, null, null, cw.toByteArray());
+        // Force verification by loading + linking via Class.forName(name, true, cl)
+        ClassLoader cl = new ClassLoader(HardeningAgentTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if (name.equals(binName)) {
+                    return defineClass(name, transformed, 0, transformed.length);
+                }
+                throw new ClassNotFoundException(name);
+            }
+        };
+        Class<?> legacyCls = Class.forName(binName, true, cl);
+        assertEquals(String.class, RewindHooks.classForMonitor("java/lang/String"));
+        ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
+        try {
+            Thread.currentThread().setContextClassLoader(cl);
+            assertEquals(legacyCls, RewindHooks.classForMonitor(intName));
+        } finally {
+            Thread.currentThread().setContextClassLoader(prevTccl);
+        }
+        assertEquals(intName, RewindHooks.classForMonitor(intName));
+        assertEquals("nonexistent/MissingClass", RewindHooks.classForMonitor("nonexistent/MissingClass"));
+
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("v14-sync");
+        cfg.seed = 11L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            assertEquals(42, (int) legacyCls.getMethod("syncAdd", int.class).invoke(null, 41));
+            try {
+                legacyCls.getMethod("syncThrow").invoke(null);
+            } catch (java.lang.reflect.InvocationTargetException ite) {
+                assertTrue(ite.getCause() instanceof IllegalStateException);
+            }
+            // Monitor must be cleanly exited even after exception so subsequent call succeeds without deadlock
+            assertEquals(10, (int) legacyCls.getMethod("syncAdd", int.class).invoke(null, 9));
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
     }
 }

@@ -35,40 +35,40 @@ val rewindPluginClass: Class<out org.gradle.api.Plugin<*>>? = runCatching {
 }.getOrNull()
 
 if (gradle.parent == null) {
-    allprojects {
+    gradle.beforeProject {
         if (rewindPluginClass != null) {
-            if (this == rootProject) {
+            if (path == ":") {
                 if (!plugins.hasPlugin(rewindPluginClass)) {
                     plugins.apply(rewindPluginClass)
                 }
             } else {
-                afterEvaluate {
-                    if (plugins.hasPlugin("java") && !plugins.hasPlugin(rewindPluginClass)) {
+                pluginManager.withPlugin("java") {
+                    if (!plugins.hasPlugin(rewindPluginClass)) {
                         plugins.apply(rewindPluginClass)
                     }
                 }
             }
         } else {
-            afterEvaluate {
-                if (plugins.hasPlugin("java") && !plugins.hasPlugin("dev.rewind.jvm")) {
+            pluginManager.withPlugin("java") {
+                if (!plugins.hasPlugin("dev.rewind.jvm")) {
                     // Fallback direct Test instrumentation if plugin jar was not on initscript classpath
-                    val enabled = findProperty("rewind.enabled")?.toString()?.toBoolean() == true
-                    val agentJar = findProperty("rewind.agentJar")?.toString()
+                    val enabled = providers.gradleProperty("rewind.enabled").orNull?.toBoolean() == true
+                    val agentJar = providers.gradleProperty("rewind.agentJar").orNull
                         ?: System.getenv("REWIND_AGENT_JAR")
                     if (enabled && agentJar != null && file(agentJar).isFile) {
-                        val tier = findProperty("rewind.tier")?.toString()?.trim()?.lowercase()
+                        val tier = providers.gradleProperty("rewind.tier").orNull?.trim()?.lowercase()
                         val defaultGranularity = if (tier == "fast") "sync" else "full"
                         val defaultRecordEvents = if (tier == "fast" || tier == "balanced") "onFailure" else "always"
                         val defaultReuseForks = (tier == "fast" || tier == "balanced")
                         val defaultPreserveCache = (tier == "fast")
                         val defaultAutoSeed = (tier == "fast" || tier == "balanced")
 
-                        val granularity = findProperty("rewind.granularity")?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: defaultGranularity
-                        val recordEvents = findProperty("rewind.recordEvents")?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: defaultRecordEvents
-                        val reuseForks = findProperty("rewind.reuseForks")?.toString()?.trim()?.toBooleanStrictOrNull() ?: defaultReuseForks
-                        val preserveCache = findProperty("rewind.preserveCache")?.toString()?.trim()?.toBooleanStrictOrNull() ?: defaultPreserveCache
-                        val autoSeed = findProperty("rewind.autoSeed")?.toString()?.trim()?.toBooleanStrictOrNull() ?: defaultAutoSeed
-                        val seed = findProperty("rewind.seed")?.toString()?.takeIf { it.isNotBlank() }
+                        val granularity = providers.gradleProperty("rewind.granularity").orNull?.trim()?.takeIf { it.isNotEmpty() } ?: defaultGranularity
+                        val recordEvents = providers.gradleProperty("rewind.recordEvents").orNull?.trim()?.takeIf { it.isNotEmpty() } ?: defaultRecordEvents
+                        val reuseForks = providers.gradleProperty("rewind.reuseForks").orNull?.trim()?.toBooleanStrictOrNull() ?: defaultReuseForks
+                        val preserveCache = providers.gradleProperty("rewind.preserveCache").orNull?.trim()?.toBooleanStrictOrNull() ?: defaultPreserveCache
+                        val autoSeed = providers.gradleProperty("rewind.autoSeed").orNull?.trim()?.toBooleanStrictOrNull() ?: defaultAutoSeed
+                        val seed = providers.gradleProperty("rewind.seed").orNull?.takeIf { it.isNotBlank() }
                             ?: if (autoSeed) java.util.concurrent.ThreadLocalRandom.current().nextLong(0L, Long.MAX_VALUE).toString() else "0"
 
                         tasks.withType(org.gradle.api.tasks.testing.Test::class.java).configureEach {
@@ -89,9 +89,9 @@ if (gradle.parent == null) {
                                 "-Djunit.jupiter.extensions.autodetection.enabled=true",
                                 "-Djunit.jupiter.execution.parallel.enabled=false",
                                 "-Drewind.active=true",
-                                "-Drewind.strategy=${findProperty("rewind.strategy") ?: "pct"}",
+                                "-Drewind.strategy=${providers.gradleProperty("rewind.strategy").orNull ?: "pct"}",
                                 "-Drewind.seed=$seed",
-                                "-Drewind.depth=${findProperty("rewind.depth") ?: "3"}",
+                                "-Drewind.depth=${providers.gradleProperty("rewind.depth").orNull ?: "3"}",
                                 "-Drewind.granularity=$granularity",
                                 "-Drewind.recordEvents=$recordEvents"
                             )

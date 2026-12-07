@@ -285,9 +285,16 @@ pub fn analyze_failure(
     }
 
     // Collect all candidate passing runs for first-divergence analysis.
-    let mut all_passing: Vec<RunRecord> = store.find_passing_runs_for(&failing_run.target, &failing_run.inputs_hash)?;
+    let mut all_passing: Vec<RunRecord> = store.find_passing_runs_for(
+        &failing_run.target,
+        &failing_run.inputs_hash,
+        &failing_run.granularity,
+    )?;
     for r in extra_passing_runs {
-        if r.status.is_pass() && !all_passing.iter().any(|x| x.run_id == r.run_id) {
+        if r.status.is_pass()
+            && r.granularity == failing_run.granularity
+            && !all_passing.iter().any(|x| x.run_id == r.run_id)
+        {
             all_passing.push(r.clone());
         }
     }
@@ -712,5 +719,180 @@ fi
         assert_eq!(analysis.failing_run_id, run_id);
         assert_eq!(analysis.deciding_step, None);
         assert_eq!(analysis.samples_executed, 0);
+    }
+
+    #[test]
+    fn first_divergence_ignores_passing_baselines_with_mismatched_granularity() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let adapter = MockRaceAdapter;
+
+        // Passing baseline with "sync" granularity sharing steps 0..=1 (longer prefix than
+        // MockRaceAdapter's fork which diverges at step 1) so without granularity filtering
+        // best_div would pick "pass-sync-1".
+        let pass_sync_id = "pass-sync-1".to_string();
+        let pass_sync_dir = store.root().join(&pass_sync_id);
+        std::fs::create_dir_all(&pass_sync_dir).unwrap();
+        let pass_sync_events = vec![
+            CanonicalEvent {
+                step: 0,
+                t: 0,
+                tid: "T0".into(),
+                kind: EventKind::RunStart,
+                op: "start".into(),
+                loc: String::new(),
+                res: String::new(),
+                detail: String::new(),
+            },
+            CanonicalEvent {
+                step: 1,
+                t: 0,
+                tid: "T1".into(),
+                kind: EventKind::Step,
+                op: "line".into(),
+                loc: "App.java:20".into(),
+                res: String::new(),
+                detail: String::new(),
+            },
+            CanonicalEvent {
+                step: 2,
+                t: 0,
+                tid: "T0".into(),
+                kind: EventKind::SyncAcquire,
+                op: "lock".into(),
+                loc: "App.java:30".into(),
+                res: "L1".into(),
+                detail: String::new(),
+            },
+        ];
+        std::fs::write(
+            pass_sync_dir.join("events.jsonl"),
+            serialize_events(&pass_sync_events).unwrap(),
+        )
+        .unwrap();
+        let pass_sync_rec = RunRecord {
+            format_version: 1,
+            run_id: pass_sync_id,
+            runtime: RuntimeKind::Jvm,
+            runtime_version: "17".to_string(),
+            target: "com.example.Gran#test".to_string(),
+            command: vec![],
+            inputs_hash: "sha256:gran".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual_ns: 1_000_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Pass,
+            exit_code: 0,
+            steps: 2,
+            virtual_time_ns: 0,
+            event_count: 2,
+            event_hash: crate::events::compute_event_hash(b"sync"),
+            failure: None,
+            started_at_utc: "2026-01-01T00:00:00Z".to_string(),
+            duration_ms: 1,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "sync".to_string(),
+        };
+        store.write_run_record(&pass_sync_dir, &pass_sync_rec).unwrap();
+
+        // Failing run with "full" granularity (empty schedule so deciding_step == 0 and no fork probes)
+        let fail_id = "fail-full-1".to_string();
+        let fail_dir = store.root().join(&fail_id);
+        std::fs::create_dir_all(&fail_dir).unwrap();
+        let fail_events = vec![
+            CanonicalEvent {
+                step: 0,
+                t: 0,
+                tid: "T0".into(),
+                kind: EventKind::RunStart,
+                op: "start".into(),
+                loc: String::new(),
+                res: String::new(),
+                detail: String::new(),
+            },
+            CanonicalEvent {
+                step: 1,
+                t: 0,
+                tid: "T1".into(),
+                kind: EventKind::Step,
+                op: "line".into(),
+                loc: "App.java:20".into(),
+                res: String::new(),
+                detail: String::new(),
+            },
+            CanonicalEvent {
+                step: 2,
+                t: 0,
+                tid: "T1".into(),
+                kind: EventKind::SyncAcquire,
+                op: "lock".into(),
+                loc: "App.java:40".into(),
+                res: "L1".into(),
+                detail: String::new(),
+            },
+        ];
+        std::fs::write(
+            fail_dir.join("events.jsonl"),
+            serialize_events(&fail_events).unwrap(),
+        )
+        .unwrap();
+        Schedule::new(1, vec![])
+            .write_to_file(&fail_dir.join("schedule.bin"))
+            .unwrap();
+
+        let fail_rec = RunRecord {
+            run_id: fail_id,
+            status: RunStatus::Fail,
+            exit_code: 1,
+            granularity: "full".to_string(),
+            ..pass_sync_rec.clone()
+        };
+        store.write_run_record(&fail_dir, &fail_rec).unwrap();
+
+        let template_req = RunRequest {
+            runtime: RuntimeKind::Jvm,
+            target: fail_rec.target.clone(),
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 1,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual_ns: 1_000_000_000,
+            debug: false,
+            inputs_hash: fail_rec.inputs_hash.clone(),
+            runtime_version: fail_rec.runtime_version.clone(),
+            unmanaged_block_ms: 2000,
+            target_kind: "junit".to_string(),
+            preempt_on: "line".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+        };
+
+        // Even when passed via store AND extra_passing_runs, "sync" baseline must be ignored for "full" fail
+        let analysis = analyze_failure(
+            &store,
+            &adapter,
+            &template_req,
+            &fail_rec,
+            &fail_dir,
+            &[pass_sync_rec],
+            Some(1),
+        )
+        .unwrap();
+        assert_ne!(
+            analysis.first_divergence.as_ref().map(|d| d.passing_run_id.as_str()),
+            Some("pass-sync-1"),
+            "mismatched granularity baseline must not be selected for first_divergence: {:?}",
+            analysis.first_divergence
+        );
+        assert_eq!(analysis.first_divergence.as_ref().map(|d| d.step), Some(1));
     }
 }

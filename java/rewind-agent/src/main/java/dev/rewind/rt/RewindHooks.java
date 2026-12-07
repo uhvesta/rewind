@@ -98,6 +98,16 @@ public final class RewindHooks {
     private static final Runnable NOOP_RUNNABLE = () -> {};
     private static final RewindForkJoinPool FORK_JOIN_COMMON_POOL = new RewindForkJoinPool(true);
     private static final ThreadLocal<RewindExecutor> CURRENT_FJ_EXECUTOR = new ThreadLocal<>();
+    private static final ClassValue<Boolean> USES_IDENTITY_HASH_CODE = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            try {
+                return type.getMethod("hashCode").getDeclaringClass() == Object.class;
+            } catch (NoSuchMethodException e) {
+                return Boolean.FALSE;
+            }
+        }
+    };
 
     private static Class<?> resolveClass(String name) {
         try {
@@ -548,6 +558,17 @@ public final class RewindHooks {
         return sched != null ? sched.getThreadState(target) : target.getState();
     }
 
+    public static long threadGetId(Thread target) {
+        if (target == null) {
+            throw new NullPointerException();
+        }
+        if (!RewindScheduler.isActive()) {
+            return target.getId();
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        return sched != null ? sched.getThreadId(target) : target.getId();
+    }
+
     public static Thread startVirtualThread(Runnable task) {
         if (task == null) {
             throw new NullPointerException();
@@ -921,6 +942,42 @@ public final class RewindHooks {
         if (!RewindScheduler.isActive()) return System.identityHashCode(obj);
         RewindScheduler sched = RewindScheduler.current();
         return sched != null ? sched.identityHashCode(obj) : System.identityHashCode(obj);
+    }
+
+    public static int objectHashCode(Object obj) {
+        if (obj == null) {
+            throw new NullPointerException();
+        }
+        if (RewindScheduler.isActive() && USES_IDENTITY_HASH_CODE.get(obj.getClass())) {
+            return identityHashCode(obj);
+        }
+        return obj.hashCode();
+    }
+
+    public static Object classForMonitor(String internalName) {
+        if (internalName == null) {
+            return RewindHooks.class;
+        }
+        String dotName = internalName.replace('/', '.');
+        ClassLoader ccl = Thread.currentThread().getContextClassLoader();
+        if (ccl != null) {
+            try {
+                return Class.forName(dotName, false, ccl);
+            } catch (Throwable ignored) {
+            }
+        }
+        ClassLoader sys = ClassLoader.getSystemClassLoader();
+        if (sys != null && sys != ccl) {
+            try {
+                return Class.forName(dotName, false, sys);
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            return Class.forName(dotName, false, RewindHooks.class.getClassLoader());
+        } catch (Throwable ignored) {
+        }
+        return internalName.intern();
     }
 
     public static ExecutorService newExecutor(int nThreads) {

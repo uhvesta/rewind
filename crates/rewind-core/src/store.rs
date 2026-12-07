@@ -246,11 +246,20 @@ impl RunStore {
         Ok(records)
     }
 
-    pub fn find_passing_runs_for(&self, target: &str, inputs_hash: &str) -> Result<Vec<RunRecord>> {
+    pub fn find_passing_runs_for(
+        &self,
+        target: &str,
+        inputs_hash: &str,
+        granularity: &str,
+    ) -> Result<Vec<RunRecord>> {
         let all = self.list_runs(Some(RunStatus::Pass), None, 0)?;
         Ok(all
             .into_iter()
-            .filter(|r| r.target == target && r.inputs_hash == inputs_hash)
+            .filter(|r| {
+                r.target == target
+                    && r.inputs_hash == inputs_hash
+                    && r.granularity == granularity
+            })
             .collect())
     }
 }
@@ -337,5 +346,33 @@ mod tests {
         assert_eq!(uniq_id, "deadbeef");
         let (resolved_uniq, _) = store.resolve_run("dead").unwrap();
         assert_eq!(resolved_uniq, "deadbeef");
+    }
+
+    #[test]
+    fn find_passing_runs_for_filters_by_granularity() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+
+        let (_, p_full) = store.allocate_run_dir("passfull").unwrap();
+        let mut r_full = dummy_record("passfull", RunStatus::Pass);
+        r_full.granularity = "full".to_string();
+        store.write_run_record(&p_full, &r_full).unwrap();
+
+        let (_, p_sync) = store.allocate_run_dir("passsync").unwrap();
+        let mut r_sync = dummy_record("passsync", RunStatus::Pass);
+        r_sync.granularity = "sync".to_string();
+        store.write_run_record(&p_sync, &r_sync).unwrap();
+
+        let full_matches = store
+            .find_passing_runs_for("tests/test_a.py::test_1", "sha256:abc", "full")
+            .unwrap();
+        assert_eq!(full_matches.len(), 1);
+        assert_eq!(full_matches[0].run_id, "passfull");
+
+        let sync_matches = store
+            .find_passing_runs_for("tests/test_a.py::test_1", "sha256:abc", "sync")
+            .unwrap();
+        assert_eq!(sync_matches.len(), 1);
+        assert_eq!(sync_matches[0].run_id, "passsync");
     }
 }

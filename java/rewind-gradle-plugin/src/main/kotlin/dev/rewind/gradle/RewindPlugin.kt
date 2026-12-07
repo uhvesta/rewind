@@ -24,7 +24,9 @@ abstract class RewindPlugin @Inject constructor(
 
     override fun apply(project: Project) {
         val ext = project.extensions.create("rewind", RewindExtension::class.java)
-        if (project != project.rootProject) {
+        val isRoot = project.path == ":"
+        val isolatedProjects = isIsolatedProjectsEnabled(project)
+        if (!isRoot && !isolatedProjects) {
             project.rootProject.extensions.findByType(RewindExtension::class.java)?.let { rootExt ->
                 ext.tier.convention(rootExt.tier)
             }
@@ -40,8 +42,8 @@ abstract class RewindPlugin @Inject constructor(
         }
 
         // Level 2: register BuildService + rewindTaskOrder on root project
-        if (project == project.rootProject) {
-            configureLevel2TaskOrdering(project, ext)
+        if (isRoot) {
+            configureLevel2TaskOrdering(project, ext, isolatedProjects)
         }
     }
 
@@ -55,12 +57,12 @@ abstract class RewindPlugin @Inject constructor(
         val testReportsRunsDir = project.layout.buildDirectory.dir("reports/rewind/runs")
 
         val enabled = isRewindEnabled(project)
-        val propStrategy = project.findProperty("rewind.strategy")?.toString()
-        val propSeed = project.findProperty("rewind.seed")?.toString()?.takeIf { it.isNotBlank() }
-        val propDepth = project.findProperty("rewind.depth")?.toString()
+        val propStrategy = localOrGradleProperty(project, "rewind.strategy")
+        val propSeed = localOrGradleProperty(project, "rewind.seed")?.takeIf { it.isNotBlank() }
+        val propDepth = localOrGradleProperty(project, "rewind.depth")
 
         if (enabled) {
-            project.gradle.projectsEvaluated {
+            project.afterEvaluate {
                 val settings = resolveEffectiveSettings(project, ext)
                 val effectiveSeed = propSeed ?: if (settings.autoSeed) {
                     RewindTaskSupport.nextRandom63BitSeed().toString()
@@ -164,8 +166,8 @@ abstract class RewindPlugin @Inject constructor(
         val javaExt = project.extensions.getByType(JavaPluginExtension::class.java)
         val testSourceSet = javaExt.sourceSets.findByName("test")
 
-        val propRewindBinary = project.findProperty("rewind.rewindBinary")?.toString()
-            ?: project.findProperty("rewind.binary")?.toString()
+        val propRewindBinary = localOrGradleProperty(project, "rewind.rewindBinary")
+            ?: localOrGradleProperty(project, "rewind.binary")
 
         project.tasks.register("rewindCheck", RewindCheckTask::class.java) {
             group = "verification"
@@ -177,17 +179,17 @@ abstract class RewindPlugin @Inject constructor(
             }
             agentJar.set(project.layout.file(agentJarProvider))
             rewindBinary.set(propRewindBinary ?: ext.rewindBinary.get())
-            seeds.set(project.findProperty("rewind.seeds")?.toString()?.toIntOrNull() ?: ext.seeds.get())
-            strategy.set(project.findProperty("rewind.strategy")?.toString() ?: ext.strategy.get())
-            depth.set(project.findProperty("rewind.depth")?.toString()?.toIntOrNull() ?: ext.depth.get())
-            maxSteps.set(project.findProperty("rewind.maxSteps")?.toString()?.toLongOrNull() ?: ext.maxSteps.get())
-            timeoutVirtual.set(project.findProperty("rewind.timeoutVirtual")?.toString() ?: ext.timeoutVirtual.get())
+            seeds.set(localOrGradleProperty(project, "rewind.seeds")?.toIntOrNull() ?: ext.seeds.get())
+            strategy.set(localOrGradleProperty(project, "rewind.strategy") ?: ext.strategy.get())
+            depth.set(localOrGradleProperty(project, "rewind.depth")?.toIntOrNull() ?: ext.depth.get())
+            maxSteps.set(localOrGradleProperty(project, "rewind.maxSteps")?.toLongOrNull() ?: ext.maxSteps.get())
+            timeoutVirtual.set(localOrGradleProperty(project, "rewind.timeoutVirtual") ?: ext.timeoutVirtual.get())
             granularity.set(project.providers.provider { resolveEffectiveSettings(project, ext).granularity })
             autoSeed.set(project.providers.provider { resolveEffectiveSettings(project, ext).autoSeed })
-            debug.set(project.findProperty("rewind.debug")?.toString()?.toBoolean() ?: ext.debug.get())
-            keepPassing.set(project.findProperty("rewind.keepPassing")?.toString()?.toBoolean() ?: ext.keepPassing.get())
-            targetFilter.set(project.findProperty("rewind.test")?.toString())
-            project.findProperty("rewind.seed")?.toString()?.toLongOrNull()?.let { baseSeed.set(it) }
+            debug.set(localOrGradleProperty(project, "rewind.debug")?.toBoolean() ?: ext.debug.get())
+            keepPassing.set(localOrGradleProperty(project, "rewind.keepPassing")?.toBoolean() ?: ext.keepPassing.get())
+            targetFilter.set(localOrGradleProperty(project, "rewind.test"))
+            localOrGradleProperty(project, "rewind.seed")?.toLongOrNull()?.let { baseSeed.set(it) }
             jvmArgs.set(
                 project.providers.provider {
                     val testTask = project.tasks.findByName("test") as? Test
@@ -201,38 +203,38 @@ abstract class RewindPlugin @Inject constructor(
             storeDir.set(storeDirProp)
             reportHtml.set(reportHtmlProp)
             projectDirProp.set(project.layout.projectDirectory)
-            projectRootDir.set(project.rootProject.layout.projectDirectory)
+            projectRootDir.set(project.isolated.rootProject.projectDirectory)
         }
 
         project.tasks.register("rewindReplay", RewindReplayTask::class.java) {
             group = "verification"
             description = "Replays a stored rewindjvm run deterministically."
             rewindBinary.set(propRewindBinary ?: ext.rewindBinary.get())
-            runId.set(project.findProperty("rewind.runId")?.toString())
-            debug.set(project.findProperty("rewind.debug")?.toString()?.toBoolean() ?: ext.debug.get())
+            runId.set(localOrGradleProperty(project, "rewind.runId"))
+            debug.set(localOrGradleProperty(project, "rewind.debug")?.toBoolean() ?: ext.debug.get())
             storeDir.set(storeDirProp)
             projectDirProp.set(project.layout.projectDirectory)
-            projectRootDir.set(project.rootProject.layout.projectDirectory)
+            projectRootDir.set(project.isolated.rootProject.projectDirectory)
         }
 
         project.tasks.register("rewindFork", RewindForkTask::class.java) {
             group = "verification"
             description = "Forks execution from a specific step of a stored rewindjvm run."
             rewindBinary.set(propRewindBinary ?: ext.rewindBinary.get())
-            runId.set(project.findProperty("rewind.runId")?.toString())
-            project.findProperty("rewind.from")?.toString()?.toLongOrNull()?.let { fromStep.set(it) }
-            project.findProperty("rewind.seed")?.toString()?.toLongOrNull()?.let { seed.set(it) }
-            strategy.set(project.findProperty("rewind.strategy")?.toString() ?: ext.strategy.get())
-            depth.set(project.findProperty("rewind.depth")?.toString()?.toIntOrNull() ?: ext.depth.get())
-            debug.set(project.findProperty("rewind.debug")?.toString()?.toBoolean() ?: ext.debug.get())
+            runId.set(localOrGradleProperty(project, "rewind.runId"))
+            localOrGradleProperty(project, "rewind.from")?.toLongOrNull()?.let { fromStep.set(it) }
+            localOrGradleProperty(project, "rewind.seed")?.toLongOrNull()?.let { seed.set(it) }
+            strategy.set(localOrGradleProperty(project, "rewind.strategy") ?: ext.strategy.get())
+            depth.set(localOrGradleProperty(project, "rewind.depth")?.toIntOrNull() ?: ext.depth.get())
+            debug.set(localOrGradleProperty(project, "rewind.debug")?.toBoolean() ?: ext.debug.get())
             storeDir.set(storeDirProp)
             projectDirProp.set(project.layout.projectDirectory)
-            projectRootDir.set(project.rootProject.layout.projectDirectory)
+            projectRootDir.set(project.isolated.rootProject.projectDirectory)
         }
     }
 
-    private fun configureLevel2TaskOrdering(rootProject: Project, ext: RewindExtension) {
-        val taskOrderProp = rootProject.findProperty("rewind.taskOrderSeed")?.toString()?.toLongOrNull()
+    private fun configureLevel2TaskOrdering(rootProject: Project, ext: RewindExtension, isolatedProjects: Boolean) {
+        val taskOrderProp = localOrGradleProperty(rootProject, "rewind.taskOrderSeed")?.toLongOrNull()
         val requestedTaskOrder = rootProject.gradle.startParameter.taskNames.any {
             it == "rewindTaskOrder" || it.endsWith(":rewindTaskOrder")
         }
@@ -250,14 +252,18 @@ abstract class RewindPlugin @Inject constructor(
         val rewindCheckBuildTask = rootProject.tasks.register("rewindCheckBuild", RewindCheckBuildTask::class.java) {
             group = "verification"
             description = "Runs Gradle build tasks across multiple task-order seeds to detect flaky task dependencies."
-            buildTasks.set(rootProject.findProperty("rewind.buildTasks")?.toString())
-            seeds.set(rootProject.findProperty("rewind.seeds")?.toString()?.toIntOrNull() ?: 10)
-            baseSeed.set(rootProject.findProperty("rewind.seed")?.toString()?.toLongOrNull() ?: 0L)
+            buildTasks.set(localOrGradleProperty(rootProject, "rewind.buildTasks"))
+            seeds.set(localOrGradleProperty(rootProject, "rewind.seeds")?.toIntOrNull() ?: 10)
+            baseSeed.set(localOrGradleProperty(rootProject, "rewind.seed")?.toLongOrNull() ?: 0L)
             projectRootDir.set(rootProject.layout.projectDirectory)
             taskOrderFile.set(rootProject.layout.buildDirectory.file("reports/rewind/task-order.txt"))
             reportJson.set(rootProject.layout.buildDirectory.file("reports/rewind/build-flakiness.json"))
             initScripts.set(rootProject.gradle.startParameter.initScripts.map { it.absolutePath })
             System.getProperty("rewind.pluginJar")?.takeIf { it.isNotBlank() }?.let { pluginJarProp.set(it) }
+        }
+
+        if (isolatedProjects) {
+            return
         }
 
         rootProject.gradle.projectsEvaluated {
@@ -477,12 +483,20 @@ abstract class RewindPlugin @Inject constructor(
     }
 
     internal companion object {
+        internal fun localOrGradleProperty(project: Project, name: String): String? {
+            val extra = project.extensions.extraProperties
+            if (extra.has(name)) {
+                return extra.get(name)?.toString()
+            }
+            return project.providers.gradleProperty(name).orNull
+        }
+
         internal fun resolveEffectiveSettings(project: Project, ext: RewindExtension): RewindEffectiveSettings {
-            val propTier = project.findProperty("rewind.tier")?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            val propTier = localOrGradleProperty(project, "rewind.tier")?.trim()?.takeIf { it.isNotEmpty() }
             val cliPreset = propTier?.let { RewindTierPreset.fromName(it) }
 
-            val propGranularity = project.findProperty("rewind.granularity")?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-            val propRecordEvents = project.findProperty("rewind.recordEvents")?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            val propGranularity = localOrGradleProperty(project, "rewind.granularity")?.trim()?.takeIf { it.isNotEmpty() }
+            val propRecordEvents = localOrGradleProperty(project, "rewind.recordEvents")?.trim()?.takeIf { it.isNotEmpty() }
             val propReuseForks = parseBooleanProperty(project, "rewind.reuseForks")
             val propPreserveCache = parseBooleanProperty(project, "rewind.preserveCache")
             val propAutoSeed = parseBooleanProperty(project, "rewind.autoSeed")
@@ -503,7 +517,7 @@ abstract class RewindPlugin @Inject constructor(
         }
 
         private fun parseBooleanProperty(project: Project, propName: String): Boolean? {
-            val raw = project.findProperty(propName)?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val raw = localOrGradleProperty(project, propName)?.trim()?.takeIf { it.isNotEmpty() } ?: return null
             return when (raw.lowercase()) {
                 "true" -> true
                 "false" -> false
@@ -567,8 +581,16 @@ abstract class RewindPlugin @Inject constructor(
         }
     }
 
+    private fun isIsolatedProjectsEnabled(project: Project): Boolean {
+        val prop = localOrGradleProperty(project, "org.gradle.unsafe.isolated-projects")
+            ?: localOrGradleProperty(project, "org.gradle.isolated-projects")
+            ?: System.getProperty("org.gradle.unsafe.isolated-projects")
+            ?: System.getProperty("org.gradle.isolated-projects")
+        return prop.equals("true", ignoreCase = true)
+    }
+
     private fun isRewindEnabled(project: Project): Boolean {
-        val prop = project.findProperty("rewind.enabled")?.toString()
+        val prop = localOrGradleProperty(project, "rewind.enabled")
         if (prop != null) {
             return prop.toBoolean()
         }
@@ -581,7 +603,7 @@ abstract class RewindPlugin @Inject constructor(
             val f = ext.agentJar.get().asFile
             if (f.isFile) return f
         }
-        project.findProperty("rewind.agentJar")?.toString()?.let {
+        localOrGradleProperty(project, "rewind.agentJar")?.let {
             val f = File(it)
             if (f.isFile) return f
         }
@@ -589,7 +611,7 @@ abstract class RewindPlugin @Inject constructor(
             val f = File(it)
             if (f.isFile) return f
         }
-        val rootDir = project.rootProject.projectDir
+        val rootDir = project.isolated.rootProject.projectDirectory.asFile
         val candidates = listOf(
             File(rootDir, "java/rewind-agent/build/libs/rewind-agent-all.jar"),
             File(rootDir, "../../java/rewind-agent/build/libs/rewind-agent-all.jar"),
@@ -599,7 +621,7 @@ abstract class RewindPlugin @Inject constructor(
             if (c.isFile) return c.canonicalFile
         }
         // Extract embedded rewind-agent-all.jar resource bundled in plugin JAR
-        val extracted = project.rootProject.layout.buildDirectory.file("rewind/rewind-agent-all.jar").get().asFile
+        val extracted = project.layout.buildDirectory.file("rewind/rewind-agent-all.jar").get().asFile
         extractBundledResourceIfStale("/rewind-agent-all.jar", extracted)
         if (extracted.isFile) return extracted
         throw org.gradle.api.GradleException(
@@ -608,7 +630,7 @@ abstract class RewindPlugin @Inject constructor(
     }
 
     private fun resolveJunitJar(project: Project): File {
-        val rootDir = project.rootProject.projectDir
+        val rootDir = project.isolated.rootProject.projectDirectory.asFile
         val candidates = listOf(
             File(rootDir, "java/rewind-agent/build/libs/rewind-junit.jar"),
             File(rootDir, "../../java/rewind-agent/build/libs/rewind-junit.jar"),
@@ -617,7 +639,7 @@ abstract class RewindPlugin @Inject constructor(
         for (c in candidates) {
             if (c.isFile) return c.canonicalFile
         }
-        val extracted = project.rootProject.layout.buildDirectory.file("rewind/rewind-junit.jar").get().asFile
+        val extracted = project.layout.buildDirectory.file("rewind/rewind-junit.jar").get().asFile
         extractBundledResourceIfStale("/rewind-junit.jar", extracted)
         if (extracted.isFile) return extracted
         throw org.gradle.api.GradleException("Unable to locate rewind-junit.jar.")

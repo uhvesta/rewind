@@ -193,7 +193,9 @@ public final class RewindScheduler {
                 || name.endsWith(" handler")
                 || name.startsWith("Cleaner-")
                 || "com.google.common.base.internal.Finalizer".equals(name)
-                || "Native reference cleanup thread".equals(name);
+                || "Native reference cleanup thread".equals(name)
+                || "com.amazon.corretto.crypto.provider.Janitor".equals(name)
+                || name.startsWith("com.amazon.corretto.crypto.provider.Janitor$");
     }
 
     private static final class TrackedProcess {
@@ -1966,9 +1968,26 @@ public final class RewindScheduler {
                 waitForTurnLocked(me);
             }
             maybeAdvanceClockOnPollLocked(me);
+            nanoReadOffset = satAdd(nanoReadOffset, 1_000L);
             long baseSec = BASE_EPOCH_MS / 1000L;
             long baseNano = (BASE_EPOCH_MS % 1000L) * 1_000_000L;
-            return java.time.Instant.ofEpochSecond(baseSec, baseNano + virtualTimeNs);
+            return java.time.Instant.ofEpochSecond(baseSec, satAdd(baseNano, satAdd(virtualTimeNs, nanoReadOffset)));
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    public long getThreadId(Thread target) {
+        if (target == null) {
+            throw new NullPointerException();
+        }
+        if (!active) {
+            return target.getId();
+        }
+        schedLock.lock();
+        try {
+            ThreadState st = threadMap.get(target);
+            return st != null ? (1000L + st.id) : target.getId();
         } finally {
             schedLock.unlock();
         }

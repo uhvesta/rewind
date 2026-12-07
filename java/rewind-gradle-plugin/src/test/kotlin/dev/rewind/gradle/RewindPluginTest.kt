@@ -739,4 +739,113 @@ class RewindPluginTest {
             "Expected overridden systemProperty junit.jupiter.execution.parallel.enabled=false: ${result.output}"
         )
     }
+
+    @Test
+    fun `init script configures multi-project build cleanly under isolated projects`(@TempDir tempDir: File) {
+        val initScriptText = checkNotNull(
+            javaClass.classLoader.getResource("rewind-init.gradle.kts")
+        ) { "rewind-init.gradle.kts resource missing" }.readText()
+        val initScriptFile = File(tempDir, "rewind-init.gradle.kts").apply {
+            writeText(initScriptText)
+        }
+
+        val pluginJar = File(tempDir, "rewind-gradle-plugin.jar")
+        val pluginClasspath = GradleRunner.create().withPluginClasspath().pluginClasspath
+        JarOutputStream(pluginJar.outputStream()).use { jarOut ->
+            val seen = HashSet<String>()
+            for (entry in pluginClasspath) {
+                if (entry.isDirectory) {
+                    entry.walkTopDown().filter { it.isFile }.forEach { file ->
+                        val relPath = file.relativeTo(entry).invariantSeparatorsPath
+                        if (seen.add(relPath)) {
+                            jarOut.putNextEntry(JarEntry(relPath))
+                            file.inputStream().use { it.copyTo(jarOut) }
+                            jarOut.closeEntry()
+                        }
+                    }
+                }
+            }
+        }
+
+        val fakeAgent = File(tempDir, "fake-agent.jar").apply { writeText("stub") }
+        val projectDir = File(tempDir, "multi-isolated").apply { mkdirs() }
+        File(projectDir, "settings.gradle.kts").writeText(
+            """
+            rootProject.name = "multi-isolated"
+            include(":lib", ":app")
+            """.trimIndent()
+        )
+        File(projectDir, "gradle.properties").writeText("org.gradle.unsafe.isolated-projects=true\n")
+        File(projectDir, "build.gradle.kts").writeText("// root project without java plugin\n")
+
+        val libDir = File(projectDir, "lib").apply { mkdirs() }
+        File(libDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+            }
+            """.trimIndent()
+        )
+
+        val appDir = File(projectDir, "app").apply { mkdirs() }
+        File(appDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+            }
+            dependencies {
+                implementation(project(":lib"))
+            }
+            tasks.register("verifySubprojectConfigured") {
+                val hasRewind = providers.provider { plugins.hasPlugin("dev.rewind.jvm") }
+                val testJvmArgs = tasks.test.map { it.allJvmArgs.joinToString("|") }
+                doLast {
+                    println("APP_HAS_REWIND=" + hasRewind.get())
+                    println("APP_TEST_JVM_ARGS=" + testJvmArgs.get())
+                }
+            }
+            """.trimIndent()
+        )
+
+        // 1. With plugin jar on initscript classpath under isolated-projects=true
+        val withPlugin = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withArguments(
+                ":app:verifySubprojectConfigured",
+                "-I", initScriptFile.absolutePath,
+                "-Drewind.pluginJar=${pluginJar.absolutePath}",
+                "-Prewind.enabled=true",
+                "-Prewind.agentJar=${fakeAgent.absolutePath}",
+                "-Prewind.seed=7"
+            )
+            .build()
+
+        assertTrue(withPlugin.output.contains("APP_HAS_REWIND=true"), withPlugin.output)
+        assertTrue(withPlugin.output.contains("-Drewind.active=true"), withPlugin.output)
+        assertTrue(withPlugin.output.contains("-Drewind.seed=7"), withPlugin.output)
+
+        // 2. Fallback path (no plugin jar on initscript classpath) under isolated-projects=true
+        val fallbackInitFile = File(tempDir, "rewind-init-nojar.gradle.kts").apply {
+            writeText(
+                initScriptText.replace(
+                    "\"dev.rewind.gradle.RewindPlugin\"",
+                    "\"dev.rewind.gradle.NonExistentPlugin\""
+                )
+            )
+        }
+        val fallback = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withArguments(
+                ":app:verifySubprojectConfigured",
+                "-I", fallbackInitFile.absolutePath,
+                "-Prewind.enabled=true",
+                "-Prewind.agentJar=${fakeAgent.absolutePath}",
+                "-Prewind.seed=9"
+            )
+            .build()
+
+        assertTrue(fallback.output.contains("APP_HAS_REWIND=false"), fallback.output)
+        assertTrue(fallback.output.contains("-Drewind.active=true"), fallback.output)
+        assertTrue(fallback.output.contains("-Drewind.seed=9"), fallback.output)
+    }
 }
