@@ -28,26 +28,33 @@ For JVM projects, build the agent jar (`java/rewind-agent/build/libs/rewind-agen
 
 ## 2. Install the Agent Plugins
 
-With `rewind-mcp`, `rewindjvm`, and `rewindpy` on your `PATH`, install the plugin for your coding agent (exposes `rewind_check`, `rewind_where`, `rewind_events`, `rewind_replay`, `rewind_fork`, `rewind_ls`, and `rewind_gradle_check_build` + skills):
+With `rewind-mcp`, `rewindjvm`, and `rewindpy` on your `PATH`, install the plugin for your CLI (exposes `rewind_check`, `rewind_where`, `rewind_events`, `rewind_replay`, `rewind_fork`, `rewind_ls`, and `rewind_gradle_check_build` + skills):
 
-- **Claude Code**
-  ```bash
-  claude plugin marketplace add https://github.com/uhvesta/rewind.git
-  claude plugin install rewind@rewind-local
-  # Or from a local clone:
-  claude --plugin-dir /path/to/rewind
-  ```
-- **GitHub Copilot CLI**
-  ```bash
-  copilot plugin install /path/to/rewind/plugins/copilot
-  # Or for a single session:
-  copilot --plugin-dir /path/to/rewind/plugins/copilot
-  ```
-- **Antigravity**
-  ```bash
-  agy plugin install /path/to/rewind/.agents/plugins/rewind
-  # Automatically discovered when `.agents/plugins/rewind/` is present in a workspace.
-  ```
+**Claude Code:**
+```bash
+claude plugin marketplace add uhvesta/rewind
+claude plugin install rewind@rewind
+```
+
+**GitHub Copilot CLI:**
+```bash
+copilot plugin marketplace add uhvesta/rewind
+copilot plugin install rewind@rewind
+```
+
+**Antigravity:**
+```bash
+agy plugin link rewind https://github.com/uhvesta/rewind.git
+agy plugin install rewind@rewind
+# Or from a local checkout:
+agy plugin install /path/to/rewind/.agents/plugins/rewind
+```
+
+To test from a local checkout without installing:
+```bash
+claude --plugin-dir .
+copilot --plugin-dir .
+```
 
 ---
 

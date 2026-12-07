@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
-  "name": "rewind-local",
-  "description": "Local plugin marketplace for Rewind deterministic concurrency debugging.",
+  "name": "rewind",
+  "description": "Deterministic concurrency testing, replay, deciding-step analysis, and flaky Gradle build search.",
   "owner": {
     "name": "Rewind Contributors"
   },
