@@ -27,6 +27,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
     private static final String REWIND_CYCLIC_BARRIER = "dev/rewind/rt/RewindCyclicBarrier";
     private static final String REWIND_TPE = "dev/rewind/rt/RewindThreadPoolExecutor";
     private static final String REWIND_STPE = "dev/rewind/rt/RewindScheduledThreadPoolExecutor";
+    private static final String REWIND_FJP = "dev/rewind/rt/RewindForkJoinPool";
     private static final String REWIND_ABQ = "dev/rewind/rt/RewindArrayBlockingQueue";
     private static final String REWIND_LBQ = "dev/rewind/rt/RewindLinkedBlockingQueue";
     private static final String REWIND_SQ = "dev/rewind/rt/RewindSynchronousQueue";
@@ -40,6 +41,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             java.util.Map.entry("java/util/concurrent/CyclicBarrier", REWIND_CYCLIC_BARRIER),
             java.util.Map.entry("java/util/concurrent/ThreadPoolExecutor", REWIND_TPE),
             java.util.Map.entry("java/util/concurrent/ScheduledThreadPoolExecutor", REWIND_STPE),
+            java.util.Map.entry("java/util/concurrent/ForkJoinPool", REWIND_FJP),
             java.util.Map.entry("java/util/concurrent/ArrayBlockingQueue", REWIND_ABQ),
             java.util.Map.entry("java/util/concurrent/LinkedBlockingQueue", REWIND_LBQ),
             java.util.Map.entry("java/util/concurrent/SynchronousQueue", REWIND_SQ),
@@ -55,6 +57,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             java.util.Map.entry(REWIND_CYCLIC_BARRIER, "java/util/concurrent/CyclicBarrier"),
             java.util.Map.entry(REWIND_TPE, "java/util/concurrent/ThreadPoolExecutor"),
             java.util.Map.entry(REWIND_STPE, "java/util/concurrent/ScheduledThreadPoolExecutor"),
+            java.util.Map.entry(REWIND_FJP, "java/util/concurrent/ForkJoinPool"),
             java.util.Map.entry(REWIND_ABQ, "java/util/concurrent/ArrayBlockingQueue"),
             java.util.Map.entry(REWIND_LBQ, "java/util/concurrent/LinkedBlockingQueue"),
             java.util.Map.entry(REWIND_SQ, "java/util/concurrent/SynchronousQueue"),
@@ -94,6 +97,13 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             "java/util/concurrent/RunnableScheduledFuture"
     );
 
+    private static final Set<String> FORK_JOIN_TASK_OWNERS = Set.of(
+            "java/util/concurrent/ForkJoinTask",
+            "java/util/concurrent/RecursiveTask",
+            "java/util/concurrent/RecursiveAction",
+            "java/util/concurrent/CountedCompleter"
+    );
+
     private static final Set<String> FUTURE_CONCRETE_OWNERS = Set.of(
             "java/util/concurrent/FutureTask",
             "java/util/concurrent/ForkJoinTask",
@@ -106,18 +116,30 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             "java/util/concurrent/atomic/AtomicInteger",
             "java/util/concurrent/atomic/AtomicLong",
             "java/util/concurrent/atomic/AtomicBoolean",
-            "java/util/concurrent/atomic/AtomicReference"
+            "java/util/concurrent/atomic/AtomicReference",
+            "java/util/concurrent/atomic/AtomicIntegerArray",
+            "java/util/concurrent/atomic/AtomicLongArray",
+            "java/util/concurrent/atomic/AtomicReferenceArray",
+            "java/util/concurrent/atomic/AtomicIntegerFieldUpdater",
+            "java/util/concurrent/atomic/AtomicLongFieldUpdater",
+            "java/util/concurrent/atomic/AtomicReferenceFieldUpdater",
+            "java/util/concurrent/atomic/AtomicStampedReference",
+            "java/util/concurrent/atomic/AtomicMarkableReference"
     );
 
     private static final Set<String> ATOMIC_METHODS = Set.of(
-            "get", "set", "lazySet", "getAndSet",
+            "get", "getAcquire", "getOpaque", "getPlain",
+            "set", "lazySet", "setRelease", "setOpaque", "setPlain",
+            "getAndSet",
             "compareAndSet", "weakCompareAndSet",
             "weakCompareAndSetPlain", "weakCompareAndSetAcquire",
             "weakCompareAndSetRelease", "weakCompareAndSetVolatile",
+            "compareAndExchange", "compareAndExchangeAcquire", "compareAndExchangeRelease",
             "getAndIncrement", "incrementAndGet",
             "getAndDecrement", "decrementAndGet",
             "getAndAdd", "addAndGet",
-            "updateAndGet", "getAndUpdate"
+            "updateAndGet", "getAndUpdate",
+            "accumulateAndGet", "getAndAccumulate"
     );
 
     private final FieldMetaCache fieldMetaCache = new FieldMetaCache();
@@ -716,6 +738,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 if ("java/util/concurrent/CompletableFuture".equals(owner) && "()V".equals(desc)) {
                     return new Handle(Opcodes.H_NEWINVOKESPECIAL, REWIND_COMPLETABLE_FUTURE, "<init>", desc, false);
                 }
+                if ("java/util/concurrent/ForkJoinPool".equals(owner)) {
+                    return new Handle(Opcodes.H_NEWINVOKESPECIAL, REWIND_FJP, "<init>", desc, false);
+                }
                 if ("java/util/Random".equals(owner)) {
                     if ("()V".equals(desc)) {
                         return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "newRandom", "()Ljava/util/Random;", false);
@@ -765,6 +790,17 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 if ("java/lang/Math".equals(owner) && "random".equals(name) && "()D".equals(desc)) {
                     return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "mathRandom", "()D", false);
                 }
+                if ("java/util/concurrent/ForkJoinPool".equals(owner)
+                        && "commonPool".equals(name)
+                        && "()Ljava/util/concurrent/ForkJoinPool;".equals(desc)) {
+                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "forkJoinCommonPool", desc, false);
+                }
+                if ("java/util/concurrent/CompletableFuture".equals(owner)
+                        && "delayedExecutor".equals(name)
+                        && ("(JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/Executor;".equals(desc)
+                        || "(JLjava/util/concurrent/TimeUnit;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/Executor;".equals(desc))) {
+                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "delayedExecutor", desc, false);
+                }
             }
             if (tag == Opcodes.H_INVOKEVIRTUAL) {
                 if ("java/lang/Thread".equals(owner)) {
@@ -786,6 +822,16 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     if ("join".equals(name) && "()Ljava/lang/Object;".equals(desc)) {
                         return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "cfJoin",
                                 "(Ljava/util/concurrent/CompletableFuture;)Ljava/lang/Object;", false);
+                    }
+                }
+                if (FORK_JOIN_TASK_OWNERS.contains(owner)) {
+                    if ("fork".equals(name) && "()Ljava/util/concurrent/ForkJoinTask;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "forkJoinTaskFork",
+                                "(Ljava/util/concurrent/ForkJoinTask;)Ljava/util/concurrent/ForkJoinTask;", false);
+                    }
+                    if ("join".equals(name) && "()Ljava/lang/Object;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "forkJoinTaskJoin",
+                                "(Ljava/util/concurrent/ForkJoinTask;)Ljava/lang/Object;", false);
                     }
                 }
                 if (FUTURE_CONCRETE_OWNERS.contains(owner)
@@ -875,7 +921,14 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
             }
 
-            // CompletableFuture.runAsync(Runnable) / supplyAsync(Supplier) -> cooperative commonPool
+            // ForkJoinPool.commonPool() -> cooperative shared RewindForkJoinPool
+            if (opcode == Opcodes.INVOKESTATIC && "java/util/concurrent/ForkJoinPool".equals(owner)
+                    && "commonPool".equals(name) && "()Ljava/util/concurrent/ForkJoinPool;".equals(descriptor)) {
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "forkJoinCommonPool", descriptor, false);
+                return;
+            }
+
+            // CompletableFuture.runAsync(Runnable) / supplyAsync(Supplier) / delayedExecutor(...) -> cooperative
             if (opcode == Opcodes.INVOKESTATIC && "java/util/concurrent/CompletableFuture".equals(owner)) {
                 if ("runAsync".equals(name) && "(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;".equals(descriptor)) {
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "cfRunAsync", descriptor, false);
@@ -883,6 +936,12 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
                 if ("supplyAsync".equals(name) && "(Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;".equals(descriptor)) {
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "cfSupplyAsync", descriptor, false);
+                    return;
+                }
+                if ("delayedExecutor".equals(name)
+                        && ("(JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/Executor;".equals(descriptor)
+                        || "(JLjava/util/concurrent/TimeUnit;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/Executor;".equals(descriptor))) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "delayedExecutor", descriptor, false);
                     return;
                 }
             }
@@ -944,6 +1003,21 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     pushFileLine();
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "cfJoin",
                             "(Ljava/util/concurrent/CompletableFuture;Ljava/lang/String;I)Ljava/lang/Object;", false);
+                    return;
+                }
+            }
+
+            // ForkJoinTask.fork() / join() -> cooperative ForkJoin execution & parking
+            if (opcode == Opcodes.INVOKEVIRTUAL && FORK_JOIN_TASK_OWNERS.contains(owner)) {
+                if ("fork".equals(name) && "()Ljava/util/concurrent/ForkJoinTask;".equals(descriptor)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "forkJoinTaskFork",
+                            "(Ljava/util/concurrent/ForkJoinTask;)Ljava/util/concurrent/ForkJoinTask;", false);
+                    return;
+                }
+                if ("join".equals(name) && "()Ljava/lang/Object;".equals(descriptor)) {
+                    pushFileLine();
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "forkJoinTaskJoin",
+                            "(Ljava/util/concurrent/ForkJoinTask;Ljava/lang/String;I)Ljava/lang/Object;", false);
                     return;
                 }
             }

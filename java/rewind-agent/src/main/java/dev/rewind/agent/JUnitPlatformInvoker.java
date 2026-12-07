@@ -193,6 +193,7 @@ final class JUnitPlatformInvoker {
             org.junit.platform.launcher.LauncherDiscoveryRequest request =
                     org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder.request()
                             .selectors(selectors)
+                            .configurationParameter("junit.jupiter.execution.parallel.enabled", "false")
                             .build();
 
             org.junit.platform.launcher.Launcher launcher =

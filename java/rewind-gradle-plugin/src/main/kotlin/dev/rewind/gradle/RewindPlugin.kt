@@ -85,9 +85,13 @@ abstract class RewindPlugin @Inject constructor(
                         testTask.outputs.cacheIf { false }
                     }
                     testTask.classpath = testTask.classpath + project.files(junitFile)
+                    if (testTask.systemProperties.containsKey("junit.jupiter.execution.parallel.enabled")) {
+                        testTask.systemProperty("junit.jupiter.execution.parallel.enabled", "false")
+                    }
                     testTask.jvmArgs(
                         "-javaagent:${agentFile.absolutePath}",
                         "-Djunit.jupiter.extensions.autodetection.enabled=true",
+                        "-Djunit.jupiter.execution.parallel.enabled=false",
                         "-Drewind.active=true",
                         "-Drewind.strategy=$strategy",
                         "-Drewind.seed=$effectiveSeed",

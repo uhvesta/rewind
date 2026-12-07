@@ -692,4 +692,51 @@ class RewindPluginTest {
             "Expected taskOrderSeed reproducer in output: ${result.output}"
         )
     }
+
+    @Test
+    fun `rewindEnabled disables junit5 parallel execution on Test jvmArgs`(@TempDir projectDir: File) {
+        val fakeAgent = File(projectDir, "fake-agent.jar").apply { writeText("stub") }
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"junit-parallel-disable-test\"")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+                id("dev.rewind.jvm")
+            }
+
+            tasks.test {
+                systemProperty("junit.jupiter.execution.parallel.enabled", "true")
+            }
+
+            rewind {
+                agentJar.set(file("${fakeAgent.absolutePath}"))
+            }
+
+            tasks.register("inspectParallelProp") {
+                doLast {
+                    val t = tasks.test.get()
+                    println("RAW_JVM_ARGS=" + t.jvmArgs.orEmpty().joinToString("|"))
+                    println("ALL_JVM_ARGS=" + t.allJvmArgs.joinToString("|"))
+                    println("SYS_PROP=" + t.systemProperties["junit.jupiter.execution.parallel.enabled"])
+                }
+            }
+            """.trimIndent()
+        )
+
+        val result = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("inspectParallelProp", "-Prewind.enabled=true")
+            .build()
+
+        assertTrue(
+            result.output.contains("RAW_JVM_ARGS=") &&
+                result.output.contains("-Djunit.jupiter.execution.parallel.enabled=false"),
+            "Expected -Djunit.jupiter.execution.parallel.enabled=false in Test.jvmArgs: ${result.output}"
+        )
+        assertTrue(
+            result.output.contains("SYS_PROP=false"),
+            "Expected overridden systemProperty junit.jupiter.execution.parallel.enabled=false: ${result.output}"
+        )
+    }
 }

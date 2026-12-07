@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.channels.Pipe;
 import java.nio.channels.SelectionKey;
@@ -22,6 +23,11 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Condition;
+
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Label;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -481,5 +487,222 @@ class HardeningRtTest {
         } finally {
             assertEquals("pass", sched.endSession(err).status);
         }
+    }
+
+    @Test
+    void virtualSleepJitterIsBoundedUnderOnePercentAndTwoMillisAndZeroUnderOneMs(@TempDir Path dir) throws Exception {
+        long replayExpectedTimeNs = -1L;
+        for (int seed = 0; seed < 20; seed++) {
+            RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+            cfg.runDir = dir.resolve("sleep-jitter-seed-" + seed);
+            cfg.seed = seed;
+            RewindScheduler sched = RewindScheduler.startSession(cfg);
+            Throwable err = null;
+            try {
+                long t0 = sched.nanoTime();
+                RewindHooks.threadSleep(500L, "HardeningRtTest.java", 500);
+                long d500 = sched.nanoTime() - t0;
+                assertTrue(d500 >= 500_000_000L && d500 <= 502_000_000L,
+                        "500ms sleep jitter must be in [0, 2ms], got deltaNs=" + d500);
+
+                long t1 = sched.nanoTime();
+                RewindHooks.threadSleep(10L, "HardeningRtTest.java", 505);
+                long d10 = sched.nanoTime() - t1;
+                assertTrue(d10 >= 10_000_000L && d10 <= 10_100_000L,
+                        "10ms sleep jitter must be <= 1% (100us), got deltaNs=" + d10);
+
+                long t2 = sched.nanoTime();
+                RewindHooks.threadSleep(0L, 500_000, "HardeningRtTest.java", 510);
+                long dSubMs = sched.nanoTime() - t2;
+                assertTrue(dSubMs >= 500_000L && dSubMs <= 500_010L,
+                        "Sleeps < 1ms must have 0 jitter (only nanoReadOffset), got deltaNs=" + dSubMs);
+            } catch (Throwable t) {
+                err = t;
+                throw t;
+            } finally {
+                RewindScheduler.SessionResult res = sched.endSession(err);
+                if (err == null) {
+                    assertEquals("pass", res.status);
+                }
+                if (seed == 0) {
+                    replayExpectedTimeNs = res.virtualTimeNs;
+                }
+            }
+        }
+
+        // Verify deterministic replay of seed 0 produces identical virtualTimeNs
+        RewindScheduler.SessionConfig replayCfg = new RewindScheduler.SessionConfig();
+        replayCfg.runDir = dir.resolve("sleep-jitter-replay");
+        replayCfg.mode = RewindScheduler.Mode.REPLAY;
+        replayCfg.seed = 0L;
+        replayCfg.parentSchedulePath = dir.resolve("sleep-jitter-seed-0/schedule.bin");
+        replayCfg.parentEventsPath = dir.resolve("sleep-jitter-seed-0/events.jsonl");
+        RewindScheduler replaySched = RewindScheduler.startSession(replayCfg);
+        Throwable repErr = null;
+        try {
+            RewindHooks.threadSleep(500L, "HardeningRtTest.java", 500);
+            RewindHooks.threadSleep(10L, "HardeningRtTest.java", 505);
+            RewindHooks.threadSleep(0L, 500_000, "HardeningRtTest.java", 510);
+        } catch (Throwable t) {
+            repErr = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult repRes = replaySched.endSession(repErr);
+            assertEquals("pass", repRes.status);
+            assertEquals(replayExpectedTimeNs, repRes.virtualTimeNs);
+        }
+    }
+
+    @Test
+    void atomicGetSpinWaitCompletesWithoutLivelockUnderSyncGranularity(@TempDir Path dir) throws Exception {
+        byte[] rawSpinClass = buildAtomicSpinSampleBytes();
+        String prevGran = System.getProperty("rewind.granularity");
+        Class<?> spinCls;
+        try {
+            System.setProperty("rewind.granularity", "sync");
+            byte[] transformed = new dev.rewind.agent.RewindClassTransformer().transform(
+                    null,
+                    HardeningRtTest.class.getClassLoader(),
+                    "sample/AtomicSpinSample",
+                    null,
+                    null,
+                    rawSpinClass
+            );
+            assertNotNull(transformed);
+            spinCls = defineClass("sample.AtomicSpinSample", transformed, HardeningRtTest.class.getClassLoader());
+        } finally {
+            if (prevGran == null) System.clearProperty("rewind.granularity");
+            else System.setProperty("rewind.granularity", prevGran);
+        }
+
+        // Case 1: Runnable worker thread decrements AtomicInteger while T0 spins in while (count.get() != 0) {}
+        // Case 2: Sleeping worker thread sets AtomicInteger after 10ms while T0 spins in while (count.get() != 0) {}
+        for (int seed = 0; seed < 5; seed++) {
+            final int seedVal = seed;
+            for (boolean withSleep : new boolean[]{false, true}) {
+                RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+                cfg.runDir = dir.resolve("atomic-spin-" + withSleep + "-seed-" + seedVal);
+                cfg.seed = seedVal;
+                cfg.strategy = RewindScheduler.Strategy.PCT;
+                cfg.maxSteps = 5_000L;
+                RewindScheduler sched = RewindScheduler.startSession(cfg);
+                Throwable err = null;
+                try {
+                    AtomicInteger count = new AtomicInteger(1);
+                    RewindThread worker = new RewindThread(() -> {
+                        try {
+                            if (withSleep) {
+                                RewindHooks.threadSleep(10L, "HardeningRtTest.java", 580);
+                            }
+                            count.decrementAndGet();
+                        } catch (InterruptedException ignored) {
+                        }
+                    });
+                    worker.start();
+                    spinCls.getMethod("spinUntilZero", AtomicInteger.class).invoke(null, count);
+                    assertEquals(0, count.get());
+                    RewindHooks.threadJoin(worker, "HardeningRtTest.java", 590);
+                } catch (Throwable t) {
+                    err = t;
+                    throw t;
+                } finally {
+                    RewindScheduler.SessionResult res = sched.endSession(err);
+                    assertEquals("pass", res.status,
+                            () -> "Atomic spin livelocked (withSleep=" + withSleep + ", seed=" + seedVal + "): "
+                                    + (res.failure != null ? res.failure.message : res.status));
+                }
+            }
+        }
+    }
+
+    @Test
+    void threadBuilderHooksInvokePublicInterfaceWithoutSetAccessibleFailure(@TempDir Path dir) throws Exception {
+        Method ofVirtual;
+        try {
+            ofVirtual = Thread.class.getMethod("ofVirtual");
+        } catch (NoSuchMethodException e) {
+            // Running on JDK < 21 where Thread.ofVirtual() does not exist
+            return;
+        }
+        Object vBuilder = ofVirtual.invoke(null);
+        // Inactive session: builderFactory and builderStart must succeed without InaccessibleObjectException
+        var factoryInactive = RewindHooks.builderFactory(vBuilder);
+        assertNotNull(factoryInactive);
+        Thread unstarted = RewindHooks.builderUnstarted(vBuilder, () -> {});
+        assertNotNull(unstarted);
+        Thread startedInactive = RewindHooks.builderStart(vBuilder, () -> {});
+        startedInactive.join(2000L);
+
+        // Active session: builderStart / builderUnstarted / builderFactory produce managed RewindThreads
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("builder-hooks");
+        cfg.seed = 77L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            AtomicInteger ran = new AtomicInteger(0);
+            Thread t1 = RewindHooks.builderStart(vBuilder, () -> {
+                assertInstanceOf(RewindThread.class, Thread.currentThread());
+                ran.incrementAndGet();
+            });
+            assertInstanceOf(RewindThread.class, t1);
+            RewindHooks.threadJoin(t1, "HardeningRtTest.java", 630);
+
+            var factoryActive = RewindHooks.builderFactory(vBuilder);
+            Thread t2 = factoryActive.newThread(() -> {
+                assertInstanceOf(RewindThread.class, Thread.currentThread());
+                ran.incrementAndGet();
+            });
+            assertInstanceOf(RewindThread.class, t2);
+            t2.start();
+            RewindHooks.threadJoin(t2, "HardeningRtTest.java", 639);
+            assertEquals(2, ran.get());
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    private static byte[] buildAtomicSpinSampleBytes() {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "sample/AtomicSpinSample", null, "java/lang/Object", null);
+
+        MethodVisitor mv = cw.visitMethod(
+                Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "spinUntilZero",
+                "(Ljava/util/concurrent/atomic/AtomicInteger;)V",
+                null,
+                null
+        );
+        mv.visitCode();
+        Label loop = new Label();
+        Label exit = new Label();
+        mv.visitLabel(loop);
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/concurrent/atomic/AtomicInteger", "get", "()I", false);
+        mv.visitJumpInsn(Opcodes.IFEQ, exit);
+        mv.visitJumpInsn(Opcodes.GOTO, loop);
+        mv.visitLabel(exit);
+        mv.visitInsn(Opcodes.RETURN);
+        mv.visitMaxs(1, 1);
+        mv.visitEnd();
+
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static Class<?> defineClass(String binaryName, byte[] bytes, ClassLoader parent) throws Exception {
+        ClassLoader cl = new ClassLoader(parent) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if (name.equals(binaryName)) {
+                    return defineClass(name, bytes, 0, bytes.length);
+                }
+                throw new ClassNotFoundException(name);
+            }
+        };
+        return cl.loadClass(binaryName);
     }
 }

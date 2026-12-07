@@ -370,6 +370,7 @@ public final class RewindScheduler {
     private volatile ThreadState activeThreadState = null;
     private Thread watchdogThread = null;
     private RewindExecutor commonPool = null;
+    private RewindExecutor delayPool = null;
 
     private RewindScheduler(SessionConfig config) {
         this.config = config;
@@ -775,6 +776,18 @@ public final class RewindScheduler {
         }
     }
 
+    public RewindExecutor getOrCreateDelayPool() {
+        schedLock.lock();
+        try {
+            if (delayPool == null) {
+                delayPool = new RewindExecutor(4, null);
+            }
+            return delayPool;
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
     public void checkStep(String loc, String op) {
         if (!active || liveThreadCount <= 1) return;
         schedLock.lock();
@@ -811,7 +824,10 @@ public final class RewindScheduler {
 
     public void onAtomicAccess(String owner, String methodName, String loc) {
         if (!active) return;
-        boolean isWrite = !"get".equals(methodName);
+        boolean isWrite = !("get".equals(methodName)
+                || "getAcquire".equals(methodName)
+                || "getOpaque".equals(methodName)
+                || "getPlain".equals(methodName));
         schedLock.lock();
         try {
             ThreadState me = requireManagedThreadLocked();
@@ -1715,9 +1731,14 @@ public final class RewindScheduler {
                 }
                 return;
             }
-            // Deterministic seeded wakeup jitter so racing sleeps (e.g. 90ms vs 100ms) vary across seeds.
-            long maxJitter = Math.max(5_000_000L, requestedNs / 3L);
-            long jitter = clockRng.nextBound(maxJitter + 1L);
+            // Deterministic seeded wakeup jitter (<= 1%, capped at 2ms, 0 under 1ms) so sleeps stay realistic.
+            long jitter = 0L;
+            if (requestedNs >= 1_000_000L) {
+                long maxJitter = Math.min(2_000_000L, requestedNs / 100L);
+                if (maxJitter > 0L) {
+                    jitter = clockRng.nextBound(maxJitter + 1L);
+                }
+            }
             long effectiveNs = satAdd(requestedNs, jitter);
 
             me.status = ThreadStatus.BLOCKED;
@@ -2471,6 +2492,7 @@ public final class RewindScheduler {
                 && ("thread.yield".equals(op)
                 || "thread.onSpinWait".equals(op)
                 || "future.await".equals(op));
+        boolean isAtomicRead = kind == EventKind.MEM_READ && op != null && op.startsWith("atomic.");
         if (me.status == ThreadStatus.BLOCKED) {
             me.consecutiveSteps = 0;
             me.spinStepCount = 0;
@@ -2489,6 +2511,10 @@ public final class RewindScheduler {
                 consecutiveClockPolls = 0;
             } else if (isSpinOp) {
                 me.nonSpinSteps = 0;
+            } else if (isAtomicRead) {
+                me.nonSpinSteps = 0;
+                me.spinStepCount++;
+                spinSinceProgress++;
             } else if (kind == EventKind.STEP || kind == EventKind.MEM_READ || kind == EventKind.MEM_WRITE) {
                 me.nonSpinSteps++;
                 if (me.nonSpinSteps >= 8) {
@@ -2943,11 +2969,14 @@ public final class RewindScheduler {
         List<Thread> threadsToInterrupt = new ArrayList<>();
         List<Process> processesToDestroy = new ArrayList<>();
         RewindExecutor poolToShutdown = null;
+        RewindExecutor delayPoolToShutdown = null;
         SessionResult result;
         schedLock.lock();
         try {
             poolToShutdown = this.commonPool;
             this.commonPool = null;
+            delayPoolToShutdown = this.delayPool;
+            this.delayPool = null;
             if (!finished) {
                 finished = true;
                 aborted = true;
@@ -3034,6 +3063,13 @@ public final class RewindScheduler {
                 } catch (Throwable ignored) {
                 }
             }
+            if (delayPoolToShutdown != null) {
+                try {
+                    delayPoolToShutdown.shutdownNow();
+                } catch (Throwable ignored) {
+                }
+            }
+            RewindExecutor.shutdownAllForSession();
 
             for (Process p : processesToDestroy) {
                 try {

@@ -32,9 +32,14 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.ForkJoinTask;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.RecursiveTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -774,6 +779,291 @@ class HardeningAgentTest {
     void runTargetSkipsEmptyJunitClassInJunitModeAndThrowsInAutoMode() {
         assertDoesNotThrow(() -> RewindRunner.runTarget(EmptyTarget.class.getName(), "junit"));
         assertThrows(NoSuchMethodException.class, () -> RewindRunner.runTarget(EmptyTarget.class.getName(), "auto"));
+    }
+
+    @Test
+    void forkJoinPoolCommonPoolAndConstructorsRewriteToCooperativeRewindForkJoinPool(@TempDir Path dir)
+            throws Exception {
+        byte[] raw = buildForkJoinSampleBytes();
+        byte[] transformed = new RewindClassTransformer().transform(
+                null,
+                HardeningAgentTest.class.getClassLoader(),
+                "sample/ForkJoinSample",
+                null,
+                null,
+                raw
+        );
+        assertNotNull(transformed);
+        Class<?> cls = defineClass("sample.ForkJoinSample", transformed, HardeningAgentTest.class.getClassLoader());
+
+        // Outside session: delegates cleanly to standard ForkJoinPool
+        ForkJoinPool inactiveCommon = (ForkJoinPool) cls.getMethod("commonPool").invoke(null);
+        assertInstanceOf(dev.rewind.rt.RewindForkJoinPool.class, inactiveCommon);
+        assertEquals("inactive-ok", inactiveCommon.submit(() -> "inactive-ok").get(5, TimeUnit.SECONDS));
+
+        ForkJoinPool inactiveCustom = (ForkJoinPool) cls.getMethod("newParallel", int.class).invoke(null, 1);
+        assertInstanceOf(dev.rewind.rt.RewindForkJoinPool.class, inactiveCustom);
+        assertEquals(7, inactiveCustom.submit(() -> 7).get(5, TimeUnit.SECONDS));
+        inactiveCustom.shutdown();
+        assertTrue(inactiveCustom.awaitTermination(5, TimeUnit.SECONDS));
+
+        // Session 1: commonPool() + 0-arg + 1-arg + 4-arg ForkJoinPool run on managed RewindThreads
+        for (int sessionIdx = 1; sessionIdx <= 2; sessionIdx++) {
+            final int sIdx = sessionIdx;
+            RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+            cfg.runDir = dir.resolve("fjp-session-" + sIdx);
+            cfg.seed = 90L + sIdx;
+            RewindScheduler sched = RewindScheduler.startSession(cfg);
+            Throwable err = null;
+            try {
+                ForkJoinPool common = (ForkJoinPool) cls.getMethod("commonPool").invoke(null);
+                assertInstanceOf(dev.rewind.rt.RewindForkJoinPool.class, common);
+                common.shutdown();
+                assertTrue(common.shutdownNow().isEmpty());
+                assertFalse(common.isShutdown());
+
+                List<Thread> seenThreads = java.util.Collections.synchronizedList(new ArrayList<>());
+                RewindCountDownLatch execLatch = new RewindCountDownLatch(2);
+                common.execute(() -> {
+                    seenThreads.add(Thread.currentThread());
+                    execLatch.countDown();
+                });
+                common.execute(ForkJoinTask.adapt(() -> {
+                    seenThreads.add(Thread.currentThread());
+                    execLatch.countDown();
+                }));
+                execLatch.await();
+
+                Future<?> fRun = common.submit(() -> {
+                    seenThreads.add(Thread.currentThread());
+                });
+                assertNull(RewindHooks.futureGet(fRun));
+                Future<String> fRunVal = common.submit(() -> {
+                    seenThreads.add(Thread.currentThread());
+                }, "val");
+                assertEquals("val", RewindHooks.futureGet(fRunVal));
+                Future<String> fCall = common.submit(() -> {
+                    seenThreads.add(Thread.currentThread());
+                    return "callable-ok";
+                });
+                assertEquals("callable-ok", RewindHooks.futureGet(fCall));
+
+                Integer invoked = common.invoke(new RecursiveTask<Integer>() {
+                    @Override
+                    protected Integer compute() {
+                        seenThreads.add(Thread.currentThread());
+                        return 42;
+                    }
+                });
+                assertEquals(42, invoked);
+
+                for (Thread t : seenThreads) {
+                    assertInstanceOf(RewindThread.class, t, "ForkJoinPool task must execute on managed RewindThread");
+                }
+
+                if (sessionIdx == 1) {
+                    ForkJoinPool pool0 = (ForkJoinPool) cls.getMethod("newDefault").invoke(null);
+                    ForkJoinPool pool1 = (ForkJoinPool) cls.getMethod("newParallel", int.class).invoke(null, 1);
+                    ForkJoinPool pool4 = (ForkJoinPool) cls.getMethod(
+                            "newCustom",
+                            int.class,
+                            ForkJoinPool.ForkJoinWorkerThreadFactory.class,
+                            Thread.UncaughtExceptionHandler.class,
+                            boolean.class
+                    ).invoke(null, 2, ForkJoinPool.defaultForkJoinWorkerThreadFactory, null, true);
+
+                    assertInstanceOf(dev.rewind.rt.RewindForkJoinPool.class, pool0);
+                    assertInstanceOf(dev.rewind.rt.RewindForkJoinPool.class, pool1);
+                    assertInstanceOf(dev.rewind.rt.RewindForkJoinPool.class, pool4);
+
+                    AtomicReference<Thread> workerRef = new AtomicReference<>();
+                    ForkJoinTask<String> f = pool1.submit(() -> {
+                        workerRef.set(Thread.currentThread());
+                        return "pool1-ok";
+                    });
+                    assertEquals("pool1-ok", RewindHooks.futureGet(f));
+                    assertInstanceOf(RewindThread.class, workerRef.get());
+
+                    assertEquals("pool0-ok", RewindHooks.futureGet(pool0.submit(() -> "pool0-ok")));
+                    assertEquals("pool4-ok", RewindHooks.futureGet(pool4.submit(() -> "pool4-ok")));
+
+                    pool0.shutdown();
+                    pool1.shutdown();
+                    pool4.shutdown();
+                    assertTrue(pool0.awaitTermination(2, TimeUnit.SECONDS));
+                    assertTrue(pool1.awaitTermination(2, TimeUnit.SECONDS));
+                    assertTrue(pool4.awaitTermination(2, TimeUnit.SECONDS));
+                }
+            } catch (Throwable t) {
+                err = t;
+                throw t;
+            } finally {
+                RewindScheduler.SessionResult res = sched.endSession(err);
+                if (err == null) {
+                    assertEquals("pass", res.status,
+                            () -> "Session " + sIdx + " failed: "
+                                    + (res.failure != null ? res.failure.kind + " " + res.failure.message + " at " + res.failure.locFunction : res.status));
+                }
+            }
+        }
+    }
+
+    @Test
+    void completableFutureDelayedExecutorRewritesToCooperativeSessionExecutor(@TempDir Path dir) throws Exception {
+        byte[] raw = buildDelayedExecutorSampleBytes();
+        byte[] transformed = new RewindClassTransformer().transform(
+                null,
+                HardeningAgentTest.class.getClassLoader(),
+                "sample/DelayedExecSample",
+                null,
+                null,
+                raw
+        );
+        assertNotNull(transformed);
+        Class<?> cls = defineClass("sample.DelayedExecSample", transformed, HardeningAgentTest.class.getClassLoader());
+
+        // Outside session: delegates to CompletableFuture.delayedExecutor
+        Executor inactive = (Executor) cls.getMethod("delayed2", long.class, TimeUnit.class)
+                .invoke(null, 1L, TimeUnit.MILLISECONDS);
+        CompletableFuture<String> inactiveCf = new CompletableFuture<>();
+        inactive.execute(() -> inactiveCf.complete("inactive-done"));
+        assertEquals("inactive-done", inactiveCf.get(5, TimeUnit.SECONDS));
+
+        // Active session: schedules cooperatively on RewindExecutor without CompletableFutureDelayScheduler
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("delayed-executor");
+        cfg.seed = 101L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            long startNs = sched.nanoTime();
+            Executor ex2 = (Executor) cls.getMethod("delayed2", long.class, TimeUnit.class)
+                    .invoke(null, 10L, TimeUnit.MILLISECONDS);
+            RewindCountDownLatch done2 = new RewindCountDownLatch(1);
+            AtomicReference<Thread> thread2 = new AtomicReference<>();
+            ex2.execute(() -> {
+                thread2.set(Thread.currentThread());
+                done2.countDown();
+            });
+            done2.await();
+            long elapsed2 = sched.nanoTime() - startNs;
+            assertInstanceOf(RewindThread.class, thread2.get());
+            assertFalse(thread2.get().getName().contains("CompletableFutureDelayScheduler"));
+            assertTrue(elapsed2 >= 10_000_000L, "Expected >= 10ms virtual delay, got " + elapsed2);
+
+            List<String> targetLog = new ArrayList<>();
+            Executor targetExec = r -> {
+                targetLog.add("dispatched:" + (Thread.currentThread() instanceof RewindThread));
+                r.run();
+            };
+            Executor ex3 = (Executor) cls.getMethod("delayed3", long.class, TimeUnit.class, Executor.class)
+                    .invoke(null, 15L, TimeUnit.MILLISECONDS, targetExec);
+            RewindCountDownLatch done3 = new RewindCountDownLatch(1);
+            long before3 = sched.nanoTime();
+            ex3.execute(() -> {
+                targetLog.add("ran:" + (Thread.currentThread() instanceof RewindThread));
+                done3.countDown();
+            });
+            done3.await();
+            long elapsed3 = sched.nanoTime() - before3;
+            assertTrue(elapsed3 >= 15_000_000L, "Expected >= 15ms virtual delay, got " + elapsed3);
+            assertEquals(List.of("dispatched:true", "ran:true"), targetLog);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    private static byte[] buildForkJoinSampleBytes() {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "sample/ForkJoinSample", null, "java/lang/Object", null);
+
+        MethodVisitor mv0 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "commonPool", "()Ljava/util/concurrent/ForkJoinPool;", null, null);
+        mv0.visitCode();
+        mv0.visitMethodInsn(Opcodes.INVOKESTATIC, "java/util/concurrent/ForkJoinPool",
+                "commonPool", "()Ljava/util/concurrent/ForkJoinPool;", false);
+        mv0.visitInsn(Opcodes.ARETURN);
+        mv0.visitMaxs(1, 0);
+        mv0.visitEnd();
+
+        MethodVisitor mv1 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "newDefault", "()Ljava/util/concurrent/ForkJoinPool;", null, null);
+        mv1.visitCode();
+        mv1.visitTypeInsn(Opcodes.NEW, "java/util/concurrent/ForkJoinPool");
+        mv1.visitInsn(Opcodes.DUP);
+        mv1.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/concurrent/ForkJoinPool", "<init>", "()V", false);
+        mv1.visitInsn(Opcodes.ARETURN);
+        mv1.visitMaxs(2, 0);
+        mv1.visitEnd();
+
+        MethodVisitor mv2 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "newParallel", "(I)Ljava/util/concurrent/ForkJoinPool;", null, null);
+        mv2.visitCode();
+        mv2.visitTypeInsn(Opcodes.NEW, "java/util/concurrent/ForkJoinPool");
+        mv2.visitInsn(Opcodes.DUP);
+        mv2.visitVarInsn(Opcodes.ILOAD, 0);
+        mv2.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/concurrent/ForkJoinPool", "<init>", "(I)V", false);
+        mv2.visitInsn(Opcodes.ARETURN);
+        mv2.visitMaxs(3, 1);
+        mv2.visitEnd();
+
+        MethodVisitor mv3 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "newCustom",
+                "(ILjava/util/concurrent/ForkJoinPool$ForkJoinWorkerThreadFactory;Ljava/lang/Thread$UncaughtExceptionHandler;Z)Ljava/util/concurrent/ForkJoinPool;",
+                null, null);
+        mv3.visitCode();
+        mv3.visitTypeInsn(Opcodes.NEW, "java/util/concurrent/ForkJoinPool");
+        mv3.visitInsn(Opcodes.DUP);
+        mv3.visitVarInsn(Opcodes.ILOAD, 0);
+        mv3.visitVarInsn(Opcodes.ALOAD, 1);
+        mv3.visitVarInsn(Opcodes.ALOAD, 2);
+        mv3.visitVarInsn(Opcodes.ILOAD, 3);
+        mv3.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/concurrent/ForkJoinPool", "<init>",
+                "(ILjava/util/concurrent/ForkJoinPool$ForkJoinWorkerThreadFactory;Ljava/lang/Thread$UncaughtExceptionHandler;Z)V", false);
+        mv3.visitInsn(Opcodes.ARETURN);
+        mv3.visitMaxs(6, 4);
+        mv3.visitEnd();
+
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildDelayedExecutorSampleBytes() {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "sample/DelayedExecSample", null, "java/lang/Object", null);
+
+        MethodVisitor mv1 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "delayed2", "(JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/Executor;", null, null);
+        mv1.visitCode();
+        mv1.visitVarInsn(Opcodes.LLOAD, 0);
+        mv1.visitVarInsn(Opcodes.ALOAD, 2);
+        mv1.visitMethodInsn(Opcodes.INVOKESTATIC, "java/util/concurrent/CompletableFuture",
+                "delayedExecutor", "(JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/Executor;", false);
+        mv1.visitInsn(Opcodes.ARETURN);
+        mv1.visitMaxs(3, 3);
+        mv1.visitEnd();
+
+        MethodVisitor mv2 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "delayed3",
+                "(JLjava/util/concurrent/TimeUnit;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/Executor;",
+                null, null);
+        mv2.visitCode();
+        mv2.visitVarInsn(Opcodes.LLOAD, 0);
+        mv2.visitVarInsn(Opcodes.ALOAD, 2);
+        mv2.visitVarInsn(Opcodes.ALOAD, 3);
+        mv2.visitMethodInsn(Opcodes.INVOKESTATIC, "java/util/concurrent/CompletableFuture",
+                "delayedExecutor",
+                "(JLjava/util/concurrent/TimeUnit;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/Executor;",
+                false);
+        mv2.visitInsn(Opcodes.ARETURN);
+        mv2.visitMaxs(4, 4);
+        mv2.visitEnd();
+
+        cw.visitEnd();
+        return cw.toByteArray();
     }
 
     private static List<String> collectHookCalls(byte[] classBytes) {

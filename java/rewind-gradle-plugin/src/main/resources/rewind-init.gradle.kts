@@ -81,9 +81,13 @@ if (gradle.parent == null) {
                                 outputs.upToDateWhen { false }
                                 outputs.cacheIf { false }
                             }
+                            if (systemProperties.containsKey("junit.jupiter.execution.parallel.enabled")) {
+                                systemProperty("junit.jupiter.execution.parallel.enabled", "false")
+                            }
                             jvmArgs(
                                 "-javaagent:${file(agentJar).absolutePath}",
                                 "-Djunit.jupiter.extensions.autodetection.enabled=true",
+                                "-Djunit.jupiter.execution.parallel.enabled=false",
                                 "-Drewind.active=true",
                                 "-Drewind.strategy=${findProperty("rewind.strategy") ?: "pct"}",
                                 "-Drewind.seed=$seed",

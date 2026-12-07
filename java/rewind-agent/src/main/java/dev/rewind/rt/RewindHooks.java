@@ -22,8 +22,11 @@ import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.ForkJoinTask;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
@@ -85,7 +88,24 @@ public final class RewindHooks {
     private static final Method START_VIRTUAL_THREAD_METHOD = resolveMethod(Thread.class, "startVirtualThread", Runnable.class);
     private static final Method NEW_VIRTUAL_THREAD_EXECUTOR_METHOD = resolveMethod(Executors.class, "newVirtualThreadPerTaskExecutor");
     private static final Method NEW_THREAD_PER_TASK_EXECUTOR_METHOD = resolveMethod(Executors.class, "newThreadPerTaskExecutor", ThreadFactory.class);
+    private static final Class<?> THREAD_BUILDER_CLASS = resolveClass("java.lang.Thread$Builder");
+    private static final Method THREAD_BUILDER_START_METHOD =
+            THREAD_BUILDER_CLASS != null ? resolveMethod(THREAD_BUILDER_CLASS, "start", Runnable.class) : null;
+    private static final Method THREAD_BUILDER_UNSTARTED_METHOD =
+            THREAD_BUILDER_CLASS != null ? resolveMethod(THREAD_BUILDER_CLASS, "unstarted", Runnable.class) : null;
+    private static final Method THREAD_BUILDER_FACTORY_METHOD =
+            THREAD_BUILDER_CLASS != null ? resolveMethod(THREAD_BUILDER_CLASS, "factory") : null;
     private static final Runnable NOOP_RUNNABLE = () -> {};
+    private static final RewindForkJoinPool FORK_JOIN_COMMON_POOL = new RewindForkJoinPool(true);
+    private static final ThreadLocal<RewindExecutor> CURRENT_FJ_EXECUTOR = new ThreadLocal<>();
+
+    private static Class<?> resolveClass(String name) {
+        try {
+            return Class.forName(name);
+        } catch (ClassNotFoundException e) {
+            return null;
+        }
+    }
 
     private static Method resolveMethod(Class<?> owner, String name, Class<?>... params) {
         try {
@@ -93,6 +113,14 @@ public final class RewindHooks {
         } catch (NoSuchMethodException e) {
             return null;
         }
+    }
+
+    private static Method resolveBuilderMethod(Object builder, Method ifaceMethod, String name, Class<?>... params)
+            throws NoSuchMethodException {
+        if (ifaceMethod != null && THREAD_BUILDER_CLASS.isInstance(builder)) {
+            return ifaceMethod;
+        }
+        return builder.getClass().getMethod(name, params);
     }
 
     private static void expungeStaleSelectorsLocked() {
@@ -555,8 +583,7 @@ public final class RewindHooks {
         }
         if (!RewindScheduler.isActive()) {
             try {
-                Method m = builder.getClass().getMethod("start", Runnable.class);
-                m.setAccessible(true);
+                Method m = resolveBuilderMethod(builder, THREAD_BUILDER_START_METHOD, "start", Runnable.class);
                 return (Thread) m.invoke(builder, task);
             } catch (Throwable t) {
                 Throwable cause = t.getCause() != null ? t.getCause() : t;
@@ -576,8 +603,7 @@ public final class RewindHooks {
         }
         Thread template = null;
         try {
-            Method m = builder.getClass().getMethod("unstarted", Runnable.class);
-            m.setAccessible(true);
+            Method m = resolveBuilderMethod(builder, THREAD_BUILDER_UNSTARTED_METHOD, "unstarted", Runnable.class);
             template = (Thread) m.invoke(builder, NOOP_RUNNABLE);
         } catch (Throwable ignored) {
         }
@@ -601,8 +627,7 @@ public final class RewindHooks {
         }
         ThreadFactory realFactory;
         try {
-            Method m = builder.getClass().getMethod("factory");
-            m.setAccessible(true);
+            Method m = resolveBuilderMethod(builder, THREAD_BUILDER_FACTORY_METHOD, "factory");
             realFactory = (ThreadFactory) m.invoke(builder);
         } catch (Throwable t) {
             Throwable cause = t.getCause() != null ? t.getCause() : t;
@@ -987,6 +1012,113 @@ public final class RewindHooks {
             return sched.getOrCreateCommonPool();
         }
         return null;
+    }
+
+    public static ForkJoinPool forkJoinCommonPool() {
+        return FORK_JOIN_COMMON_POOL;
+    }
+
+    static RewindExecutor pushForkJoinExecutor(RewindExecutor exec) {
+        RewindExecutor prev = CURRENT_FJ_EXECUTOR.get();
+        CURRENT_FJ_EXECUTOR.set(exec);
+        return prev;
+    }
+
+    static void popForkJoinExecutor(RewindExecutor prev) {
+        if (prev == null) {
+            CURRENT_FJ_EXECUTOR.remove();
+        } else {
+            CURRENT_FJ_EXECUTOR.set(prev);
+        }
+    }
+
+    public static <T> ForkJoinTask<T> forkJoinTaskFork(ForkJoinTask<T> task) {
+        if (!RewindScheduler.isActive()) {
+            return task.fork();
+        }
+        RewindExecutor pool = CURRENT_FJ_EXECUTOR.get();
+        if (pool == null) {
+            pool = commonPool();
+        }
+        if (pool == null) {
+            return task.fork();
+        }
+        final RewindExecutor targetPool = pool;
+        targetPool.execute(() -> {
+            RewindExecutor prev = pushForkJoinExecutor(targetPool);
+            try {
+                task.invoke();
+            } catch (RewindAbortError err) {
+                throw err;
+            } catch (Throwable ignored) {
+                Throwable recorded = task.getException();
+                if (recorded instanceof RewindAbortError) {
+                    throw (RewindAbortError) recorded;
+                }
+            } finally {
+                popForkJoinExecutor(prev);
+            }
+        });
+        return task;
+    }
+
+    public static <T> T forkJoinTaskJoin(ForkJoinTask<T> task) {
+        return forkJoinTaskJoin(task, "", 0);
+    }
+
+    public static <T> T forkJoinTaskJoin(ForkJoinTask<T> task, String sourceFile, int line) {
+        if (!RewindScheduler.isActive() || task.isDone()) {
+            return task.join();
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) {
+            return task.join();
+        }
+        try {
+            sched.awaitFuture(task, false, 0L, false, fileLoc(sourceFile, line));
+        } catch (InterruptedException impossible) {
+            // interruptible=false never throws InterruptedException
+        }
+        return task.join();
+    }
+
+    public static Executor delayedExecutor(long delay, TimeUnit unit) {
+        Objects.requireNonNull(unit);
+        if (!RewindScheduler.isActive()) {
+            return CompletableFuture.delayedExecutor(delay, unit);
+        }
+        return createCooperativeDelayedExecutor(delay, unit, null);
+    }
+
+    public static Executor delayedExecutor(long delay, TimeUnit unit, Executor executor) {
+        Objects.requireNonNull(unit);
+        Objects.requireNonNull(executor);
+        if (!RewindScheduler.isActive()) {
+            return CompletableFuture.delayedExecutor(delay, unit, executor);
+        }
+        return createCooperativeDelayedExecutor(delay, unit, executor);
+    }
+
+    private static Executor createCooperativeDelayedExecutor(long delay, TimeUnit unit, Executor targetExecutor) {
+        long delayNs = Math.max(0L, unit.toNanos(delay));
+        return command -> {
+            if (command == null) {
+                throw new NullPointerException();
+            }
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched == null || !RewindScheduler.isActive()) {
+                Executor fallback = targetExecutor != null
+                        ? CompletableFuture.delayedExecutor(delay, unit, targetExecutor)
+                        : CompletableFuture.delayedExecutor(delay, unit);
+                fallback.execute(command);
+                return;
+            }
+            RewindExecutor delayPool = sched.getOrCreateDelayPool();
+            Runnable task = targetExecutor != null
+                    ? () -> targetExecutor.execute(command)
+                    : command;
+            delayPool.schedule(task, delayNs, TimeUnit.NANOSECONDS);
+        };
     }
 
     public static CompletableFuture<Void> cfRunAsync(Runnable runnable) {

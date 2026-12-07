@@ -1,6 +1,8 @@
 package dev.rewind.rt;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.PriorityQueue;
 import java.util.concurrent.AbstractExecutorService;
@@ -23,6 +25,8 @@ import java.util.concurrent.locks.Condition;
  */
 public final class RewindExecutor extends AbstractExecutorService {
 
+    private static final List<WeakReference<RewindExecutor>> SESSION_EXECUTORS = new ArrayList<>();
+
     private final int maxPoolSize;
     private final ThreadFactory threadFactory;
     private final boolean virtualThreads;
@@ -35,6 +39,7 @@ public final class RewindExecutor extends AbstractExecutorService {
     private boolean shutdown = false;
     private boolean shutdownNow = false;
     private int activeWorkers = 0;
+    private volatile boolean sessionRegistered = false;
 
     public RewindExecutor(int poolSize, ThreadFactory threadFactory) {
         this(poolSize, threadFactory, false);
@@ -44,6 +49,50 @@ public final class RewindExecutor extends AbstractExecutorService {
         this.maxPoolSize = Math.max(1, poolSize);
         this.threadFactory = threadFactory;
         this.virtualThreads = virtualThreads;
+        registerIfActive();
+    }
+
+    private void registerIfActive() {
+        if (sessionRegistered || !RewindScheduler.isActive()) {
+            return;
+        }
+        synchronized (SESSION_EXECUTORS) {
+            if (!sessionRegistered && RewindScheduler.isActive()) {
+                Iterator<WeakReference<RewindExecutor>> it = SESSION_EXECUTORS.iterator();
+                while (it.hasNext()) {
+                    if (it.next().get() == null) {
+                        it.remove();
+                    }
+                }
+                SESSION_EXECUTORS.add(new WeakReference<>(this));
+                sessionRegistered = true;
+            }
+        }
+    }
+
+    /**
+     * Shuts down all RewindExecutor instances registered during the current session.
+     * Called at session end so worker RewindThreads exit cleanly without leaking across runs.
+     */
+    public static void shutdownAllForSession() {
+        List<RewindExecutor> toShutdown;
+        synchronized (SESSION_EXECUTORS) {
+            toShutdown = new ArrayList<>(SESSION_EXECUTORS.size());
+            for (WeakReference<RewindExecutor> ref : SESSION_EXECUTORS) {
+                RewindExecutor exec = ref.get();
+                if (exec != null) {
+                    exec.sessionRegistered = false;
+                    toShutdown.add(exec);
+                }
+            }
+            SESSION_EXECUTORS.clear();
+        }
+        for (RewindExecutor exec : toShutdown) {
+            try {
+                exec.shutdownNow();
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     @Override
@@ -65,6 +114,7 @@ public final class RewindExecutor extends AbstractExecutorService {
     }
 
     private void enqueueLocked(Runnable command, long deadlineNs) {
+        registerIfActive();
         queue.add(new QueueEntry(command, deadlineNs, nextSeq++));
         if (workers.size() < maxPoolSize) {
             spawnWorkerLocked();
@@ -277,6 +327,39 @@ public final class RewindExecutor extends AbstractExecutorService {
                 nanos = terminatedCond.awaitNanos(nanos);
             }
             return true;
+        } finally {
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+        }
+    }
+
+    public int getPoolSize() {
+        lock.lock();
+        try {
+            return workers.size();
+        } finally {
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+        }
+    }
+
+    public int getActiveWorkerCount() {
+        lock.lock();
+        try {
+            return activeWorkers;
+        } finally {
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+        }
+    }
+
+    public int getQueuedTaskCount() {
+        lock.lock();
+        try {
+            return queue.size();
         } finally {
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
