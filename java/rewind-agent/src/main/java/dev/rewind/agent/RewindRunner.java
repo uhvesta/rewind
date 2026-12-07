@@ -119,12 +119,8 @@ public final class RewindRunner {
         }
 
         if (methodName == null) {
-            List<Method> testMethods = findMethodsWithAnnotation(clazz, "org.junit.jupiter.api.Test");
-            if (testMethods.isEmpty()) {
+            if (!runJupiterFallbackClass(clazz)) {
                 throw new NoSuchMethodException("No main(String[]) or @Test methods in " + className);
-            }
-            for (Method tm : testMethods) {
-                invokeLifecycleAndTest(clazz, tm);
             }
             return;
         }
@@ -171,15 +167,38 @@ public final class RewindRunner {
         );
     }
 
+    private static boolean runJupiterFallbackClass(Class<?> clazz) throws Throwable {
+        boolean ranAny = false;
+        List<Method> testMethods = findMethodsWithAnnotation(clazz, "org.junit.jupiter.api.Test");
+        for (Method tm : testMethods) {
+            invokeLifecycleAndTest(clazz, tm);
+            ranAny = true;
+        }
+        for (Class<?> inner : clazz.getDeclaredClasses()) {
+            if (hasAnnotation(inner, "org.junit.jupiter.api.Nested") && runJupiterFallbackClass(inner)) {
+                ranAny = true;
+            }
+        }
+        return ranAny;
+    }
+
+    private static Object instantiateTestClass(Class<?> clazz) throws Exception {
+        Class<?> enclosing = clazz.getEnclosingClass();
+        if (enclosing != null && !Modifier.isStatic(clazz.getModifiers())) {
+            Object enclosingInstance = instantiateTestClass(enclosing);
+            Constructor<?> ctor = clazz.getDeclaredConstructor(enclosing);
+            ctor.setAccessible(true);
+            return ctor.newInstance(enclosingInstance);
+        }
+        Constructor<?> ctor = clazz.getDeclaredConstructor();
+        ctor.setAccessible(true);
+        return ctor.newInstance();
+    }
+
     private static void invokeLifecycleAndTest(Class<?> clazz, Method testMethod) throws Throwable {
         testMethod.setAccessible(true);
         boolean isStatic = Modifier.isStatic(testMethod.getModifiers());
-        Object instance = null;
-        if (!isStatic) {
-            Constructor<?> ctor = clazz.getDeclaredConstructor();
-            ctor.setAccessible(true);
-            instance = ctor.newInstance();
-        }
+        Object instance = isStatic ? null : instantiateTestClass(clazz);
 
         List<Method> beforeEach = findLifecycleMethods(clazz, "org.junit.jupiter.api.BeforeEach");
         List<Method> afterEach = findLifecycleMethods(clazz, "org.junit.jupiter.api.AfterEach");
@@ -259,8 +278,8 @@ public final class RewindRunner {
         return result;
     }
 
-    private static boolean hasAnnotation(Method m, String annotationName) {
-        for (Annotation ann : m.getAnnotations()) {
+    private static boolean hasAnnotation(java.lang.reflect.AnnotatedElement element, String annotationName) {
+        for (Annotation ann : element.getAnnotations()) {
             if (ann.annotationType().getName().equals(annotationName)) {
                 return true;
             }

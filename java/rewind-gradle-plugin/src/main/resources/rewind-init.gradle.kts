@@ -34,40 +34,42 @@ val rewindPluginClass: Class<out org.gradle.api.Plugin<*>>? = runCatching {
         .asSubclass(org.gradle.api.Plugin::class.java) as Class<out org.gradle.api.Plugin<*>>
 }.getOrNull()
 
-allprojects {
-    if (rewindPluginClass != null) {
-        if (this == rootProject) {
-            if (!plugins.hasPlugin(rewindPluginClass)) {
-                plugins.apply(rewindPluginClass)
+if (gradle.parent == null) {
+    allprojects {
+        if (rewindPluginClass != null) {
+            if (this == rootProject) {
+                if (!plugins.hasPlugin(rewindPluginClass)) {
+                    plugins.apply(rewindPluginClass)
+                }
+            } else {
+                afterEvaluate {
+                    if (plugins.hasPlugin("java") && !plugins.hasPlugin(rewindPluginClass)) {
+                        plugins.apply(rewindPluginClass)
+                    }
+                }
             }
         } else {
             afterEvaluate {
-                if (plugins.hasPlugin("java") && !plugins.hasPlugin(rewindPluginClass)) {
-                    plugins.apply(rewindPluginClass)
-                }
-            }
-        }
-    } else {
-        afterEvaluate {
-            if (plugins.hasPlugin("java") && !plugins.hasPlugin("dev.rewind.jvm")) {
-                // Fallback direct Test instrumentation if plugin jar was not on initscript classpath
-                val enabled = findProperty("rewind.enabled")?.toString()?.toBoolean() == true
-                val agentJar = findProperty("rewind.agentJar")?.toString()
-                    ?: System.getenv("REWIND_AGENT_JAR")
-                if (enabled && agentJar != null && file(agentJar).isFile) {
-                    tasks.withType(org.gradle.api.tasks.testing.Test::class.java).configureEach {
-                        forkEvery = 1
-                        maxParallelForks = 1
-                        outputs.upToDateWhen { false }
-                        outputs.cacheIf { false }
-                        jvmArgs(
-                            "-javaagent:${file(agentJar).absolutePath}",
-                            "-Djunit.jupiter.extensions.autodetection.enabled=true",
-                            "-Drewind.active=true",
-                            "-Drewind.strategy=${findProperty("rewind.strategy") ?: "pct"}",
-                            "-Drewind.seed=${findProperty("rewind.seed") ?: "0"}",
-                            "-Drewind.depth=${findProperty("rewind.depth") ?: "3"}"
-                        )
+                if (plugins.hasPlugin("java") && !plugins.hasPlugin("dev.rewind.jvm")) {
+                    // Fallback direct Test instrumentation if plugin jar was not on initscript classpath
+                    val enabled = findProperty("rewind.enabled")?.toString()?.toBoolean() == true
+                    val agentJar = findProperty("rewind.agentJar")?.toString()
+                        ?: System.getenv("REWIND_AGENT_JAR")
+                    if (enabled && agentJar != null && file(agentJar).isFile) {
+                        tasks.withType(org.gradle.api.tasks.testing.Test::class.java).configureEach {
+                            forkEvery = 1
+                            maxParallelForks = 1
+                            outputs.upToDateWhen { false }
+                            outputs.cacheIf { false }
+                            jvmArgs(
+                                "-javaagent:${file(agentJar).absolutePath}",
+                                "-Djunit.jupiter.extensions.autodetection.enabled=true",
+                                "-Drewind.active=true",
+                                "-Drewind.strategy=${findProperty("rewind.strategy") ?: "pct"}",
+                                "-Drewind.seed=${findProperty("rewind.seed") ?: "0"}",
+                                "-Drewind.depth=${findProperty("rewind.depth") ?: "3"}"
+                            )
+                        }
                     }
                 }
             }

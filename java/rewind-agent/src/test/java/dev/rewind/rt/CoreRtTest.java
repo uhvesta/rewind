@@ -816,4 +816,141 @@ class CoreRtTest {
         assertTrue(sawEntryInterrupt, "Expected at least one seed where T0 interrupted T1 before T1 entered run()");
         assertTrue(sawAwaitInterrupt, "Expected T1 Condition.await() to observe InterruptedException cleanly");
     }
+
+    @Test
+    void internalSignalCleanerAndGuavaFinalizerThreadsDoNotAbortSession(@TempDir Path dir) throws Exception {
+        assertTrue(RewindScheduler.isJvmInternalThread("Finalizer"));
+        assertTrue(RewindScheduler.isJvmInternalThread("SIGHUP handler"));
+        assertTrue(RewindScheduler.isJvmInternalThread("SIGTERM handler"));
+        assertTrue(RewindScheduler.isJvmInternalThread("Cleaner-0"));
+        assertTrue(RewindScheduler.isJvmInternalThread("com.google.common.base.internal.Finalizer"));
+
+        assertFalse(RewindScheduler.isJvmInternalThread(null));
+        assertFalse(RewindScheduler.isJvmInternalThread(""));
+        assertFalse(RewindScheduler.isJvmInternalThread("main"));
+        assertFalse(RewindScheduler.isJvmInternalThread("handler"));
+        assertFalse(RewindScheduler.isJvmInternalThread("Cleaner"));
+        assertFalse(RewindScheduler.isJvmInternalThread("worker-1"));
+
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("internal-threads");
+        cfg.seed = 201L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            List<Throwable> threadErrors = Collections.synchronizedList(new ArrayList<>());
+            String[] internalNames = {
+                    "SIGTERM handler",
+                    "SIGHUP handler",
+                    "Cleaner-0",
+                    "com.google.common.base.internal.Finalizer"
+            };
+            for (String threadName : internalNames) {
+                Thread t = new Thread(() -> {
+                    RewindHooks.onStep("Internal", "CoreRtTest.java", 845, "line");
+                    Object mon = new Object();
+                    RewindHooks.monitorEnter(mon, "CoreRtTest.java", 847);
+                    RewindHooks.monitorExit(mon, "CoreRtTest.java", 848);
+                }, threadName);
+                t.setUncaughtExceptionHandler((th, ex) -> threadErrors.add(ex));
+                t.start();
+                t.join(2000);
+            }
+            assertTrue(threadErrors.isEmpty(), () -> "Unexpected errors on internal threads: " + threadErrors);
+            assertFalse(sched.isAborted());
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            assertEquals("pass", res.status);
+        }
+
+        // Non-internal raw thread must still fail with unmanaged_thread
+        RewindScheduler.SessionConfig badCfg = new RewindScheduler.SessionConfig();
+        badCfg.runDir = dir.resolve("unmanaged-thread");
+        badCfg.seed = 202L;
+        RewindScheduler badSched = RewindScheduler.startSession(badCfg);
+        AtomicBoolean sawAbort = new AtomicBoolean(false);
+        Thread rawUserThread = new Thread(() -> {
+            Object mon = new Object();
+            try {
+                RewindHooks.monitorEnter(mon, "CoreRtTest.java", 877);
+                RewindHooks.monitorExit(mon, "CoreRtTest.java", 878);
+            } catch (RewindAbortError abort) {
+                if ("unmanaged_thread".equals(abort.getFailureKind())) {
+                    sawAbort.set(true);
+                }
+            }
+        }, "raw-user-worker");
+        rawUserThread.start();
+        rawUserThread.join(2000);
+        RewindScheduler.SessionResult badRes = badSched.endSession(null);
+        assertTrue(sawAbort.get());
+        assertEquals("unmanaged_error", badRes.status);
+    }
+
+    @Test
+    void virtualNanoTimeIsStrictlyMonotonicAndReplayDeterministic(@TempDir Path dir) throws Exception {
+        List<Long> runTimes = new ArrayList<>();
+        String runHash = runMonotonicNanoSession(dir.resolve("nano-run"), RewindScheduler.Mode.RUN, null, null, runTimes);
+        assertEquals(6, runTimes.size());
+        for (int i = 1; i < runTimes.size(); i++) {
+            assertTrue(runTimes.get(i) > runTimes.get(i - 1),
+                    "Expected strictly increasing nanoTime at index " + i + ": " + runTimes);
+        }
+
+        List<Long> replayTimes = new ArrayList<>();
+        String replayHash = runMonotonicNanoSession(
+                dir.resolve("nano-replay"),
+                RewindScheduler.Mode.REPLAY,
+                dir.resolve("nano-run/schedule.bin"),
+                dir.resolve("nano-run/events.jsonl"),
+                replayTimes
+        );
+        assertEquals(runHash, replayHash);
+        assertEquals(runTimes, replayTimes);
+    }
+
+    private String runMonotonicNanoSession(
+            Path runDir,
+            RewindScheduler.Mode mode,
+            Path parentSchedule,
+            Path parentEvents,
+            List<Long> observedTimes
+    ) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = runDir;
+        cfg.mode = mode;
+        cfg.seed = 303L;
+        cfg.parentSchedulePath = parentSchedule;
+        cfg.parentEventsPath = parentEvents;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        RewindScheduler.SessionResult res;
+        try {
+            long t1 = sched.nanoTime();
+            long t2 = sched.nanoTime();
+            assertTrue(t2 > t1);
+            observedTimes.add(t1);
+            observedTimes.add(t2);
+
+            RewindThread worker = new RewindThread(() -> {
+                observedTimes.add(sched.nanoTime());
+                observedTimes.add(sched.nanoTime());
+            });
+            worker.start();
+            RewindHooks.threadSleep(5, "CoreRtTest.java", 925);
+            observedTimes.add(sched.nanoTime());
+            RewindHooks.threadJoin(worker, "CoreRtTest.java", 927);
+            observedTimes.add(sched.nanoTime());
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            res = sched.endSession(err);
+        }
+        assertEquals("pass", res.status);
+        return res.eventHash;
+    }
 }

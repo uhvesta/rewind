@@ -12,6 +12,7 @@ import org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder;
 import org.junit.platform.launcher.core.LauncherFactory;
 
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -19,7 +20,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Executes JUnit Platform targets (including @TestTemplate, @ParameterizedTest,
- * @RepeatedTest, @BeforeAll/@AfterAll, and JUnit extensions) inside RewindRunner
+ * @RepeatedTest, @Nested, @BeforeAll/@AfterAll, and JUnit extensions) inside RewindRunner
  * when junit-platform-launcher is available on the test classpath.
  */
 final class JUnitPlatformInvoker {
@@ -34,8 +35,14 @@ final class JUnitPlatformInvoker {
             if (matches.isEmpty()) {
                 throw new NoSuchMethodException("Method " + methodName + " not found on " + clazz.getName());
             }
+            boolean nestedInner = isNestedInnerClass(clazz);
+            List<Class<?>> enclosing = nestedInner ? enclosingClassesFor(clazz) : List.of();
             for (Method m : matches) {
-                selectors.add(DiscoverySelectors.selectMethod(clazz, m));
+                if (nestedInner) {
+                    selectors.add(DiscoverySelectors.selectNestedMethod(enclosing, clazz, m));
+                } else {
+                    selectors.add(DiscoverySelectors.selectMethod(clazz, m));
+                }
             }
         }
 
@@ -92,5 +99,22 @@ final class JUnitPlatformInvoker {
             cur = cur.getSuperclass();
         }
         return matches;
+    }
+
+    private static boolean isNestedInnerClass(Class<?> clazz) {
+        return clazz.getEnclosingClass() != null && !Modifier.isStatic(clazz.getModifiers());
+    }
+
+    private static List<Class<?>> enclosingClassesFor(Class<?> nestedClass) {
+        List<Class<?>> enclosing = new ArrayList<>();
+        Class<?> cur = nestedClass.getEnclosingClass();
+        while (cur != null) {
+            enclosing.add(0, cur);
+            if (Modifier.isStatic(cur.getModifiers()) || cur.getEnclosingClass() == null) {
+                break;
+            }
+            cur = cur.getEnclosingClass();
+        }
+        return enclosing;
     }
 }

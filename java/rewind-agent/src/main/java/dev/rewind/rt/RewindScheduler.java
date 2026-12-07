@@ -176,6 +176,16 @@ public final class RewindScheduler {
             "DestroyJavaVM"
     );
 
+    static boolean isJvmInternalThread(String name) {
+        if (name == null) {
+            return false;
+        }
+        return INTERNAL_THREAD_NAMES.contains(name)
+                || name.endsWith(" handler")
+                || name.startsWith("Cleaner-")
+                || "com.google.common.base.internal.Finalizer".equals(name);
+    }
+
     private static final class TrackedProcess {
         final Process process;
         final String loc;
@@ -252,6 +262,7 @@ public final class RewindScheduler {
     volatile int liveThreadCount = 1;
     private long step = 0L;
     private long virtualTimeNs = 0L;
+    private long nanoReadOffset = 0L;
 
     private SplitMix64 schedRng;
     private SplitMix64 userRng;
@@ -453,7 +464,7 @@ public final class RewindScheduler {
         ThreadState st = threadMap.get(curr);
         if (st == null) {
             String name = curr.getName();
-            if (INTERNAL_THREAD_NAMES.contains(name)) {
+            if (isJvmInternalThread(name)) {
                 return null;
             }
             FailureInfo info = new FailureInfo();
@@ -1382,7 +1393,9 @@ public final class RewindScheduler {
         if (!active) return System.nanoTime();
         schedLock.lock();
         try {
-            return 1_000_000_000L + virtualTimeNs;
+            long offset = nanoReadOffset;
+            nanoReadOffset = satAdd(nanoReadOffset, 1L);
+            return satAdd(1_000_000_000L, satAdd(virtualTimeNs, offset));
         } finally {
             schedLock.unlock();
         }

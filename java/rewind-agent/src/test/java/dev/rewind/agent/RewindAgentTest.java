@@ -6,6 +6,8 @@ import dev.rewind.rt.RewindRandom;
 import dev.rewind.rt.RewindReentrantLock;
 import dev.rewind.rt.RewindScheduler;
 import dev.rewind.rt.RewindThread;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.objectweb.asm.ClassWriter;
@@ -26,6 +28,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
@@ -79,7 +82,8 @@ class RewindAgentTest {
             lock.lock();
             lock.unlock();
 
-            assertEquals(sched.nanoTime(), nanoClock.getAsLong());
+            long beforeNano = sched.nanoTime();
+            assertEquals(beforeNano + 1L, nanoClock.getAsLong());
             assertEquals(sched.currentTimeMillis(), millisClock.getAsLong());
 
             Random r1 = randomFactory.get();
@@ -321,8 +325,9 @@ class RewindAgentTest {
         RewindScheduler sched = RewindScheduler.startSession(cfg);
         Throwable err = null;
         try {
+            long beforeCtorNano = sched.nanoTime();
             ConstructorBase inst = (ConstructorBase) subCls.getConstructor().newInstance();
-            assertEquals(sched.nanoTime(), inst.ts);
+            assertEquals(beforeCtorNano + 1L, inst.ts);
             assertInstanceOf(RewindExecutor.class, inst.exec);
             assertTrue(inst.randInt >= 0 && inst.randInt < 10);
             assertInstanceOf(RewindReentrantLock.class, inst.lock);
@@ -389,6 +394,69 @@ class RewindAgentTest {
                 RewindAgentTest.class.getClassLoader());
         VerifyError jupVe = assertThrows(VerifyError.class, () -> JUnitPlatformInvoker.tryRun(jupCls, "boom"));
         assertEquals("jupiter verify error", jupVe.getMessage());
+    }
+
+    public static class NestedJupiterOuter {
+        static final AtomicInteger outerBeforeEachRuns = new AtomicInteger(0);
+        static final AtomicInteger innerRuns = new AtomicInteger(0);
+        static final AtomicInteger deepInnerRuns = new AtomicInteger(0);
+        int outerValue;
+
+        @BeforeEach
+        void initOuter() {
+            outerBeforeEachRuns.incrementAndGet();
+            outerValue = 42;
+        }
+
+        @Nested
+        class Inner {
+            @Test
+            void innerTest() {
+                assertEquals(42, outerValue);
+                innerRuns.incrementAndGet();
+            }
+
+            @Nested
+            class DeepInner {
+                @Test
+                void deepTest() {
+                    assertEquals(42, outerValue);
+                    deepInnerRuns.incrementAndGet();
+                }
+            }
+        }
+    }
+
+    @Test
+    void rewindRunnerAndJUnitPlatformInvokerSupportNestedClasses() throws Throwable {
+        NestedJupiterOuter.outerBeforeEachRuns.set(0);
+        NestedJupiterOuter.innerRuns.set(0);
+        NestedJupiterOuter.deepInnerRuns.set(0);
+
+        // 1) Outer class whose @Test methods live only inside @Nested inner classes
+        RewindRunner.runTarget(NestedJupiterOuter.class.getName(), "junit");
+        assertEquals(1, NestedJupiterOuter.innerRuns.get());
+        assertEquals(1, NestedJupiterOuter.deepInnerRuns.get());
+        assertEquals(2, NestedJupiterOuter.outerBeforeEachRuns.get());
+
+        // 2) Direct $NestedClass target constructs enclosing instance cleanly
+        RewindRunner.runTarget(NestedJupiterOuter.Inner.class.getName(), "junit");
+        assertEquals(2, NestedJupiterOuter.innerRuns.get());
+        assertEquals(2, NestedJupiterOuter.deepInnerRuns.get());
+        assertEquals(4, NestedJupiterOuter.outerBeforeEachRuns.get());
+
+        // 3) Targeted method on $NestedClass#methodName
+        RewindRunner.runTarget(NestedJupiterOuter.Inner.class.getName() + "#innerTest", "junit");
+        assertEquals(3, NestedJupiterOuter.innerRuns.get());
+        assertEquals(2, NestedJupiterOuter.deepInnerRuns.get());
+        assertEquals(5, NestedJupiterOuter.outerBeforeEachRuns.get());
+
+        // 4) Direct JUnitPlatformInvoker.tryRun on outer, $Inner, and $Inner#method
+        assertTrue(JUnitPlatformInvoker.tryRun(NestedJupiterOuter.class, null));
+        assertTrue(JUnitPlatformInvoker.tryRun(NestedJupiterOuter.Inner.class, null));
+        assertTrue(JUnitPlatformInvoker.tryRun(NestedJupiterOuter.Inner.class, "innerTest"));
+        assertEquals(6, NestedJupiterOuter.innerRuns.get());
+        assertEquals(4, NestedJupiterOuter.deepInnerRuns.get());
     }
 
     @Test
