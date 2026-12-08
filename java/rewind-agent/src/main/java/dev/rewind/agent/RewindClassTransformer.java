@@ -38,6 +38,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
     private static final String REWIND_RW_LOCK = "dev/rewind/rt/RewindReentrantReadWriteLock";
     private static final String REWIND_COMPLETABLE_FUTURE = "dev/rewind/rt/RewindCompletableFuture";
     private static final String REWIND_PHASER = "dev/rewind/rt/RewindPhaser";
+    private static final String REWIND_DATE = "dev/rewind/rt/RewindDate";
 
     private static final java.util.Map<String, String> TYPE_REWRITES = java.util.Map.ofEntries(
             java.util.Map.entry("java/lang/Thread", REWIND_THREAD),
@@ -57,6 +58,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             java.util.Map.entry("java/util/concurrent/DelayQueue", REWIND_DELAY_QUEUE),
             java.util.Map.entry("java/util/concurrent/PriorityBlockingQueue", REWIND_PBQ),
             java.util.Map.entry("java/util/Timer", REWIND_TIMER),
+            java.util.Map.entry("java/util/Date", REWIND_DATE),
             java.util.Map.entry("java/util/concurrent/CompletableFuture", REWIND_COMPLETABLE_FUTURE)
     );
 
@@ -79,6 +81,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             java.util.Map.entry(REWIND_DELAY_QUEUE, "java/util/concurrent/DelayQueue"),
             java.util.Map.entry(REWIND_PBQ, "java/util/concurrent/PriorityBlockingQueue"),
             java.util.Map.entry(REWIND_TIMER, "java/util/Timer"),
+            java.util.Map.entry(REWIND_DATE, "java/util/Date"),
             java.util.Map.entry(REWIND_COMPLETABLE_FUTURE, "java/util/concurrent/CompletableFuture")
     );
 
@@ -221,6 +224,14 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         if ("org/junit/internal/runners/statements/FailOnTimeout".equals(internalName)
                 || internalName.startsWith("org/junit/internal/runners/statements/FailOnTimeout$")) {
             return false;
+        }
+        if ("org/junit/jupiter/api/AssertTimeoutPreemptively".equals(internalName)
+                || internalName.startsWith("org/junit/jupiter/api/AssertTimeoutPreemptively$")) {
+            return false;
+        }
+        if ("org/codehaus/groovy/util/ReferenceManager".equals(internalName)
+                || internalName.startsWith("org/codehaus/groovy/util/ReferenceManager$")) {
+            return true;
         }
         if ("org/mockito/internal/verification/VerificationOverTimeImpl".equals(internalName)
                 || internalName.startsWith("org/mockito/internal/verification/VerificationOverTimeImpl$")
@@ -779,7 +790,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             return null;
         }
 
-        private static Handle rewriteLambdaHandle(Handle h) {
+        private Handle rewriteLambdaHandle(Handle h) {
             int tag = h.getTag();
             String owner = h.getOwner();
             String name = h.getName();
@@ -802,6 +813,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
                 if ("java/util/Timer".equals(owner)) {
                     return new Handle(Opcodes.H_NEWINVOKESPECIAL, REWIND_TIMER, "<init>", desc, false);
+                }
+                if ("java/util/Date".equals(owner)) {
+                    return new Handle(Opcodes.H_NEWINVOKESPECIAL, REWIND_DATE, "<init>", desc, false);
                 }
                 if ("java/util/concurrent/CyclicBarrier".equals(owner)) {
                     return new Handle(Opcodes.H_NEWINVOKESPECIAL, REWIND_CYCLIC_BARRIER, "<init>", desc, false);
@@ -913,15 +927,15 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                                 "(Ljava/util/concurrent/CompletableFuture;)Ljava/lang/Object;", false);
                     }
                 }
-                if (FORK_JOIN_TASK_OWNERS.contains(owner)) {
-                    if ("fork".equals(name) && "()Ljava/util/concurrent/ForkJoinTask;".equals(desc)) {
-                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "forkJoinTaskFork",
-                                "(Ljava/util/concurrent/ForkJoinTask;)Ljava/util/concurrent/ForkJoinTask;", false);
-                    }
-                    if ("join".equals(name) && "()Ljava/lang/Object;".equals(desc)) {
-                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "forkJoinTaskJoin",
-                                "(Ljava/util/concurrent/ForkJoinTask;)Ljava/lang/Object;", false);
-                    }
+                if ("fork".equals(name) && "()Ljava/util/concurrent/ForkJoinTask;".equals(desc)
+                        && (FORK_JOIN_TASK_OWNERS.contains(owner) || fieldMetaCache.isForkJoinTaskClass(loader, owner))) {
+                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "forkJoinTaskFork",
+                            "(Ljava/util/concurrent/ForkJoinTask;)Ljava/util/concurrent/ForkJoinTask;", false);
+                }
+                if ("join".equals(name) && "()Ljava/lang/Object;".equals(desc)
+                        && (FORK_JOIN_TASK_OWNERS.contains(owner) || fieldMetaCache.isForkJoinTaskClass(loader, owner))) {
+                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "forkJoinTaskJoin",
+                            "(Ljava/util/concurrent/ForkJoinTask;)Ljava/lang/Object;", false);
                 }
                 if (FUTURE_CONCRETE_OWNERS.contains(owner)
                         && "get".equals(name) && "()Ljava/lang/Object;".equals(desc)) {
@@ -1157,13 +1171,15 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             }
 
             // ForkJoinTask.fork() / join() -> cooperative ForkJoin execution & parking
-            if (opcode == Opcodes.INVOKEVIRTUAL && FORK_JOIN_TASK_OWNERS.contains(owner)) {
-                if ("fork".equals(name) && "()Ljava/util/concurrent/ForkJoinTask;".equals(descriptor)) {
+            if (opcode == Opcodes.INVOKEVIRTUAL) {
+                if ("fork".equals(name) && "()Ljava/util/concurrent/ForkJoinTask;".equals(descriptor)
+                        && (FORK_JOIN_TASK_OWNERS.contains(owner) || fieldMetaCache.isForkJoinTaskClass(loader, owner))) {
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "forkJoinTaskFork",
                             "(Ljava/util/concurrent/ForkJoinTask;)Ljava/util/concurrent/ForkJoinTask;", false);
                     return;
                 }
-                if ("join".equals(name) && "()Ljava/lang/Object;".equals(descriptor)) {
+                if ("join".equals(name) && "()Ljava/lang/Object;".equals(descriptor)
+                        && (FORK_JOIN_TASK_OWNERS.contains(owner) || fieldMetaCache.isForkJoinTaskClass(loader, owner))) {
                     pushFileLine();
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "forkJoinTaskJoin",
                             "(Ljava/util/concurrent/ForkJoinTask;Ljava/lang/String;I)Ljava/lang/Object;", false);

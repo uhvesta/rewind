@@ -171,7 +171,9 @@ public final class RewindExecutor extends AbstractExecutorService {
                 t = rt;
             }
         } else {
-            t = new RewindThread(loop, "rewind-pool-" + (workers.size() + 1));
+            RewindThread rt = new RewindThread(loop, "rewind-pool-" + (workers.size() + 1));
+            rt.setContextClassLoader(ClassLoader.getSystemClassLoader());
+            t = rt;
         }
         if (markVirtual && t instanceof RewindThread) {
             ((RewindThread) t).setVirtualFlag(true);

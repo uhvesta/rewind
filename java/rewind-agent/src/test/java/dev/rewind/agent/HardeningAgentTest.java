@@ -1,6 +1,7 @@
 package dev.rewind.agent;
 
 import dev.rewind.rt.RewindCountDownLatch;
+import dev.rewind.rt.RewindDate;
 import dev.rewind.rt.RewindDelayQueue;
 import dev.rewind.rt.RewindHooks;
 import dev.rewind.rt.RewindLinkedBlockingDeque;
@@ -30,6 +31,7 @@ import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 
+import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.lang.reflect.Method;
 import java.nio.file.Path;
@@ -42,6 +44,7 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.DelayQueue;
@@ -61,6 +64,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntSupplier;
+import java.util.function.LongFunction;
 import java.util.function.ToIntFunction;
 import java.util.function.ToLongFunction;
 import java.util.function.Function;
@@ -2006,5 +2010,307 @@ class HardeningAgentTest {
         } finally {
             assertEquals("pass", sched.endSession(err).status);
         }
+    }
+
+    @Test
+    void dateConstructorAndLambdaRewritesUseVirtualClock(@TempDir Path dir) throws Exception {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "sample/DateSample", null, "java/lang/Object", null);
+
+        MethodVisitor mv0 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "newDate", "()Ljava/util/Date;", null, null);
+        mv0.visitCode();
+        mv0.visitTypeInsn(Opcodes.NEW, "java/util/Date");
+        mv0.visitInsn(Opcodes.DUP);
+        mv0.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/Date", "<init>", "()V", false);
+        mv0.visitInsn(Opcodes.ARETURN);
+        mv0.visitMaxs(2, 0);
+        mv0.visitEnd();
+
+        MethodVisitor mv1 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "newDateMillis", "(J)Ljava/util/Date;", null, null);
+        mv1.visitCode();
+        mv1.visitTypeInsn(Opcodes.NEW, "java/util/Date");
+        mv1.visitInsn(Opcodes.DUP);
+        mv1.visitVarInsn(Opcodes.LLOAD, 0);
+        mv1.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/Date", "<init>", "(J)V", false);
+        mv1.visitInsn(Opcodes.ARETURN);
+        mv1.visitMaxs(4, 2);
+        mv1.visitEnd();
+
+        emitMethodRef(cw, "newDateRef", "()Ljava/util/function/Supplier;", "get",
+                "()Ljava/util/function/Supplier;",
+                Type.getMethodType("()Ljava/lang/Object;"),
+                new Handle(Opcodes.H_NEWINVOKESPECIAL, "java/util/Date", "<init>", "()V", false),
+                Type.getMethodType("()Ljava/util/Date;"));
+
+        emitMethodRef(cw, "newDateMillisRef", "()Ljava/util/function/LongFunction;", "apply",
+                "()Ljava/util/function/LongFunction;",
+                Type.getMethodType("(J)Ljava/lang/Object;"),
+                new Handle(Opcodes.H_NEWINVOKESPECIAL, "java/util/Date", "<init>", "(J)V", false),
+                Type.getMethodType("(J)Ljava/util/Date;"));
+
+        MethodVisitor mvClock = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "clockDefaultMillis", "()J", null, null);
+        mvClock.visitCode();
+        mvClock.visitMethodInsn(Opcodes.INVOKESTATIC, "java/time/Clock", "systemDefaultZone", "()Ljava/time/Clock;", false);
+        mvClock.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/time/Clock", "millis", "()J", false);
+        mvClock.visitInsn(Opcodes.LRETURN);
+        mvClock.visitMaxs(2, 0);
+        mvClock.visitEnd();
+
+        cw.visitEnd();
+
+        byte[] transformed = new RewindClassTransformer().transform(
+                null,
+                HardeningAgentTest.class.getClassLoader(),
+                "sample/DateSample",
+                null,
+                null,
+                cw.toByteArray()
+        );
+        assertNotNull(transformed);
+        Class<?> cls = defineClass("sample.DateSample", transformed, HardeningAgentTest.class.getClassLoader());
+
+        // Inactive session: new Date() falls back to wall-clock System.currentTimeMillis()
+        assertFalse(RewindScheduler.isActive());
+        long realBefore = System.currentTimeMillis();
+        Date inactiveDate = (Date) cls.getMethod("newDate").invoke(null);
+        long realAfter = System.currentTimeMillis();
+        assertInstanceOf(RewindDate.class, inactiveDate);
+        assertTrue(inactiveDate.getTime() >= realBefore - 1000L && inactiveDate.getTime() <= realAfter + 1000L);
+
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("rewind-date");
+        cfg.seed = 42L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            Date d0 = (Date) cls.getMethod("newDate").invoke(null);
+            assertInstanceOf(RewindDate.class, d0);
+            assertEquals(sched.currentTimeMillis(), d0.getTime());
+            assertEquals((long) cls.getMethod("clockDefaultMillis").invoke(null), d0.getTime());
+
+            Date dFixed = (Date) cls.getMethod("newDateMillis", long.class).invoke(null, 123_456L);
+            assertInstanceOf(RewindDate.class, dFixed);
+            assertEquals(123_456L, dFixed.getTime());
+
+            @SuppressWarnings("unchecked")
+            Supplier<Date> sup = (Supplier<Date>) cls.getMethod("newDateRef").invoke(null);
+            Date dRef = sup.get();
+            assertInstanceOf(RewindDate.class, dRef);
+            assertEquals(sched.currentTimeMillis(), dRef.getTime());
+
+            @SuppressWarnings("unchecked")
+            LongFunction<Date> fn = (LongFunction<Date>) cls.getMethod("newDateMillisRef").invoke(null);
+            Date dFn = fn.apply(789L);
+            assertInstanceOf(RewindDate.class, dFn);
+            assertEquals(789L, dFn.getTime());
+
+            sched.sleep(2_500L, 0, "HardeningAgentTest.java:date");
+            Date dAfter = (Date) cls.getMethod("newDate").invoke(null);
+            long clockAfter = (long) cls.getMethod("clockDefaultMillis").invoke(null);
+            assertTrue(dAfter.getTime() >= d0.getTime() + 2_500L,
+                    "Expected new Date() to advance by >= 2500ms: d0=" + d0.getTime() + " dAfter=" + dAfter.getTime());
+            assertTrue(clockAfter >= dAfter.getTime() && clockAfter <= dAfter.getTime() + 5L,
+                    "Expected Clock.systemDefaultZone().millis() to match RewindDate virtual clock: dAfter="
+                            + dAfter.getTime() + " clockAfter=" + clockAfter);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            if (err == null) {
+                assertEquals("pass", res.status);
+            }
+        }
+    }
+
+    @Test
+    void forkJoinTaskSubclassForkAndJoinRewriteCooperatively(@TempDir Path dir) throws Exception {
+        // 1) Build sample/CustomRecursiveTask extends RecursiveTask<String>
+        String taskInternal = "sample/CustomRecursiveTask";
+        ClassWriter taskCw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        taskCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, taskInternal, null, "java/util/concurrent/RecursiveTask", null);
+
+        MethodVisitor tInit = taskCw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        tInit.visitCode();
+        tInit.visitVarInsn(Opcodes.ALOAD, 0);
+        tInit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/concurrent/RecursiveTask", "<init>", "()V", false);
+        tInit.visitInsn(Opcodes.RETURN);
+        tInit.visitMaxs(1, 1);
+        tInit.visitEnd();
+
+        MethodVisitor tCompute = taskCw.visitMethod(Opcodes.ACC_PROTECTED, "compute", "()Ljava/lang/Object;", null, null);
+        tCompute.visitCode();
+        tCompute.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Thread", "currentThread", "()Ljava/lang/Thread;", false);
+        tCompute.visitTypeInsn(Opcodes.INSTANCEOF, "dev/rewind/rt/RewindThread");
+        Label notRewind = new Label();
+        tCompute.visitJumpInsn(Opcodes.IFEQ, notRewind);
+        tCompute.visitLdcInsn("custom-fj-ok");
+        tCompute.visitInsn(Opcodes.ARETURN);
+        tCompute.visitLabel(notRewind);
+        tCompute.visitLdcInsn("unmanaged-thread");
+        tCompute.visitInsn(Opcodes.ARETURN);
+        tCompute.visitMaxs(1, 1);
+        tCompute.visitEnd();
+        taskCw.visitEnd();
+        byte[] rawTaskBytes = taskCw.toByteArray();
+
+        // 2) Build sample/CustomFjCaller calling CustomRecursiveTask.fork() and CustomRecursiveTask.join()
+        String callerInternal = "sample/CustomFjCaller";
+        ClassWriter callerCw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        callerCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, callerInternal, null, "java/lang/Object", null);
+
+        MethodVisitor runMv = callerCw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "forkAndJoin", "()Ljava/lang/Object;", null, null);
+        runMv.visitCode();
+        runMv.visitTypeInsn(Opcodes.NEW, taskInternal);
+        runMv.visitInsn(Opcodes.DUP);
+        runMv.visitMethodInsn(Opcodes.INVOKESPECIAL, taskInternal, "<init>", "()V", false);
+        runMv.visitVarInsn(Opcodes.ASTORE, 0);
+        runMv.visitVarInsn(Opcodes.ALOAD, 0);
+        runMv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, taskInternal, "fork",
+                "()Ljava/util/concurrent/ForkJoinTask;", false);
+        runMv.visitInsn(Opcodes.POP);
+        runMv.visitVarInsn(Opcodes.ALOAD, 0);
+        runMv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, taskInternal, "join",
+                "()Ljava/lang/Object;", false);
+        runMv.visitInsn(Opcodes.ARETURN);
+        runMv.visitMaxs(2, 1);
+        runMv.visitEnd();
+
+        emitMethodRef(callerCw, "forkRef", "()Ljava/util/function/Function;", "apply",
+                "()Ljava/util/function/Function;",
+                Type.getMethodType("(Ljava/lang/Object;)Ljava/lang/Object;"),
+                new Handle(Opcodes.H_INVOKEVIRTUAL, taskInternal, "fork", "()Ljava/util/concurrent/ForkJoinTask;", false),
+                Type.getMethodType("(L" + taskInternal + ";)Ljava/util/concurrent/ForkJoinTask;"));
+
+        emitMethodRef(callerCw, "joinRef", "()Ljava/util/function/Function;", "apply",
+                "()Ljava/util/function/Function;",
+                Type.getMethodType("(Ljava/lang/Object;)Ljava/lang/Object;"),
+                new Handle(Opcodes.H_INVOKEVIRTUAL, taskInternal, "join", "()Ljava/lang/Object;", false),
+                Type.getMethodType("(L" + taskInternal + ";)Ljava/lang/Object;"));
+        callerCw.visitEnd();
+        byte[] rawCallerBytes = callerCw.toByteArray();
+
+        // ClassLoader exposing rawTaskBytes as a resource so FieldMetaCache walks CustomRecursiveTask -> RecursiveTask -> ForkJoinTask
+        ClassLoader metaLoader = new ClassLoader(HardeningAgentTest.class.getClassLoader()) {
+            @Override
+            public InputStream getResourceAsStream(String name) {
+                if ((taskInternal + ".class").equals(name)) {
+                    return new ByteArrayInputStream(rawTaskBytes);
+                }
+                return super.getResourceAsStream(name);
+            }
+        };
+
+        FieldMetaCache fmc = new FieldMetaCache();
+        assertTrue(fmc.isForkJoinTaskClass(metaLoader, "java/util/concurrent/ForkJoinTask"));
+        assertTrue(fmc.isForkJoinTaskClass(metaLoader, "java/util/concurrent/RecursiveTask"));
+        assertTrue(fmc.isForkJoinTaskClass(metaLoader, "java/util/concurrent/RecursiveAction"));
+        assertTrue(fmc.isForkJoinTaskClass(metaLoader, "java/util/concurrent/CountedCompleter"));
+        assertTrue(fmc.isForkJoinTaskClass(metaLoader, taskInternal));
+        assertFalse(fmc.isForkJoinTaskClass(metaLoader, "java/util/ArrayList"));
+
+        RewindClassTransformer transformer = new RewindClassTransformer();
+        byte[] transformedTask = transformer.transform(null, metaLoader, taskInternal, null, null, rawTaskBytes);
+        byte[] transformedCaller = transformer.transform(null, metaLoader, callerInternal, null, null, rawCallerBytes);
+        assertNotNull(transformedTask);
+        assertNotNull(transformedCaller);
+
+        // Verify forkJoinTaskFork & forkJoinTaskJoin hooks were emitted in forkAndJoin
+        List<String> hookCalls = new ArrayList<>();
+        new ClassReader(transformedCaller).accept(new ClassVisitor(Opcodes.ASM9) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                if (!"forkAndJoin".equals(name)) return null;
+                return new MethodVisitor(Opcodes.ASM9) {
+                    @Override
+                    public void visitMethodInsn(int opcode, String owner, String mName, String desc, boolean isInterface) {
+                        if ("dev/rewind/rt/RewindHooks".equals(owner)) {
+                            hookCalls.add(mName);
+                        }
+                    }
+                };
+            }
+        }, 0);
+        assertEquals(List.of("forkJoinTaskFork", "forkJoinTaskJoin"), hookCalls);
+
+        ClassLoader runtimeCl = new ClassLoader(HardeningAgentTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if ("sample.CustomRecursiveTask".equals(name)) {
+                    return defineClass(name, transformedTask, 0, transformedTask.length);
+                }
+                if ("sample.CustomFjCaller".equals(name)) {
+                    return defineClass(name, transformedCaller, 0, transformedCaller.length);
+                }
+                throw new ClassNotFoundException(name);
+            }
+        };
+        Class<?> taskCls = runtimeCl.loadClass("sample.CustomRecursiveTask");
+        Class<?> callerCls = runtimeCl.loadClass("sample.CustomFjCaller");
+
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("fj-subclass");
+        cfg.seed = 77L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            assertEquals("custom-fj-ok", callerCls.getMethod("forkAndJoin").invoke(null));
+
+            @SuppressWarnings("unchecked")
+            Function<Object, Object> forkRef = (Function<Object, Object>) callerCls.getMethod("forkRef").invoke(null);
+            @SuppressWarnings("unchecked")
+            Function<Object, Object> joinRef = (Function<Object, Object>) callerCls.getMethod("joinRef").invoke(null);
+            Object task2 = taskCls.getConstructor().newInstance();
+            assertSame(task2, forkRef.apply(task2));
+            assertEquals("custom-fj-ok", joinRef.apply(task2));
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    @Test
+    void groovyReferenceManagerExcludedAndAssertTimeoutPreemptivelyExempted() {
+        assertTrue(RewindClassTransformer.isExcluded("org/codehaus/groovy/util/ReferenceManager"));
+        assertTrue(RewindClassTransformer.isExcluded("org/codehaus/groovy/util/ReferenceManager$ThreadedReferenceManager"));
+        assertFalse(RewindClassTransformer.isExcluded("org/codehaus/groovy/runtime/DefaultGroovyMethods"));
+
+        assertFalse(RewindClassTransformer.isExcluded("org/junit/jupiter/api/AssertTimeoutPreemptively"));
+        assertFalse(RewindClassTransformer.isExcluded("org/junit/jupiter/api/AssertTimeoutPreemptively$TimeoutThreadFactory"));
+        assertTrue(RewindClassTransformer.isExcluded("org/junit/jupiter/api/Assertions"));
+
+        RewindClassTransformer transformer = new RewindClassTransformer();
+
+        ClassWriter refCw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        refCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "org/codehaus/groovy/util/ReferenceManager", null, "java/lang/Object", null);
+        MethodVisitor refMv = refCw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        refMv.visitCode();
+        refMv.visitVarInsn(Opcodes.ALOAD, 0);
+        refMv.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        refMv.visitInsn(Opcodes.RETURN);
+        refMv.visitMaxs(1, 1);
+        refMv.visitEnd();
+        refCw.visitEnd();
+        assertNull(transformer.transform(null, HardeningAgentTest.class.getClassLoader(),
+                "org/codehaus/groovy/util/ReferenceManager", null, null, refCw.toByteArray()));
+
+        ClassWriter timeoutCw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        timeoutCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "org/junit/jupiter/api/AssertTimeoutPreemptively", null, "java/lang/Object", null);
+        MethodVisitor toMv = timeoutCw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        toMv.visitCode();
+        toMv.visitVarInsn(Opcodes.ALOAD, 0);
+        toMv.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+        toMv.visitInsn(Opcodes.RETURN);
+        toMv.visitMaxs(1, 1);
+        toMv.visitEnd();
+        timeoutCw.visitEnd();
+        assertNotNull(transformer.transform(null, HardeningAgentTest.class.getClassLoader(),
+                "org/junit/jupiter/api/AssertTimeoutPreemptively", null, null, timeoutCw.toByteArray()));
     }
 }

@@ -1402,4 +1402,58 @@ class RewindPluginTest {
             assertTrue(jarIdx >= 0 && testIdx > jarIdx, "Expected :api:testJar before :core:test for seed=$seed:\n${result.output}")
         }
     }
+
+    @Test
+    fun `internalBuildNames excludes kotlin and testFixtures tasks from artificial pairwise ordering`(@TempDir projectDir: File) {
+        File(projectDir, "settings.gradle.kts").writeText(
+            """
+            rootProject.name = "kotlin-testfixtures-order-test"
+            """.trimIndent()
+        )
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+                id("dev.rewind.jvm")
+            }
+
+            val internalNames = listOf(
+                "compileKotlin",
+                "compileTestKotlin",
+                "compileTestFixturesJava",
+                "compileTestFixturesKotlin",
+                "processTestFixturesResources",
+                "testFixturesClasses"
+            )
+            for (n in internalNames) {
+                tasks.register(n) {
+                    doLast { println("RAN_" + name) }
+                }
+            }
+            tasks.register("alpha") {
+                doLast { println("RAN_alpha") }
+            }
+            tasks.register("verifyNoArtificialEdges") {
+                doLast {
+                    val alphaTask = tasks.getByName("alpha")
+                    for (n in internalNames) {
+                        val t = tasks.getByName(n)
+                        val tSra = t.shouldRunAfter.getDependencies(t).map { it.name }
+                        val alphaSra = alphaTask.shouldRunAfter.getDependencies(alphaTask).map { it.name }
+                        check("alpha" !in tSra) { "Unexpected shouldRunAfter edge alpha -> ${'$'}n: ${'$'}tSra" }
+                        check(n !in alphaSra) { "Unexpected shouldRunAfter edge ${'$'}n -> alpha: ${'$'}alphaSra" }
+                    }
+                    println("VERIFIED_NO_ARTIFICIAL_EDGES")
+                }
+            }
+            """.trimIndent()
+        )
+
+        val result = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("verifyNoArtificialEdges", "-Prewind.taskOrderSeed=17")
+            .build()
+        assertTrue(result.output.contains("VERIFIED_NO_ARTIFICIAL_EDGES"), result.output)
+    }
 }

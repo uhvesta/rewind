@@ -521,8 +521,9 @@ abstract class RewindPlugin @Inject constructor(
         )
         val excludedGroups = setOf("help", "build setup", "IDE")
         val internalBuildNames = setOf(
-            "compileJava", "processResources", "classes",
-            "compileTestJava", "processTestResources", "testClasses",
+            "compileJava", "compileKotlin", "processResources", "classes",
+            "compileTestJava", "compileTestKotlin", "processTestResources", "testClasses",
+            "compileTestFixturesJava", "compileTestFixturesKotlin", "processTestFixturesResources", "testFixturesClasses",
             "jar", "javadoc", "assemble", "build", "checkKotlinGradlePluginConfigurationErrors"
         )
 

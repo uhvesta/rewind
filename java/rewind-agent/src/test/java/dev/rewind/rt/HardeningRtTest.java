@@ -1903,4 +1903,50 @@ class HardeningRtTest {
             assertEquals("pass", sched.endSession(err).status);
         }
     }
+
+    @Test
+    void commonPoolWorkerUsesSystemClassLoaderInsteadOfCallerTccl(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("tccl-leak");
+        cfg.seed = 606L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        ClassLoader originalTccl = Thread.currentThread().getContextClassLoader();
+        ClassLoader tempCallerLoader = new ClassLoader(originalTccl) {};
+        try {
+            Thread.currentThread().setContextClassLoader(tempCallerLoader);
+            AtomicReference<ClassLoader> commonWorkerTccl = new AtomicReference<>();
+            RewindCountDownLatch commonDone = new RewindCountDownLatch(1);
+            RewindHooks.commonPool().execute(() -> {
+                commonWorkerTccl.set(Thread.currentThread().getContextClassLoader());
+                commonDone.countDown();
+            });
+            assertTrue(commonDone.await(2L, TimeUnit.SECONDS));
+            assertSame(ClassLoader.getSystemClassLoader(), commonWorkerTccl.get(),
+                    "Shared pool workers without a ThreadFactory must not pin caller TCCL");
+
+            // Explicit ThreadFactory TCCL is still preserved
+            ClassLoader customWorkerLoader = new ClassLoader(originalTccl) {};
+            RewindExecutor customExec = new RewindExecutor(1, r -> {
+                Thread t = new Thread(r, "custom-tccl-worker");
+                t.setContextClassLoader(customWorkerLoader);
+                return t;
+            });
+            AtomicReference<ClassLoader> customWorkerTccl = new AtomicReference<>();
+            RewindCountDownLatch customDone = new RewindCountDownLatch(1);
+            customExec.execute(() -> {
+                customWorkerTccl.set(Thread.currentThread().getContextClassLoader());
+                customDone.countDown();
+            });
+            assertTrue(customDone.await(2L, TimeUnit.SECONDS));
+            assertSame(customWorkerLoader, customWorkerTccl.get());
+            customExec.shutdownNow();
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            Thread.currentThread().setContextClassLoader(originalTccl);
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
 }
