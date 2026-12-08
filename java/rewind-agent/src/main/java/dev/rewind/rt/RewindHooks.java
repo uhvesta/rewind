@@ -84,6 +84,10 @@ public final class RewindHooks {
     private static final ReferenceQueue<Object> SELECTOR_QUEUE = new ReferenceQueue<>();
     private static final Map<WeakIdentityKey, AtomicBoolean> SELECTOR_WAKEUPS = new HashMap<>();
 
+    private static final Object TIMER_TASK_LOCK = new Object();
+    private static final ReferenceQueue<Object> TIMER_TASK_QUEUE = new ReferenceQueue<>();
+    private static final Map<WeakIdentityKey, RewindTimer.TimerEntry> TIMER_TASKS = new HashMap<>();
+
     private static final Method THREAD_IS_VIRTUAL_METHOD = resolveMethod(Thread.class, "isVirtual");
     private static final Method START_VIRTUAL_THREAD_METHOD = resolveMethod(Thread.class, "startVirtualThread", Runnable.class);
     private static final Method NEW_VIRTUAL_THREAD_EXECUTOR_METHOD = resolveMethod(Executors.class, "newVirtualThreadPerTaskExecutor");
@@ -162,6 +166,58 @@ public final class RewindHooks {
             AtomicBoolean flag = SELECTOR_WAKEUPS.get(new WeakIdentityKey(sel, null));
             return flag != null && flag.getAndSet(false);
         }
+    }
+
+    private static void expungeStaleTimerTasksLocked() {
+        WeakIdentityKey ref;
+        while ((ref = (WeakIdentityKey) TIMER_TASK_QUEUE.poll()) != null) {
+            TIMER_TASKS.remove(ref);
+        }
+    }
+
+    static boolean registerTimerTask(java.util.TimerTask task, RewindTimer.TimerEntry entry) {
+        if (task == null || entry == null) return false;
+        synchronized (TIMER_TASK_LOCK) {
+            expungeStaleTimerTasksLocked();
+            WeakIdentityKey lookup = new WeakIdentityKey(task, null);
+            if (TIMER_TASKS.containsKey(lookup)) {
+                return false;
+            }
+            TIMER_TASKS.put(new WeakIdentityKey(task, TIMER_TASK_QUEUE), entry);
+            return true;
+        }
+    }
+
+    public static boolean timerTaskCancel(java.util.TimerTask task) {
+        if (task == null) {
+            throw new NullPointerException();
+        }
+        RewindTimer.TimerEntry entry;
+        synchronized (TIMER_TASK_LOCK) {
+            expungeStaleTimerTasksLocked();
+            entry = TIMER_TASKS.get(new WeakIdentityKey(task, null));
+        }
+        if (entry != null) {
+            boolean wasScheduled = entry.cancelFromTask();
+            task.cancel();
+            return wasScheduled;
+        }
+        return task.cancel();
+    }
+
+    public static long timerTaskScheduledExecutionTime(java.util.TimerTask task) {
+        if (task == null) {
+            throw new NullPointerException();
+        }
+        RewindTimer.TimerEntry entry;
+        synchronized (TIMER_TASK_LOCK) {
+            expungeStaleTimerTasksLocked();
+            entry = TIMER_TASKS.get(new WeakIdentityKey(task, null));
+        }
+        if (entry != null) {
+            return entry.scheduledExecutionTime();
+        }
+        return task.scheduledExecutionTime();
     }
 
     private static void expungeStaleMonitorsLocked() {
@@ -1307,6 +1363,21 @@ public final class RewindHooks {
         return cf.join();
     }
 
+    private static boolean isCustomNonJdkFuture(Future<?> future) {
+        if (future == null
+                || future instanceof CompletableFuture<?>
+                || future instanceof RewindCooperativeFuture
+                || future instanceof java.util.concurrent.FutureTask<?>
+                || future instanceof ForkJoinTask<?>) {
+            return false;
+        }
+        String clsName = future.getClass().getName();
+        return !clsName.startsWith("java.")
+                && !clsName.startsWith("javax.")
+                && !clsName.startsWith("jdk.")
+                && !clsName.startsWith("sun.");
+    }
+
     public static <T> T futureGet(Future<T> future) throws InterruptedException, ExecutionException {
         return futureGet(future, "", 0);
     }
@@ -1317,7 +1388,10 @@ public final class RewindHooks {
         if (future instanceof CompletableFuture<?>) {
             return cfGet((CompletableFuture<T>) future, sourceFile, line);
         }
-        if (!RewindScheduler.isActive() || future instanceof RewindCooperativeFuture || isMockitoMock(future)) {
+        if (!RewindScheduler.isActive()
+                || future instanceof RewindCooperativeFuture
+                || isMockitoMock(future)
+                || isCustomNonJdkFuture(future)) {
             return future.get();
         }
         RewindScheduler sched = RewindScheduler.current();
@@ -1345,7 +1419,10 @@ public final class RewindHooks {
         if (future instanceof CompletableFuture<?>) {
             return cfGet((CompletableFuture<T>) future, timeout, unit, sourceFile, line);
         }
-        if (!RewindScheduler.isActive() || future instanceof RewindCooperativeFuture || isMockitoMock(future)) {
+        if (!RewindScheduler.isActive()
+                || future instanceof RewindCooperativeFuture
+                || isMockitoMock(future)
+                || isCustomNonJdkFuture(future)) {
             return future.get(timeout, unit);
         }
         RewindScheduler sched = RewindScheduler.current();
@@ -1490,15 +1567,55 @@ public final class RewindHooks {
         return channel.accept();
     }
 
+    private static void restoreSoTimeout(java.net.ServerSocket server, int origTimeout) {
+        try {
+            server.setSoTimeout(origTimeout);
+        } catch (java.net.SocketException ignored) {
+            // ServerSocket may have been closed concurrently
+        }
+    }
+
     public static java.net.Socket serverSocketAccept(
             java.net.ServerSocket server,
             String sourceFile,
             int line) throws java.io.IOException {
+        String loc = fileLoc(sourceFile, line);
         if (RewindScheduler.isExternalBoundaryActive()) {
             RewindScheduler sched = RewindScheduler.current();
             if (sched != null) {
-                sched.onNetworkIo("socket.accept", fileLoc(sourceFile, line),
+                sched.onNetworkIo("socket.accept", loc,
                         String.valueOf(server.getLocalSocketAddress()));
+            }
+        }
+        if (RewindScheduler.isActive() && !isMockitoMock(server)) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null && sched.liveThreadCount > 1) {
+                int origTimeout = server.getSoTimeout();
+                long virtualDeadlineNs = origTimeout > 0
+                        ? RewindScheduler.satAdd(sched.getVirtualTimeNs(), RewindScheduler.satMul(origTimeout, 1_000_000L))
+                        : Long.MAX_VALUE;
+                try {
+                    while (RewindScheduler.isActive()) {
+                        server.setSoTimeout(1);
+                        try {
+                            return server.accept();
+                        } catch (java.net.SocketTimeoutException ste) {
+                            restoreSoTimeout(server, origTimeout);
+                            if (origTimeout > 0 && sched.getVirtualTimeNs() >= virtualDeadlineNs) {
+                                throw ste;
+                            }
+                            if (Thread.interrupted()) {
+                                Thread.currentThread().interrupt();
+                                java.io.InterruptedIOException iio = new java.io.InterruptedIOException("accept interrupted");
+                                iio.initCause(new InterruptedException());
+                                throw iio;
+                            }
+                            sched.yieldForBlockingIo("socket.accept.yield", loc);
+                        }
+                    }
+                } finally {
+                    restoreSoTimeout(server, origTimeout);
+                }
             }
         }
         return server.accept();

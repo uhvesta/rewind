@@ -387,8 +387,6 @@ public final class RewindScheduler {
         }
         RewindScheduler sched = new RewindScheduler(config);
         sched.init();
-        currentInstance = sched;
-        active = true;
         return sched;
     }
 
@@ -455,6 +453,9 @@ public final class RewindScheduler {
         this.faultProcError = hasAll || faults.contains("proc-error");
         this.externalIoActive = config.detectExternalIo || config.failOnExternalIo || !faults.isEmpty();
         externalBoundaryActive = this.externalIoActive;
+
+        currentInstance = this;
+        active = true;
 
         if (config.unmanagedBlockMs > 0) {
             startWatchdog();
@@ -1784,6 +1785,56 @@ public final class RewindScheduler {
         }
     }
 
+    public long getVirtualTimeNs() {
+        schedLock.lock();
+        try {
+            return virtualTimeNs;
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    public void yieldForBlockingIo(String op, String loc) {
+        if (!active) return;
+        schedLock.lock();
+        try {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null) return;
+            checkAbortedLocked();
+            List<ThreadState> runnable = collectRunnableLocked();
+            if (runnable.size() > 1) {
+                me.nonSpinSteps = 0;
+                me.spinStepCount++;
+                spinSinceProgress++;
+                if (config.strategy == Strategy.PCT && me.clinitDepth == 0) {
+                    lowestBand -= 1L;
+                    me.pctBand = lowestBand;
+                    me.pctSubprio = 0L;
+                    me.consecutiveSteps = 0;
+                }
+                yieldPointLocked(me, EventKind.STEP, op, loc, "", "", ScheduleCodec.KIND_YIELD);
+            } else {
+                long stepNs = 1_000_000L;
+                if (hasAnyTimedWaitersLocked()) {
+                    long untilWake = Math.max(1L, findMinWakeTimeLocked() - virtualTimeNs);
+                    stepNs = Math.min(stepNs, untilWake);
+                }
+                me.status = ThreadStatus.BLOCKED;
+                me.hasTimeout = true;
+                me.wakeTimeNs = satAdd(virtualTimeNs, stepNs);
+                me.waitingForResource = "blocking.io";
+                try {
+                    yieldPointLocked(me, EventKind.SLEEP, op + ".sleep", loc, "", "", ScheduleCodec.KIND_YIELD);
+                } finally {
+                    me.hasTimeout = false;
+                    me.waitingForResource = null;
+                }
+            }
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
     public void yieldThread(String loc) {
         if (!active) {
             Thread.yield();
@@ -2537,6 +2588,7 @@ public final class RewindScheduler {
                 || "thread.onSpinWait".equals(op)
                 || "future.await".equals(op)
                 || "selector.yield".equals(op)
+                || "socket.accept.yield".equals(op)
                 || "clock.poll.yield".equals(op));
         boolean isAtomicRead = kind == EventKind.MEM_READ && op != null && op.startsWith("atomic.");
         if (me.status == ThreadStatus.BLOCKED) {

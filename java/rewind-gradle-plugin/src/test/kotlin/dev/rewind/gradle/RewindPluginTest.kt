@@ -1231,4 +1231,91 @@ class RewindPluginTest {
         assertTrue(task.noDaemon.getOrElse(false))
         assertEquals(2, task.maxWorkers.orNull)
     }
+
+    @Test
+    fun `rewind enabled preserves ConfigurableFileCollection on Test classpath`(@TempDir projectDir: File) {
+        File(projectDir, "settings.gradle.kts").writeText(
+            """
+            rootProject.name = "armeria-classpath-test"
+            """.trimIndent()
+        )
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            import org.gradle.api.file.ConfigurableFileCollection
+
+            plugins {
+                java
+                id("dev.rewind.jvm")
+            }
+
+            tasks.register("verifyClasspathType") {
+                doLast {
+                    val testTask = tasks.named("test", Test::class.java).get()
+                    val cp = testTask.classpath
+                    check(cp is ConfigurableFileCollection) {
+                        "Expected Test.classpath to remain ConfigurableFileCollection, got ${'$'}{cp::class.java.name}"
+                    }
+                    check(cp.files.any { it.name.contains("rewind-junit") }) {
+                        "Expected rewind-junit.jar in Test.classpath: ${'$'}{cp.files}"
+                    }
+                    println("VERIFIED_CONFIGURABLE_CP")
+                }
+            }
+            """.trimIndent()
+        )
+
+        val result = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("verifyClasspathType", "-Prewind.enabled=true")
+            .build()
+        assertTrue(result.output.contains("VERIFIED_CONFIGURABLE_CP"), result.output)
+    }
+
+    @Test
+    fun `deterministic task ordering excludes CLI -x tasks without DetermineExecutionPlanAction NPE`(@TempDir projectDir: File) {
+        File(projectDir, "settings.gradle.kts").writeText(
+            """
+            rootProject.name = "excluded-task-order-test"
+            include(":sub1", ":sub2")
+            """.trimIndent()
+        )
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                id("dev.rewind.jvm")
+            }
+            tasks.register("rootTask") {
+                dependsOn(":sub1:check", ":sub2:check")
+                doLast { println("RAN_ROOT_TASK") }
+            }
+            """.trimIndent()
+        )
+        for (sub in listOf("sub1", "sub2")) {
+            val subDir = File(projectDir, sub).apply { mkdirs() }
+            File(subDir, "build.gradle.kts").writeText(
+                """
+                plugins {
+                    java
+                }
+                tasks.named("check") {
+                    doLast { println("RAN_${sub.uppercase()}_CHECK") }
+                }
+                """.trimIndent()
+            )
+        }
+
+        val result = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("rootTask", "-x", ":sub1:check", "-x", "test", "-Prewind.taskOrderSeed=42")
+            .build()
+        assertTrue(result.output.contains("RAN_ROOT_TASK"), result.output)
+        assertTrue(result.output.contains("RAN_SUB2_CHECK"), result.output)
+        assertFalse(result.output.contains("RAN_SUB1_CHECK"), result.output)
+        assertTrue(RewindPlugin.isTaskExcludedByCli("check", ":sub1:check", setOf(":sub1:check")))
+        assertTrue(RewindPlugin.isTaskExcludedByCli("check", ":sub1:check", setOf("sub1:check")))
+        assertTrue(RewindPlugin.isTaskExcludedByCli("test", ":sub1:test", setOf("test")))
+        assertFalse(RewindPlugin.isTaskExcludedByCli("check", ":sub2:check", setOf(":sub1:check")))
+    }
 }

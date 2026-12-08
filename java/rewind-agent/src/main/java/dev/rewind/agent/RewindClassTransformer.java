@@ -33,6 +33,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
     private static final String REWIND_LBD = "dev/rewind/rt/RewindLinkedBlockingDeque";
     private static final String REWIND_SQ = "dev/rewind/rt/RewindSynchronousQueue";
     private static final String REWIND_DELAY_QUEUE = "dev/rewind/rt/RewindDelayQueue";
+    private static final String REWIND_PBQ = "dev/rewind/rt/RewindPriorityBlockingQueue";
+    private static final String REWIND_TIMER = "dev/rewind/rt/RewindTimer";
     private static final String REWIND_RW_LOCK = "dev/rewind/rt/RewindReentrantReadWriteLock";
     private static final String REWIND_COMPLETABLE_FUTURE = "dev/rewind/rt/RewindCompletableFuture";
 
@@ -51,6 +53,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             java.util.Map.entry("java/util/concurrent/LinkedBlockingDeque", REWIND_LBD),
             java.util.Map.entry("java/util/concurrent/SynchronousQueue", REWIND_SQ),
             java.util.Map.entry("java/util/concurrent/DelayQueue", REWIND_DELAY_QUEUE),
+            java.util.Map.entry("java/util/concurrent/PriorityBlockingQueue", REWIND_PBQ),
+            java.util.Map.entry("java/util/Timer", REWIND_TIMER),
             java.util.Map.entry("java/util/concurrent/CompletableFuture", REWIND_COMPLETABLE_FUTURE)
     );
 
@@ -70,6 +74,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             java.util.Map.entry(REWIND_LBD, "java/util/concurrent/LinkedBlockingDeque"),
             java.util.Map.entry(REWIND_SQ, "java/util/concurrent/SynchronousQueue"),
             java.util.Map.entry(REWIND_DELAY_QUEUE, "java/util/concurrent/DelayQueue"),
+            java.util.Map.entry(REWIND_PBQ, "java/util/concurrent/PriorityBlockingQueue"),
+            java.util.Map.entry(REWIND_TIMER, "java/util/Timer"),
             java.util.Map.entry(REWIND_COMPLETABLE_FUTURE, "java/util/concurrent/CompletableFuture")
     );
 
@@ -762,6 +768,12 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 if ("java/util/concurrent/DelayQueue".equals(owner)) {
                     return new Handle(Opcodes.H_NEWINVOKESPECIAL, REWIND_DELAY_QUEUE, "<init>", desc, false);
                 }
+                if ("java/util/concurrent/PriorityBlockingQueue".equals(owner)) {
+                    return new Handle(Opcodes.H_NEWINVOKESPECIAL, REWIND_PBQ, "<init>", desc, false);
+                }
+                if ("java/util/Timer".equals(owner)) {
+                    return new Handle(Opcodes.H_NEWINVOKESPECIAL, REWIND_TIMER, "<init>", desc, false);
+                }
                 if ("java/util/concurrent/CyclicBarrier".equals(owner)) {
                     return new Handle(Opcodes.H_NEWINVOKESPECIAL, REWIND_CYCLIC_BARRIER, "<init>", desc, false);
                 }
@@ -877,6 +889,16 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         && "get".equals(name) && "()Ljava/lang/Object;".equals(desc)) {
                     return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "futureGet",
                             "(Ljava/util/concurrent/Future;)Ljava/lang/Object;", false);
+                }
+                if ("java/util/TimerTask".equals(owner)) {
+                    if ("cancel".equals(name) && "()Z".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "timerTaskCancel",
+                                "(Ljava/util/TimerTask;)Z", false);
+                    }
+                    if ("scheduledExecutionTime".equals(name) && "()J".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "timerTaskScheduledExecutionTime",
+                                "(Ljava/util/TimerTask;)J", false);
+                    }
                 }
             }
             if (tag == Opcodes.H_INVOKEINTERFACE && FUTURE_INTERFACE_OWNERS.contains(owner)
@@ -1165,6 +1187,18 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
                 if ("getState".equals(name) && "()Ljava/lang/Thread$State;".equals(descriptor)) {
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "threadGetState", "(Ljava/lang/Thread;)Ljava/lang/Thread$State;", false);
+                    return;
+                }
+            }
+
+            // TimerTask.cancel / TimerTask.scheduledExecutionTime (on TimerTask or subclass)
+            if (opcode == Opcodes.INVOKEVIRTUAL && fieldMetaCache.isTimerTaskClass(loader, owner)) {
+                if ("cancel".equals(name) && "()Z".equals(descriptor)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "timerTaskCancel", "(Ljava/util/TimerTask;)Z", false);
+                    return;
+                }
+                if ("scheduledExecutionTime".equals(name) && "()J".equals(descriptor)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "timerTaskScheduledExecutionTime", "(Ljava/util/TimerTask;)J", false);
                     return;
                 }
             }

@@ -97,7 +97,11 @@ public class RewindForkJoinPool extends ForkJoinPool {
     private static void runForkJoinTask(RewindExecutor exec, ForkJoinTask<?> task) {
         RewindExecutor prev = RewindHooks.pushForkJoinExecutor(exec);
         try {
-            task.invoke();
+            if (task instanceof Runnable) {
+                ((Runnable) task).run();
+            } else {
+                task.invoke();
+            }
         } catch (RewindAbortError err) {
             throw err;
         } catch (Throwable ignored) {
@@ -154,11 +158,6 @@ public class RewindForkJoinPool extends ForkJoinPool {
         }
         if (task == null) {
             throw new NullPointerException();
-        }
-        if (task instanceof ForkJoinTask<?>) {
-            ForkJoinTask<?> fjTask = (ForkJoinTask<?>) task;
-            exec.execute(() -> runForkJoinTask(exec, fjTask));
-            return;
         }
         exec.execute(wrapRunnable(exec, task));
     }

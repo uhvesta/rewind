@@ -96,7 +96,12 @@ abstract class RewindPlugin @Inject constructor(
                         testTask.outputs.upToDateWhen { false }
                         testTask.outputs.cacheIf { false }
                     }
-                    testTask.classpath = testTask.classpath + project.files(junitFile)
+                    val cp = testTask.classpath
+                    if (cp is org.gradle.api.file.ConfigurableFileCollection) {
+                        cp.from(junitFile)
+                    } else {
+                        testTask.classpath = cp + project.files(junitFile)
+                    }
                     if (testTask.systemProperties.containsKey("junit.jupiter.execution.parallel.enabled")) {
                         testTask.systemProperty("junit.jupiter.execution.parallel.enabled", "false")
                     }
@@ -418,10 +423,12 @@ abstract class RewindPlugin @Inject constructor(
     }
 
     private fun applyDeterministicTaskOrder(rootProject: Project, seed: Long, preserveCache: Boolean) {
+        val cliExcludedTasks = rootProject.gradle.startParameter.excludedTaskNames.toSet()
         val projectsToOrder = selectProjectsToOrder(rootProject)
         val allTasks = projectsToOrder.flatMap { project ->
             project.tasks.names.toList().mapNotNull { name ->
-                if (shouldSkipTaskForOrdering(name)) {
+                val taskPath = if (project.path == ":") ":$name" else "${project.path}:$name"
+                if (shouldSkipTaskForOrdering(name) || isTaskExcludedByCli(name, taskPath, cliExcludedTasks)) {
                     null
                 } else {
                     runCatching { project.tasks.getByName(name) }.getOrNull()
@@ -530,14 +537,14 @@ abstract class RewindPlugin @Inject constructor(
 
         // Enforce pairwise mustRunAfter along the topological order so independent tasks actually
         // respect the seed order even when intermediate tasks are not scheduled.
-        val toOrder = if (targetTasks.size <= 200) {
+        val toOrder = (if (targetTasks.size <= 200) {
             targetTasks
         } else {
             targetTasks.filter { t ->
                 t is Test || t.name == "check" || t.name.startsWith("verify") ||
                     t.path in requestedNames || t.name in requestedNames
             }
-        }
+        }).filterNot { t -> isTaskExcludedByCli(t.name, t.path, cliExcludedTasks) }
         for (i in 0 until toOrder.size) {
             val prev = toOrder[i]
             for (j in (i + 1) until toOrder.size) {
@@ -686,6 +693,18 @@ abstract class RewindPlugin @Inject constructor(
 
         internal fun shouldSkipTaskForOrdering(name: String): Boolean {
             return SKIPPED_TASK_PREFIXES.any { name.startsWith(it) }
+        }
+
+        internal fun isTaskExcludedByCli(
+            taskName: String,
+            taskPath: String,
+            excludedTaskNames: Collection<String>
+        ): Boolean {
+            if (excludedTaskNames.isEmpty()) return false
+            val trimmedPath = taskPath.removePrefix(":")
+            return taskName in excludedTaskNames ||
+                taskPath in excludedTaskNames ||
+                trimmedPath in excludedTaskNames
         }
 
         internal fun selectProjectsToOrder(rootProject: Project): List<Project> {

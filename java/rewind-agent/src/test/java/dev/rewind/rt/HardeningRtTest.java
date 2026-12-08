@@ -1306,4 +1306,335 @@ class HardeningRtTest {
             }
         }
     }
+
+    private static final class ReusablePerformCleanupLikeTask extends java.util.concurrent.ForkJoinTask<Void>
+            implements Runnable {
+        final AtomicInteger execCount = new AtomicInteger(0);
+
+        @Override
+        public Void getRawResult() {
+            return null;
+        }
+
+        @Override
+        protected void setRawResult(Void value) {}
+
+        @Override
+        protected boolean exec() {
+            execCount.incrementAndGet();
+            return false; // Intentionally false so task stays reusable (like Caffeine PerformCleanupTask)
+        }
+
+        @Override
+        public void run() {
+            exec();
+        }
+    }
+
+    @Test
+    void forkJoinPoolExecuteRunnableDoesNotDeadlockOnReusableFalseExecTask(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("fjp-reusable");
+        cfg.seed = 201L;
+        cfg.maxSteps = 5000L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            RewindForkJoinPool pool = new RewindForkJoinPool(1);
+            ReusablePerformCleanupLikeTask task = new ReusablePerformCleanupLikeTask();
+
+            pool.execute((Runnable) task);
+            pool.execute((java.util.concurrent.ForkJoinTask<?>) task);
+            pool.shutdown();
+            assertTrue(pool.awaitTermination(2L, TimeUnit.SECONDS));
+            assertEquals(2, task.execCount.get());
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            if (err == null) {
+                assertEquals("pass", res.status, () -> res.failure != null ? res.failure.message : res.status);
+            }
+        }
+    }
+
+    @Test
+    void startSessionEnablesActiveBeforeWatchdogStartsAcrossRepeatedSessions(@TempDir Path dir) throws Exception {
+        for (int i = 0; i < 20; i++) {
+            RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+            cfg.runDir = dir.resolve("wd-race-" + i);
+            cfg.seed = i;
+            cfg.unmanagedBlockMs = 1000L;
+            RewindScheduler sched = RewindScheduler.startSession(cfg);
+            Throwable err = null;
+            try {
+                assertTrue(RewindScheduler.isActive());
+                Thread.sleep(5L);
+                boolean watchdogAlive = Thread.getAllStackTraces().keySet().stream()
+                        .anyMatch(t -> "rewind-watchdog".equals(t.getName()) && t.isAlive());
+                assertTrue(watchdogAlive, "rewind-watchdog exited prematurely on iteration " + i);
+            } catch (Throwable t) {
+                err = t;
+                throw t;
+            } finally {
+                assertEquals("pass", sched.endSession(err).status);
+            }
+        }
+    }
+
+    @Test
+    void serverSocketAcceptPollsCooperativelyAndEnforcesVirtualTimeout(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("ss-accept");
+        cfg.seed = 202L;
+        cfg.maxSteps = 20_000L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try (java.net.ServerSocket ss = new java.net.ServerSocket(0)) {
+            ss.setSoTimeout(500);
+            int port = ss.getLocalPort();
+            AtomicBoolean accepted = new AtomicBoolean(false);
+
+            RewindThread acceptor = new RewindThread(() -> {
+                try (java.net.Socket s = RewindHooks.serverSocketAccept(ss, "HardeningRtTest.java", 1)) {
+                    assertNotNull(s);
+                    accepted.set(true);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            acceptor.start();
+
+            sched.sleep(5L, 0, "HardeningRtTest.java:2");
+            try (java.net.Socket client = new java.net.Socket("127.0.0.1", port)) {
+                RewindHooks.threadJoin(acceptor, "HardeningRtTest.java", 3);
+            }
+            assertTrue(accepted.get());
+            assertEquals(500, ss.getSoTimeout());
+
+            // Virtual timeout expiration when origTimeout > 0 and no client connects
+            ss.setSoTimeout(15);
+            RewindThread idle = new RewindThread(() -> {
+                try {
+                    sched.sleep(100L, 0, "HardeningRtTest.java:4");
+                } catch (InterruptedException ignored) {
+                }
+            });
+            idle.start();
+            assertThrows(java.net.SocketTimeoutException.class,
+                    () -> RewindHooks.serverSocketAccept(ss, "HardeningRtTest.java", 5));
+            assertEquals(15, ss.getSoTimeout());
+            idle.interrupt();
+            RewindHooks.threadJoin(idle, "HardeningRtTest.java", 6);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            if (err == null) {
+                assertEquals("pass", res.status, () -> res.failure != null ? res.failure.message : res.status);
+            }
+        }
+    }
+
+    private static final class CooperativeCustomFuture<V> implements Future<V> {
+        private boolean done = false;
+        private V value;
+
+        void complete(V v) {
+            RewindHooks.monitorEnter(this, "HardeningRtTest.java", 1);
+            try {
+                this.value = v;
+                this.done = true;
+                RewindHooks.objectNotifyAll(this, "HardeningRtTest.java", 2);
+            } finally {
+                RewindHooks.monitorExit(this, "HardeningRtTest.java", 3);
+            }
+        }
+
+        @Override
+        public boolean cancel(boolean mayInterruptIfRunning) {
+            return false;
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return false;
+        }
+
+        @Override
+        public boolean isDone() {
+            throw new AssertionError("futureGet must delegate directly to custom Future.get(), not spin-poll isDone()");
+        }
+
+        @Override
+        public V get() throws InterruptedException {
+            RewindHooks.monitorEnter(this, "HardeningRtTest.java", 4);
+            try {
+                while (!done) {
+                    RewindHooks.objectWait(this, "HardeningRtTest.java", 5);
+                }
+                return value;
+            } finally {
+                RewindHooks.monitorExit(this, "HardeningRtTest.java", 6);
+            }
+        }
+
+        @Override
+        public V get(long timeout, TimeUnit unit) throws InterruptedException, TimeoutException {
+            long deadlineNs = RewindScheduler.satAdd(RewindHooks.nanoTime(), unit.toNanos(timeout));
+            RewindHooks.monitorEnter(this, "HardeningRtTest.java", 7);
+            try {
+                while (!done) {
+                    long remNs = deadlineNs - RewindHooks.nanoTime();
+                    if (remNs <= 0L) {
+                        throw new TimeoutException();
+                    }
+                    long ms = Math.max(1L, remNs / 1_000_000L);
+                    RewindHooks.objectWait(this, ms, "HardeningRtTest.java", 8);
+                }
+                return value;
+            } finally {
+                RewindHooks.monitorExit(this, "HardeningRtTest.java", 9);
+            }
+        }
+    }
+
+    @Test
+    void futureGetDelegatesDirectlyForCustomNonJdkFutures(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("custom-future");
+        cfg.seed = 203L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            CooperativeCustomFuture<String> f1 = new CooperativeCustomFuture<>();
+            CooperativeCustomFuture<String> f2 = new CooperativeCustomFuture<>();
+            RewindThread producer = new RewindThread(() -> {
+                try {
+                    sched.sleep(10L, 0, "HardeningRtTest.java:10");
+                    f1.complete("v1");
+                    sched.sleep(10L, 0, "HardeningRtTest.java:11");
+                    f2.complete("v2");
+                } catch (InterruptedException e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            producer.start();
+            assertEquals("v1", RewindHooks.futureGet(f1, "HardeningRtTest.java", 12));
+            assertEquals("v2", RewindHooks.futureGet(f2, 1L, TimeUnit.SECONDS, "HardeningRtTest.java", 13));
+            RewindHooks.threadJoin(producer, "HardeningRtTest.java", 14);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            if (err == null) {
+                assertEquals("pass", res.status, () -> res.failure != null ? res.failure.message : res.status);
+            }
+        }
+    }
+
+    @Test
+    void priorityBlockingQueueAndTimerShimsExecuteCooperatively(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("pbq-timer");
+        cfg.seed = 204L;
+        cfg.maxSteps = 20_000L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            // PriorityBlockingQueue tests
+            RewindPriorityBlockingQueue<Integer> q1 = new RewindPriorityBlockingQueue<>(4, java.util.Comparator.reverseOrder());
+            assertNotNull(q1.comparator());
+            q1.offer(10);
+            q1.put(30);
+            q1.add(20);
+            assertEquals(3, q1.size());
+            assertEquals(30, q1.peek());
+            assertTrue(q1.contains(20));
+            assertEquals(30, q1.poll());
+            List<Integer> drained = new ArrayList<>();
+            assertEquals(2, q1.drainTo(drained));
+            assertEquals(List.of(20, 10), drained);
+            assertTrue(q1.isEmpty());
+
+            RewindPriorityBlockingQueue<String> q2 = new RewindPriorityBlockingQueue<>(List.of("b", "a"));
+            assertNull(q2.comparator());
+            assertEquals("a", q2.take());
+            assertEquals("b", q2.take());
+            assertNull(q2.poll(5L, TimeUnit.MILLISECONDS));
+
+            RewindThread producer = new RewindThread(() -> {
+                try {
+                    sched.sleep(10L, 0, "HardeningRtTest.java:20");
+                    q2.offer("z");
+                } catch (InterruptedException e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            producer.start();
+            assertEquals("z", q2.take());
+            RewindHooks.threadJoin(producer, "HardeningRtTest.java", 21);
+
+            // RewindTimer tests across all 4 constructors + schedule/scheduleAtFixedRate/cancel/purge
+            RewindTimer t1 = new RewindTimer();
+            RewindTimer t2 = new RewindTimer(true);
+            RewindTimer t3 = new RewindTimer("named-timer");
+            RewindTimer t4 = new RewindTimer("daemon-timer", true);
+
+            AtomicInteger oneShotRuns = new AtomicInteger(0);
+            RewindCountDownLatch oneShotDone = new RewindCountDownLatch(1);
+            t1.schedule(new java.util.TimerTask() {
+                @Override
+                public void run() {
+                    oneShotRuns.incrementAndGet();
+                    oneShotDone.countDown();
+                }
+            }, 10L);
+            assertTrue(oneShotDone.await(1L, TimeUnit.SECONDS));
+            assertEquals(1, oneShotRuns.get());
+
+            AtomicInteger cancelledRuns = new AtomicInteger(0);
+            java.util.TimerTask toCancel = new java.util.TimerTask() {
+                @Override
+                public void run() {
+                    cancelledRuns.incrementAndGet();
+                }
+            };
+            t2.schedule(toCancel, 50L);
+            assertTrue(RewindHooks.timerTaskCancel(toCancel));
+            assertFalse(RewindHooks.timerTaskCancel(toCancel));
+            assertEquals(1, t2.purge());
+
+            AtomicInteger periodicRuns = new AtomicInteger(0);
+            RewindCountDownLatch periodicDone = new RewindCountDownLatch(1);
+            t3.scheduleAtFixedRate(new java.util.TimerTask() {
+                @Override
+                public void run() {
+                    if (periodicRuns.incrementAndGet() >= 3) {
+                        RewindHooks.timerTaskCancel(this);
+                        periodicDone.countDown();
+                    }
+                }
+            }, 5L, 10L);
+            assertTrue(periodicDone.await(2L, TimeUnit.SECONDS));
+            assertEquals(3, periodicRuns.get());
+            assertEquals(0, cancelledRuns.get());
+
+            t1.cancel();
+            t2.cancel();
+            t3.cancel();
+            t4.cancel();
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            if (err == null) {
+                assertEquals("pass", res.status, () -> res.failure != null ? res.failure.message : res.status);
+            }
+        }
+    }
 }

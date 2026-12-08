@@ -74,13 +74,25 @@ public final class FieldMetaCache {
     }
 
     public boolean isThreadClass(ClassLoader loader, String internalName) {
-        if ("java/lang/Thread".equals(internalName) || "dev/rewind/rt/RewindThread".equals(internalName)) {
+        return isSubclassOf(loader, internalName, "java/lang/Thread", "dev/rewind/rt/RewindThread");
+    }
+
+    public boolean isTimerTaskClass(ClassLoader loader, String internalName) {
+        return isSubclassOf(loader, internalName, "java/util/TimerTask");
+    }
+
+    private boolean isSubclassOf(ClassLoader loader, String internalName, String target1) {
+        return isSubclassOf(loader, internalName, target1, null);
+    }
+
+    private boolean isSubclassOf(ClassLoader loader, String internalName, String target1, String target2) {
+        if (target1.equals(internalName) || (target2 != null && target2.equals(internalName))) {
             return true;
         }
         String cur = internalName;
         int depth = 0;
         while (cur != null && !"java/lang/Object".equals(cur) && depth < 32) {
-            if ("java/lang/Thread".equals(cur) || "dev/rewind/rt/RewindThread".equals(cur)) {
+            if (target1.equals(cur) || (target2 != null && target2.equals(cur))) {
                 return true;
             }
             ClassMeta meta = getMeta(loader, cur);

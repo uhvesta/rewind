@@ -4,9 +4,11 @@ import dev.rewind.rt.RewindCountDownLatch;
 import dev.rewind.rt.RewindDelayQueue;
 import dev.rewind.rt.RewindHooks;
 import dev.rewind.rt.RewindLinkedBlockingDeque;
+import dev.rewind.rt.RewindPriorityBlockingQueue;
 import dev.rewind.rt.RewindReentrantReadWriteLock;
 import dev.rewind.rt.RewindScheduler;
 import dev.rewind.rt.RewindThread;
+import dev.rewind.rt.RewindTimer;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Disabled;
@@ -1705,5 +1707,85 @@ class HardeningAgentTest {
         } finally {
             assertEquals("pass", sched.endSession(err).status);
         }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void rewritesPriorityBlockingQueueAndTimerConstructorsAndMethodRefs() throws Exception {
+        String binName = "dev.rewind.testgen.PbqTimerSample";
+        String intName = binName.replace('.', '/');
+
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, intName, null, "java/lang/Object", null);
+
+        MethodVisitor newPbq = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "newPbq", "()Ljava/util/concurrent/PriorityBlockingQueue;", null, null);
+        newPbq.visitCode();
+        newPbq.visitTypeInsn(Opcodes.NEW, "java/util/concurrent/PriorityBlockingQueue");
+        newPbq.visitInsn(Opcodes.DUP);
+        newPbq.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/concurrent/PriorityBlockingQueue", "<init>", "()V", false);
+        newPbq.visitInsn(Opcodes.ARETURN);
+        newPbq.visitMaxs(2, 0);
+        newPbq.visitEnd();
+
+        MethodVisitor newTimer = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "newTimer", "()Ljava/util/Timer;", null, null);
+        newTimer.visitCode();
+        newTimer.visitTypeInsn(Opcodes.NEW, "java/util/Timer");
+        newTimer.visitInsn(Opcodes.DUP);
+        newTimer.visitLdcInsn("sample-timer");
+        newTimer.visitInsn(Opcodes.ICONST_1);
+        newTimer.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/Timer", "<init>", "(Ljava/lang/String;Z)V", false);
+        newTimer.visitInsn(Opcodes.ARETURN);
+        newTimer.visitMaxs(4, 0);
+        newTimer.visitEnd();
+
+        MethodVisitor cancelTask = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "cancelTask", "(Ljava/util/TimerTask;)Z", null, null);
+        cancelTask.visitCode();
+        cancelTask.visitVarInsn(Opcodes.ALOAD, 0);
+        cancelTask.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/TimerTask", "cancel", "()Z", false);
+        cancelTask.visitInsn(Opcodes.IRETURN);
+        cancelTask.visitMaxs(1, 1);
+        cancelTask.visitEnd();
+
+        emitMethodRef(cw, "pbqSupplier", "()Ljava/util/function/Supplier;", "get", "()Ljava/util/function/Supplier;",
+                Type.getMethodType("()Ljava/lang/Object;"),
+                new Handle(Opcodes.H_NEWINVOKESPECIAL, "java/util/concurrent/PriorityBlockingQueue", "<init>", "()V", false),
+                Type.getMethodType("()Ljava/util/concurrent/PriorityBlockingQueue;"));
+
+        emitMethodRef(cw, "timerSupplier", "()Ljava/util/function/Supplier;", "get", "()Ljava/util/function/Supplier;",
+                Type.getMethodType("()Ljava/lang/Object;"),
+                new Handle(Opcodes.H_NEWINVOKESPECIAL, "java/util/Timer", "<init>", "()V", false),
+                Type.getMethodType("()Ljava/util/Timer;"));
+
+        cw.visitEnd();
+        byte[] transformed = new RewindClassTransformer().transform(
+                null, HardeningAgentTest.class.getClassLoader(), intName, null, null, cw.toByteArray());
+        assertNotNull(transformed);
+        Class<?> sample = defineClass(binName, transformed, HardeningAgentTest.class.getClassLoader());
+
+        Object pbq = sample.getMethod("newPbq").invoke(null);
+        assertInstanceOf(RewindPriorityBlockingQueue.class, pbq);
+
+        java.util.Timer timer = (java.util.Timer) sample.getMethod("newTimer").invoke(null);
+        assertInstanceOf(RewindTimer.class, timer);
+        timer.cancel();
+
+        Supplier<Object> pbqSup = (Supplier<Object>) sample.getMethod("pbqSupplier").invoke(null);
+        assertInstanceOf(RewindPriorityBlockingQueue.class, pbqSup.get());
+
+        Supplier<Object> timerSup = (Supplier<Object>) sample.getMethod("timerSupplier").invoke(null);
+        java.util.Timer t2 = (java.util.Timer) timerSup.get();
+        assertInstanceOf(RewindTimer.class, t2);
+
+        java.util.TimerTask task = new java.util.TimerTask() {
+            @Override
+            public void run() {}
+        };
+        t2.schedule(task, 5000L);
+        assertTrue((Boolean) sample.getMethod("cancelTask", java.util.TimerTask.class).invoke(null, task));
+        assertFalse((Boolean) sample.getMethod("cancelTask", java.util.TimerTask.class).invoke(null, task));
+        t2.cancel();
     }
 }
