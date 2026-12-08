@@ -447,10 +447,12 @@ abstract class RewindPlugin @Inject constructor(
         for (t in allTasks) {
             val deps = runCatching { t.taskDependencies.getDependencies(t) }.getOrDefault(emptySet())
             val inputDeps = runCatching { t.inputs.files.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
-            val compileDeps = if (t is org.gradle.api.tasks.compile.AbstractCompile) {
-                runCatching { t.classpath.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
-            } else {
-                emptySet()
+            val compileDeps = when (t) {
+                is org.gradle.api.tasks.compile.AbstractCompile ->
+                    runCatching { t.classpath.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
+                is Test ->
+                    runCatching { t.classpath.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
+                else -> emptySet()
             }
             val mra = runCatching { t.mustRunAfter.getDependencies(t) }.getOrDefault(emptySet())
             val preds = predecessors.getValue(t.path)

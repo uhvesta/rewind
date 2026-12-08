@@ -1318,4 +1318,88 @@ class RewindPluginTest {
         assertTrue(RewindPlugin.isTaskExcludedByCli("test", ":sub1:test", setOf("test")))
         assertFalse(RewindPlugin.isTaskExcludedByCli("check", ":sub2:check", setOf(":sub1:check")))
     }
+
+    @Test
+    fun `deterministic task ordering preserves Test classpath buildDependencies edges without cycles`(@TempDir projectDir: File) {
+        File(projectDir, "settings.gradle.kts").writeText(
+            """
+            rootProject.name = "test-classpath-dag-test"
+            include(":api", ":core")
+            """.trimIndent()
+        )
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                id("dev.rewind.jvm")
+            }
+            """.trimIndent()
+        )
+        val apiDir = File(projectDir, "api").apply { mkdirs() }
+        File(apiDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                `java-library`
+            }
+            val testArtifacts by configurations.creating
+            val testJar by tasks.registering(Jar::class) {
+                archiveClassifier.set("tests")
+                from(sourceSets["test"].output)
+                doLast { println("RAN_API_TEST_JAR") }
+            }
+            artifacts {
+                add("testArtifacts", testJar)
+            }
+            """.trimIndent()
+        )
+        File(apiDir, "src/test/java/api/ApiHelper.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package api;
+                public class ApiHelper {
+                    public static int answer() { return 42; }
+                }
+                """.trimIndent()
+            )
+        }
+        val coreDir = File(projectDir, "core").apply { mkdirs() }
+        File(coreDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+            }
+            repositories { mavenCentral() }
+            dependencies {
+                testImplementation(project(":api"))
+                testRuntimeOnly(project(path = ":api", configuration = "testArtifacts"))
+            }
+            tasks.named<Test>("test") {
+                doFirst { println("RUNNING_CORE_TEST") }
+            }
+            """.trimIndent()
+        )
+        File(coreDir, "src/test/java/core/CoreTest.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package core;
+                public class CoreTest {
+                    public static void main(String[] args) {}
+                }
+                """.trimIndent()
+            )
+        }
+
+        // Run across multiple seeds to ensure :api:testJar -> :core:test is never inverted into a cycle
+        for (seed in listOf(1L, 2L, 7L, 42L, 99L)) {
+            val result = GradleRunner.create()
+                .withProjectDir(projectDir)
+                .withPluginClasspath()
+                .withArguments(":core:test", "-Prewind.taskOrderSeed=$seed", "--rerun-tasks")
+                .build()
+            val jarIdx = result.output.indexOf("RAN_API_TEST_JAR")
+            val testIdx = result.output.indexOf("RUNNING_CORE_TEST")
+            assertTrue(jarIdx >= 0 && testIdx > jarIdx, "Expected :api:testJar before :core:test for seed=$seed:\n${result.output}")
+        }
+    }
 }

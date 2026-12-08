@@ -37,6 +37,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
     private static final String REWIND_TIMER = "dev/rewind/rt/RewindTimer";
     private static final String REWIND_RW_LOCK = "dev/rewind/rt/RewindReentrantReadWriteLock";
     private static final String REWIND_COMPLETABLE_FUTURE = "dev/rewind/rt/RewindCompletableFuture";
+    private static final String REWIND_PHASER = "dev/rewind/rt/RewindPhaser";
 
     private static final java.util.Map<String, String> TYPE_REWRITES = java.util.Map.ofEntries(
             java.util.Map.entry("java/lang/Thread", REWIND_THREAD),
@@ -45,6 +46,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             java.util.Map.entry("java/util/concurrent/Semaphore", REWIND_SEMAPHORE),
             java.util.Map.entry("java/util/concurrent/CountDownLatch", REWIND_LATCH),
             java.util.Map.entry("java/util/concurrent/CyclicBarrier", REWIND_CYCLIC_BARRIER),
+            java.util.Map.entry("java/util/concurrent/Phaser", REWIND_PHASER),
             java.util.Map.entry("java/util/concurrent/ThreadPoolExecutor", REWIND_TPE),
             java.util.Map.entry("java/util/concurrent/ScheduledThreadPoolExecutor", REWIND_STPE),
             java.util.Map.entry("java/util/concurrent/ForkJoinPool", REWIND_FJP),
@@ -66,6 +68,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             java.util.Map.entry(REWIND_SEMAPHORE, "java/util/concurrent/Semaphore"),
             java.util.Map.entry(REWIND_LATCH, "java/util/concurrent/CountDownLatch"),
             java.util.Map.entry(REWIND_CYCLIC_BARRIER, "java/util/concurrent/CyclicBarrier"),
+            java.util.Map.entry(REWIND_PHASER, "java/util/concurrent/Phaser"),
             java.util.Map.entry(REWIND_TPE, "java/util/concurrent/ThreadPoolExecutor"),
             java.util.Map.entry(REWIND_STPE, "java/util/concurrent/ScheduledThreadPoolExecutor"),
             java.util.Map.entry(REWIND_FJP, "java/util/concurrent/ForkJoinPool"),
@@ -750,6 +753,32 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             super.visitInvokeDynamicInsn(name, descriptor, bsm, effectiveArgs);
         }
 
+        private static String javaTimeNowHook(String owner, String name, String desc) {
+            if (!"now".equals(name)) {
+                return null;
+            }
+            if ("java/time/Instant".equals(owner) && "()Ljava/time/Instant;".equals(desc)) {
+                return "instantNow";
+            }
+            if ("java/time/LocalDate".equals(owner)
+                    && ("()Ljava/time/LocalDate;".equals(desc) || "(Ljava/time/ZoneId;)Ljava/time/LocalDate;".equals(desc))) {
+                return "localDateNow";
+            }
+            if ("java/time/LocalDateTime".equals(owner)
+                    && ("()Ljava/time/LocalDateTime;".equals(desc) || "(Ljava/time/ZoneId;)Ljava/time/LocalDateTime;".equals(desc))) {
+                return "localDateTimeNow";
+            }
+            if ("java/time/OffsetDateTime".equals(owner)
+                    && ("()Ljava/time/OffsetDateTime;".equals(desc) || "(Ljava/time/ZoneId;)Ljava/time/OffsetDateTime;".equals(desc))) {
+                return "offsetDateTimeNow";
+            }
+            if ("java/time/ZonedDateTime".equals(owner)
+                    && ("()Ljava/time/ZonedDateTime;".equals(desc) || "(Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;".equals(desc))) {
+                return "zonedDateTimeNow";
+            }
+            return null;
+        }
+
         private static Handle rewriteLambdaHandle(Handle h) {
             int tag = h.getTag();
             String owner = h.getOwner();
@@ -776,6 +805,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
                 if ("java/util/concurrent/CyclicBarrier".equals(owner)) {
                     return new Handle(Opcodes.H_NEWINVOKESPECIAL, REWIND_CYCLIC_BARRIER, "<init>", desc, false);
+                }
+                if ("java/util/concurrent/Phaser".equals(owner)) {
+                    return new Handle(Opcodes.H_NEWINVOKESPECIAL, REWIND_PHASER, "<init>", desc, false);
                 }
                 if ("java/util/concurrent/CompletableFuture".equals(owner) && "()V".equals(desc)) {
                     return new Handle(Opcodes.H_NEWINVOKESPECIAL, REWIND_COMPLETABLE_FUTURE, "<init>", desc, false);
@@ -818,8 +850,14 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "identityHashCode", desc, false);
                     }
                 }
-                if ("java/time/Instant".equals(owner) && "now".equals(name) && "()Ljava/time/Instant;".equals(desc)) {
-                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "instantNow", "()Ljava/time/Instant;", false);
+                String timeNowHook = javaTimeNowHook(owner, name, desc);
+                if (timeNowHook != null) {
+                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, timeNowHook, desc, false);
+                }
+                if ("java/util/concurrent/Executors".equals(owner)
+                        && ("defaultThreadFactory".equals(name) || "privilegedThreadFactory".equals(name))
+                        && "()Ljava/util/concurrent/ThreadFactory;".equals(desc)) {
+                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "defaultThreadFactory", desc, false);
                 }
                 if ("java/time/Clock".equals(owner)) {
                     if ("systemUTC".equals(name) && "()Ljava/time/Clock;".equals(desc)) {
@@ -900,6 +938,11 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                                 "(Ljava/util/TimerTask;)J", false);
                     }
                 }
+                if (("java/util/concurrent/Phaser".equals(owner) || REWIND_PHASER.equals(owner))
+                        && "getPhase".equals(name) && "()I".equals(desc)) {
+                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "phaserGetPhase",
+                            "(Ljava/util/concurrent/Phaser;)I", false);
+                }
             }
             if (tag == Opcodes.H_INVOKEINTERFACE && FUTURE_INTERFACE_OWNERS.contains(owner)
                     && "get".equals(name) && "()Ljava/lang/Object;".equals(desc)) {
@@ -962,6 +1005,11 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "newSingleThreadScheduledExecutor", descriptor, false);
                     return;
                 }
+                if (("defaultThreadFactory".equals(name) || "privilegedThreadFactory".equals(name))
+                        && "()Ljava/util/concurrent/ThreadFactory;".equals(descriptor)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "defaultThreadFactory", descriptor, false);
+                    return;
+                }
             }
 
             // Virtual System.nanoTime / currentTimeMillis / identityHashCode (also active in <clinit>)
@@ -980,11 +1028,13 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
             }
 
-            // Virtual java.time.Instant & Clock (also active in <clinit> so static Clock fields use virtual clock)
-            if (opcode == Opcodes.INVOKESTATIC && "java/time/Instant".equals(owner)
-                    && "now".equals(name) && "()Ljava/time/Instant;".equals(descriptor)) {
-                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "instantNow", "()Ljava/time/Instant;", false);
-                return;
+            // Virtual java.time.Instant, LocalDate*, OffsetDateTime, ZonedDateTime & Clock (also active in <clinit>)
+            if (opcode == Opcodes.INVOKESTATIC) {
+                String timeNowHook = javaTimeNowHook(owner, name, descriptor);
+                if (timeNowHook != null) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, timeNowHook, descriptor, false);
+                    return;
+                }
             }
             if (opcode == Opcodes.INVOKESTATIC && "java/time/Clock".equals(owner)) {
                 if ("systemUTC".equals(name) && "()Ljava/time/Clock;".equals(descriptor)) {
@@ -1162,6 +1212,12 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "semaphoreGetQueueLength", "(Ljava/util/concurrent/Semaphore;)I", false);
                     return;
                 }
+            }
+            if ((opcode == Opcodes.INVOKEVIRTUAL || opcode == Opcodes.INVOKESPECIAL)
+                    && "getPhase".equals(name) && "()I".equals(descriptor)
+                    && fieldMetaCache.isPhaserClass(loader, owner)) {
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "phaserGetPhase", "(Ljava/util/concurrent/Phaser;)I", false);
+                return;
             }
 
             // Thread.join / Thread.isAlive / Thread.interrupt / Thread.isVirtual / Thread.getState (on Thread or subclass)

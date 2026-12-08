@@ -1,11 +1,12 @@
 package dev.rewind.rt;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionHandler;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadFactory;
@@ -18,6 +19,8 @@ import java.util.concurrent.locks.Condition;
  * RewindReentrantLock/Condition so thread pools execute deterministically under RewindScheduler.
  */
 public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
+    private static final List<WeakReference<RewindThreadPoolExecutor>> SESSION_EXECUTORS = new ArrayList<>();
+
     private final RewindReentrantLock lock = new RewindReentrantLock();
     private final Condition taskAvailable = lock.newCondition();
     private final Condition terminatedCond = lock.newCondition();
@@ -27,8 +30,11 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
 
     private volatile int corePoolSize;
     private volatile int maximumPoolSize;
+    private volatile long keepAliveTimeNs;
+    private volatile boolean allowCoreTimeOut = false;
     private volatile ThreadFactory threadFactory;
     private volatile RejectedExecutionHandler rejectedHandler;
+    private volatile boolean sessionRegistered = false;
 
     private boolean shutdown = false;
     private boolean shutdownNow = false;
@@ -44,7 +50,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
             TimeUnit unit,
             BlockingQueue<Runnable> workQueue) {
         this(corePoolSize, maximumPoolSize, keepAliveTime, unit, workQueue,
-                Executors.defaultThreadFactory(), new AbortPolicy());
+                RewindHooks.defaultThreadFactory(), new AbortPolicy());
     }
 
     public RewindThreadPoolExecutor(
@@ -66,7 +72,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
             BlockingQueue<Runnable> workQueue,
             RejectedExecutionHandler handler) {
         this(corePoolSize, maximumPoolSize, keepAliveTime, unit, workQueue,
-                Executors.defaultThreadFactory(), handler);
+                RewindHooks.defaultThreadFactory(), handler);
     }
 
     public RewindThreadPoolExecutor(
@@ -80,9 +86,54 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
         super(corePoolSize, maximumPoolSize, keepAliveTime, unit, workQueue, threadFactory, handler);
         this.corePoolSize = corePoolSize;
         this.maximumPoolSize = maximumPoolSize;
+        this.keepAliveTimeNs = unit.toNanos(keepAliveTime);
         this.workQueue = workQueue;
         this.threadFactory = threadFactory;
         this.rejectedHandler = handler;
+        registerIfActive();
+    }
+
+    private void registerIfActive() {
+        if (sessionRegistered || !RewindScheduler.isActive()) {
+            return;
+        }
+        synchronized (SESSION_EXECUTORS) {
+            if (!sessionRegistered && RewindScheduler.isActive()) {
+                Iterator<WeakReference<RewindThreadPoolExecutor>> it = SESSION_EXECUTORS.iterator();
+                while (it.hasNext()) {
+                    if (it.next().get() == null) {
+                        it.remove();
+                    }
+                }
+                SESSION_EXECUTORS.add(new WeakReference<>(this));
+                sessionRegistered = true;
+            }
+        }
+    }
+
+    /**
+     * Shuts down all RewindThreadPoolExecutor instances registered during the current session.
+     * Called at session end so worker RewindThreads exit cleanly without leaking across runs.
+     */
+    public static void shutdownAllForSession() {
+        List<RewindThreadPoolExecutor> toShutdown;
+        synchronized (SESSION_EXECUTORS) {
+            toShutdown = new ArrayList<>(SESSION_EXECUTORS.size());
+            for (WeakReference<RewindThreadPoolExecutor> ref : SESSION_EXECUTORS) {
+                RewindThreadPoolExecutor exec = ref.get();
+                if (exec != null) {
+                    exec.sessionRegistered = false;
+                    toShutdown.add(exec);
+                }
+            }
+            SESSION_EXECUTORS.clear();
+        }
+        for (RewindThreadPoolExecutor exec : toShutdown) {
+            try {
+                exec.shutdownNow();
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     @Override
@@ -160,6 +211,8 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                             activeCount--;
                             countedActive = false;
                         }
+                        long remainingNanos = -1L;
+                        boolean timedWait = false;
                         while (true) {
                             task = pollTaskLocked();
                             if (task != null) {
@@ -170,9 +223,26 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                             if (shutdownNow || (shutdown && isQueuesEmptyLocked())) {
                                 return;
                             }
+                            long ka = keepAliveTimeNs;
+                            boolean canTimeout = allowCoreTimeOut || workers.size() > corePoolSize;
+                            if (timedWait && canTimeout && remainingNanos <= 0L) {
+                                return;
+                            }
+                            boolean timed = canTimeout && ka > 0L;
+                            if (timed) {
+                                remainingNanos = !timedWait ? ka : Math.min(remainingNanos, ka);
+                                timedWait = true;
+                            } else {
+                                timedWait = false;
+                                remainingNanos = -1L;
+                            }
                             idleWorkers++;
                             try {
-                                taskAvailable.await();
+                                if (timed) {
+                                    remainingNanos = taskAvailable.awaitNanos(remainingNanos);
+                                } else {
+                                    taskAvailable.await();
+                                }
                             } catch (InterruptedException e) {
                                 if (shutdownNow || (shutdown && isQueuesEmptyLocked())) {
                                     return;
@@ -228,6 +298,9 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                     activeCount--;
                 }
                 workers.remove(Thread.currentThread());
+                if (!shutdownNow && !isQueuesEmptyLocked() && workers.isEmpty() && maximumPoolSize > 0) {
+                    spawnWorkerLocked(null);
+                }
                 if (shutdown && workers.isEmpty() && isQueuesEmptyLocked()) {
                     terminatedCond.signalAll();
                     terminated();
@@ -435,6 +508,65 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
     public void setCorePoolSize(int corePoolSize) {
         if (corePoolSize < 0) throw new IllegalArgumentException();
         this.corePoolSize = corePoolSize;
+        lock.lock();
+        try {
+            taskAvailable.signalAll();
+        } finally {
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+        }
+    }
+
+    @Override
+    public void allowCoreThreadTimeOut(boolean value) {
+        if (value && keepAliveTimeNs <= 0L) {
+            throw new IllegalArgumentException("Core threads must have nonzero keep alive times");
+        }
+        if (value != allowCoreTimeOut) {
+            allowCoreTimeOut = value;
+            if (value) {
+                lock.lock();
+                try {
+                    taskAvailable.signalAll();
+                } finally {
+                    if (lock.isHeldByCurrentThread()) {
+                        lock.unlock();
+                    }
+                }
+            }
+        }
+    }
+
+    @Override
+    public boolean allowsCoreThreadTimeOut() {
+        return allowCoreTimeOut;
+    }
+
+    @Override
+    public void setKeepAliveTime(long time, TimeUnit unit) {
+        if (time < 0L) throw new IllegalArgumentException();
+        if (time == 0L && allowsCoreThreadTimeOut()) {
+            throw new IllegalArgumentException("Core threads must have nonzero keep alive times");
+        }
+        long keepAliveTime = unit.toNanos(time);
+        long delta = keepAliveTime - this.keepAliveTimeNs;
+        this.keepAliveTimeNs = keepAliveTime;
+        if (delta < 0L) {
+            lock.lock();
+            try {
+                taskAvailable.signalAll();
+            } finally {
+                if (lock.isHeldByCurrentThread()) {
+                    lock.unlock();
+                }
+            }
+        }
+    }
+
+    @Override
+    public long getKeepAliveTime(TimeUnit unit) {
+        return unit.convert(keepAliveTimeNs, TimeUnit.NANOSECONDS);
     }
 
     @Override

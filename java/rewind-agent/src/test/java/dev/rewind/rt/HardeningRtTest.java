@@ -23,14 +23,18 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.DelayQueue;
 import java.util.concurrent.Delayed;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.Phaser;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.Lock;
@@ -610,7 +614,8 @@ class HardeningRtTest {
                         }
                     });
                     worker.start();
-                    spinCls.getMethod("spinUntilZero", AtomicInteger.class).invoke(null, count);
+                    String spinMethod = withSleep ? "spinUntilZeroWithOnSpinWait" : "spinUntilZero";
+                    spinCls.getMethod(spinMethod, AtomicInteger.class).invoke(null, count);
                     assertEquals(0, count.get());
                     RewindHooks.threadJoin(worker, "HardeningRtTest.java", 590);
                 } catch (Throwable t) {
@@ -699,6 +704,27 @@ class HardeningRtTest {
         mv.visitInsn(Opcodes.RETURN);
         mv.visitMaxs(1, 1);
         mv.visitEnd();
+
+        MethodVisitor mv2 = cw.visitMethod(
+                Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "spinUntilZeroWithOnSpinWait",
+                "(Ljava/util/concurrent/atomic/AtomicInteger;)V",
+                null,
+                null
+        );
+        mv2.visitCode();
+        Label loop2 = new Label();
+        Label exit2 = new Label();
+        mv2.visitLabel(loop2);
+        mv2.visitVarInsn(Opcodes.ALOAD, 0);
+        mv2.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/concurrent/atomic/AtomicInteger", "get", "()I", false);
+        mv2.visitJumpInsn(Opcodes.IFEQ, exit2);
+        mv2.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Thread", "onSpinWait", "()V", false);
+        mv2.visitJumpInsn(Opcodes.GOTO, loop2);
+        mv2.visitLabel(exit2);
+        mv2.visitInsn(Opcodes.RETURN);
+        mv2.visitMaxs(1, 1);
+        mv2.visitEnd();
 
         cw.visitEnd();
         return cw.toByteArray();
@@ -1635,6 +1661,246 @@ class HardeningRtTest {
             if (err == null) {
                 assertEquals("pass", res.status, () -> res.failure != null ? res.failure.message : res.status);
             }
+        }
+    }
+
+    @Test
+    void atomicArrayReadLoopAndEmptyTimerSpinDoNotInjectFalseClockJump(@TempDir Path dir) throws Exception {
+        // 1) Single-threaded AtomicLongArray.get() loop + onSpinWait without timers must not advance virtualTimeNs
+        Path singleDir = dir.resolve("atomic-read-single");
+        RewindScheduler.SessionConfig cfg1 = new RewindScheduler.SessionConfig();
+        cfg1.runDir = singleDir;
+        cfg1.seed = 11L;
+        RewindScheduler sched1 = RewindScheduler.startSession(cfg1);
+        Throwable err1 = null;
+        try {
+            long startNs = sched1.nanoTime();
+            AtomicLongArray arr = new AtomicLongArray(128);
+            long sum = 0L;
+            for (int i = 0; i < 128; i++) {
+                RewindHooks.onAtomicAccess("java/util/concurrent/atomic/AtomicLongArray", "get", "HardeningRtTest.java", 1650);
+                sum += arr.get(i);
+            }
+            assertEquals(0L, sum);
+            for (int i = 0; i < 64; i++) {
+                RewindHooks.onSpinWait("HardeningRtTest.java", 1654);
+            }
+            assertTrue(sched1.nanoTime() - startNs < 1_000_000L,
+                    "Single-threaded AtomicLongArray/onSpinWait must not inject CLOCK_JUMP");
+        } catch (Throwable t) {
+            err1 = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched1.endSession(err1).status);
+        }
+        String events1 = Files.readString(singleDir.resolve("events.jsonl"));
+        assertFalse(events1.contains("\"kind\":\"CLOCK_JUMP\""), "Unexpected CLOCK_JUMP in single-threaded run: " + events1);
+
+        // 2) Multi-threaded AtomicLongArray.get() loop even WITH a sleeping timer thread must NOT advance virtualTimeNs
+        Path multiDir = dir.resolve("atomic-read-multi");
+        RewindScheduler.SessionConfig cfg2 = new RewindScheduler.SessionConfig();
+        cfg2.runDir = multiDir;
+        cfg2.seed = 12L;
+        RewindScheduler sched2 = RewindScheduler.startSession(cfg2);
+        Throwable err2 = null;
+        try {
+            long startNs = sched2.nanoTime();
+            RewindThread sleeper = new RewindThread(() -> {
+                try {
+                    RewindHooks.threadSleep(5_000L, "HardeningRtTest.java", 1676);
+                } catch (InterruptedException ignored) {
+                }
+            });
+            sleeper.start();
+            for (int i = 0; i < 4; i++) {
+                RewindHooks.threadYield("HardeningRtTest.java", 1682);
+            }
+            AtomicLongArray arr = new AtomicLongArray(200);
+            for (int i = 0; i < 200; i++) {
+                RewindHooks.onAtomicAccess("java/util/concurrent/atomic/AtomicLongArray", "get", "HardeningRtTest.java", 1686);
+                arr.get(i);
+            }
+            assertTrue(sched2.nanoTime() - startNs < 1_000_000L,
+                    "AtomicLongArray.get() loop must not trigger spin CLOCK_JUMP while a timer exists");
+            sleeper.interrupt();
+            RewindHooks.threadJoin(sleeper, "HardeningRtTest.java", 1691);
+        } catch (Throwable t) {
+            err2 = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched2.endSession(err2).status);
+        }
+        String events2 = Files.readString(multiDir.resolve("events.jsonl"));
+        assertFalse(events2.contains("\"kind\":\"CLOCK_JUMP\""), "Unexpected CLOCK_JUMP on AtomicLongArray loop: " + events2);
+    }
+
+    @Test
+    void threadPoolExecutorKeepAliveAndAllowCoreThreadTimeOutDropsPoolSizeToZero(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("tpe-keepalive");
+        cfg.seed = 301L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            RewindThreadPoolExecutor exec = new RewindThreadPoolExecutor(
+                    2, 4, 20L, TimeUnit.MILLISECONDS, new RewindLinkedBlockingQueue<>());
+            assertEquals(20L, exec.getKeepAliveTime(TimeUnit.MILLISECONDS));
+            assertFalse(exec.allowsCoreThreadTimeOut());
+            exec.allowCoreThreadTimeOut(true);
+            assertTrue(exec.allowsCoreThreadTimeOut());
+
+            RewindCountDownLatch done1 = new RewindCountDownLatch(2);
+            exec.execute(done1::countDown);
+            exec.execute(done1::countDown);
+            assertTrue(done1.await(1L, TimeUnit.SECONDS));
+            assertEquals(2, exec.getPoolSize());
+
+            // Advance virtual time past 20ms keepAliveTime so idle core workers exit cleanly
+            sched.sleep(50L, 0, "HardeningRtTest.java:1720");
+            for (int i = 0; i < 10 && exec.getPoolSize() > 0; i++) {
+                RewindHooks.threadYield("HardeningRtTest.java", 1722);
+            }
+            assertEquals(0, exec.getPoolSize(), "Expected core threads to time out and drop pool size to 0");
+
+            // Submitting a new task after pool drained to 0 spawns a worker and executes cleanly
+            RewindCountDownLatch done2 = new RewindCountDownLatch(1);
+            exec.execute(done2::countDown);
+            assertTrue(done2.await(1L, TimeUnit.SECONDS));
+            assertEquals(1, exec.getPoolSize());
+
+            exec.setKeepAliveTime(10L, TimeUnit.MILLISECONDS);
+            assertEquals(10L, exec.getKeepAliveTime(TimeUnit.MILLISECONDS));
+            sched.sleep(30L, 0, "HardeningRtTest.java:1734");
+            for (int i = 0; i < 10 && exec.getPoolSize() > 0; i++) {
+                RewindHooks.threadYield("HardeningRtTest.java", 1736);
+            }
+            assertEquals(0, exec.getPoolSize());
+
+            exec.allowCoreThreadTimeOut(false);
+            exec.setKeepAliveTime(0L, TimeUnit.MILLISECONDS);
+            assertEquals(0L, exec.getKeepAliveTime(TimeUnit.MILLISECONDS));
+            exec.shutdownNow();
+            assertTrue(exec.awaitTermination(1L, TimeUnit.SECONDS));
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    @Test
+    void phaserExecutesCooperativelyAcrossLifecycleAndTree(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("phaser-coop");
+        cfg.seed = 404L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            AtomicInteger onAdvanceCalls = new AtomicInteger(0);
+            RewindPhaser root = new RewindPhaser(1) {
+                @Override
+                protected boolean onAdvance(int phase, int registeredParties) {
+                    onAdvanceCalls.incrementAndGet();
+                    return phase >= 1 || registeredParties == 0;
+                }
+            };
+            assertEquals(0, root.rewindGetPhase());
+            assertEquals(1, root.getRegisteredParties());
+            assertEquals(1, root.getUnarrivedParties());
+            assertEquals(0, root.getArrivedParties());
+
+            RewindPhaser child = new RewindPhaser(root, 2);
+            assertSame(root, child.getParent());
+            assertSame(root, child.getRoot());
+            assertEquals(2, root.getRegisteredParties());
+
+            AtomicInteger workerPhaseAfter0 = new AtomicInteger(-1);
+            RewindThread w1 = new RewindThread(() -> workerPhaseAfter0.set(child.arriveAndAwaitAdvance()));
+            RewindThread w2 = new RewindThread(() -> {
+                assertEquals(0, child.arriveAndDeregister());
+            });
+            w1.start();
+            w2.start();
+            // Root advances once child arrives and root self-arrives
+            assertEquals(1, root.arriveAndAwaitAdvance());
+            RewindHooks.threadJoin(w1, "HardeningRtTest.java", 1785);
+            RewindHooks.threadJoin(w2, "HardeningRtTest.java", 1786);
+            assertEquals(1, workerPhaseAfter0.get());
+            assertEquals(1, child.getRegisteredParties());
+            assertEquals(1, onAdvanceCalls.get());
+
+            // Phase 1 -> onAdvance returns true when phase >= 1, terminating tree
+            assertEquals(1, child.arrive());
+            assertEquals(1, root.arrive());
+            assertTrue(root.isTerminated());
+            assertTrue(child.isTerminated());
+            assertTrue(root.rewindGetPhase() < 0);
+
+            // Timed awaitAdvanceInterruptibly times out cleanly and then advances
+            RewindPhaser timed = new RewindPhaser(2);
+            assertThrows(TimeoutException.class,
+                    () -> timed.awaitAdvanceInterruptibly(0, 5L, TimeUnit.MILLISECONDS));
+            RewindThread releaser = new RewindThread(timed::arriveAndDeregister);
+            releaser.start();
+            assertEquals(1, timed.arriveAndAwaitAdvance());
+            RewindHooks.threadJoin(releaser, "HardeningRtTest.java", 1805);
+            timed.forceTermination();
+            assertTrue(timed.isTerminated());
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    private static final class RecordingFutureTask extends FutureTask<String> {
+        final AtomicInteger getCalls = new AtomicInteger(0);
+
+        RecordingFutureTask(Callable<String> callable) {
+            super(callable);
+        }
+
+        @Override
+        public String get() throws InterruptedException, ExecutionException {
+            getCalls.incrementAndGet();
+            run();
+            return super.get();
+        }
+    }
+
+    @Test
+    void futureTaskSubclassGetExecutesDirectlyWhilePlainFutureTaskPollsCooperatively(@TempDir Path dir)
+            throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("futuretask-subclass");
+        cfg.seed = 505L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            // 1) Custom FutureTask subclass: futureGet delegates directly to RecordingFutureTask.get()
+            RecordingFutureTask rec = new RecordingFutureTask(() -> "recorded-value");
+            assertEquals("recorded-value", RewindHooks.futureGet(rec, "HardeningRtTest.java", 1835));
+            assertEquals(1, rec.getCalls.get());
+
+            // 2) Exact FutureTask.class: cooperatively awaits another RewindThread running it
+            FutureTask<String> plain = new FutureTask<>(() -> "plain-value");
+            RewindThread runner = new RewindThread(() -> {
+                try {
+                    sched.sleep(10L, 0, "HardeningRtTest.java:1842");
+                    plain.run();
+                } catch (InterruptedException ignored) {
+                }
+            });
+            runner.start();
+            assertEquals("plain-value", RewindHooks.futureGet(plain, "HardeningRtTest.java", 1848));
+            RewindHooks.threadJoin(runner, "HardeningRtTest.java", 1849);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
         }
     }
 }

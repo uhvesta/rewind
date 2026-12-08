@@ -2611,8 +2611,6 @@ public final class RewindScheduler {
                 me.nonSpinSteps = 0;
             } else if (isAtomicRead) {
                 me.nonSpinSteps = 0;
-                me.spinStepCount++;
-                spinSinceProgress++;
             } else if (kind == EventKind.STEP || kind == EventKind.MEM_READ || kind == EventKind.MEM_WRITE) {
                 me.nonSpinSteps++;
                 if (me.nonSpinSteps >= 8) {
@@ -2763,27 +2761,22 @@ public final class RewindScheduler {
                         "delta_ns=" + deltaNs, "vtime_ns=" + virtualTimeNs);
                 runnable = collectRunnableLocked();
             }
-        } else if (spinSinceProgress >= 32 && allThreadsSpinningLocked(runnable)) {
+        } else if (spinSinceProgress >= 32
+                && liveThreadCount > 1
+                && hasAnyTimedWaitersLocked()
+                && allThreadsSpinningLocked(runnable)) {
             spinSinceProgress = 0;
             consecutiveClockPolls = 0;
             for (ThreadState ts : runnable) {
                 ts.spinStepCount = 0;
             }
-            if (hasAnyTimedWaitersLocked()) {
-                long minWake = findMinWakeTimeLocked();
-                deltaNs = Math.min(Math.max(0L, minWake - virtualTimeNs), 10_000_000L);
-                advanceVirtualClockLocked(deltaNs);
-                decisionKind = ScheduleCodec.KIND_CLOCK_JUMP;
-                emitEventLocked(step, "T" + activeTid, EventKind.CLOCK_JUMP, "advance", "",
-                        "delta_ns=" + deltaNs, "vtime_ns=" + virtualTimeNs);
-                runnable = collectRunnableLocked();
-            } else {
-                deltaNs = 5_000_000L;
-                advanceVirtualClockLocked(deltaNs);
-                decisionKind = ScheduleCodec.KIND_CLOCK_JUMP;
-                emitEventLocked(step, "T" + activeTid, EventKind.CLOCK_JUMP, "advance", "",
-                        "delta_ns=" + deltaNs, "vtime_ns=" + virtualTimeNs);
-            }
+            long minWake = findMinWakeTimeLocked();
+            deltaNs = Math.min(Math.max(0L, minWake - virtualTimeNs), 10_000_000L);
+            advanceVirtualClockLocked(deltaNs);
+            decisionKind = ScheduleCodec.KIND_CLOCK_JUMP;
+            emitEventLocked(step, "T" + activeTid, EventKind.CLOCK_JUMP, "advance", "",
+                    "delta_ns=" + deltaNs, "vtime_ns=" + virtualTimeNs);
+            runnable = collectRunnableLocked();
         }
 
         if (runnable.isEmpty()) {
@@ -3168,6 +3161,7 @@ public final class RewindScheduler {
                 }
             }
             RewindExecutor.shutdownAllForSession();
+            RewindThreadPoolExecutor.shutdownAllForSession();
 
             for (Process p : processesToDestroy) {
                 try {

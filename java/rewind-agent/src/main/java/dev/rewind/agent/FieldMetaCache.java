@@ -81,6 +81,10 @@ public final class FieldMetaCache {
         return isSubclassOf(loader, internalName, "java/util/TimerTask");
     }
 
+    public boolean isPhaserClass(ClassLoader loader, String internalName) {
+        return isSubclassOf(loader, internalName, "java/util/concurrent/Phaser", "dev/rewind/rt/RewindPhaser");
+    }
+
     private boolean isSubclassOf(ClassLoader loader, String internalName, String target1) {
         return isSubclassOf(loader, internalName, target1, null);
     }

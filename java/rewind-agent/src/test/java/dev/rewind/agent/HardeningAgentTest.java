@@ -4,10 +4,12 @@ import dev.rewind.rt.RewindCountDownLatch;
 import dev.rewind.rt.RewindDelayQueue;
 import dev.rewind.rt.RewindHooks;
 import dev.rewind.rt.RewindLinkedBlockingDeque;
+import dev.rewind.rt.RewindPhaser;
 import dev.rewind.rt.RewindPriorityBlockingQueue;
 import dev.rewind.rt.RewindReentrantReadWriteLock;
 import dev.rewind.rt.RewindScheduler;
 import dev.rewind.rt.RewindThread;
+import dev.rewind.rt.RewindThreadPoolExecutor;
 import dev.rewind.rt.RewindTimer;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -33,8 +35,12 @@ import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -46,7 +52,10 @@ import java.util.concurrent.ForkJoinTask;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingDeque;
+import java.util.concurrent.Phaser;
 import java.util.concurrent.RecursiveTask;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -1787,5 +1796,215 @@ class HardeningAgentTest {
         assertTrue((Boolean) sample.getMethod("cancelTask", java.util.TimerTask.class).invoke(null, task));
         assertFalse((Boolean) sample.getMethod("cancelTask", java.util.TimerTask.class).invoke(null, task));
         t2.cancel();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void rewritesExecutorsThreadFactoryFixedCachedPoolsPhaserAndJavaTimeNow(@TempDir Path dir) throws Exception {
+        String binName = "dev.rewind.testgen.Wave8AgentSample";
+        String intName = binName.replace('.', '/');
+
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, intName, null, "java/lang/Object", null);
+
+        // Executors.defaultThreadFactory() / privilegedThreadFactory()
+        MethodVisitor defTf = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "defaultTf", "()Ljava/util/concurrent/ThreadFactory;", null, null);
+        defTf.visitCode();
+        defTf.visitMethodInsn(Opcodes.INVOKESTATIC, "java/util/concurrent/Executors",
+                "defaultThreadFactory", "()Ljava/util/concurrent/ThreadFactory;", false);
+        defTf.visitInsn(Opcodes.ARETURN);
+        defTf.visitMaxs(1, 0);
+        defTf.visitEnd();
+
+        MethodVisitor privTf = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "privilegedTf", "()Ljava/util/concurrent/ThreadFactory;", null, null);
+        privTf.visitCode();
+        privTf.visitMethodInsn(Opcodes.INVOKESTATIC, "java/util/concurrent/Executors",
+                "privilegedThreadFactory", "()Ljava/util/concurrent/ThreadFactory;", false);
+        privTf.visitInsn(Opcodes.ARETURN);
+        privTf.visitMaxs(1, 0);
+        privTf.visitEnd();
+
+        // (ThreadPoolExecutor) Executors.newFixedThreadPool(2) & newCachedThreadPool()
+        MethodVisitor fixedPool = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "fixedAsTpe", "()Ljava/util/concurrent/ThreadPoolExecutor;", null, null);
+        fixedPool.visitCode();
+        fixedPool.visitInsn(Opcodes.ICONST_2);
+        fixedPool.visitMethodInsn(Opcodes.INVOKESTATIC, "java/util/concurrent/Executors",
+                "newFixedThreadPool", "(I)Ljava/util/concurrent/ExecutorService;", false);
+        fixedPool.visitTypeInsn(Opcodes.CHECKCAST, "java/util/concurrent/ThreadPoolExecutor");
+        fixedPool.visitInsn(Opcodes.ARETURN);
+        fixedPool.visitMaxs(1, 0);
+        fixedPool.visitEnd();
+
+        MethodVisitor cachedPool = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "cachedAsTpe", "(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ThreadPoolExecutor;", null, null);
+        cachedPool.visitCode();
+        cachedPool.visitVarInsn(Opcodes.ALOAD, 0);
+        cachedPool.visitMethodInsn(Opcodes.INVOKESTATIC, "java/util/concurrent/Executors",
+                "newCachedThreadPool", "(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;", false);
+        cachedPool.visitTypeInsn(Opcodes.CHECKCAST, "java/util/concurrent/ThreadPoolExecutor");
+        cachedPool.visitInsn(Opcodes.ARETURN);
+        cachedPool.visitMaxs(1, 1);
+        cachedPool.visitEnd();
+
+        // new Phaser(2) & phaser.getPhase() & method refs
+        MethodVisitor newPhaser = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "newPhaser", "(I)Ljava/util/concurrent/Phaser;", null, null);
+        newPhaser.visitCode();
+        newPhaser.visitTypeInsn(Opcodes.NEW, "java/util/concurrent/Phaser");
+        newPhaser.visitInsn(Opcodes.DUP);
+        newPhaser.visitVarInsn(Opcodes.ILOAD, 0);
+        newPhaser.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/concurrent/Phaser", "<init>", "(I)V", false);
+        newPhaser.visitInsn(Opcodes.ARETURN);
+        newPhaser.visitMaxs(3, 1);
+        newPhaser.visitEnd();
+
+        MethodVisitor getPhase = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "phaserPhase", "(Ljava/util/concurrent/Phaser;)I", null, null);
+        getPhase.visitCode();
+        getPhase.visitVarInsn(Opcodes.ALOAD, 0);
+        getPhase.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/concurrent/Phaser", "getPhase", "()I", false);
+        getPhase.visitInsn(Opcodes.IRETURN);
+        getPhase.visitMaxs(1, 1);
+        getPhase.visitEnd();
+
+        emitMethodRef(cw, "phaserPhaseFn", "()Ljava/util/function/ToIntFunction;", "applyAsInt",
+                "()Ljava/util/function/ToIntFunction;",
+                Type.getMethodType("(Ljava/lang/Object;)I"),
+                new Handle(Opcodes.H_INVOKEVIRTUAL, "java/util/concurrent/Phaser", "getPhase", "()I", false),
+                Type.getMethodType("(Ljava/util/concurrent/Phaser;)I"));
+
+        emitMethodRef(cw, "defaultTfSupplier", "()Ljava/util/function/Supplier;", "get",
+                "()Ljava/util/function/Supplier;",
+                Type.getMethodType("()Ljava/lang/Object;"),
+                new Handle(Opcodes.H_INVOKESTATIC, "java/util/concurrent/Executors", "defaultThreadFactory",
+                        "()Ljava/util/concurrent/ThreadFactory;", false),
+                Type.getMethodType("()Ljava/util/concurrent/ThreadFactory;"));
+
+        // java.time.*.now() and .now(ZoneId)
+        MethodVisitor ldNow = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "localDateNow", "()Ljava/time/LocalDate;", null, null);
+        ldNow.visitCode();
+        ldNow.visitMethodInsn(Opcodes.INVOKESTATIC, "java/time/LocalDate", "now", "()Ljava/time/LocalDate;", false);
+        ldNow.visitInsn(Opcodes.ARETURN);
+        ldNow.visitMaxs(1, 0);
+        ldNow.visitEnd();
+
+        MethodVisitor ldZoneNow = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "localDateNowZone", "(Ljava/time/ZoneId;)Ljava/time/LocalDate;", null, null);
+        ldZoneNow.visitCode();
+        ldZoneNow.visitVarInsn(Opcodes.ALOAD, 0);
+        ldZoneNow.visitMethodInsn(Opcodes.INVOKESTATIC, "java/time/LocalDate", "now",
+                "(Ljava/time/ZoneId;)Ljava/time/LocalDate;", false);
+        ldZoneNow.visitInsn(Opcodes.ARETURN);
+        ldZoneNow.visitMaxs(1, 1);
+        ldZoneNow.visitEnd();
+
+        MethodVisitor ldtZoneNow = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "localDateTimeNowZone", "(Ljava/time/ZoneId;)Ljava/time/LocalDateTime;", null, null);
+        ldtZoneNow.visitCode();
+        ldtZoneNow.visitVarInsn(Opcodes.ALOAD, 0);
+        ldtZoneNow.visitMethodInsn(Opcodes.INVOKESTATIC, "java/time/LocalDateTime", "now",
+                "(Ljava/time/ZoneId;)Ljava/time/LocalDateTime;", false);
+        ldtZoneNow.visitInsn(Opcodes.ARETURN);
+        ldtZoneNow.visitMaxs(1, 1);
+        ldtZoneNow.visitEnd();
+
+        MethodVisitor odtZoneNow = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "offsetDateTimeNowZone", "(Ljava/time/ZoneId;)Ljava/time/OffsetDateTime;", null, null);
+        odtZoneNow.visitCode();
+        odtZoneNow.visitVarInsn(Opcodes.ALOAD, 0);
+        odtZoneNow.visitMethodInsn(Opcodes.INVOKESTATIC, "java/time/OffsetDateTime", "now",
+                "(Ljava/time/ZoneId;)Ljava/time/OffsetDateTime;", false);
+        odtZoneNow.visitInsn(Opcodes.ARETURN);
+        odtZoneNow.visitMaxs(1, 1);
+        odtZoneNow.visitEnd();
+
+        MethodVisitor zdtZoneNow = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "zonedDateTimeNowZone", "(Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;", null, null);
+        zdtZoneNow.visitCode();
+        zdtZoneNow.visitVarInsn(Opcodes.ALOAD, 0);
+        zdtZoneNow.visitMethodInsn(Opcodes.INVOKESTATIC, "java/time/ZonedDateTime", "now",
+                "(Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;", false);
+        zdtZoneNow.visitInsn(Opcodes.ARETURN);
+        zdtZoneNow.visitMaxs(1, 1);
+        zdtZoneNow.visitEnd();
+
+        cw.visitEnd();
+        byte[] transformed = new RewindClassTransformer().transform(
+                null, HardeningAgentTest.class.getClassLoader(), intName, null, null, cw.toByteArray());
+        assertNotNull(transformed);
+        Class<?> sample = defineClass(binName, transformed, HardeningAgentTest.class.getClassLoader());
+
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("wave8-agent");
+        cfg.seed = 808L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            ThreadFactory tf1 = (ThreadFactory) sample.getMethod("defaultTf").invoke(null);
+            ThreadFactory tf2 = (ThreadFactory) sample.getMethod("privilegedTf").invoke(null);
+            Supplier<Object> tfSup = (Supplier<Object>) sample.getMethod("defaultTfSupplier").invoke(null);
+            assertInstanceOf(RewindThread.class, tf1.newThread(() -> {}));
+            assertInstanceOf(RewindThread.class, tf2.newThread(() -> {}));
+            assertInstanceOf(RewindThread.class, ((ThreadFactory) tfSup.get()).newThread(() -> {}));
+
+            ThreadPoolExecutor fixed = (ThreadPoolExecutor) sample.getMethod("fixedAsTpe").invoke(null);
+            ThreadPoolExecutor cached = (ThreadPoolExecutor) sample.getMethod("cachedAsTpe", ThreadFactory.class).invoke(null, tf1);
+            assertInstanceOf(RewindThreadPoolExecutor.class, fixed);
+            assertInstanceOf(RewindThreadPoolExecutor.class, cached);
+
+            RewindCountDownLatch ran = new RewindCountDownLatch(2);
+            AtomicReference<Thread> fixedWorker = new AtomicReference<>();
+            AtomicReference<Thread> cachedWorker = new AtomicReference<>();
+            fixed.execute(() -> {
+                fixedWorker.set(Thread.currentThread());
+                ran.countDown();
+            });
+            cached.execute(() -> {
+                cachedWorker.set(Thread.currentThread());
+                ran.countDown();
+            });
+            assertTrue(ran.await(1L, TimeUnit.SECONDS));
+            assertInstanceOf(RewindThread.class, fixedWorker.get());
+            assertInstanceOf(RewindThread.class, cachedWorker.get());
+            fixed.shutdownNow();
+            cached.shutdownNow();
+
+            Phaser phaser = (Phaser) sample.getMethod("newPhaser", int.class).invoke(null, 2);
+            assertInstanceOf(RewindPhaser.class, phaser);
+            ToIntFunction<Object> phaseFn = (ToIntFunction<Object>) sample.getMethod("phaserPhaseFn").invoke(null);
+            assertEquals(0, (int) sample.getMethod("phaserPhase", Phaser.class).invoke(null, phaser));
+            assertEquals(0, phaseFn.applyAsInt(phaser));
+            phaser.arrive();
+            phaser.arrive();
+            assertEquals(1, (int) sample.getMethod("phaserPhase", Phaser.class).invoke(null, phaser));
+            assertEquals(1, phaseFn.applyAsInt(phaser));
+
+            // BASE_EPOCH_MS = 1_700_000_000_000L => 2023-11-14T22:13:20Z
+            LocalDate utcDate = (LocalDate) sample.getMethod("localDateNowZone", ZoneId.class).invoke(null, ZoneOffset.UTC);
+            LocalDate plus2Date = (LocalDate) sample.getMethod("localDateNowZone", ZoneId.class).invoke(null, ZoneOffset.ofHours(2));
+            LocalDateTime utcDateTime = (LocalDateTime) sample.getMethod("localDateTimeNowZone", ZoneId.class).invoke(null, ZoneOffset.UTC);
+            OffsetDateTime utcOffset = (OffsetDateTime) sample.getMethod("offsetDateTimeNowZone", ZoneId.class).invoke(null, ZoneOffset.UTC);
+            ZonedDateTime utcZoned = (ZonedDateTime) sample.getMethod("zonedDateTimeNowZone", ZoneId.class).invoke(null, ZoneOffset.UTC);
+            assertEquals(LocalDate.of(2023, 11, 14), utcDate);
+            assertEquals(LocalDate.of(2023, 11, 15), plus2Date);
+            assertEquals(LocalDateTime.of(2023, 11, 14, 22, 13, 20), utcDateTime.withNano(0));
+            assertEquals(LocalDate.of(2023, 11, 14), utcOffset.toLocalDate());
+            assertEquals(LocalDate.of(2023, 11, 14), utcZoned.toLocalDate());
+            assertNotNull(sample.getMethod("localDateNow").invoke(null));
+
+            // Advancing virtual time by 2s advances LocalDateTime/OffsetDateTime/ZonedDateTime deterministically
+            sched.sleep(2_000L, 0, "HardeningAgentTest.java:1960");
+            LocalDateTime afterSleep = (LocalDateTime) sample.getMethod("localDateTimeNowZone", ZoneId.class).invoke(null, ZoneOffset.UTC);
+            assertTrue(!afterSleep.isBefore(LocalDateTime.of(2023, 11, 14, 22, 13, 22)));
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
     }
 }

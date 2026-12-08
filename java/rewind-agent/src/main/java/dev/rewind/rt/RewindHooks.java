@@ -11,8 +11,12 @@ import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -28,12 +32,14 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinTask;
 import java.util.concurrent.Future;
+import java.util.concurrent.Phaser;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
@@ -865,6 +871,38 @@ public final class RewindHooks {
         return new RewindClock(zone);
     }
 
+    public static LocalDate localDateNow() {
+        return LocalDate.now(clockSystemDefaultZone());
+    }
+
+    public static LocalDate localDateNow(ZoneId zone) {
+        return LocalDate.now(clockSystem(zone));
+    }
+
+    public static LocalDateTime localDateTimeNow() {
+        return LocalDateTime.now(clockSystemDefaultZone());
+    }
+
+    public static LocalDateTime localDateTimeNow(ZoneId zone) {
+        return LocalDateTime.now(clockSystem(zone));
+    }
+
+    public static OffsetDateTime offsetDateTimeNow() {
+        return OffsetDateTime.now(clockSystemDefaultZone());
+    }
+
+    public static OffsetDateTime offsetDateTimeNow(ZoneId zone) {
+        return OffsetDateTime.now(clockSystem(zone));
+    }
+
+    public static ZonedDateTime zonedDateTimeNow() {
+        return ZonedDateTime.now(clockSystemDefaultZone());
+    }
+
+    public static ZonedDateTime zonedDateTimeNow(ZoneId zone) {
+        return ZonedDateTime.now(clockSystem(zone));
+    }
+
     private static final class RewindClock extends Clock implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
         static final RewindClock UTC = new RewindClock(ZoneOffset.UTC);
@@ -1037,28 +1075,88 @@ public final class RewindHooks {
         return internalName.intern();
     }
 
+    private static final class RewindDefaultThreadFactory implements ThreadFactory {
+        private static final AtomicInteger POOL_NUMBER = new AtomicInteger(1);
+        private final ThreadGroup group;
+        private final AtomicInteger threadNumber = new AtomicInteger(1);
+        private final String namePrefix;
+
+        RewindDefaultThreadFactory() {
+            this.group = Thread.currentThread().getThreadGroup();
+            this.namePrefix = "pool-" + POOL_NUMBER.getAndIncrement() + "-thread-";
+        }
+
+        @Override
+        public Thread newThread(Runnable r) {
+            Thread t = new RewindThread(group, r, namePrefix + threadNumber.getAndIncrement(), 0);
+            if (t.isDaemon()) {
+                t.setDaemon(false);
+            }
+            if (t.getPriority() != Thread.NORM_PRIORITY) {
+                t.setPriority(Thread.NORM_PRIORITY);
+            }
+            return t;
+        }
+    }
+
+    public static ThreadFactory defaultThreadFactory() {
+        return new RewindDefaultThreadFactory();
+    }
+
+    public static ThreadFactory privilegedThreadFactory() {
+        return defaultThreadFactory();
+    }
+
     public static ExecutorService newExecutor(int nThreads) {
         return newFixedThreadPool(nThreads);
     }
 
     public static ExecutorService newFixedThreadPool(int nThreads) {
         if (!RewindScheduler.isActive()) return Executors.newFixedThreadPool(nThreads);
-        return new RewindExecutor(nThreads, null);
+        return new RewindThreadPoolExecutor(
+                nThreads,
+                nThreads,
+                0L,
+                TimeUnit.MILLISECONDS,
+                new RewindLinkedBlockingQueue<>(),
+                defaultThreadFactory()
+        );
     }
 
     public static ExecutorService newFixedThreadPool(int nThreads, ThreadFactory threadFactory) {
         if (!RewindScheduler.isActive()) return Executors.newFixedThreadPool(nThreads, threadFactory);
-        return new RewindExecutor(nThreads, threadFactory);
+        return new RewindThreadPoolExecutor(
+                nThreads,
+                nThreads,
+                0L,
+                TimeUnit.MILLISECONDS,
+                new RewindLinkedBlockingQueue<>(),
+                threadFactory
+        );
     }
 
     public static ExecutorService newCachedThreadPool() {
         if (!RewindScheduler.isActive()) return Executors.newCachedThreadPool();
-        return new RewindExecutor(64, null);
+        return new RewindThreadPoolExecutor(
+                0,
+                Integer.MAX_VALUE,
+                60L,
+                TimeUnit.SECONDS,
+                new RewindSynchronousQueue<>(),
+                defaultThreadFactory()
+        );
     }
 
     public static ExecutorService newCachedThreadPool(ThreadFactory threadFactory) {
         if (!RewindScheduler.isActive()) return Executors.newCachedThreadPool(threadFactory);
-        return new RewindExecutor(64, threadFactory);
+        return new RewindThreadPoolExecutor(
+                0,
+                Integer.MAX_VALUE,
+                60L,
+                TimeUnit.SECONDS,
+                new RewindSynchronousQueue<>(),
+                threadFactory
+        );
     }
 
     public static ExecutorService newSingleThreadExecutor() {
@@ -1367,7 +1465,7 @@ public final class RewindHooks {
         if (future == null
                 || future instanceof CompletableFuture<?>
                 || future instanceof RewindCooperativeFuture
-                || future instanceof java.util.concurrent.FutureTask<?>
+                || future.getClass() == java.util.concurrent.FutureTask.class
                 || future instanceof ForkJoinTask<?>) {
             return false;
         }
@@ -1510,6 +1608,13 @@ public final class RewindHooks {
             return ((RewindSemaphore) sem).rewindGetQueueLength();
         }
         return sem.getQueueLength();
+    }
+
+    public static int phaserGetPhase(Phaser phaser) {
+        if (phaser instanceof RewindPhaser) {
+            return ((RewindPhaser) phaser).rewindGetPhase();
+        }
+        return phaser.getPhase();
     }
 
     public static void socketConnect(java.net.Socket socket, java.net.SocketAddress endpoint, String sourceFile, int line)
