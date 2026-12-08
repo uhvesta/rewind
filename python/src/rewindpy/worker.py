@@ -7,6 +7,7 @@ import inspect
 import os
 import runpy
 import sys
+import unittest
 from pathlib import Path
 from typing import Any, Callable
 
@@ -55,24 +56,27 @@ def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Calla
                 obj: Any = mod
                 if len(parts) == 2:
                     fn = getattr(obj, parts[1])
-                    sig = inspect.signature(fn)
-                    if len(sig.parameters) == 0:
-                        return fn, include_paths
+                    if not inspect.iscoroutinefunction(fn):
+                        sig = inspect.signature(fn)
+                        if len(sig.parameters) == 0:
+                            return fn, include_paths
                 elif len(parts) == 3:
                     cls = getattr(obj, parts[1])
-                    inst = cls()
-                    method = getattr(inst, parts[2])
-                    sig = inspect.signature(method)
-                    if len(sig.parameters) == 0:
-                        def run_method() -> None:
-                            if hasattr(inst, "setup_method"):
-                                inst.setup_method(method)
-                            try:
-                                method()
-                            finally:
-                                if hasattr(inst, "teardown_method"):
-                                    inst.teardown_method(method)
-                        return run_method, include_paths
+                    if not (isinstance(cls, type) and issubclass(cls, unittest.TestCase)):
+                        inst = cls()
+                        method = getattr(inst, parts[2])
+                        if not inspect.iscoroutinefunction(method):
+                            sig = inspect.signature(method)
+                            if len(sig.parameters) == 0:
+                                def run_method() -> None:
+                                    if hasattr(inst, "setup_method"):
+                                        inst.setup_method(method)
+                                    try:
+                                        method()
+                                    finally:
+                                        if hasattr(inst, "teardown_method"):
+                                            inst.teardown_method(method)
+                                return run_method, include_paths
             except ImportError:
                 pass
 
@@ -129,7 +133,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     # Install patches BEFORE importing any test/target code
-    install_patches()
+    install_patches(
+        virtual_cpus=cfg.virtual_cpus,
+        timezone=cfg.timezone,
+        locale=cfg.locale,
+        granularity=cfg.granularity,
+    )
 
     project_root = (cfg.project_root or Path.cwd()).resolve()
     if str(project_root) not in sys.path:
@@ -170,6 +179,10 @@ def main(argv: list[str] | None = None) -> int:
         detect_external_io=cfg.detect_external_io,
         fail_on_external_io=cfg.fail_on_external_io,
         fault_inject=cfg.fault_inject,
+        virtual_cpus=cfg.virtual_cpus,
+        timezone=cfg.timezone,
+        locale=cfg.locale,
+        granularity=cfg.granularity,
     )
     result = session.run(target_fn, write_result=True)
     return result.exit_code

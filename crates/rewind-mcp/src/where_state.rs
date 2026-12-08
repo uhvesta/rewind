@@ -321,7 +321,9 @@ fn wake_waiters_from_release(ev: &CanonicalEvent, threads: &mut BTreeMap<String,
 mod tests {
     use super::*;
     use rewind_core::events::serialize_events;
-    use rewind_core::schema::{RuntimeKind, StrategyKind};
+    use rewind_core::schema::{
+        RuntimeKind, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+    };
     use std::fs;
     use tempfile::tempdir;
 
@@ -354,6 +356,9 @@ mod tests {
             fail_on_external_io: false,
             fault_inject: Vec::new(),
             granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
         }
     }
 

@@ -1,5 +1,6 @@
 use anyhow::Result;
 use rewind_core::runner::{RunRequest, WorkerAdapter, WorkerCommand};
+use rewind_core::schema::{DEFAULT_LOCALE, DEFAULT_TIMEZONE};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
@@ -44,6 +45,32 @@ impl WorkerAdapter for JvmWorker {
         if !has_tiered_flag {
             args.push("-XX:TieredStopAtLevel=1".to_string());
         }
+        let tz = if req.timezone.is_empty() {
+            DEFAULT_TIMEZONE
+        } else {
+            req.timezone.as_str()
+        };
+        let locale = if req.locale.is_empty() {
+            DEFAULT_LOCALE
+        } else {
+            req.locale.as_str()
+        };
+        let (lang, country) = if locale.eq_ignore_ascii_case("ROOT") || locale == "C" {
+            ("", "")
+        } else if let Some((l, c)) = locale.split_once('_').or_else(|| locale.split_once('-')) {
+            (l, c)
+        } else {
+            (locale, "")
+        };
+        if !self.jvm_args.iter().any(|a| a.starts_with("-Duser.timezone=")) {
+            args.push(format!("-Duser.timezone={tz}"));
+        }
+        if !self.jvm_args.iter().any(|a| a.starts_with("-Duser.language=")) {
+            args.push(format!("-Duser.language={lang}"));
+        }
+        if !self.jvm_args.iter().any(|a| a.starts_with("-Duser.country=")) {
+            args.push(format!("-Duser.country={country}"));
+        }
         for jvm_arg in &self.jvm_args {
             args.push(jvm_arg.clone());
         }
@@ -54,7 +81,7 @@ impl WorkerAdapter for JvmWorker {
         Ok(WorkerCommand {
             program: self.java_exe.to_string_lossy().into_owned(),
             args,
-            env: Vec::new(),
+            env: vec![("TZ".to_string(), tz.to_string())],
             cwd: Some(self.work_dir.clone()),
         })
     }
@@ -95,6 +122,9 @@ mod tests {
             fail_on_external_io: false,
             fault_inject: Vec::new(),
             granularity: "full".to_string(),
+            virtual_cpus: 4,
+            timezone: "UTC".to_string(),
+            locale: "ROOT".to_string(),
         };
         let cmd = worker
             .build_command(&req, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
@@ -106,12 +136,16 @@ mod tests {
                 "-javaagent:/opt/rewind-agent-all.jar",
                 "-Drewind.granularity=full",
                 "-XX:TieredStopAtLevel=1",
+                "-Duser.timezone=UTC",
+                "-Duser.language=",
+                "-Duser.country=",
                 "-Xmx256m",
                 "-cp",
                 "/tmp/classes:/opt/rewind-agent-all.jar",
                 "dev.rewind.agent.RewindRunner",
             ]
         );
+        assert_eq!(cmd.env, vec![("TZ".to_string(), "UTC".to_string())]);
     }
 
     #[test]
@@ -143,6 +177,9 @@ mod tests {
             fail_on_external_io: false,
             fault_inject: Vec::new(),
             granularity: "sync".to_string(),
+            virtual_cpus: 4,
+            timezone: "America/New_York".to_string(),
+            locale: "en_US".to_string(),
         };
         let cmd = worker
             .build_command(&req, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
@@ -152,12 +189,19 @@ mod tests {
             vec![
                 "-javaagent:/opt/rewind-agent-all.jar",
                 "-Drewind.granularity=sync",
+                "-Duser.timezone=America/New_York",
+                "-Duser.language=en",
+                "-Duser.country=US",
                 "-XX:TieredStopAtLevel=4",
                 "-Xmx256m",
                 "-cp",
                 "/tmp/classes:/opt/rewind-agent-all.jar",
                 "dev.rewind.agent.RewindRunner",
             ]
+        );
+        assert_eq!(
+            cmd.env,
+            vec![("TZ".to_string(), "America/New_York".to_string())]
         );
     }
 }

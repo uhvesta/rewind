@@ -138,6 +138,10 @@ class RewindScheduler:
         detect_external_io: bool = False,
         fail_on_external_io: bool = False,
         fault_inject: list[str] | tuple[str, ...] | set[str] | None = None,
+        virtual_cpus: int = 4,
+        timezone: str = "UTC",
+        locale: str = "ROOT",
+        granularity: str = "full",
     ) -> None:
         self.mode = "run" if mode == "check" else mode
         self.strategy = strategy
@@ -151,6 +155,10 @@ class RewindScheduler:
         self.fork_from_step = fork_from_step
         self.unmanaged_block_ms = unmanaged_block_ms
         self.exit_on_hang = exit_on_hang
+        self.virtual_cpus: int = max(1, int(virtual_cpus))
+        self.timezone: str = str(timezone or "UTC")
+        self.locale: str = str(locale or "ROOT")
+        self.granularity: str = str(granularity or "full").strip().lower() or "full"
 
         self.detect_external_io = bool(detect_external_io)
         self.fail_on_external_io = bool(fail_on_external_io)
@@ -182,6 +190,7 @@ class RewindScheduler:
 
         self.current_step: int = 0
         self.virtual_time_ns: int = 0
+        self._clock_read_offset_ns: int = 0
         self.base_wall_epoch_ns: int = 1_700_000_000_000_000_000
         self._active_tid: int | None = 0
         self._abort_requested: bool = False
@@ -278,27 +287,51 @@ class RewindScheduler:
         try:
             poll_sec = min(0.05, max(0.01, self.unmanaged_block_ms / 4000.0))
             threshold_ns = self.unmanaged_block_ms * 1_000_000
+            last_active_tid: int | None = None
+            last_frame_sig: tuple[Any, int] | None = None
             while not self._watchdog_stop.wait(poll_sec):
                 with self._sched_lock:
                     if self._finished or self._abort_requested or self._active_tid is None:
                         return
                     now_ns = _orig.orig_monotonic_ns()
+                    active_tid = self._active_tid
+                    mt = self._threads.get(active_tid)
+                    active_os_tid = mt.os_thread_ident if mt else None
+
+                    frame_sig: tuple[Any, int] | None = None
+                    if active_os_tid is not None:
+                        try:
+                            frame = sys._current_frames().get(active_os_tid)
+                            if frame is not None:
+                                frame_sig = (frame.f_code, frame.f_lasti)
+                        except Exception:
+                            frame_sig = None
+
+                    if active_tid != last_active_tid:
+                        last_active_tid = active_tid
+                        last_frame_sig = frame_sig
+                        self._last_step_wall_ns = now_ns
+                        continue
+
+                    if frame_sig is not None and frame_sig != last_frame_sig:
+                        last_frame_sig = frame_sig
+                        self._last_step_wall_ns = now_ns
+                        continue
+
                     elapsed_ns = now_ns - self._last_step_wall_ns
                     if elapsed_ns <= threshold_ns:
                         continue
-                    active_tid = self._active_tid
-                    mt = self._threads.get(active_tid)
                     loc_str = mt.loc if mt else ""
-                    loc_info = self._sample_frame_location(mt.os_thread_ident if mt else None, loc_str)
+                    loc_info = self._sample_frame_location(active_os_tid, loc_str)
                     elapsed_ms = elapsed_ns // 1_000_000
                     self._trigger_unmanaged_locked(
                         kind="unmanaged_blocking",
                         tid_name=f"T{active_tid}",
                         loc_info=loc_info,
                         message=f"Thread T{active_tid} blocked in unmanaged native/C call for {elapsed_ms}ms (>{self.unmanaged_block_ms}ms)",
-                        detail=f"blocked_ms={elapsed_ms}",
+                        detail="blocked",
                     )
-                    target_ident = mt.os_thread_ident if mt else None
+                    target_ident = active_os_tid
 
                 # Try to interrupt blocked Python thread via async exception
                 if target_ident is not None:
@@ -735,6 +768,48 @@ class RewindScheduler:
                 op=op,
                 loc=caller.loc,
                 res=res,
+            )
+
+    def read_monotonic_ns(self) -> int:
+        with self._sched_lock:
+            self._clock_read_offset_ns += 1_000
+            return self.virtual_time_ns + self._clock_read_offset_ns
+
+    def selector_yield(self, loc: str = "", step_ns: int = 1_000_000) -> None:
+        with self._sched_lock:
+            caller = self._require_caller_locked()
+            if loc:
+                caller.loc = loc
+            other_runnable = any(
+                t.tid != caller.tid and t.state == "runnable"
+                for t in self._threads.values()
+            )
+            if other_runnable or step_ns <= 0:
+                self._schedule_decision_locked(
+                    caller=caller,
+                    decision_kind=DECISION_YIELD,
+                    op="selector.yield",
+                    loc=caller.loc,
+                )
+                return
+
+            caller.state = "sleeping"
+            caller.wake_time_ns = self.virtual_time_ns + step_ns
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=caller.name,
+                kind="SLEEP",
+                op="selector.yield",
+                loc=caller.loc,
+                res=f"duration_ns={step_ns}",
+                detail="",
+            )
+            self._schedule_decision_locked(
+                caller=caller,
+                decision_kind=DECISION_YIELD,
+                op="selector.yield",
+                loc=caller.loc,
             )
 
     def sleep(self, seconds: float, loc: str = "") -> None:

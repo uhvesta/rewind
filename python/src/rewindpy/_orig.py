@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import concurrent.futures
 import concurrent.futures.thread
+import os as _os
 import queue as _queue
 import random as _random
 import secrets as _secrets
+import selectors as _selectors
 import socket as _socket
 import subprocess as _subprocess
 import _thread as _raw_thread
@@ -134,8 +136,23 @@ orig_secrets_token_urlsafe = _secrets.token_urlsafe
 orig_secrets_randbelow = _secrets.randbelow
 orig_secrets_choice = _secrets.choice
 
-# Original socket / subprocess
+# Original socket / subprocess / os / selectors
 orig_socket_connect = _socket.socket.connect
 orig_create_connection = _socket.create_connection
 orig_socket_global_default_timeout = _socket._GLOBAL_DEFAULT_TIMEOUT  # type: ignore[attr-defined]
 orig_Popen = _subprocess.Popen
+orig_cpu_count = _os.cpu_count
+orig_process_cpu_count = getattr(_os, "process_cpu_count", None)
+
+orig_selector_selects: dict[type, object] = {}
+for _sel_name in (
+    "DefaultSelector",
+    "SelectSelector",
+    "PollSelector",
+    "EpollSelector",
+    "KqueueSelector",
+    "DevpollSelector",
+):
+    _sel_cls = getattr(_selectors, _sel_name, None)
+    if _sel_cls is not None and _sel_cls not in orig_selector_selects:
+        orig_selector_selects[_sel_cls] = _sel_cls.select

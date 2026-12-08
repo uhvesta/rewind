@@ -375,6 +375,15 @@ public final class RewindRunner {
 
         List<String> faults = strListVal(m.get("faultInject"));
         if (!faults.isEmpty()) cfg.faultInject = faults;
+
+        Long vCpus = longVal(m.get("virtualCpus"));
+        if (vCpus != null && vCpus > 0) cfg.virtualCpus = vCpus.intValue();
+
+        String tz = strVal(m.get("timezone"));
+        if (tz != null && !tz.isBlank()) cfg.timezone = tz.trim();
+
+        String loc = strVal(m.get("locale"));
+        if (loc != null && !loc.isBlank()) cfg.locale = loc.trim();
         return cfg;
     }
 
@@ -395,6 +404,19 @@ public final class RewindRunner {
         String blockEnv = System.getenv("REWIND_UNMANAGED_BLOCK_MS");
         if (blockEnv != null && !blockEnv.isBlank()) {
             cfg.unmanagedBlockMs = Long.parseLong(blockEnv);
+        }
+        String vCpuEnv = System.getenv("REWIND_VIRTUAL_CPUS");
+        if (vCpuEnv != null && !vCpuEnv.isBlank()) {
+            int parsed = Integer.parseInt(vCpuEnv.trim());
+            if (parsed > 0) cfg.virtualCpus = parsed;
+        }
+        String tzEnv = System.getenv("REWIND_TIMEZONE");
+        if (tzEnv != null && !tzEnv.isBlank()) {
+            cfg.timezone = tzEnv.trim();
+        }
+        String locEnv = System.getenv("REWIND_LOCALE");
+        if (locEnv != null && !locEnv.isBlank()) {
+            cfg.locale = locEnv.trim();
         }
         return cfg;
     }

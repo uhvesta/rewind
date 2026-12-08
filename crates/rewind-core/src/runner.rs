@@ -5,7 +5,7 @@ use crate::events::{
 use crate::schedule::Schedule;
 use crate::schema::{
     CanonicalEvent, DivergenceInfo, FailureInfo, RunRecord, RunStatus, RuntimeKind, StrategyKind,
-    WorkerConfig, WorkerResult,
+    WorkerConfig, WorkerResult, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
 };
 use crate::store::RunStore;
 use anyhow::{Context, Result};
@@ -50,6 +50,9 @@ pub struct RunRequest {
     pub fail_on_external_io: bool,
     pub fault_inject: Vec<String>,
     pub granularity: String,
+    pub virtual_cpus: u32,
+    pub timezone: String,
+    pub locale: String,
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +131,22 @@ pub fn execute_single_run(
             }
         };
 
+    let virtual_cpus = if req.virtual_cpus == 0 {
+        DEFAULT_VIRTUAL_CPUS
+    } else {
+        req.virtual_cpus
+    };
+    let timezone = if req.timezone.is_empty() {
+        DEFAULT_TIMEZONE.to_string()
+    } else {
+        req.timezone.clone()
+    };
+    let locale = if req.locale.is_empty() {
+        DEFAULT_LOCALE.to_string()
+    } else {
+        req.locale.clone()
+    };
+
     let config_path = abs_run_dir.join(".worker_config.json");
     let worker_config = WorkerConfig {
         run_id: run_id.clone(),
@@ -150,6 +169,9 @@ pub fn execute_single_run(
         fail_on_external_io: req.fail_on_external_io,
         fault_inject: req.fault_inject.clone(),
         granularity: req.granularity.clone(),
+        virtual_cpus,
+        timezone: timezone.clone(),
+        locale: locale.clone(),
     };
     fs::write(&config_path, serde_json::to_string_pretty(&worker_config)?)
         .with_context(|| format!("failed to write {}", config_path.display()))?;
@@ -419,6 +441,9 @@ pub fn execute_single_run(
         fail_on_external_io: req.fail_on_external_io,
         fault_inject: req.fault_inject.clone(),
         granularity: req.granularity.clone(),
+        virtual_cpus,
+        timezone,
+        locale,
     };
 
     store.write_run_record(&abs_run_dir, &record)?;
@@ -706,6 +731,9 @@ fi
             fail_on_external_io: false,
             fault_inject: Vec::new(),
             granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
         }
     }
 

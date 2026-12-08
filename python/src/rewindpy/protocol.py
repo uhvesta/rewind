@@ -233,6 +233,10 @@ class WorkerConfig:
     detect_external_io: bool = False
     fail_on_external_io: bool = False
     fault_inject: list[str] = field(default_factory=list)
+    virtual_cpus: int = 4
+    timezone: str = "UTC"
+    locale: str = "ROOT"
+    granularity: str = "full"
 
 
 def read_worker_config(path: str | Path) -> WorkerConfig:
@@ -255,6 +259,28 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
     else:
         raise ValueError(f"faultInject must be a list of strings, got {type(raw_fault_inject).__name__}")
 
+    raw_vcpus = raw.get("virtualCpus")
+    virtual_cpus = int(raw_vcpus) if raw_vcpus is not None else 4
+    if virtual_cpus <= 0:
+        virtual_cpus = 4
+
+    raw_tz = raw.get("timezone")
+    timezone = str(raw_tz).strip() if raw_tz is not None else "UTC"
+    if not timezone:
+        timezone = "UTC"
+
+    raw_locale = raw.get("locale")
+    locale = str(raw_locale).strip() if raw_locale is not None else "ROOT"
+    if not locale:
+        locale = "ROOT"
+
+    raw_gran = raw.get("granularity")
+    granularity = str(raw_gran).strip().lower() if raw_gran is not None else "full"
+    if not granularity:
+        granularity = "full"
+    if granularity not in ("full", "sync"):
+        raise ValueError(f"Unsupported granularity {granularity!r}; expected 'full' or 'sync'")
+
     return WorkerConfig(
         run_id=str(raw["runId"]),
         run_dir=run_dir,
@@ -276,6 +302,10 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
         detect_external_io=bool(raw.get("detectExternalIo", False)),
         fail_on_external_io=bool(raw.get("failOnExternalIo", False)),
         fault_inject=fault_inject,
+        virtual_cpus=virtual_cpus,
+        timezone=timezone,
+        locale=locale,
+        granularity=granularity,
     )
 
 

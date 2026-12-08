@@ -125,7 +125,7 @@ class HardeningAgentTest {
             Instant utcInst = utc.instant();
             assertEquals(t0.plusNanos(1_000L), utcInst);
             assertEquals(ZoneOffset.UTC, utc.getZone());
-            assertEquals(ZoneId.systemDefault(), def.getZone());
+            assertEquals(ZoneId.of("UTC"), def.getZone());
             assertEquals(nyZone, ny.getZone());
             Instant nyInst = ny.instant();
             assertEquals(utcInst.plusNanos(1_000L), nyInst);

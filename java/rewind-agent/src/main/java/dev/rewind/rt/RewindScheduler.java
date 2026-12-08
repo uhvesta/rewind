@@ -11,6 +11,7 @@ import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -22,6 +23,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -66,6 +68,9 @@ public final class RewindScheduler {
         public boolean detectExternalIo = false;
         public boolean failOnExternalIo = false;
         public List<String> faultInject = new ArrayList<>();
+        public int virtualCpus = 4;
+        public String timezone = "UTC";
+        public String locale = "ROOT";
     }
 
     public static final class DeadlockEdge {
@@ -237,6 +242,8 @@ public final class RewindScheduler {
     }
 
     private final SessionConfig config;
+    private final ZoneId virtualZoneId;
+    private final Locale virtualLocale;
     private final ReentrantLock schedLock = new ReentrantLock();
 
     static long satAdd(long a, long b) {
@@ -379,6 +386,37 @@ public final class RewindScheduler {
 
     private RewindScheduler(SessionConfig config) {
         this.config = config;
+        this.virtualZoneId = parseZoneId(config.timezone);
+        this.virtualLocale = parseLocale(config.locale);
+    }
+
+    private static ZoneId parseZoneId(String tz) {
+        if (tz == null || tz.isBlank() || "UTC".equalsIgnoreCase(tz.trim())) {
+            return ZoneId.of("UTC");
+        }
+        return ZoneId.of(tz.trim());
+    }
+
+    private static Locale parseLocale(String loc) {
+        if (loc == null || loc.isBlank()
+                || "ROOT".equalsIgnoreCase(loc.trim())
+                || "C".equals(loc.trim())
+                || "POSIX".equals(loc.trim())) {
+            return Locale.ROOT;
+        }
+        return Locale.forLanguageTag(loc.trim().replace('_', '-'));
+    }
+
+    public int getVirtualCpus() {
+        return config.virtualCpus > 0 ? config.virtualCpus : 4;
+    }
+
+    public ZoneId getVirtualZoneId() {
+        return virtualZoneId;
+    }
+
+    public Locale getVirtualLocale() {
+        return virtualLocale;
     }
 
     public static synchronized RewindScheduler startSession(SessionConfig config) throws IOException {
@@ -589,8 +627,8 @@ public final class RewindScheduler {
         }
     }
 
-    static boolean isLikelyCpuBoundClassloading(Thread.State state, StackTraceElement[] stack) {
-        if (state != Thread.State.RUNNABLE || stack == null || stack.length == 0) {
+    static boolean isKnownNativeBlocking(StackTraceElement[] stack) {
+        if (stack == null || stack.length == 0) {
             return false;
         }
         StackTraceElement top = stack[0];
@@ -601,30 +639,44 @@ public final class RewindScheduler {
                 ? top.getClassName().toLowerCase(java.util.Locale.ROOT)
                 : "";
         if ("java.lang.thread".equals(cls) && method.startsWith("sleep")) {
-            return false;
+            return true;
         }
         if (cls.endsWith(".unsafe") && method.contains("park")) {
-            return false;
+            return true;
         }
         if ("java.lang.object".equals(cls) && method.startsWith("wait")) {
-            return false;
+            return true;
         }
         if (top.isNativeMethod()) {
             for (String token : NATIVE_BLOCKING_TOKENS) {
                 if (method.contains(token)) {
-                    return false;
+                    return true;
                 }
             }
             if (cls.contains("socket") || cls.contains("epoll") || cls.contains("kqueue")) {
-                return false;
+                return true;
             }
         }
-        return true;
+        return false;
+    }
+
+    static boolean isNonPureJavaTopFrame(StackTraceElement[] stack) {
+        return stack != null && stack.length > 0 && stack[0].isNativeMethod();
+    }
+
+    static boolean isLikelyCpuBoundClassloading(Thread.State state, StackTraceElement[] stack) {
+        if (state != Thread.State.RUNNABLE || stack == null || stack.length == 0) {
+            return false;
+        }
+        return !isKnownNativeBlocking(stack);
     }
 
     private void watchdogLoop() {
         long thresholdNs = config.unmanagedBlockMs * 1_000_000L;
         long blockedCheckNs = Math.min(thresholdNs, MONITOR_HANDOFF_POLL_NS);
+        StackTraceElement[] prevRunnableStack = null;
+        long prevSeenStep = -1L;
+        Thread prevTarget = null;
         while (active && !finished && !aborted) {
             try {
                 Thread.sleep(50L);
@@ -636,39 +688,84 @@ public final class RewindScheduler {
             }
             ThreadState activeSt = activeThreadState;
             if (activeSt == null || activeSt.waitingInScheduler) {
+                prevRunnableStack = null;
                 continue;
             }
             Thread target = activeJavaThread;
             if (target == null) {
+                prevRunnableStack = null;
                 continue;
+            }
+            long currentStep = step;
+            if (currentStep != prevSeenStep || target != prevTarget) {
+                prevRunnableStack = null;
+                prevSeenStep = currentStep;
+                prevTarget = target;
             }
             long now = System.nanoTime();
             long elapsed = now - lastStepWallNs;
-            if (elapsed > blockedCheckNs && target.getState() == Thread.State.BLOCKED) {
+            Thread.State state = target.getState();
+            if (state == Thread.State.BLOCKED && elapsed > blockedCheckNs) {
                 if (tryHandTurnToMonitorOwner(activeSt, target)) {
+                    prevRunnableStack = null;
                     continue;
                 }
             }
-            if (elapsed > thresholdNs) {
-                Thread.State state = target.getState();
+            if (state == Thread.State.RUNNABLE) {
+                if (elapsed < 50_000_000L) {
+                    continue;
+                }
                 StackTraceElement[] stack = target.getStackTrace();
                 if (!active || finished || aborted || activeJavaThread != target || activeSt.waitingInScheduler) {
                     continue;
                 }
-                if (state == Thread.State.BLOCKED && tryHandTurnToMonitorOwner(activeSt, target)) {
+                if (currentStep != step) {
+                    prevRunnableStack = null;
                     continue;
                 }
-                if (isLikelyCpuBoundClassloading(state, stack)) {
+                boolean knownNativeBlocking = isKnownNativeBlocking(stack);
+                boolean stuckNonJava = currentStep > 0
+                        && isNonPureJavaTopFrame(stack)
+                        && prevRunnableStack != null
+                        && Arrays.equals(prevRunnableStack, stack);
+                if (!knownNativeBlocking && !stuckNonJava) {
+                    prevRunnableStack = stack;
                     lastStepWallNs = System.nanoTime();
                     continue;
                 }
-                long graceThresholdNs = Math.max(thresholdNs, CLASSLOADING_GRACE_NS);
-                if (elapsed < graceThresholdNs
-                        && ((step == 0 && !isDirectThreadSleep(stack)) || isClassloadingOrStartupIo(stack))) {
-                    continue;
+                prevRunnableStack = stack;
+                if (elapsed > thresholdNs) {
+                    long graceThresholdNs = Math.max(thresholdNs, CLASSLOADING_GRACE_NS);
+                    if (elapsed < graceThresholdNs
+                            && ((currentStep == 0 && !isDirectThreadSleep(stack)) || isClassloadingOrStartupIo(stack))) {
+                        continue;
+                    }
+                    handleUnmanagedBlocking(target, stack, elapsed / 1_000_000L);
+                    return;
                 }
-                handleUnmanagedBlocking(target, stack, elapsed / 1_000_000L);
-                return;
+            } else if (state == Thread.State.WAITING
+                    || state == Thread.State.TIMED_WAITING
+                    || state == Thread.State.BLOCKED) {
+                prevRunnableStack = null;
+                if (elapsed > thresholdNs) {
+                    StackTraceElement[] stack = target.getStackTrace();
+                    if (!active || finished || aborted || activeJavaThread != target || activeSt.waitingInScheduler) {
+                        continue;
+                    }
+                    if (state == Thread.State.BLOCKED && tryHandTurnToMonitorOwner(activeSt, target)) {
+                        continue;
+                    }
+                    long graceThresholdNs = Math.max(thresholdNs, CLASSLOADING_GRACE_NS);
+                    if (elapsed < graceThresholdNs
+                            && ((currentStep == 0 && !isDirectThreadSleep(stack)) || isClassloadingOrStartupIo(stack))) {
+                        continue;
+                    }
+                    handleUnmanagedBlocking(target, stack, elapsed / 1_000_000L);
+                    return;
+                }
+            } else {
+                prevRunnableStack = null;
+                lastStepWallNs = now;
             }
         }
     }
@@ -774,7 +871,7 @@ public final class RewindScheduler {
         schedLock.lock();
         try {
             if (commonPool == null) {
-                commonPool = new RewindExecutor(4, null);
+                commonPool = new RewindExecutor(Math.max(1, getVirtualCpus() - 1), null);
             }
             return commonPool;
         } finally {

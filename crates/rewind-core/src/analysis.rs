@@ -129,6 +129,9 @@ pub fn analyze_failure(
                 fail_on_external_io: template_req.fail_on_external_io,
                 fault_inject: template_req.fault_inject.clone(),
                 granularity: template_req.granularity.clone(),
+                virtual_cpus: template_req.virtual_cpus,
+                timezone: template_req.timezone.clone(),
+                locale: template_req.locale.clone(),
             }
         };
 
@@ -357,7 +360,10 @@ mod tests {
     use crate::events::serialize_events;
     use crate::runner::WorkerCommand;
     use crate::schedule::{DecisionKind, Schedule, ScheduleStep};
-    use crate::schema::{EventKind, FailureInfo, RunStatus, RuntimeKind};
+    use crate::schema::{
+        EventKind, FailureInfo, RunStatus, RuntimeKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE,
+        DEFAULT_VIRTUAL_CPUS,
+    };
     use tempfile::tempdir;
 
     /// Deterministic mock worker:
@@ -464,6 +470,9 @@ fi
             fail_on_external_io: false,
             fault_inject: Vec::new(),
             granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
         };
 
         let mut pass_req = base_req.clone();
@@ -524,6 +533,9 @@ fi
             fail_on_external_io: false,
             fault_inject: Vec::new(),
             granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
         };
 
         let run_with_jobs = |jobs: Option<usize>| -> AnalysisResult {
@@ -682,6 +694,9 @@ fi
             fail_on_external_io: false,
             fault_inject: Vec::new(),
             granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
         };
         store.write_run_record(&run_dir, &fail_rec).unwrap();
 
@@ -704,6 +719,9 @@ fi
             fail_on_external_io: false,
             fault_inject: Vec::new(),
             granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
         };
 
         let analysis = analyze_failure(
@@ -798,6 +816,9 @@ fi
             fail_on_external_io: false,
             fault_inject: Vec::new(),
             granularity: "sync".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
         };
         store.write_run_record(&pass_sync_dir, &pass_sync_rec).unwrap();
 
@@ -874,6 +895,9 @@ fi
             fail_on_external_io: false,
             fault_inject: Vec::new(),
             granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
         };
 
         // Even when passed via store AND extra_passing_runs, "sync" baseline must be ignored for "full" fail

@@ -1038,7 +1038,9 @@ fn validate_strategy(s: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rewind_core::schema::{FailureInfo, StrategyKind};
+    use rewind_core::schema::{
+        FailureInfo, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+    };
     use tempfile::tempdir;
 
     fn sample_record(run_id: &str, runtime: RuntimeKind, target: &str) -> RunRecord {
@@ -1078,6 +1080,9 @@ mod tests {
             fail_on_external_io: false,
             fault_inject: Vec::new(),
             granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
         }
     }
 

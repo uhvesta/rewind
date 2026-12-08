@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .monitor import RewindMonitor
-from .patch import install_patches
+from .patch import apply_session_timezone, install_patches, restore_session_timezone
 from .protocol import EventWriter, ScheduleWriter, WorkerResult, write_worker_result
 from .scheduler import RewindAbortError, RewindScheduler, get_active_scheduler
 
@@ -56,6 +56,10 @@ class RewindSession:
         detect_external_io: bool = False,
         fail_on_external_io: bool = False,
         fault_inject: list[str] | tuple[str, ...] | set[str] | None = None,
+        virtual_cpus: int = 4,
+        timezone: str = "UTC",
+        locale: str = "ROOT",
+        granularity: str = "full",
     ) -> None:
         ensure_supported_python()
         if get_active_scheduler() is not None:
@@ -86,61 +90,90 @@ class RewindSession:
         self.detect_external_io = bool(detect_external_io)
         self.fail_on_external_io = bool(fail_on_external_io)
         self.fault_inject = tuple(fault_inject) if fault_inject else ()
+        self.virtual_cpus = max(1, int(virtual_cpus))
+        self.timezone = str(timezone or "UTC")
+        self.locale = str(locale or "ROOT")
+        self.granularity = str(granularity or "full").strip().lower() or "full"
 
         self._schedule_writer: ScheduleWriter | None = None
         self._event_writer: EventWriter | None = None
         self.scheduler: RewindScheduler | None = None
         self.monitor: RewindMonitor | None = None
         self.result: WorkerResult | None = None
+        self._tz_state: tuple[bool, str | None] | None = None
 
     def __enter__(self) -> RewindSession:
-        install_patches()
-        self._schedule_writer = ScheduleWriter(self.run_dir / "schedule.bin", seed=self.seed)
-        self._event_writer = EventWriter(self.run_dir / "events.jsonl")
-        self.scheduler = RewindScheduler(
-            mode=self.mode,
-            strategy=self.strategy,
-            seed=self.seed,
-            depth=self.depth,
-            max_steps=self.max_steps,
-            timeout_virtual_ns=self.timeout_virtual_ns,
-            schedule_writer=self._schedule_writer,
-            event_writer=self._event_writer,
-            project_root=self.project_root,
-            fork_from_step=self.fork_from_step,
-            parent_schedule_path=self.parent_schedule_path,
-            unmanaged_block_ms=self.unmanaged_block_ms,
-            exit_on_hang=self.exit_on_hang,
-            detect_external_io=self.detect_external_io,
-            fail_on_external_io=self.fail_on_external_io,
-            fault_inject=self.fault_inject,
+        install_patches(
+            virtual_cpus=self.virtual_cpus,
+            timezone=self.timezone,
+            locale=self.locale,
+            granularity=self.granularity,
         )
-        self.monitor = RewindMonitor(
-            self.scheduler,
-            preempt_on=self.preempt_on,
-            include_paths=self.include_paths,
-            project_root=self.project_root,
-        )
-        self.scheduler.start()
-        self.monitor.start()
+        self._tz_state = apply_session_timezone(self.timezone)
+        try:
+            self._schedule_writer = ScheduleWriter(self.run_dir / "schedule.bin", seed=self.seed)
+            self._event_writer = EventWriter(self.run_dir / "events.jsonl")
+            self.scheduler = RewindScheduler(
+                mode=self.mode,
+                strategy=self.strategy,
+                seed=self.seed,
+                depth=self.depth,
+                max_steps=self.max_steps,
+                timeout_virtual_ns=self.timeout_virtual_ns,
+                schedule_writer=self._schedule_writer,
+                event_writer=self._event_writer,
+                project_root=self.project_root,
+                fork_from_step=self.fork_from_step,
+                parent_schedule_path=self.parent_schedule_path,
+                unmanaged_block_ms=self.unmanaged_block_ms,
+                exit_on_hang=self.exit_on_hang,
+                detect_external_io=self.detect_external_io,
+                fail_on_external_io=self.fail_on_external_io,
+                fault_inject=self.fault_inject,
+                virtual_cpus=self.virtual_cpus,
+                timezone=self.timezone,
+                locale=self.locale,
+                granularity=self.granularity,
+            )
+            self.monitor = RewindMonitor(
+                self.scheduler,
+                preempt_on=self.preempt_on,
+                granularity=self.granularity,
+                include_paths=self.include_paths,
+                project_root=self.project_root,
+            )
+            self.scheduler.start()
+            self.monitor.start()
+        except BaseException:
+            if self._tz_state is not None:
+                had_tz, prev_tz = self._tz_state
+                self._tz_state = None
+                restore_session_timezone(had_tz, prev_tz)
+            raise
         return self
 
     def __exit__(self, exc_type: Any, exc_val: BaseException | None, exc_tb: Any) -> bool:
         try:
-            if self.monitor is not None:
-                self.monitor.stop()
+            try:
+                if self.monitor is not None:
+                    self.monitor.stop()
+            finally:
+                if self.scheduler is not None:
+                    status, exit_code, failure, event_hash, event_count = self.scheduler.finish(exc_val)
+                    self.result = WorkerResult(
+                        status=status,
+                        exit_code=exit_code,
+                        steps=self.scheduler.current_step,
+                        virtual_time_ns=self.scheduler.virtual_time_ns,
+                        event_count=event_count,
+                        event_hash=event_hash,
+                        failure=failure,
+                    )
         finally:
-            if self.scheduler is not None:
-                status, exit_code, failure, event_hash, event_count = self.scheduler.finish(exc_val)
-                self.result = WorkerResult(
-                    status=status,
-                    exit_code=exit_code,
-                    steps=self.scheduler.current_step,
-                    virtual_time_ns=self.scheduler.virtual_time_ns,
-                    event_count=event_count,
-                    event_hash=event_hash,
-                    failure=failure,
-                )
+            if self._tz_state is not None:
+                had_tz, prev_tz = self._tz_state
+                self._tz_state = None
+                restore_session_timezone(had_tz, prev_tz)
         if exc_val is not None:
             if isinstance(exc_val, RewindAbortError) or self.suppress_exceptions:
                 return True

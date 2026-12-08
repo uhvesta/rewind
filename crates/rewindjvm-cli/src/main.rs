@@ -6,9 +6,11 @@ use anyhow::{bail, Result};
 use clap::{Args, Parser};
 use rewind_cli_common::cli::{CheckArgs, RewindCli};
 use rewind_cli_common::commands::{run_cli, CliBackend, ResolvedRunContext};
-use rewind_core::hash::hash_jvm_inputs;
+use rewind_core::hash::hash_jvm_inputs_with_host;
 use rewind_core::runner::WorkerAdapter;
-use rewind_core::schema::{RunRecord, RuntimeKind};
+use rewind_core::schema::{
+    RunRecord, RuntimeKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+};
 use std::path::PathBuf;
 use worker::JvmWorker;
 
@@ -47,7 +49,7 @@ impl CliBackend for JvmBackend {
         let target = args.target.join(" ");
         let env_info = discover_jvm_env(self.extra.cp.as_deref(), self.extra.agent_jar.as_deref())?;
 
-        let inputs_hash = hash_jvm_inputs(
+        let inputs_hash = hash_jvm_inputs_with_host(
             &env_info.agent_jar,
             &env_info.classpath_entries,
             &env_info.java_version,
@@ -55,6 +57,9 @@ impl CliBackend for JvmBackend {
             args.max_steps,
             timeout_virtual_ns,
             &self.extra.jvm_args,
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
         )?;
 
         let target_kind = if self.extra.junit {
@@ -79,6 +84,9 @@ impl CliBackend for JvmBackend {
             target_kind,
             preempt_on: "line".to_string(),
             inputs_hash,
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
             adapter: Box::new(adapter),
         })
     }
@@ -105,8 +113,12 @@ impl CliBackend for JvmBackend {
                 }
             } else if arg == "-Drewind.junit=true" {
                 rec_junit = true;
-            } else if arg.starts_with("-Drewind.granularity=") {
-                // Forwarded from RunRequest.granularity on each execution.
+            } else if arg.starts_with("-Drewind.granularity=")
+                || arg.starts_with("-Duser.timezone=")
+                || arg.starts_with("-Duser.language=")
+                || arg.starts_with("-Duser.country=")
+            {
+                // Forwarded from RunRequest on each execution.
             } else if arg == "dev.rewind.agent.RewindRunner" {
                 break;
             } else {

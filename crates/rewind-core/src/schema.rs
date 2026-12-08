@@ -226,6 +226,22 @@ fn is_default_granularity(g: &str) -> bool {
     g.is_empty() || g == "full"
 }
 
+pub const DEFAULT_VIRTUAL_CPUS: u32 = 4;
+pub const DEFAULT_TIMEZONE: &str = "UTC";
+pub const DEFAULT_LOCALE: &str = "ROOT";
+
+pub fn default_virtual_cpus() -> u32 {
+    DEFAULT_VIRTUAL_CPUS
+}
+
+pub fn default_timezone() -> String {
+    DEFAULT_TIMEZONE.to_string()
+}
+
+pub fn default_locale() -> String {
+    DEFAULT_LOCALE.to_string()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunRecord {
@@ -260,6 +276,12 @@ pub struct RunRecord {
     pub fault_inject: Vec<String>,
     #[serde(default = "default_granularity", skip_serializing_if = "is_default_granularity")]
     pub granularity: String,
+    #[serde(default = "default_virtual_cpus")]
+    pub virtual_cpus: u32,
+    #[serde(default = "default_timezone")]
+    pub timezone: String,
+    #[serde(default = "default_locale")]
+    pub locale: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -289,6 +311,12 @@ pub struct WorkerConfig {
     pub fault_inject: Vec<String>,
     #[serde(default = "default_granularity")]
     pub granularity: String,
+    #[serde(default = "default_virtual_cpus")]
+    pub virtual_cpus: u32,
+    #[serde(default = "default_timezone")]
+    pub timezone: String,
+    #[serde(default = "default_locale")]
+    pub locale: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -368,12 +396,18 @@ mod tests {
         assert!(!rec.fail_on_external_io);
         assert!(rec.fault_inject.is_empty());
         assert_eq!(rec.granularity, "full");
+        assert_eq!(rec.virtual_cpus, 4);
+        assert_eq!(rec.timezone, "UTC");
+        assert_eq!(rec.locale, "ROOT");
 
         let reserialized = serde_json::to_string(&rec).unwrap();
         assert!(!reserialized.contains("detectExternalIo"));
         assert!(!reserialized.contains("failOnExternalIo"));
         assert!(!reserialized.contains("faultInject"));
         assert!(!reserialized.contains("granularity"));
+        assert!(reserialized.contains("\"virtualCpus\":4"));
+        assert!(reserialized.contains("\"timezone\":\"UTC\""));
+        assert!(reserialized.contains("\"locale\":\"ROOT\""));
 
         let mut rec_with_flags = rec;
         rec_with_flags.detect_external_io = true;
@@ -420,5 +454,8 @@ mod tests {
         assert!(!cfg.fail_on_external_io);
         assert!(cfg.fault_inject.is_empty());
         assert_eq!(cfg.granularity, "full");
+        assert_eq!(cfg.virtual_cpus, 4);
+        assert_eq!(cfg.timezone, "UTC");
+        assert_eq!(cfg.locale, "ROOT");
     }
 }

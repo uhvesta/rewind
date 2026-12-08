@@ -1002,6 +1002,19 @@ class CoreRtTest {
         assertFalse(RewindScheduler.isLikelyCpuBoundClassloading(Thread.State.RUNNABLE, new StackTraceElement[0]));
         assertFalse(RewindScheduler.isLikelyCpuBoundClassloading(Thread.State.RUNNABLE, null));
 
+        assertTrue(RewindScheduler.isKnownNativeBlocking(sleepStack));
+        assertTrue(RewindScheduler.isKnownNativeBlocking(parkStack));
+        assertTrue(RewindScheduler.isKnownNativeBlocking(socketReadStack));
+        assertFalse(RewindScheduler.isKnownNativeBlocking(byteBuddyStack));
+        assertFalse(RewindScheduler.isKnownNativeBlocking(reflectStack));
+        assertFalse(RewindScheduler.isKnownNativeBlocking(new StackTraceElement[0]));
+
+        assertFalse(RewindScheduler.isNonPureJavaTopFrame(byteBuddyStack));
+        assertFalse(RewindScheduler.isNonPureJavaTopFrame(reflectStack));
+        assertTrue(RewindScheduler.isNonPureJavaTopFrame(zipStack));
+        assertTrue(RewindScheduler.isNonPureJavaTopFrame(socketReadStack));
+        assertFalse(RewindScheduler.isNonPureJavaTopFrame(new StackTraceElement[0]));
+
         // Verify unmanaged_blocking fires cleanly without halting when haltOnUnwindTimeout == false
         RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
         cfg.runDir = dir.resolve("unmanaged-sleep");

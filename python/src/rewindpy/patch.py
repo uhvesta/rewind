@@ -9,10 +9,12 @@ import concurrent.futures._base
 import concurrent.futures.thread
 import heapq
 import inspect
+import math
 import os
 import queue
 import random
 import secrets
+import selectors
 import socket
 import subprocess
 import sysconfig
@@ -826,28 +828,28 @@ def _rewind_sleep(seconds: float) -> None:
 def _rewind_monotonic_ns() -> int:
     sched = get_active_scheduler()
     if sched is not None:
-        return sched.virtual_time_ns
+        return sched.read_monotonic_ns()
     return _orig.orig_monotonic_ns()
 
 
 def _rewind_monotonic() -> float:
     sched = get_active_scheduler()
     if sched is not None:
-        return sched.virtual_time_ns / 1_000_000_000.0
+        return sched.read_monotonic_ns() / 1_000_000_000.0
     return _orig.orig_monotonic()
 
 
 def _rewind_perf_counter_ns() -> int:
     sched = get_active_scheduler()
     if sched is not None:
-        return sched.virtual_time_ns
+        return sched.read_monotonic_ns()
     return _orig.orig_perf_counter_ns()
 
 
 def _rewind_perf_counter() -> float:
     sched = get_active_scheduler()
     if sched is not None:
-        return sched.virtual_time_ns / 1_000_000_000.0
+        return sched.read_monotonic_ns() / 1_000_000_000.0
     return _orig.orig_perf_counter()
 
 
@@ -1110,12 +1112,95 @@ class _RewindPopen(_orig.orig_Popen):  # type: ignore[type-arg]
 
 
 # ----------------------------------------------------------------------
+# Cross-Host Portability (CPU count, Timezone) & Cooperative Selectors
+# ----------------------------------------------------------------------
+
+
+def _rewind_cpu_count() -> int | None:
+    sched = get_active_scheduler()
+    if sched is not None:
+        return sched.virtual_cpus
+    return _orig.orig_cpu_count()
+
+
+def _rewind_process_cpu_count() -> int | None:
+    sched = get_active_scheduler()
+    if sched is not None:
+        return sched.virtual_cpus
+    assert _orig.orig_process_cpu_count is not None
+    return _orig.orig_process_cpu_count()
+
+
+def apply_session_timezone(tz_name: str) -> tuple[bool, str | None]:
+    """Apply session timezone via TZ + time.tzset(), returning (had_tz, prev_tz)."""
+    had_tz = "TZ" in os.environ
+    prev_tz = os.environ.get("TZ")
+    os.environ["TZ"] = tz_name
+    if hasattr(time, "tzset"):
+        time.tzset()
+    return had_tz, prev_tz
+
+
+def restore_session_timezone(had_tz: bool, prev_tz: str | None) -> None:
+    """Restore previous TZ environment variable and call time.tzset()."""
+    if had_tz and prev_tz is not None:
+        os.environ["TZ"] = prev_tz
+    else:
+        os.environ.pop("TZ", None)
+    if hasattr(time, "tzset"):
+        time.tzset()
+
+
+def _make_patched_selector_select(orig_select: Any) -> Any:
+    def _patched_select(self: Any, timeout: float | None = None) -> Any:
+        sched = get_active_scheduler()
+        if sched is None or sched.live_thread_count <= 1:
+            return orig_select(self, timeout)
+        if timeout is not None and timeout <= 0:
+            return orig_select(self, timeout)
+
+        deadline_ns: int | None = None
+        if timeout is not None:
+            deadline_ns = sched.virtual_time_ns + max(1, math.ceil(timeout * 1_000_000_000))
+
+        loc = _caller_loc(sched)
+        while True:
+            events = orig_select(self, 0)
+            if events:
+                return events
+            if sched.live_thread_count <= 1:
+                if deadline_ns is None:
+                    return orig_select(self, None)
+                rem = (deadline_ns - sched.virtual_time_ns) / 1_000_000_000.0
+                if rem <= 0:
+                    return []
+                return orig_select(self, rem)
+            if deadline_ns is not None:
+                remaining_ns = deadline_ns - sched.virtual_time_ns
+                if remaining_ns <= 0:
+                    return []
+                step_ns = min(1_000_000, remaining_ns)
+            else:
+                step_ns = 1_000_000
+            sched.selector_yield(loc=loc, step_ns=step_ns)
+
+    return _patched_select
+
+
+# ----------------------------------------------------------------------
 # Install / Uninstall
 # ----------------------------------------------------------------------
 
 
-def install_patches() -> None:
+def install_patches(
+    *,
+    virtual_cpus: int = 4,
+    timezone: str = "UTC",
+    locale: str = "ROOT",
+    granularity: str = "full",
+) -> None:
     """Idempotently install cooperative and deterministic stdlib patches."""
+    del virtual_cpus, timezone, locale, granularity
     global _PATCHED
     if _PATCHED:
         return
@@ -1175,6 +1260,13 @@ def install_patches() -> None:
     socket.socket.connect = _patched_socket_connect  # type: ignore[method-assign]
     socket.create_connection = _patched_create_connection  # type: ignore[assignment]
     subprocess.Popen = _RewindPopen  # type: ignore[misc]
+
+    # os CPU count & selectors
+    os.cpu_count = _rewind_cpu_count
+    if _orig.orig_process_cpu_count is not None:
+        os.process_cpu_count = _rewind_process_cpu_count
+    for sel_cls, orig_select in _orig.orig_selector_selects.items():
+        sel_cls.select = _make_patched_selector_select(orig_select)
 
 
 def is_patched() -> bool:

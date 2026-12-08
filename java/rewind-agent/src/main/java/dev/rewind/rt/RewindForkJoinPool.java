@@ -25,7 +25,7 @@ public class RewindForkJoinPool extends ForkJoinPool {
     private volatile boolean userShutdown = false;
 
     public RewindForkJoinPool() {
-        super();
+        super(Math.max(1, RewindHooks.availableProcessors()));
         this.parallelism = Math.max(1, super.getParallelism());
         this.isCommonPool = false;
     }
@@ -64,9 +64,19 @@ public class RewindForkJoinPool extends ForkJoinPool {
     }
 
     RewindForkJoinPool(boolean isCommonPool) {
-        super(Math.max(1, Runtime.getRuntime().availableProcessors() - 1));
+        super(Math.max(1, RewindHooks.availableProcessors() - 1));
         this.parallelism = Math.max(1, super.getParallelism());
         this.isCommonPool = isCommonPool;
+    }
+
+    @Override
+    public int getParallelism() {
+        if (RewindScheduler.isActive()) {
+            return isCommonPool
+                    ? Math.max(1, RewindHooks.availableProcessors() - 1)
+                    : parallelism;
+        }
+        return isCommonPool ? ForkJoinPool.commonPool().getParallelism() : super.getParallelism();
     }
 
     private RewindExecutor activeDelegate() {

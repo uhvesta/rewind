@@ -7,7 +7,10 @@ use rewind_core::runner::{
     execute_check_batch, execute_single_run, write_junit_xml, CheckBatchResult, RunMode,
     RunRequest, WorkerAdapter,
 };
-use rewind_core::schema::{CanonicalEvent, EventKind, RunRecord, RunStatus, RuntimeKind, StrategyKind};
+use rewind_core::schema::{
+    CanonicalEvent, EventKind, RunRecord, RunStatus, RuntimeKind, StrategyKind, DEFAULT_LOCALE,
+    DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+};
 use rewind_core::store::{resolve_store_dir, RunStore};
 use serde::Serialize;
 use std::io::{ErrorKind, Write};
@@ -20,6 +23,9 @@ pub struct ResolvedRunContext {
     pub target_kind: String,
     pub preempt_on: String,
     pub inputs_hash: String,
+    pub virtual_cpus: u32,
+    pub timezone: String,
+    pub locale: String,
     pub adapter: Box<dyn WorkerAdapter>,
 }
 
@@ -114,6 +120,21 @@ fn handle_check(args: &CheckArgs, backend: &dyn CliBackend) -> Result<i32> {
         fail_on_external_io: args.fail_on_external_io,
         fault_inject,
         granularity: args.granularity.as_str().to_string(),
+        virtual_cpus: if ctx.virtual_cpus == 0 {
+            DEFAULT_VIRTUAL_CPUS
+        } else {
+            ctx.virtual_cpus
+        },
+        timezone: if ctx.timezone.is_empty() {
+            DEFAULT_TIMEZONE.to_string()
+        } else {
+            ctx.timezone
+        },
+        locale: if ctx.locale.is_empty() {
+            DEFAULT_LOCALE.to_string()
+        } else {
+            ctx.locale
+        },
     };
 
     let batch = execute_check_batch(
@@ -354,6 +375,21 @@ fn handle_replay(args: &ReplayArgs, backend: &dyn CliBackend) -> Result<i32> {
                     parent.granularity.clone()
                 }
             }),
+        virtual_cpus: if parent.virtual_cpus == 0 {
+            DEFAULT_VIRTUAL_CPUS
+        } else {
+            parent.virtual_cpus
+        },
+        timezone: if parent.timezone.is_empty() {
+            DEFAULT_TIMEZONE.to_string()
+        } else {
+            parent.timezone.clone()
+        },
+        locale: if parent.locale.is_empty() {
+            DEFAULT_LOCALE.to_string()
+        } else {
+            parent.locale.clone()
+        },
     };
 
     let rec = execute_single_run(&store, adapter.as_ref(), &req)?;
@@ -480,6 +516,21 @@ fn handle_fork(args: &ForkArgs, backend: &dyn CliBackend) -> Result<i32> {
                     parent.granularity.clone()
                 }
             }),
+        virtual_cpus: if parent.virtual_cpus == 0 {
+            DEFAULT_VIRTUAL_CPUS
+        } else {
+            parent.virtual_cpus
+        },
+        timezone: if parent.timezone.is_empty() {
+            DEFAULT_TIMEZONE.to_string()
+        } else {
+            parent.timezone.clone()
+        },
+        locale: if parent.locale.is_empty() {
+            DEFAULT_LOCALE.to_string()
+        } else {
+            parent.locale.clone()
+        },
     };
 
     let rec = execute_single_run(&store, adapter.as_ref(), &req)?;
@@ -777,6 +828,9 @@ EOF
                     target_kind: "pytest".to_string(),
                     preempt_on: "line".to_string(),
                     inputs_hash: "sha256:test".to_string(),
+                    virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                    timezone: DEFAULT_TIMEZONE.to_string(),
+                    locale: DEFAULT_LOCALE.to_string(),
                     adapter: Box::new(EchoConfigAdapter),
                 })
             }
@@ -837,6 +891,9 @@ EOF
         .unwrap();
         assert_eq!(captured_cfg["detectExternalIo"], true);
         assert_eq!(captured_cfg["failOnExternalIo"], true);
+        assert_eq!(captured_cfg["virtualCpus"], 4);
+        assert_eq!(captured_cfg["timezone"], "UTC");
+        assert_eq!(captured_cfg["locale"], "ROOT");
         assert_eq!(
             captured_cfg["faultInject"],
             serde_json::json!(["net-error", "proc-latency"])
@@ -968,6 +1025,9 @@ EOF
             fail_on_external_io: false,
             fault_inject: vec![],
             granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
         };
         let mut ls_writer = BrokenPipeAfter {
             remaining_bytes: 20,

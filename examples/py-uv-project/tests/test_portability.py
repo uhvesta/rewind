@@ -1,0 +1,461 @@
+"""Cross-host portability, granularity, watchdog progress, selector polling, and worker delegation tests."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import os
+import selectors
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from pathlib import Path
+
+import pytest
+
+from rewindpy._orig import orig_cpu_count, orig_monotonic, orig_sleep
+from rewindpy.protocol import WorkerConfig, read_worker_config
+from rewindpy.runtime import RewindSession
+from rewindpy.scheduler import get_active_scheduler
+from rewindpy.worker import _build_target_callable
+
+
+def _find_rewindpy_bin() -> str:
+    found = shutil.which("rewindpy")
+    if found:
+        return found
+    repo_root = Path(__file__).resolve().parents[3]
+    for profile in ("release", "debug"):
+        cand = repo_root / "target" / profile / "rewindpy"
+        if cand.is_file():
+            return str(cand)
+    pytest.skip("rewindpy CLI binary not built")
+
+
+def test_worker_config_parses_portability_fields(tmp_path: Path) -> None:
+    cfg_default = tmp_path / "default.worker_config.json"
+    cfg_default.write_text(
+        json.dumps(
+            {
+                "runId": "r1",
+                "runDir": str(tmp_path / "r1"),
+                "target": "tests/test_counter.py",
+            }
+        ),
+        encoding="utf-8",
+    )
+    parsed_def = read_worker_config(cfg_default)
+    assert parsed_def.virtual_cpus == 4
+    assert parsed_def.timezone == "UTC"
+    assert parsed_def.locale == "ROOT"
+    assert parsed_def.granularity == "full"
+
+    cfg_custom = tmp_path / "custom.worker_config.json"
+    cfg_custom.write_text(
+        json.dumps(
+            {
+                "runId": "r2",
+                "runDir": str(tmp_path / "r2"),
+                "target": "tests/test_counter.py",
+                "virtualCpus": 8,
+                "timezone": "America/New_York",
+                "locale": "en_US",
+                "granularity": "sync",
+            }
+        ),
+        encoding="utf-8",
+    )
+    parsed_custom = read_worker_config(cfg_custom)
+    assert parsed_custom.virtual_cpus == 8
+    assert parsed_custom.timezone == "America/New_York"
+    assert parsed_custom.locale == "en_US"
+    assert parsed_custom.granularity == "sync"
+
+
+def test_cross_host_portability_tz_and_vcpus_via_rewindpy_check(tmp_path: Path) -> None:
+    rewindpy_bin = _find_rewindpy_bin()
+    project_root = Path(__file__).resolve().parent.parent
+
+    target_script = tmp_path / "portability_target.py"
+    target_script.write_text(
+        """
+import concurrent.futures
+import datetime
+import os
+import time
+
+assert os.cpu_count() == 4, f"expected virtual_cpus=4, got {os.cpu_count()}"
+if hasattr(os, "process_cpu_count"):
+    assert os.process_cpu_count() == 4, f"expected process_cpu_count=4, got {os.process_cpu_count()}"
+
+assert time.timezone == 0, f"expected UTC time.timezone=0, got {time.timezone}"
+lt = time.localtime(time.time())
+assert lt.tm_zone == "UTC" or lt.tm_gmtoff == 0, f"unexpected localtime: {lt}"
+dt_offset = datetime.datetime.now().astimezone().utcoffset()
+assert dt_offset is not None and dt_offset.total_seconds() == 0, f"unexpected datetime offset: {dt_offset}"
+
+def work(x: int) -> int:
+    return x * 2 + int(time.monotonic_ns() > 0)
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=None) as pool:
+    assert pool._max_workers == 8, f"expected min(32, 4+4)=8, got {pool._max_workers}"
+    results = list(pool.map(work, range(6)))
+
+assert len(results) == 6
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    hashes: dict[str, str] = {}
+    for tz_label, tz_val in (("utc", "UTC"), ("tokyo", "Asia/Tokyo")):
+        store_dir = tmp_path / f"store-{tz_label}"
+        env = os.environ.copy()
+        env["TZ"] = tz_val
+        proc = subprocess.run(
+            [
+                rewindpy_bin,
+                "--python",
+                sys.executable,
+                "--runner",
+                "script",
+                "check",
+                "--store",
+                str(store_dir),
+                "--seeds",
+                "1",
+                "--seed",
+                "7",
+                "--keep-passing",
+                "1",
+                "--json",
+                str(target_script),
+            ],
+            cwd=str(project_root),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"rewindpy check failed under TZ={tz_val}:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        payload = json.loads(proc.stdout)
+        assert payload["failed"] == 0
+        assert payload["passed"] == 1
+        hashes[tz_label] = payload["retainedPassing"][0]["eventHash"]
+
+    assert hashes["utc"] == hashes["tokyo"]
+
+
+def test_tz_restored_on_session_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if get_active_scheduler() is not None:
+        pytest.skip("Already inside active RewindSession")
+
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+    if hasattr(time, "tzset"):
+        time.tzset()
+
+    observed_inside: dict[str, int] = {}
+
+    def fn() -> None:
+        observed_inside["timezone"] = time.timezone
+        observed_inside["cpu"] = os.cpu_count() or -1
+
+    res = RewindSession(
+        run_dir=tmp_path / "tz-restore",
+        mode="run",
+        seed=1,
+        virtual_cpus=6,
+        timezone="UTC",
+        include_paths=[Path(__file__).resolve().parent],
+        project_root=Path(__file__).resolve().parent.parent,
+    ).run(fn)
+    assert res.status == "pass"
+    assert observed_inside["timezone"] == 0
+    assert observed_inside["cpu"] == 6
+    assert os.environ.get("TZ") == "Asia/Tokyo"
+    assert os.cpu_count() == orig_cpu_count()
+
+
+def test_granularity_sync_skips_line_events(tmp_path: Path) -> None:
+    rewindpy_bin = _find_rewindpy_bin()
+    project_root = Path(__file__).resolve().parent.parent
+
+    target_script = tmp_path / "sync_target.py"
+    target_script.write_text(
+        """
+import threading
+
+lock = threading.Lock()
+items = []
+
+def worker(val: int) -> None:
+    x = val + 1
+    y = x * 2
+    with lock:
+        items.append(y)
+
+t1 = threading.Thread(target=worker, args=(1,))
+t2 = threading.Thread(target=worker, args=(2,))
+t1.start()
+t2.start()
+t1.join()
+t2.join()
+assert sorted(items) == [4, 6]
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    store_dir = tmp_path / "store-sync"
+    proc = subprocess.run(
+        [
+            rewindpy_bin,
+            "--python",
+            sys.executable,
+            "--runner",
+            "script",
+            "check",
+            "--store",
+            str(store_dir),
+            "--granularity",
+            "sync",
+            "--seeds",
+            "1",
+            "--seed",
+            "11",
+            "--keep-passing",
+            "1",
+            "--json",
+            str(target_script),
+        ],
+        cwd=str(project_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    payload = json.loads(proc.stdout)
+    assert payload["passed"] == 1
+    run_rec = payload["retainedPassing"][0]
+    assert run_rec["granularity"] == "sync"
+    run_id = run_rec["runId"]
+
+    events_path = store_dir / run_id / "events.jsonl"
+    events = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert not any(ev["kind"] == "STEP" and ev["op"] == "line" for ev in events)
+    assert any(ev["kind"] == "THREAD_CREATE" for ev in events)
+    assert any(ev["kind"] == "SYNC_ACQUIRE" for ev in events)
+
+
+def test_watchdog_allows_cpu_bound_python_and_normalizes_c_blocking(tmp_path: Path) -> None:
+    if get_active_scheduler() is not None:
+        pytest.skip("Already inside active RewindSession")
+
+    project_root = Path(__file__).resolve().parent.parent
+
+    def cpu_bound_loop() -> None:
+        deadline = orig_monotonic() + 0.25
+        acc = 0
+        while orig_monotonic() < deadline:
+            acc = (acc * 1664525 + 1013904223) & 0xFFFFFFFF
+        assert acc >= 0
+
+    cpu_res = RewindSession(
+        run_dir=tmp_path / "cpu-bound",
+        mode="run",
+        seed=0,
+        include_paths=[Path(__file__).resolve().parent],
+        project_root=project_root,
+        unmanaged_block_ms=100,
+        exit_on_hang=False,
+    ).run(cpu_bound_loop)
+    assert cpu_res.status == "pass", f"CPU-bound loop falsely failed: {cpu_res.failure}"
+
+    def real_c_block() -> None:
+        orig_sleep(0.35)
+
+    block_dir = tmp_path / "c-block"
+    block_res = RewindSession(
+        run_dir=block_dir,
+        mode="run",
+        seed=0,
+        include_paths=[Path(__file__).resolve().parent],
+        project_root=project_root,
+        unmanaged_block_ms=100,
+        exit_on_hang=False,
+    ).run(real_c_block)
+    assert block_res.status == "unmanaged_error"
+    assert block_res.failure is not None
+    assert block_res.failure.kind == "unmanaged_blocking"
+
+    events = [
+        json.loads(line)
+        for line in (block_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    unmanaged_evs = [ev for ev in events if ev["kind"] == "UNMANAGED"]
+    assert len(unmanaged_evs) == 1
+    assert unmanaged_evs[0]["detail"] == "blocked"
+
+
+def test_zero_sleep_perf_counter_and_monotonic_advance(tmp_path: Path) -> None:
+    if get_active_scheduler() is not None:
+        pytest.skip("Already inside active RewindSession")
+
+    project_root = Path(__file__).resolve().parent.parent
+    observed: list[tuple[float, float, int, int, float, float, int, int]] = []
+
+    def measure() -> None:
+        p1 = time.perf_counter()
+        p2 = time.perf_counter()
+        pn1 = time.perf_counter_ns()
+        pn2 = time.perf_counter_ns()
+        m1 = time.monotonic()
+        m2 = time.monotonic()
+        mn1 = time.monotonic_ns()
+        mn2 = time.monotonic_ns()
+        assert p2 > p1
+        assert pn2 - pn1 == 1_000
+        assert m2 > m1
+        assert mn2 - mn1 == 1_000
+        observed.append((p1, p2, pn1, pn2, m1, m2, mn1, mn2))
+
+    r1 = RewindSession(
+        run_dir=tmp_path / "clk-1",
+        mode="run",
+        seed=5,
+        include_paths=[Path(__file__).resolve().parent],
+        project_root=project_root,
+    ).run(measure)
+    r2 = RewindSession(
+        run_dir=tmp_path / "clk-2",
+        mode="run",
+        seed=5,
+        include_paths=[Path(__file__).resolve().parent],
+        project_root=project_root,
+    ).run(measure)
+    assert r1.status == "pass"
+    assert r2.status == "pass"
+    assert r1.event_hash == r2.event_hash
+    assert len(observed) == 2
+    assert observed[0] == observed[1]
+
+
+def test_cooperative_selector_polling_no_deadlock(tmp_path: Path) -> None:
+    if get_active_scheduler() is not None:
+        pytest.skip("Already inside active RewindSession")
+
+    project_root = Path(__file__).resolve().parent.parent
+
+    def exercise() -> None:
+        s_read, s_write = socket.socketpair()
+        try:
+            s_read.setblocking(False)
+            received: list[bytes] = []
+
+            def server_waiter() -> None:
+                with selectors.DefaultSelector() as sel:
+                    sel.register(s_read, selectors.EVENT_READ)
+                    ready = sel.select(timeout=2.0)
+                    assert len(ready) == 1
+                    received.append(s_read.recv(16))
+
+            t = threading.Thread(target=server_waiter)
+            t.start()
+            time.sleep(0.05)
+            s_write.sendall(b"ping")
+            t.join(timeout=2.0)
+            assert not t.is_alive()
+            assert received == [b"ping"]
+        finally:
+            s_read.close()
+            s_write.close()
+
+    res = RewindSession(
+        run_dir=tmp_path / "selector-coop",
+        mode="run",
+        seed=3,
+        include_paths=[Path(__file__).resolve().parent],
+        project_root=project_root,
+        unmanaged_block_ms=1000,
+    ).run(exercise)
+    assert res.status == "pass", f"Selector polling failed: {res.failure}"
+
+
+def test_worker_delegates_unittest_and_async_targets(tmp_path: Path) -> None:
+    if get_active_scheduler() is not None:
+        pytest.skip("Already inside active RewindSession")
+
+    unittest_file = tmp_path / "test_ut_sample.py"
+    unittest_file.write_text(
+        """
+import unittest
+
+class SampleCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.value = 42
+
+    def tearDown(self) -> None:
+        self.value = 0
+
+    def test_setup_ran(self) -> None:
+        assert self.value == 42
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    cfg = WorkerConfig(
+        run_id="ut-1",
+        run_dir=tmp_path / "ut-run",
+        mode="run",
+        strategy="pct",
+        seed=0,
+        depth=3,
+        max_steps=10_000,
+        timeout_virtual_ns=10_000_000_000,
+        fork_from_step=None,
+        parent_schedule_path=None,
+        parent_events_path=None,
+        target=f"{unittest_file}::SampleCase::test_setup_ran",
+        target_kind="pytest",
+        preempt_on="line",
+        debug=False,
+        unmanaged_block_ms=2000,
+        project_root=tmp_path,
+    )
+    target_fn, _ = _build_target_callable(cfg, tmp_path)
+    # Delegated to pytest.main(...) rather than calling cls().method() directly
+    assert target_fn.__name__ == "run_pytest_node"
+    target_fn()
+
+    async_file = tmp_path / "test_async_sample.py"
+    async_file.write_text(
+        """
+async def test_async_fn() -> None:
+    assert 1 + 1 == 2
+""".lstrip(),
+        encoding="utf-8",
+    )
+    async_cfg = WorkerConfig(
+        run_id="async-1",
+        run_dir=tmp_path / "async-run",
+        mode="run",
+        strategy="pct",
+        seed=0,
+        depth=3,
+        max_steps=10_000,
+        timeout_virtual_ns=10_000_000_000,
+        fork_from_step=None,
+        parent_schedule_path=None,
+        parent_events_path=None,
+        target=f"{async_file}::test_async_fn",
+        target_kind="pytest",
+        preempt_on="line",
+        debug=False,
+        unmanaged_block_ms=2000,
+        project_root=tmp_path,
+    )
+    async_fn, _ = _build_target_callable(async_cfg, tmp_path)
+    assert async_fn.__name__ == "run_pytest_node"

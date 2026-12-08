@@ -31,11 +31,13 @@ class RewindMonitor:
         scheduler: RewindScheduler,
         *,
         preempt_on: str = "line",
+        granularity: str = "full",
         include_paths: list[str | Path] | None = None,
         project_root: str | Path | None = None,
     ) -> None:
         self.scheduler = scheduler
         self.preempt_on = preempt_on
+        self.granularity = str(granularity or "full").strip().lower()
         self.project_root = os.path.abspath(os.fspath(project_root)) if project_root else None
         self.include_paths = tuple(os.path.abspath(os.fspath(p)) for p in (include_paths or ()))
         self._tool_id: int | None = None
@@ -164,6 +166,8 @@ class RewindMonitor:
             self._in_callback.discard(ident)
 
     def start(self) -> None:
+        if self.granularity == "sync":
+            return
         m = sys.monitoring
         chosen_id: int | None = None
         for candidate in (4, 5, 3, 2, 1, 0):

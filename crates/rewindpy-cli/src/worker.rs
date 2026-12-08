@@ -1,6 +1,7 @@
 use anyhow::Result;
 use rewind_core::prng::SplitMix64;
 use rewind_core::runner::{RunRequest, WorkerAdapter, WorkerCommand};
+use rewind_core::schema::{DEFAULT_LOCALE, DEFAULT_TIMEZONE};
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -31,10 +32,27 @@ impl WorkerAdapter for PythonWorker {
             .unwrap_or_default();
 
         let py_hash_seed = SplitMix64::python_hash_seed(req.seed).to_string();
+        let tz = if req.timezone.is_empty() {
+            DEFAULT_TIMEZONE
+        } else {
+            req.timezone.as_str()
+        };
+        let locale = if req.locale.is_empty() {
+            DEFAULT_LOCALE
+        } else {
+            req.locale.as_str()
+        };
+        let lc_all = if locale.eq_ignore_ascii_case("ROOT") || locale == "C" {
+            "C"
+        } else {
+            locale
+        };
 
         let mut env_vars = vec![
             ("PYTHONHASHSEED".to_string(), py_hash_seed),
             ("PYTHONUNBUFFERED".to_string(), "1".to_string()),
+            ("TZ".to_string(), tz.to_string()),
+            ("LC_ALL".to_string(), lc_all.to_string()),
         ];
         if !pythonpath.is_empty() {
             env_vars.push(("PYTHONPATH".to_string(), pythonpath));
@@ -81,18 +99,24 @@ mod tests {
             fail_on_external_io: false,
             fault_inject: Vec::new(),
             granularity: "full".to_string(),
+            virtual_cpus: 4,
+            timezone: "UTC".to_string(),
+            locale: "ROOT".to_string(),
         };
         let cmd = worker
             .build_command(&req, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
             .unwrap();
         assert_eq!(cmd.program, "/tmp/.venv/bin/python");
         assert_eq!(cmd.args, vec!["-m", "rewindpy.worker"]);
-        let hs = cmd
-            .env
-            .iter()
-            .find(|(k, _)| k == "PYTHONHASHSEED")
-            .map(|(_, v)| v.as_str())
-            .unwrap();
-        assert_eq!(hs, "1167460305");
+        let env_val = |key: &str| {
+            cmd.env
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+                .unwrap()
+        };
+        assert_eq!(env_val("PYTHONHASHSEED"), "1167460305");
+        assert_eq!(env_val("TZ"), "UTC");
+        assert_eq!(env_val("LC_ALL"), "C");
     }
 }

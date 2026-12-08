@@ -161,6 +161,17 @@ rewind { tier.set("fast") }
 
 ---
 
+## Cross-Host Portability
+
+For a given `(seed, inputsHash)`, Rewind guarantees an **identical `eventHash`** across machines by normalizing host-dependent runtime parameters:
+
+- **Fixed virtual host defaults**: `virtualCpus = 4` (`Runtime.availableProcessors()`, `ForkJoinPool.commonPool()`), `timezone = "UTC"` (`TZ`, `-Duser.timezone`, `ZoneId.systemDefault()`, `TimeZone.getDefault()`, `Clock.systemDefaultZone()`), and `locale = "ROOT"` / `"C"` (`LC_ALL`, `-Duser.language`, `-Duser.country`, `Locale.getDefault()`).
+- **Recorded & hashed**: `virtualCpus`, `timezone`, and `locale` are recorded in each run's `run.json` and hashed into `inputsHash`, so matching `(seed, inputsHash)` pairs share identical virtual host parameters.
+- **Cross-host `replay`**: Running `rewindjvm replay <RUN_ID>` or `rewindpy replay <RUN_ID>` against a copied `.rewind/runs/<RUN_ID>` / `.rewind-rt/runs/<RUN_ID>` directory reproduces the exact schedule and `eventHash` on another host.
+- **Limits**: Portability requires the same runtime version (JDK / Python) and identical dependency lockfile / classpath bytes (`uv.lock` / jars & classes); uninstrumented host syscalls or external network/filesystem I/O remain outside the deterministic boundary.
+
+---
+
 ## Performance (10-Core Apple Silicon, 50 Schedules)
 
 | Target | 50 Schedules (Fixed) | 50 Schedules (Buggy + Deciding-Step Search) | Virtual-Clock Speedup (`timeout`) |

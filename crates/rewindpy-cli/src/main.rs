@@ -6,9 +6,11 @@ use clap::{Args, Parser};
 use project::{classify_target_kind, discover_project, PreemptOn, RunnerMode};
 use rewind_cli_common::cli::{CheckArgs, RewindCli};
 use rewind_cli_common::commands::{run_cli, CliBackend, ResolvedRunContext};
-use rewind_core::hash::hash_python_inputs;
+use rewind_core::hash::hash_python_inputs_with_host;
 use rewind_core::runner::WorkerAdapter;
-use rewind_core::schema::{RunRecord, RuntimeKind};
+use rewind_core::schema::{
+    RunRecord, RuntimeKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+};
 use std::path::PathBuf;
 use worker::PythonWorker;
 
@@ -62,13 +64,16 @@ impl CliBackend for PythonBackend {
             PreemptOn::Instruction => "instruction".to_string(),
         };
 
-        let inputs_hash = hash_python_inputs(
+        let inputs_hash = hash_python_inputs_with_host(
             &proj.project_root,
             &proj.python_version,
             &target,
             args.max_steps,
             timeout_virtual_ns,
             &[target_kind.clone(), preempt_on.clone()],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
         )?;
 
         let adapter = PythonWorker {
@@ -84,6 +89,9 @@ impl CliBackend for PythonBackend {
             target_kind,
             preempt_on,
             inputs_hash,
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
             adapter: Box::new(adapter),
         })
     }

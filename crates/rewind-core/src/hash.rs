@@ -1,4 +1,4 @@
-use crate::schema::RuntimeKind;
+use crate::schema::{RuntimeKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS};
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -48,6 +48,9 @@ fn feed_common_header(
     target: &str,
     max_steps: u64,
     timeout_virtual_ns: u64,
+    virtual_cpus: u32,
+    timezone: &str,
+    locale: &str,
 ) {
     hasher.update(b"rewind-inputs-v1\0");
     hasher.update(runtime.to_string().as_bytes());
@@ -59,6 +62,13 @@ fn feed_common_header(
     hasher.update(max_steps.to_le_bytes());
     hasher.update(b"\0");
     hasher.update(timeout_virtual_ns.to_le_bytes());
+    hasher.update(b"\0");
+    hasher.update(b"host\0");
+    hasher.update(virtual_cpus.to_le_bytes());
+    hasher.update(b"\0");
+    hasher.update(timezone.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(locale.as_bytes());
     hasher.update(b"\0");
 }
 
@@ -79,6 +89,31 @@ pub fn hash_python_inputs(
     max_steps: u64,
     timeout_virtual_ns: u64,
     extra_args: &[String],
+) -> Result<String> {
+    hash_python_inputs_with_host(
+        project_root,
+        runtime_version,
+        target,
+        max_steps,
+        timeout_virtual_ns,
+        extra_args,
+        DEFAULT_VIRTUAL_CPUS,
+        DEFAULT_TIMEZONE,
+        DEFAULT_LOCALE,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hash_python_inputs_with_host(
+    project_root: &Path,
+    runtime_version: &str,
+    target: &str,
+    max_steps: u64,
+    timeout_virtual_ns: u64,
+    extra_args: &[String],
+    virtual_cpus: u32,
+    timezone: &str,
+    locale: &str,
 ) -> Result<String> {
     let mut files: Vec<(String, PathBuf)> = Vec::new();
 
@@ -124,6 +159,9 @@ pub fn hash_python_inputs(
         target,
         max_steps,
         timeout_virtual_ns,
+        virtual_cpus,
+        timezone,
+        locale,
     );
     for arg in extra_args {
         hasher.update(b"arg\0");
@@ -148,6 +186,33 @@ pub fn hash_jvm_inputs(
     max_steps: u64,
     timeout_virtual_ns: u64,
     jvm_args: &[String],
+) -> Result<String> {
+    hash_jvm_inputs_with_host(
+        agent_jar,
+        classpath_entries,
+        runtime_version,
+        target,
+        max_steps,
+        timeout_virtual_ns,
+        jvm_args,
+        DEFAULT_VIRTUAL_CPUS,
+        DEFAULT_TIMEZONE,
+        DEFAULT_LOCALE,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hash_jvm_inputs_with_host(
+    agent_jar: &Path,
+    classpath_entries: &[PathBuf],
+    runtime_version: &str,
+    target: &str,
+    max_steps: u64,
+    timeout_virtual_ns: u64,
+    jvm_args: &[String],
+    virtual_cpus: u32,
+    timezone: &str,
+    locale: &str,
 ) -> Result<String> {
     let agent_digest = hash_file_sha256(agent_jar)
         .with_context(|| format!("failed to hash agent jar {}", agent_jar.display()))?;
@@ -199,6 +264,9 @@ pub fn hash_jvm_inputs(
         target,
         max_steps,
         timeout_virtual_ns,
+        virtual_cpus,
+        timezone,
+        locale,
     );
     hasher.update(b"agent\0");
     hasher.update(agent_digest);
@@ -298,7 +366,7 @@ mod tests {
         fs::write(&agent, b"jar-bytes-2").unwrap();
         let h3 = hash_jvm_inputs(
             &agent,
-            &[classes],
+            std::slice::from_ref(&classes),
             "17.0.5",
             "CounterTest#test",
             1000,
@@ -307,5 +375,50 @@ mod tests {
         )
         .unwrap();
         assert_ne!(h2, h3);
+
+        let h_cpus = hash_jvm_inputs_with_host(
+            &agent,
+            std::slice::from_ref(&classes),
+            "17.0.5",
+            "CounterTest#test",
+            1000,
+            30_000,
+            &[],
+            8,
+            "UTC",
+            "ROOT",
+        )
+        .unwrap();
+        assert_ne!(h3, h_cpus);
+
+        let h_tz = hash_jvm_inputs_with_host(
+            &agent,
+            std::slice::from_ref(&classes),
+            "17.0.5",
+            "CounterTest#test",
+            1000,
+            30_000,
+            &[],
+            4,
+            "Asia/Tokyo",
+            "ROOT",
+        )
+        .unwrap();
+        assert_ne!(h3, h_tz);
+
+        let h_loc = hash_jvm_inputs_with_host(
+            &agent,
+            std::slice::from_ref(&classes),
+            "17.0.5",
+            "CounterTest#test",
+            1000,
+            30_000,
+            &[],
+            4,
+            "UTC",
+            "en_US",
+        )
+        .unwrap();
+        assert_ne!(h3, h_loc);
     }
 }

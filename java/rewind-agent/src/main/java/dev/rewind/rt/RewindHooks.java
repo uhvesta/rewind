@@ -20,9 +20,11 @@ import java.time.ZonedDateTime;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Random;
+import java.util.TimeZone;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
@@ -860,7 +862,52 @@ public final class RewindHooks {
     }
 
     public static Clock clockSystemDefaultZone() {
-        return new RewindClock(ZoneId.systemDefault());
+        if (RewindScheduler.isActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            return new RewindClock(sched != null ? sched.getVirtualZoneId() : ZoneId.of("UTC"));
+        }
+        return Clock.systemDefaultZone();
+    }
+
+    public static int availableProcessors() {
+        if (RewindScheduler.isActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            return sched != null ? sched.getVirtualCpus() : 4;
+        }
+        return Runtime.getRuntime().availableProcessors();
+    }
+
+    public static int availableProcessors(Runtime r) {
+        if (RewindScheduler.isActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            return sched != null ? sched.getVirtualCpus() : 4;
+        }
+        return (r != null ? r : Runtime.getRuntime()).availableProcessors();
+    }
+
+    public static ZoneId zoneIdSystemDefault() {
+        if (RewindScheduler.isActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            return sched != null ? sched.getVirtualZoneId() : ZoneId.of("UTC");
+        }
+        return ZoneId.systemDefault();
+    }
+
+    public static TimeZone timeZoneGetDefault() {
+        if (RewindScheduler.isActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            ZoneId zone = sched != null ? sched.getVirtualZoneId() : ZoneId.of("UTC");
+            return TimeZone.getTimeZone(zone);
+        }
+        return TimeZone.getDefault();
+    }
+
+    public static Locale localeGetDefault() {
+        if (RewindScheduler.isActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            return sched != null ? sched.getVirtualLocale() : Locale.ROOT;
+        }
+        return Locale.getDefault();
     }
 
     public static Clock clockSystem(ZoneId zone) {

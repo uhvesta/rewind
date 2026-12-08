@@ -884,6 +884,15 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "clockSystem", "(Ljava/time/ZoneId;)Ljava/time/Clock;", false);
                     }
                 }
+                if ("java/time/ZoneId".equals(owner) && "systemDefault".equals(name) && "()Ljava/time/ZoneId;".equals(desc)) {
+                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "zoneIdSystemDefault", "()Ljava/time/ZoneId;", false);
+                }
+                if ("java/util/TimeZone".equals(owner) && "getDefault".equals(name) && "()Ljava/util/TimeZone;".equals(desc)) {
+                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "timeZoneGetDefault", "()Ljava/util/TimeZone;", false);
+                }
+                if ("java/util/Locale".equals(owner) && "getDefault".equals(name) && "()Ljava/util/Locale;".equals(desc)) {
+                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "localeGetDefault", "()Ljava/util/Locale;", false);
+                }
                 if ("java/lang/Math".equals(owner) && "random".equals(name) && "()D".equals(desc)) {
                     return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "mathRandom", "()D", false);
                 }
@@ -916,6 +925,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
                 if ("hashCode".equals(name) && "()I".equals(desc)) {
                     return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "objectHashCode", "(Ljava/lang/Object;)I", false);
+                }
+                if ("java/lang/Runtime".equals(owner) && "availableProcessors".equals(name) && "()I".equals(desc)) {
+                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "availableProcessors", "(Ljava/lang/Runtime;)I", false);
                 }
                 if ("java/util/concurrent/CompletableFuture".equals(owner)) {
                     if ("get".equals(name) && "()Ljava/lang/Object;".equals(desc)) {
@@ -1063,6 +1075,26 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "clockSystem", "(Ljava/time/ZoneId;)Ljava/time/Clock;", false);
                     return;
                 }
+            }
+            if (opcode == Opcodes.INVOKEVIRTUAL && "java/lang/Runtime".equals(owner)
+                    && "availableProcessors".equals(name) && "()I".equals(descriptor)) {
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "availableProcessors", "(Ljava/lang/Runtime;)I", false);
+                return;
+            }
+            if (opcode == Opcodes.INVOKESTATIC && "java/time/ZoneId".equals(owner)
+                    && "systemDefault".equals(name) && "()Ljava/time/ZoneId;".equals(descriptor)) {
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "zoneIdSystemDefault", "()Ljava/time/ZoneId;", false);
+                return;
+            }
+            if (opcode == Opcodes.INVOKESTATIC && "java/util/TimeZone".equals(owner)
+                    && "getDefault".equals(name) && "()Ljava/util/TimeZone;".equals(descriptor)) {
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "timeZoneGetDefault", "()Ljava/util/TimeZone;", false);
+                return;
+            }
+            if (opcode == Opcodes.INVOKESTATIC && "java/util/Locale".equals(owner)
+                    && "getDefault".equals(name) && "()Ljava/util/Locale;".equals(descriptor)) {
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "localeGetDefault", "()Ljava/util/Locale;", false);
+                return;
             }
 
             // ForkJoinPool.commonPool() -> cooperative shared RewindForkJoinPool
