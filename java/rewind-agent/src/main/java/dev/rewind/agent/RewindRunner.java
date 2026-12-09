@@ -85,16 +85,25 @@ public final class RewindRunner {
             failure = unwrap(t);
             failure.printStackTrace(System.err);
         } finally {
-            if (sched != null) {
+            int exitCode = endSessionSafely(sched, failure);
+            System.out.flush();
+            System.err.flush();
+            Runtime.getRuntime().halt(exitCode);
+        }
+    }
+
+    static int endSessionSafely(RewindScheduler sched, Throwable failure) {
+        int exitCode = failure == null ? 0 : 1;
+        if (sched != null) {
+            try {
                 SessionResult result = sched.endSession(failure);
-                System.out.flush();
-                System.err.flush();
-                Runtime.getRuntime().halt(result.exitCode);
+                if (result != null) {
+                    exitCode = result.exitCode;
+                }
+            } catch (Throwable ignored) {
             }
         }
-        System.out.flush();
-        System.err.flush();
-        Runtime.getRuntime().halt(failure == null ? 0 : 1);
+        return exitCode;
     }
 
     static void runTarget(String target, String targetKind) throws Throwable {

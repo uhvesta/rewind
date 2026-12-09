@@ -3,11 +3,13 @@ package dev.rewind.agent;
 import dev.rewind.rt.RewindCountDownLatch;
 import dev.rewind.rt.RewindDate;
 import dev.rewind.rt.RewindDelayQueue;
+import dev.rewind.rt.RewindExecutor;
 import dev.rewind.rt.RewindHooks;
 import dev.rewind.rt.RewindLinkedBlockingDeque;
 import dev.rewind.rt.RewindPhaser;
 import dev.rewind.rt.RewindPriorityBlockingQueue;
 import dev.rewind.rt.RewindReentrantReadWriteLock;
+import dev.rewind.rt.RewindScheduledThreadPoolExecutor;
 import dev.rewind.rt.RewindScheduler;
 import dev.rewind.rt.RewindThread;
 import dev.rewind.rt.RewindThreadPoolExecutor;
@@ -57,12 +59,14 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.Phaser;
 import java.util.concurrent.RecursiveTask;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.IntFunction;
 import java.util.function.IntSupplier;
 import java.util.function.LongFunction;
 import java.util.function.ToIntFunction;
@@ -111,7 +115,7 @@ class HardeningAgentTest {
         Throwable err = null;
         try {
             long baseMs = RewindHooks.currentTimeMillis();
-            assertEquals(1_700_000_000_000L, baseMs);
+            assertEquals(1_770_000_000_000L, baseMs);
 
             Instant t0 = (Instant) sample.getMethod("directInstantNow").invoke(null);
             Clock utc = (Clock) sample.getMethod("directSystemUTC").invoke(null);
@@ -1707,9 +1711,9 @@ class HardeningAgentTest {
         try {
             long startNano = sample.getField("START_NANO").getLong(null);
             long startMs = sample.getField("START_MS").getLong(null);
-            // Virtual clock starts near 1_000_000_000L ns and BASE_EPOCH_MS (1_700_000_000_000L)
+            // Virtual clock starts near 1_000_000_000L ns and BASE_EPOCH_MS (1_770_000_000_000L)
             assertTrue(startNano >= 1_000_000_000L && startNano < 2_000_000_000L, "Expected virtual START_NANO, got " + startNano);
-            assertEquals(1_700_000_000_000L, startMs);
+            assertEquals(1_770_000_000_000L, startMs);
 
             sched.sleep(25L, 0, "HardeningAgentTest.java:1");
             long elapsed = (long) sample.getMethod("elapsedNanos").invoke(null);
@@ -1987,23 +1991,23 @@ class HardeningAgentTest {
             assertEquals(1, (int) sample.getMethod("phaserPhase", Phaser.class).invoke(null, phaser));
             assertEquals(1, phaseFn.applyAsInt(phaser));
 
-            // BASE_EPOCH_MS = 1_700_000_000_000L => 2023-11-14T22:13:20Z
+            // BASE_EPOCH_MS = 1_770_000_000_000L => 2026-02-02T02:40:00Z
             LocalDate utcDate = (LocalDate) sample.getMethod("localDateNowZone", ZoneId.class).invoke(null, ZoneOffset.UTC);
-            LocalDate plus2Date = (LocalDate) sample.getMethod("localDateNowZone", ZoneId.class).invoke(null, ZoneOffset.ofHours(2));
+            LocalDate minus3Date = (LocalDate) sample.getMethod("localDateNowZone", ZoneId.class).invoke(null, ZoneOffset.ofHours(-3));
             LocalDateTime utcDateTime = (LocalDateTime) sample.getMethod("localDateTimeNowZone", ZoneId.class).invoke(null, ZoneOffset.UTC);
             OffsetDateTime utcOffset = (OffsetDateTime) sample.getMethod("offsetDateTimeNowZone", ZoneId.class).invoke(null, ZoneOffset.UTC);
             ZonedDateTime utcZoned = (ZonedDateTime) sample.getMethod("zonedDateTimeNowZone", ZoneId.class).invoke(null, ZoneOffset.UTC);
-            assertEquals(LocalDate.of(2023, 11, 14), utcDate);
-            assertEquals(LocalDate.of(2023, 11, 15), plus2Date);
-            assertEquals(LocalDateTime.of(2023, 11, 14, 22, 13, 20), utcDateTime.withNano(0));
-            assertEquals(LocalDate.of(2023, 11, 14), utcOffset.toLocalDate());
-            assertEquals(LocalDate.of(2023, 11, 14), utcZoned.toLocalDate());
+            assertEquals(LocalDate.of(2026, 2, 2), utcDate);
+            assertEquals(LocalDate.of(2026, 2, 1), minus3Date);
+            assertEquals(LocalDateTime.of(2026, 2, 2, 2, 40, 0), utcDateTime.withNano(0));
+            assertEquals(LocalDate.of(2026, 2, 2), utcOffset.toLocalDate());
+            assertEquals(LocalDate.of(2026, 2, 2), utcZoned.toLocalDate());
             assertNotNull(sample.getMethod("localDateNow").invoke(null));
 
             // Advancing virtual time by 2s advances LocalDateTime/OffsetDateTime/ZonedDateTime deterministically
             sched.sleep(2_000L, 0, "HardeningAgentTest.java:1960");
             LocalDateTime afterSleep = (LocalDateTime) sample.getMethod("localDateTimeNowZone", ZoneId.class).invoke(null, ZoneOffset.UTC);
-            assertTrue(!afterSleep.isBefore(LocalDateTime.of(2023, 11, 14, 22, 13, 22)));
+            assertTrue(!afterSleep.isBefore(LocalDateTime.of(2026, 2, 2, 2, 40, 2)));
         } catch (Throwable t) {
             err = t;
             throw t;
@@ -2312,5 +2316,130 @@ class HardeningAgentTest {
         timeoutCw.visitEnd();
         assertNotNull(transformer.transform(null, HardeningAgentTest.class.getClassLoader(),
                 "org/junit/jupiter/api/AssertTimeoutPreemptively", null, null, timeoutCw.toByteArray()));
+    }
+
+    private static void emitFactoryRefMethod(
+            ClassWriter cw,
+            String methodName,
+            String returnDesc,
+            String samMethodName,
+            String samErasureDesc,
+            String samInstantiatedDesc,
+            String targetMethodName,
+            String targetMethodDesc) {
+        Handle metafactory = new Handle(
+                Opcodes.H_INVOKESTATIC,
+                "java/lang/invoke/LambdaMetafactory",
+                "metafactory",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;"
+                        + "Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;"
+                        + "Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+                false);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                methodName, "()" + returnDesc, null, null);
+        mv.visitCode();
+        mv.visitInvokeDynamicInsn(
+                samMethodName,
+                "()" + returnDesc,
+                metafactory,
+                Type.getMethodType(samErasureDesc),
+                new Handle(Opcodes.H_INVOKESTATIC, "java/util/concurrent/Executors", targetMethodName, targetMethodDesc, false),
+                Type.getMethodType(samInstantiatedDesc));
+        mv.visitInsn(Opcodes.ARETURN);
+        mv.visitMaxs(1, 0);
+        mv.visitEnd();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void executorsFactoryMethodReferencesRewriteToRewindHooks(@TempDir Path dir) throws Exception {
+        String binName = "sample.ExecutorsMethodRefs";
+        String intName = binName.replace('.', '/');
+
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, intName, null, "java/lang/Object", null);
+
+        emitFactoryRefMethod(cw, "cachedRef", "Ljava/util/function/Supplier;", "get",
+                "()Ljava/lang/Object;", "()Ljava/util/concurrent/ExecutorService;",
+                "newCachedThreadPool", "()Ljava/util/concurrent/ExecutorService;");
+        emitFactoryRefMethod(cw, "fixedRef", "Ljava/util/function/IntFunction;", "apply",
+                "(I)Ljava/lang/Object;", "(I)Ljava/util/concurrent/ExecutorService;",
+                "newFixedThreadPool", "(I)Ljava/util/concurrent/ExecutorService;");
+        emitFactoryRefMethod(cw, "singleRef", "Ljava/util/function/Supplier;", "get",
+                "()Ljava/lang/Object;", "()Ljava/util/concurrent/ExecutorService;",
+                "newSingleThreadExecutor", "()Ljava/util/concurrent/ExecutorService;");
+        emitFactoryRefMethod(cw, "scheduledRef", "Ljava/util/function/IntFunction;", "apply",
+                "(I)Ljava/lang/Object;", "(I)Ljava/util/concurrent/ScheduledExecutorService;",
+                "newScheduledThreadPool", "(I)Ljava/util/concurrent/ScheduledExecutorService;");
+        emitFactoryRefMethod(cw, "singleScheduledRef", "Ljava/util/function/Supplier;", "get",
+                "()Ljava/lang/Object;", "()Ljava/util/concurrent/ScheduledExecutorService;",
+                "newSingleThreadScheduledExecutor", "()Ljava/util/concurrent/ScheduledExecutorService;");
+        emitFactoryRefMethod(cw, "virtualRef", "Ljava/util/function/Supplier;", "get",
+                "()Ljava/lang/Object;", "()Ljava/util/concurrent/ExecutorService;",
+                "newVirtualThreadPerTaskExecutor", "()Ljava/util/concurrent/ExecutorService;");
+        cw.visitEnd();
+
+        RewindClassTransformer transformer = new RewindClassTransformer();
+        byte[] transformed = transformer.transform(
+                null, HardeningAgentTest.class.getClassLoader(), intName, null, null, cw.toByteArray());
+        assertNotNull(transformed);
+        Class<?> sample = defineClass(binName, transformed, HardeningAgentTest.class.getClassLoader());
+
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("executors-method-refs");
+        cfg.seed = 313L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        List<ExecutorService> toShutdown = new ArrayList<>();
+        try {
+            Supplier<ExecutorService> cachedRef = (Supplier<ExecutorService>) sample.getMethod("cachedRef").invoke(null);
+            IntFunction<ExecutorService> fixedRef = (IntFunction<ExecutorService>) sample.getMethod("fixedRef").invoke(null);
+            Supplier<ExecutorService> singleRef = (Supplier<ExecutorService>) sample.getMethod("singleRef").invoke(null);
+            IntFunction<ScheduledExecutorService> scheduledRef =
+                    (IntFunction<ScheduledExecutorService>) sample.getMethod("scheduledRef").invoke(null);
+            Supplier<ScheduledExecutorService> singleScheduledRef =
+                    (Supplier<ScheduledExecutorService>) sample.getMethod("singleScheduledRef").invoke(null);
+            Supplier<ExecutorService> virtualRef = (Supplier<ExecutorService>) sample.getMethod("virtualRef").invoke(null);
+
+            ExecutorService cached = cachedRef.get();
+            ExecutorService fixed = fixedRef.apply(2);
+            ExecutorService single = singleRef.get();
+            ScheduledExecutorService scheduled = scheduledRef.apply(2);
+            ScheduledExecutorService singleScheduled = singleScheduledRef.get();
+            ExecutorService virtual = virtualRef.get();
+
+            toShutdown.addAll(List.of(cached, fixed, single, scheduled, singleScheduled, virtual));
+
+            assertInstanceOf(RewindThreadPoolExecutor.class, cached);
+            assertInstanceOf(RewindThreadPoolExecutor.class, fixed);
+            assertInstanceOf(RewindExecutor.class, single);
+            assertInstanceOf(RewindScheduledThreadPoolExecutor.class, scheduled);
+            assertInstanceOf(RewindScheduledThreadPoolExecutor.class, singleScheduled);
+            assertInstanceOf(RewindExecutor.class, virtual);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            for (ExecutorService es : toShutdown) {
+                es.shutdownNow();
+            }
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    @Test
+    void runnerEndSessionSafelySwallowsErrorsAndReturnsFallbackExitCode(@TempDir Path dir) throws Exception {
+        assertEquals(0, RewindRunner.endSessionSafely(null, null));
+        assertEquals(1, RewindRunner.endSessionSafely(null, new RuntimeException("boom")));
+
+        // An unstarted/already-ended scheduler whose endSession throws must not prevent halt exit code resolution
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("runner-safe-end");
+        cfg.seed = 414L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        assertEquals(0, RewindRunner.endSessionSafely(sched, null));
+        // Second endSession call returns cleanly or swallows any state error without throwing
+        assertDoesNotThrow(() -> RewindRunner.endSessionSafely(sched, new AssertionError("fail")));
+        assertEquals(1, RewindRunner.endSessionSafely(null, new AssertionError("fail")));
     }
 }

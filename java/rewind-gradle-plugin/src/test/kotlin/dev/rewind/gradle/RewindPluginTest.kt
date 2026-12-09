@@ -9,22 +9,14 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.util.jar.JarEntry
+import java.util.jar.JarFile
 import java.util.jar.JarOutputStream
 
 class RewindPluginTest {
 
-    @Test
-    fun `init script skips nested includeBuild and buildSrc`(@TempDir tempDir: File) {
-        val initScriptText = checkNotNull(
-            javaClass.classLoader.getResource("rewind-init.gradle.kts")
-        ) { "rewind-init.gradle.kts resource missing" }.readText()
-        val initScriptFile = File(tempDir, "rewind-init.gradle.kts").apply {
-            writeText(initScriptText)
-        }
-
-        val pluginJar = File(tempDir, "rewind-gradle-plugin.jar")
+    private fun buildPluginJar(target: File): File {
         val pluginClasspath = GradleRunner.create().withPluginClasspath().pluginClasspath
-        JarOutputStream(pluginJar.outputStream()).use { jarOut ->
+        JarOutputStream(target.outputStream()).use { jarOut ->
             val seen = HashSet<String>()
             for (entry in pluginClasspath) {
                 if (entry.isDirectory) {
@@ -36,9 +28,41 @@ class RewindPluginTest {
                             jarOut.closeEntry()
                         }
                     }
+                } else if (entry.isFile && entry.name.endsWith(".jar")) {
+                    JarFile(entry).use { srcJar ->
+                        val entries = srcJar.entries()
+                        while (entries.hasMoreElements()) {
+                            val srcEntry = entries.nextElement()
+                            val name = srcEntry.name
+                            if (srcEntry.isDirectory) continue
+                            if (name.startsWith("META-INF/")
+                                && (name.endsWith(".SF") || name.endsWith(".DSA") || name.endsWith(".RSA"))
+                            ) {
+                                continue
+                            }
+                            if (seen.add(name)) {
+                                jarOut.putNextEntry(JarEntry(name))
+                                srcJar.getInputStream(srcEntry).use { it.copyTo(jarOut) }
+                                jarOut.closeEntry()
+                            }
+                        }
+                    }
                 }
             }
         }
+        return target
+    }
+
+    @Test
+    fun `init script skips nested includeBuild and buildSrc`(@TempDir tempDir: File) {
+        val initScriptText = checkNotNull(
+            javaClass.classLoader.getResource("rewind-init.gradle.kts")
+        ) { "rewind-init.gradle.kts resource missing" }.readText()
+        val initScriptFile = File(tempDir, "rewind-init.gradle.kts").apply {
+            writeText(initScriptText)
+        }
+
+        val pluginJar = buildPluginJar(File(tempDir, "rewind-gradle-plugin.jar"))
 
         val projectDir = File(tempDir, "root-project").apply { mkdirs() }
 
@@ -749,23 +773,7 @@ class RewindPluginTest {
             writeText(initScriptText)
         }
 
-        val pluginJar = File(tempDir, "rewind-gradle-plugin.jar")
-        val pluginClasspath = GradleRunner.create().withPluginClasspath().pluginClasspath
-        JarOutputStream(pluginJar.outputStream()).use { jarOut ->
-            val seen = HashSet<String>()
-            for (entry in pluginClasspath) {
-                if (entry.isDirectory) {
-                    entry.walkTopDown().filter { it.isFile }.forEach { file ->
-                        val relPath = file.relativeTo(entry).invariantSeparatorsPath
-                        if (seen.add(relPath)) {
-                            jarOut.putNextEntry(JarEntry(relPath))
-                            file.inputStream().use { it.copyTo(jarOut) }
-                            jarOut.closeEntry()
-                        }
-                    }
-                }
-            }
-        }
+        val pluginJar = buildPluginJar(File(tempDir, "rewind-gradle-plugin.jar"))
 
         val fakeAgent = File(tempDir, "fake-agent.jar").apply { writeText("stub") }
         val projectDir = File(tempDir, "multi-isolated").apply { mkdirs() }
@@ -965,23 +973,7 @@ class RewindPluginTest {
             writeText(initScriptText)
         }
 
-        val pluginJar = File(tempDir, "rewind-gradle-plugin.jar")
-        val pluginClasspath = GradleRunner.create().withPluginClasspath().pluginClasspath
-        JarOutputStream(pluginJar.outputStream()).use { jarOut ->
-            val seen = HashSet<String>()
-            for (entry in pluginClasspath) {
-                if (entry.isDirectory) {
-                    entry.walkTopDown().filter { it.isFile }.forEach { file ->
-                        val relPath = file.relativeTo(entry).invariantSeparatorsPath
-                        if (seen.add(relPath)) {
-                            jarOut.putNextEntry(JarEntry(relPath))
-                            file.inputStream().use { it.copyTo(jarOut) }
-                            jarOut.closeEntry()
-                        }
-                    }
-                }
-            }
-        }
+        val pluginJar = buildPluginJar(File(tempDir, "rewind-gradle-plugin.jar"))
 
         val projectDir = File(tempDir, "kmp-project").apply { mkdirs() }
         val buildSrcDir = File(projectDir, "buildSrc").apply { mkdirs() }
@@ -1455,5 +1447,62 @@ class RewindPluginTest {
             .withArguments("verifyNoArtificialEdges", "-Prewind.taskOrderSeed=17")
             .build()
         assertTrue(result.output.contains("VERIFIED_NO_ARTIFICIAL_EDGES"), result.output)
+    }
+
+    @Test
+    fun `rewind-init script avoids Kotlin 1_5 APIs and parses fallback properties`(@TempDir tempDir: File) {
+        val initScriptText = checkNotNull(
+            javaClass.classLoader.getResource("rewind-init.gradle.kts")
+        ) { "rewind-init.gradle.kts resource missing" }.readText()
+
+        assertFalse(initScriptText.contains(".lowercase("), "Must avoid Kotlin 1.5+ lowercase() for Gradle 7.4")
+        assertFalse(initScriptText.contains("toBooleanStrictOrNull"), "Must avoid Kotlin 1.5+ toBooleanStrictOrNull() for Gradle 7.4")
+        assertTrue(initScriptText.contains("setForkEvery(1L)"), "Must use setForkEvery(1L) for Gradle 7.4 compatibility")
+
+        val fallbackInitFile = File(tempDir, "rewind-init-fallback.gradle.kts").apply {
+            writeText(
+                initScriptText.replace(
+                    "\"dev.rewind.gradle.RewindPlugin\"",
+                    "\"dev.rewind.gradle.NonExistentPlugin\""
+                )
+            )
+        }
+        val fakeAgent = File(tempDir, "fake-agent.jar").apply { writeText("stub") }
+        val projectDir = File(tempDir, "fallback-props").apply { mkdirs() }
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"fallback-props\"\n")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+            }
+            tasks.register("verifyFallbackProps") {
+                val forkEveryProp = tasks.test.map { it.forkEvery }
+                val jvmArgsProp = tasks.test.map { it.allJvmArgs.joinToString("|") }
+                doLast {
+                    println("FORK_EVERY=" + forkEveryProp.get())
+                    println("JVM_ARGS=" + jvmArgsProp.get())
+                }
+            }
+            """.trimIndent()
+        )
+
+        val result = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withArguments(
+                "verifyFallbackProps",
+                "-I", fallbackInitFile.absolutePath,
+                "-Prewind.enabled=true",
+                "-Prewind.agentJar=${fakeAgent.absolutePath}",
+                "-Prewind.tier=FAST",
+                "-Prewind.reuseForks=false",
+                "-Prewind.preserveCache=false",
+                "-Prewind.autoSeed=false"
+            )
+            .build()
+
+        assertTrue(result.output.contains("FORK_EVERY=1"), result.output)
+        assertTrue(result.output.contains("-Drewind.granularity=sync"), result.output)
+        assertTrue(result.output.contains("-Drewind.recordEvents=onFailure"), result.output)
+        assertTrue(result.output.contains("-Drewind.seed=0"), result.output)
     }
 }

@@ -21,8 +21,9 @@ abstract class RewindDiagnosePlugin @Inject constructor(
 ) : Plugin<Project> {
 
     override fun apply(project: Project) {
-        val outputFile = project.isolated.rootProject.projectDirectory
-            .file("build/reports/rewind/failure-report.json")
+        val rootProjectDir = runCatching { project.isolated.rootProject.projectDirectory }
+            .getOrElse { project.rootProject.layout.projectDirectory }
+        val outputFile = rootProjectDir.file("build/reports/rewind/failure-report.json")
         val taskOrderSeedProvider = project.providers.gradleProperty("rewind.taskOrderSeed")
             .orElse(project.providers.systemProperty("rewind.taskOrderSeed"))
         val rewindSeedProvider = project.providers.gradleProperty("rewind.seed")

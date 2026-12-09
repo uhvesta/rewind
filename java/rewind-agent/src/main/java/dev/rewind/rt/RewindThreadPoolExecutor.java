@@ -3,15 +3,19 @@ package dev.rewind.rt;
 import java.lang.ref.WeakReference;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Deque;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionHandler;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.Condition;
 
 /**
@@ -137,6 +141,22 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
     }
 
     @Override
+    public <T> T invokeAny(Collection<? extends Callable<T>> tasks)
+            throws InterruptedException, ExecutionException {
+        try {
+            return RewindExecutor.doInvokeAny(this, tasks, false, 0L);
+        } catch (TimeoutException cannotHappen) {
+            throw new ExecutionException(cannotHappen);
+        }
+    }
+
+    @Override
+    public <T> T invokeAny(Collection<? extends Callable<T>> tasks, long timeout, TimeUnit unit)
+            throws InterruptedException, ExecutionException, TimeoutException {
+        return RewindExecutor.doInvokeAny(this, tasks, true, unit.toNanos(timeout));
+    }
+
+    @Override
     public void execute(Runnable command) {
         if (command == null) throw new NullPointerException();
         boolean rejected = false;
@@ -202,6 +222,9 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
     private void workerLoop(Runnable firstTask) {
         Runnable task = firstTask;
         boolean countedActive = false;
+        Throwable uncaught = null;
+        boolean completedAbruptly = false;
+        boolean aborted = false;
         try {
             while (true) {
                 if (task == null) {
@@ -273,11 +296,16 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                     beforeExecute(Thread.currentThread(), task);
                     try {
                         task.run();
+                    } catch (RewindAbortError err) {
+                        thrown = err;
+                        throw err;
                     } catch (Throwable t) {
                         thrown = t;
                         throw t;
                     } finally {
-                        afterExecute(task, thrown);
+                        if (!(thrown instanceof RewindAbortError)) {
+                            afterExecute(task, thrown);
+                        }
                     }
                 } finally {
                     task = null;
@@ -291,23 +319,47 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                     }
                 }
             }
+        } catch (RewindAbortError err) {
+            aborted = true;
+            throw err;
+        } catch (Throwable t) {
+            uncaught = t;
+            completedAbruptly = true;
         } finally {
+            boolean callTerminated = false;
             lock.lock();
             try {
                 if (countedActive) {
                     activeCount--;
                 }
                 workers.remove(Thread.currentThread());
-                if (!shutdownNow && !isQueuesEmptyLocked() && workers.isEmpty() && maximumPoolSize > 0) {
+                if (!aborted && !shutdownNow && maximumPoolSize > 0
+                        && ((!isQueuesEmptyLocked() && workers.isEmpty())
+                        || (completedAbruptly && !shutdown && workers.size() < corePoolSize))) {
                     spawnWorkerLocked(null);
                 }
                 if (shutdown && workers.isEmpty() && isQueuesEmptyLocked()) {
                     terminatedCond.signalAll();
-                    terminated();
+                    callTerminated = true;
                 }
             } finally {
                 if (lock.isHeldByCurrentThread()) {
                     lock.unlock();
+                }
+            }
+            if (callTerminated) {
+                terminated();
+            }
+            if (uncaught != null) {
+                Thread current = Thread.currentThread();
+                Thread.UncaughtExceptionHandler ueh = current.getUncaughtExceptionHandler();
+                if (ueh != null) {
+                    try {
+                        ueh.uncaughtException(current, uncaught);
+                    } catch (RewindAbortError err) {
+                        throw err;
+                    } catch (Throwable ignored) {
+                    }
                 }
             }
         }

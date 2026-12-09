@@ -20,6 +20,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.DelayQueue;
 import java.util.concurrent.Delayed;
@@ -1946,6 +1947,239 @@ class HardeningRtTest {
             throw t;
         } finally {
             Thread.currentThread().setContextClassLoader(originalTccl);
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    @Test
+    void executorAndThreadPoolExecutorInvokeAnyAreCooperative(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("invoke-any");
+        cfg.seed = 707L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            RewindExecutor exec = new RewindExecutor(2, null);
+            RewindThreadPoolExecutor tpe = new RewindThreadPoolExecutor(
+                    2, 2, 0L, TimeUnit.MILLISECONDS, new RewindLinkedBlockingQueue<>());
+            for (java.util.concurrent.ExecutorService pool : List.of(exec, tpe)) {
+                // 1) One task fails, another succeeds -> returns winner
+                String winner = pool.invokeAny(List.of(
+                        () -> {
+                            throw new IllegalStateException("fail-fast");
+                        },
+                        () -> {
+                            RewindHooks.threadSleep(10L, "HardeningRtTest.java", 1970);
+                            return "winner";
+                        }
+                ));
+                assertEquals("winner", winner);
+
+                // 2) All tasks fail -> throws ExecutionException
+                ExecutionException thrown = assertThrows(ExecutionException.class, () -> pool.invokeAny(List.of(
+                        () -> {
+                            throw new IllegalArgumentException("bad-1");
+                        },
+                        () -> {
+                            throw new IllegalStateException("bad-2");
+                        }
+                )));
+                assertNotNull(thrown.getCause());
+
+                // 3) Timed invokeAny uses virtual clock via RewindLinkedBlockingQueue
+                assertThrows(TimeoutException.class, () -> pool.invokeAny(List.of(
+                        () -> {
+                            RewindHooks.threadSleep(500L, "HardeningRtTest.java", 1990);
+                            return "too-late";
+                        }
+                ), 25L, TimeUnit.MILLISECONDS));
+                pool.shutdownNow();
+            }
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    private static final class InheritedGetFutureTask extends FutureTask<String> {
+        InheritedGetFutureTask(Callable<String> callable) {
+            super(callable);
+        }
+    }
+
+    private static final class OverridingZeroArgFutureTask extends FutureTask<String> {
+        final AtomicBoolean customGetCalled = new AtomicBoolean(false);
+
+        OverridingZeroArgFutureTask(Callable<String> callable) {
+            super(callable);
+        }
+
+        @Override
+        public String get() throws InterruptedException, ExecutionException {
+            customGetCalled.set(true);
+            return "custom-0arg";
+        }
+    }
+
+    private static final class OverridingTimedFutureTask extends FutureTask<String> {
+        final AtomicBoolean customTimedGetCalled = new AtomicBoolean(false);
+
+        OverridingTimedFutureTask(Callable<String> callable) {
+            super(callable);
+        }
+
+        @Override
+        public String get(long timeout, TimeUnit unit)
+                throws InterruptedException, ExecutionException, TimeoutException {
+            customTimedGetCalled.set(true);
+            return "custom-2arg";
+        }
+    }
+
+    @Test
+    void isCustomNonJdkFutureDistinguishesFutureTaskSubclasses(@TempDir Path dir) throws Exception {
+        InheritedGetFutureTask inherited = new InheritedGetFutureTask(() -> "inherited-ok");
+        OverridingZeroArgFutureTask override0 = new OverridingZeroArgFutureTask(() -> "raw-0");
+        OverridingTimedFutureTask override2 = new OverridingTimedFutureTask(() -> "raw-2");
+        Future<String> customFuture = new Future<>() {
+            @Override public boolean cancel(boolean mayInterruptIfRunning) { return false; }
+            @Override public boolean isCancelled() { return false; }
+            @Override public boolean isDone() { return true; }
+            @Override public String get() { return "non-ft"; }
+            @Override public String get(long timeout, TimeUnit unit) { return "non-ft"; }
+        };
+
+        assertFalse(RewindHooks.isCustomNonJdkFuture(null));
+        assertFalse(RewindHooks.isCustomNonJdkFuture(new FutureTask<>(() -> "plain")));
+        assertFalse(RewindHooks.isCustomNonJdkFuture(inherited));
+        assertTrue(RewindHooks.isCustomNonJdkFuture(override0));
+        assertTrue(RewindHooks.isCustomNonJdkFuture(override2));
+        assertTrue(RewindHooks.isCustomNonJdkFuture(customFuture));
+
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("custom-ft");
+        cfg.seed = 808L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            // Inherited FutureTask.get() polls cooperatively via sched.awaitFuture
+            RewindThread runner = new RewindThread(() -> {
+                try {
+                    RewindHooks.threadSleep(10L, "HardeningRtTest.java", 2060);
+                } catch (InterruptedException ignored) {
+                }
+                inherited.run();
+            });
+            runner.start();
+            assertEquals("inherited-ok", RewindHooks.futureGet(inherited, "HardeningRtTest.java", 2065));
+            RewindHooks.threadJoin(runner, "HardeningRtTest.java", 2066);
+
+            // Overridden get() / get(timeout, unit) delegate directly
+            assertEquals("custom-0arg", RewindHooks.futureGet(override0, "HardeningRtTest.java", 2069));
+            assertTrue(override0.customGetCalled.get());
+            assertEquals("custom-2arg", RewindHooks.futureGet(override2, 1L, TimeUnit.SECONDS, "HardeningRtTest.java", 2071));
+            assertTrue(override2.customTimedGetCalled.get());
+            assertEquals("non-ft", RewindHooks.futureGet(customFuture, "HardeningRtTest.java", 2073));
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    @Test
+    void scheduledThreadPoolExecutorInvokesAfterExecuteAndReplacesWorkerOnError(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("stpe-after-execute-error");
+        cfg.seed = 909L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            List<Throwable> afterExecuteSeen = new ArrayList<>();
+            AtomicInteger afterExecuteCount = new AtomicInteger(0);
+            AtomicBoolean terminatedCalled = new AtomicBoolean(false);
+            AtomicReference<Throwable> uncaughtErr = new AtomicReference<>();
+            RewindCountDownLatch uncaughtLatch = new RewindCountDownLatch(1);
+            AtomicInteger workerSeq = new AtomicInteger(0);
+
+            ThreadFactory tf = r -> {
+                RewindThread t = new RewindThread(r, "stpe-worker-" + workerSeq.incrementAndGet());
+                t.setUncaughtExceptionHandler((thread, ex) -> {
+                    uncaughtErr.set(ex);
+                    uncaughtLatch.countDown();
+                });
+                return t;
+            };
+
+            RewindScheduledThreadPoolExecutor exec = new RewindScheduledThreadPoolExecutor(1, tf) {
+                @Override
+                protected void afterExecute(Runnable r, Throwable t) {
+                    super.afterExecute(r, t);
+                    afterExecuteCount.incrementAndGet();
+                    Throwable cause = t;
+                    if (cause == null && r instanceof Future<?>) {
+                        try {
+                            ((Future<?>) r).get();
+                        } catch (CancellationException | InterruptedException ignored) {
+                        } catch (ExecutionException ee) {
+                            cause = ee.getCause();
+                        }
+                    }
+                    afterExecuteSeen.add(cause);
+                    if (cause instanceof Error) {
+                        throw (Error) cause;
+                    }
+                }
+
+                @Override
+                protected void terminated() {
+                    terminatedCalled.set(true);
+                }
+            };
+
+            // 1) Successful task triggers afterExecute(r, null)
+            ScheduledFuture<String> ok = exec.schedule(() -> "ok", 0L, TimeUnit.MILLISECONDS);
+            assertEquals("ok", RewindHooks.futureGet(ok, "HardeningRtTest.java", 2130));
+            RewindHooks.threadSleep(5L, "HardeningRtTest.java", 2131);
+            assertEquals(1, afterExecuteCount.get());
+            assertNull(afterExecuteSeen.get(0));
+
+            // 2) RuntimeException task passes failure cause into afterExecute without killing worker
+            ScheduledFuture<?> runtimeFail = exec.schedule(() -> {
+                throw new IllegalStateException("rte");
+            }, 0L, TimeUnit.MILLISECONDS);
+            assertThrows(ExecutionException.class, () -> RewindHooks.futureGet(runtimeFail, "HardeningRtTest.java", 2139));
+            RewindHooks.threadSleep(5L, "HardeningRtTest.java", 2140);
+            assertEquals(2, afterExecuteCount.get());
+            assertInstanceOf(IllegalStateException.class, afterExecuteSeen.get(1));
+
+            // 3) Error propagated by afterExecute hits UncaughtExceptionHandler and replaces worker thread
+            AssertionError boom = new AssertionError("fatal-boom");
+            exec.schedule(() -> {
+                throw boom;
+            }, 0L, TimeUnit.MILLISECONDS);
+            assertTrue(uncaughtLatch.await(2L, TimeUnit.SECONDS));
+            assertSame(boom, uncaughtErr.get());
+
+            // Subsequent scheduled task runs on replacement worker thread
+            AtomicReference<String> nextThreadName = new AtomicReference<>();
+            ScheduledFuture<String> recovered = exec.schedule(() -> {
+                nextThreadName.set(Thread.currentThread().getName());
+                return "recovered";
+            }, 5L, TimeUnit.MILLISECONDS);
+            assertEquals("recovered", RewindHooks.futureGet(recovered, "HardeningRtTest.java", 2158));
+            assertEquals("stpe-worker-2", nextThreadName.get());
+
+            exec.shutdown();
+            assertTrue(exec.awaitTermination(2L, TimeUnit.SECONDS));
+            assertTrue(terminatedCalled.get());
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
             assertEquals("pass", sched.endSession(err).status);
         }
     }

@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.util.jar.JarEntry
+import java.util.jar.JarFile
 import java.util.jar.JarOutputStream
 
 class RewindDiagnosePluginTest {
@@ -298,6 +299,25 @@ class RewindDiagnosePluginTest {
                             jarOut.putNextEntry(JarEntry(relPath))
                             file.inputStream().use { it.copyTo(jarOut) }
                             jarOut.closeEntry()
+                        }
+                    }
+                } else if (entry.isFile && entry.name.endsWith(".jar")) {
+                    JarFile(entry).use { srcJar ->
+                        val entries = srcJar.entries()
+                        while (entries.hasMoreElements()) {
+                            val srcEntry = entries.nextElement()
+                            val name = srcEntry.name
+                            if (srcEntry.isDirectory) continue
+                            if (name.startsWith("META-INF/")
+                                && (name.endsWith(".SF") || name.endsWith(".DSA") || name.endsWith(".RSA"))
+                            ) {
+                                continue
+                            }
+                            if (seen.add(name)) {
+                                jarOut.putNextEntry(JarEntry(name))
+                                srcJar.getInputStream(srcEntry).use { it.copyTo(jarOut) }
+                                jarOut.closeEntry()
+                            }
                         }
                     }
                 }

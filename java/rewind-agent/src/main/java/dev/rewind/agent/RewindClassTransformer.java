@@ -790,6 +790,47 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             return null;
         }
 
+        private static String executorsStaticHook(String name, String descriptor) {
+            if ("newFixedThreadPool".equals(name)
+                    && ("(I)Ljava/util/concurrent/ExecutorService;".equals(descriptor)
+                    || "(ILjava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;".equals(descriptor))) {
+                return "newFixedThreadPool";
+            }
+            if ("newCachedThreadPool".equals(name)
+                    && ("()Ljava/util/concurrent/ExecutorService;".equals(descriptor)
+                    || "(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;".equals(descriptor))) {
+                return "newCachedThreadPool";
+            }
+            if ("newSingleThreadExecutor".equals(name)
+                    && ("()Ljava/util/concurrent/ExecutorService;".equals(descriptor)
+                    || "(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;".equals(descriptor))) {
+                return "newSingleThreadExecutor";
+            }
+            if ("newVirtualThreadPerTaskExecutor".equals(name)
+                    && "()Ljava/util/concurrent/ExecutorService;".equals(descriptor)) {
+                return "newVirtualThreadPerTaskExecutor";
+            }
+            if ("newThreadPerTaskExecutor".equals(name)
+                    && "(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;".equals(descriptor)) {
+                return "newThreadPerTaskExecutor";
+            }
+            if ("newScheduledThreadPool".equals(name)
+                    && ("(I)Ljava/util/concurrent/ScheduledExecutorService;".equals(descriptor)
+                    || "(ILjava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ScheduledExecutorService;".equals(descriptor))) {
+                return "newScheduledThreadPool";
+            }
+            if ("newSingleThreadScheduledExecutor".equals(name)
+                    && ("()Ljava/util/concurrent/ScheduledExecutorService;".equals(descriptor)
+                    || "(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ScheduledExecutorService;".equals(descriptor))) {
+                return "newSingleThreadScheduledExecutor";
+            }
+            if (("defaultThreadFactory".equals(name) || "privilegedThreadFactory".equals(name))
+                    && "()Ljava/util/concurrent/ThreadFactory;".equals(descriptor)) {
+                return "defaultThreadFactory";
+            }
+            return null;
+        }
+
         private Handle rewriteLambdaHandle(Handle h) {
             int tag = h.getTag();
             String owner = h.getOwner();
@@ -868,10 +909,11 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 if (timeNowHook != null) {
                     return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, timeNowHook, desc, false);
                 }
-                if ("java/util/concurrent/Executors".equals(owner)
-                        && ("defaultThreadFactory".equals(name) || "privilegedThreadFactory".equals(name))
-                        && "()Ljava/util/concurrent/ThreadFactory;".equals(desc)) {
-                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "defaultThreadFactory", desc, false);
+                if ("java/util/concurrent/Executors".equals(owner)) {
+                    String hook = executorsStaticHook(name, desc);
+                    if (hook != null) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, hook, desc, false);
+                    }
                 }
                 if ("java/time/Clock".equals(owner)) {
                     if ("systemUTC".equals(name) && "()Ljava/time/Clock;".equals(desc)) {
@@ -998,42 +1040,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
 
             // Executors factory rewrites
             if (opcode == Opcodes.INVOKESTATIC && "java/util/concurrent/Executors".equals(owner)) {
-                if ("newFixedThreadPool".equals(name) && ("(I)Ljava/util/concurrent/ExecutorService;".equals(descriptor)
-                        || "(ILjava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;".equals(descriptor))) {
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "newFixedThreadPool", descriptor, false);
-                    return;
-                }
-                if ("newCachedThreadPool".equals(name) && ("()Ljava/util/concurrent/ExecutorService;".equals(descriptor)
-                        || "(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;".equals(descriptor))) {
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "newCachedThreadPool", descriptor, false);
-                    return;
-                }
-                if ("newSingleThreadExecutor".equals(name) && ("()Ljava/util/concurrent/ExecutorService;".equals(descriptor)
-                        || "(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;".equals(descriptor))) {
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "newSingleThreadExecutor", descriptor, false);
-                    return;
-                }
-                if ("newVirtualThreadPerTaskExecutor".equals(name) && "()Ljava/util/concurrent/ExecutorService;".equals(descriptor)) {
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "newVirtualThreadPerTaskExecutor", descriptor, false);
-                    return;
-                }
-                if ("newThreadPerTaskExecutor".equals(name) && "(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;".equals(descriptor)) {
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "newThreadPerTaskExecutor", descriptor, false);
-                    return;
-                }
-                if ("newScheduledThreadPool".equals(name) && ("(I)Ljava/util/concurrent/ScheduledExecutorService;".equals(descriptor)
-                        || "(ILjava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ScheduledExecutorService;".equals(descriptor))) {
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "newScheduledThreadPool", descriptor, false);
-                    return;
-                }
-                if ("newSingleThreadScheduledExecutor".equals(name) && ("()Ljava/util/concurrent/ScheduledExecutorService;".equals(descriptor)
-                        || "(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ScheduledExecutorService;".equals(descriptor))) {
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "newSingleThreadScheduledExecutor", descriptor, false);
-                    return;
-                }
-                if (("defaultThreadFactory".equals(name) || "privilegedThreadFactory".equals(name))
-                        && "()Ljava/util/concurrent/ThreadFactory;".equals(descriptor)) {
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "defaultThreadFactory", descriptor, false);
+                String hook = executorsStaticHook(name, descriptor);
+                if (hook != null) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, hook, descriptor, false);
                     return;
                 }
             }

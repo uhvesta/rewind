@@ -177,7 +177,7 @@ public final class RewindScheduler {
         }
     }
 
-    private static final long BASE_EPOCH_MS = 1_700_000_000_000L;
+    private static final long BASE_EPOCH_MS = 1_770_000_000_000L;
 
     private static final Set<String> INTERNAL_THREAD_NAMES = Set.of(
             "Finalizer",

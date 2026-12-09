@@ -1508,19 +1508,44 @@ public final class RewindHooks {
         return cf.join();
     }
 
-    private static boolean isCustomNonJdkFuture(Future<?> future) {
-        if (future == null
-                || future instanceof CompletableFuture<?>
-                || future instanceof RewindCooperativeFuture
-                || future.getClass() == java.util.concurrent.FutureTask.class
-                || future instanceof ForkJoinTask<?>) {
+    private static final ClassValue<Boolean> CUSTOM_NON_JDK_FUTURE = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> cls) {
+            if (CompletableFuture.class.isAssignableFrom(cls)
+                    || RewindCooperativeFuture.class.isAssignableFrom(cls)
+                    || ForkJoinTask.class.isAssignableFrom(cls)
+                    || cls == java.util.concurrent.FutureTask.class) {
+                return Boolean.FALSE;
+            }
+            if (java.util.concurrent.FutureTask.class.isAssignableFrom(cls)) {
+                return Boolean.valueOf(overridesFutureTaskGet(cls));
+            }
+            String clsName = cls.getName();
+            return Boolean.valueOf(!clsName.startsWith("java.")
+                    && !clsName.startsWith("javax.")
+                    && !clsName.startsWith("jdk.")
+                    && !clsName.startsWith("sun."));
+        }
+    };
+
+    private static boolean overridesFutureTaskGet(Class<?> cls) {
+        try {
+            Method m0 = cls.getMethod("get");
+            if (m0.getDeclaringClass() != java.util.concurrent.FutureTask.class) {
+                return true;
+            }
+            Method m2 = cls.getMethod("get", long.class, TimeUnit.class);
+            return m2.getDeclaringClass() != java.util.concurrent.FutureTask.class;
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    static boolean isCustomNonJdkFuture(Future<?> future) {
+        if (future == null) {
             return false;
         }
-        String clsName = future.getClass().getName();
-        return !clsName.startsWith("java.")
-                && !clsName.startsWith("javax.")
-                && !clsName.startsWith("jdk.")
-                && !clsName.startsWith("sun.");
+        return CUSTOM_NON_JDK_FUTURE.get(future.getClass());
     }
 
     public static <T> T futureGet(Future<T> future) throws InterruptedException, ExecutionException {

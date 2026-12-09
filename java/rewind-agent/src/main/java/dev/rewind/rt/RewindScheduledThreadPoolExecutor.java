@@ -47,7 +47,19 @@ public class RewindScheduledThreadPoolExecutor extends ScheduledThreadPoolExecut
             RejectedExecutionHandler handler) {
         super(corePoolSize, threadFactory, handler);
         this.corePoolSize = corePoolSize;
-        this.delegate = new RewindExecutor(Math.max(1, corePoolSize), threadFactory);
+        this.delegate = new RewindExecutor(Math.max(1, corePoolSize), threadFactory, false, this);
+    }
+
+    void invokeBeforeExecute(Thread t, Runnable r) {
+        beforeExecute(t, r);
+    }
+
+    void invokeAfterExecute(Runnable r, Throwable t) {
+        afterExecute(r, t);
+    }
+
+    void invokeTerminated() {
+        terminated();
     }
 
     @Override
@@ -151,6 +163,19 @@ public class RewindScheduledThreadPoolExecutor extends ScheduledThreadPoolExecut
     public void setCorePoolSize(int corePoolSize) {
         if (corePoolSize < 0) throw new IllegalArgumentException();
         this.corePoolSize = corePoolSize;
+        if (delegate != null) {
+            delegate.setMaxPoolSize(Math.max(1, corePoolSize));
+        }
+    }
+
+    @Override
+    public int getPoolSize() {
+        return delegate.getPoolSize();
+    }
+
+    @Override
+    public int getActiveCount() {
+        return delegate.getActiveWorkerCount();
     }
 
     @Override

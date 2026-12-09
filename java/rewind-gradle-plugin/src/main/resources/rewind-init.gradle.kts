@@ -60,25 +60,32 @@ if (gradle.parent == null) {
                     val agentJar = providers.gradleProperty("rewind.agentJar").orNull
                         ?: System.getenv("REWIND_AGENT_JAR")
                     if (enabled && agentJar != null && file(agentJar).isFile) {
-                        val tier = providers.gradleProperty("rewind.tier").orNull?.trim()?.lowercase()
+                        val tier = providers.gradleProperty("rewind.tier").orNull?.trim()
+                            ?.toLowerCase(java.util.Locale.ROOT)
                         val defaultGranularity = if (tier == "fast") "sync" else "full"
                         val defaultRecordEvents = if (tier == "fast" || tier == "balanced") "onFailure" else "always"
                         val defaultReuseForks = (tier == "fast" || tier == "balanced")
                         val defaultPreserveCache = (tier == "fast")
                         val defaultAutoSeed = (tier == "fast" || tier == "balanced")
 
+                        fun parseStrictBool(raw: String?): Boolean? = when (raw?.trim()) {
+                            "true" -> true
+                            "false" -> false
+                            else -> null
+                        }
+
                         val granularity = providers.gradleProperty("rewind.granularity").orNull?.trim()?.takeIf { it.isNotEmpty() } ?: defaultGranularity
                         val recordEvents = providers.gradleProperty("rewind.recordEvents").orNull?.trim()?.takeIf { it.isNotEmpty() } ?: defaultRecordEvents
-                        val reuseForks = providers.gradleProperty("rewind.reuseForks").orNull?.trim()?.toBooleanStrictOrNull() ?: defaultReuseForks
-                        val preserveCache = providers.gradleProperty("rewind.preserveCache").orNull?.trim()?.toBooleanStrictOrNull() ?: defaultPreserveCache
-                        val autoSeed = providers.gradleProperty("rewind.autoSeed").orNull?.trim()?.toBooleanStrictOrNull() ?: defaultAutoSeed
+                        val reuseForks = parseStrictBool(providers.gradleProperty("rewind.reuseForks").orNull) ?: defaultReuseForks
+                        val preserveCache = parseStrictBool(providers.gradleProperty("rewind.preserveCache").orNull) ?: defaultPreserveCache
+                        val autoSeed = parseStrictBool(providers.gradleProperty("rewind.autoSeed").orNull) ?: defaultAutoSeed
                         val seed = providers.gradleProperty("rewind.seed").orNull?.takeIf { it.isNotBlank() }
                             ?: if (autoSeed) java.util.concurrent.ThreadLocalRandom.current().nextLong(0L, Long.MAX_VALUE).toString() else "0"
 
                         tasks.withType(org.gradle.api.tasks.testing.Test::class.java).configureEach {
                             val testTask = this
                             if (!reuseForks) {
-                                forkEvery = 1
+                                setForkEvery(1L)
                                 maxParallelForks = 1
                             }
                             if (!preserveCache) {
