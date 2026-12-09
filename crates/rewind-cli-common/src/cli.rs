@@ -13,6 +13,8 @@ pub enum CliStrategy {
     PctSync,
     Conflict,
     Starve,
+    #[value(name = "all")]
+    All,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -33,7 +35,7 @@ impl CliGranularity {
 impl From<CliStrategy> for StrategyKind {
     fn from(v: CliStrategy) -> Self {
         match v {
-            CliStrategy::Pct => StrategyKind::Pct,
+            CliStrategy::Pct | CliStrategy::All => StrategyKind::Pct,
             CliStrategy::Random => StrategyKind::Random,
             CliStrategy::Wakeup => StrategyKind::Wakeup,
             CliStrategy::PctSync => StrategyKind::PctSync,
@@ -355,11 +357,53 @@ pub struct CheckArgs {
     #[arg(long, value_delimiter = ',', value_name = "MODES")]
     pub fault_inject: Vec<String>,
 
+    /// Enable all zero-false-positive deterministic strategies (`pct`, `wakeup`, `pct-sync`, `conflict`, `starve`) and spec-legal detectors (`--spurious-wakeups`, `--stale-reads`, `--listdir-shuffle`, `--detect-lock-cycles`, `--detect-races`, `--check-state-leak`), excluding adversarial fault-injection modes.
+    #[arg(long, alias = "deterministic-all")]
+    pub all_deterministic: bool,
+
     #[command(flatten)]
     pub perturbations: PerturbationArgs,
 
     #[arg(trailing_var_arg = true, value_name = "TARGET")]
     pub target: Vec<String>,
+}
+
+impl CheckArgs {
+    /// Return `true` when deterministic strategy portfolio execution should be used.
+    pub fn uses_deterministic_portfolio(&self) -> bool {
+        self.strategy == CliStrategy::All
+            || (self.all_deterministic && self.strategy == CliStrategy::Pct)
+    }
+
+    /// Resolve effective `PerturbationConfig`, applying `--all-deterministic`
+    /// zero-false-positive defaults on top of any explicit perturbation flags.
+    pub fn resolved_perturbations(&self) -> PerturbationConfig {
+        let mut cfg = self.perturbations.to_config();
+        if self.all_deterministic {
+            cfg.spurious_wakeups = true;
+            cfg.stale_reads = true;
+            cfg.listdir_shuffle = true;
+            cfg.detect_lock_cycles = true;
+            cfg.detect_races = true;
+            cfg.check_state_leak = true;
+        }
+        cfg
+    }
+
+    /// Clone `self` with `--all-deterministic` zero-false-positive perturbation
+    /// flags materialized into `self.perturbations`.
+    pub fn with_resolved_perturbations(&self) -> Self {
+        let mut cloned = self.clone();
+        if self.all_deterministic {
+            cloned.perturbations.spurious_wakeups = true;
+            cloned.perturbations.stale_reads = true;
+            cloned.perturbations.listdir_shuffle = true;
+            cloned.perturbations.detect_lock_cycles = true;
+            cloned.perturbations.detect_races = true;
+            cloned.perturbations.check_state_leak = true;
+        }
+        cloned
+    }
 }
 
 #[derive(Clone, Debug, Args)]
@@ -1047,6 +1091,63 @@ mod tests {
         match cli_starve_sweep.command {
             CliCommand::ForkSweep(fs) => assert_eq!(fs.strategy, CliStrategy::Starve),
             _ => panic!("expected fork-sweep"),
+        }
+    }
+
+    #[test]
+    fn check_parses_strategy_all_and_all_deterministic_flags() {
+        let cli_all = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--strategy",
+            "all",
+            "--",
+            "SampleTest",
+        ])
+        .unwrap();
+        match cli_all.command {
+            CliCommand::Check(c) => {
+                assert_eq!(c.strategy, CliStrategy::All);
+                assert!(!c.all_deterministic);
+                assert!(c.uses_deterministic_portfolio());
+            }
+            _ => panic!("expected check"),
+        }
+
+        let cli_det = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindpy",
+            "check",
+            "--all-deterministic",
+            "--",
+            "tests/test_a.py::test_fn",
+        ])
+        .unwrap();
+        match cli_det.command {
+            CliCommand::Check(c) => {
+                assert!(c.all_deterministic);
+                assert_eq!(c.strategy, CliStrategy::Pct);
+                assert!(c.uses_deterministic_portfolio());
+            }
+            _ => panic!("expected check"),
+        }
+
+        let cli_det_alias = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindpy",
+            "check",
+            "--deterministic-all",
+            "--strategy",
+            "starve",
+            "--",
+            "tests/test_a.py::test_fn",
+        ])
+        .unwrap();
+        match cli_det_alias.command {
+            CliCommand::Check(c) => {
+                assert!(c.all_deterministic);
+                assert_eq!(c.strategy, CliStrategy::Starve);
+                assert!(!c.uses_deterministic_portfolio());
+            }
+            _ => panic!("expected check"),
         }
     }
 }

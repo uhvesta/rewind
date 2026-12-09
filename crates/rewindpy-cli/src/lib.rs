@@ -84,7 +84,7 @@ impl CliBackend for PythonBackend {
             PreemptOn::Instruction => "instruction".to_string(),
         };
 
-        let perturbations = args.perturbations.to_config();
+        let perturbations = args.resolved_perturbations();
         let inputs_hash = hash_python_inputs_with_config(
             &proj.project_root,
             &proj.python_version,

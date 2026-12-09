@@ -8,8 +8,8 @@ use rewind_core::analysis::{analyze_failure, AnalysisResult};
 use rewind_core::events::format_event_summary;
 use rewind_core::fork_sweep::{execute_fork_sweep, ForkSweepConfig, ForkSweepResult};
 use rewind_core::runner::{
-    execute_check_batch, execute_single_run, write_junit_xml, CheckBatchResult, RunMode,
-    RunRequest, WorkerAdapter,
+    execute_check_batch_portfolio, execute_single_run, write_junit_xml, CheckBatchResult, RunMode,
+    RunRequest, WorkerAdapter, DETERMINISTIC_PORTFOLIO,
 };
 use rewind_core::schema::{
     CanonicalEvent, EventKind, PerturbationConfig, RunRecord, RunStatus, RuntimeKind,
@@ -125,11 +125,20 @@ pub fn execute_check_with_backend(
     backend: &dyn CliBackend,
 ) -> Result<CheckOutcome> {
     let timeout_virtual_ns = parse_duration_ns(&args.timeout_virtual)?;
-    let ctx = backend.resolve_for_check(args, timeout_virtual_ns)?;
-    let store = RunStore::new(resolve_store_dir(args.store.as_deref()));
-    let jobs = resolve_jobs(args.jobs);
+    let effective_args = args.with_resolved_perturbations();
+    let mut ctx = backend.resolve_for_check(&effective_args, timeout_virtual_ns)?;
+    if effective_args.all_deterministic {
+        ctx.perturbations.spurious_wakeups = true;
+        ctx.perturbations.stale_reads = true;
+        ctx.perturbations.listdir_shuffle = true;
+        ctx.perturbations.detect_lock_cycles = true;
+        ctx.perturbations.detect_races = true;
+        ctx.perturbations.check_state_leak = true;
+    }
+    let store = RunStore::new(resolve_store_dir(effective_args.store.as_deref()));
+    let jobs = resolve_jobs(effective_args.jobs);
 
-    let fault_inject: Vec<String> = args
+    let fault_inject: Vec<String> = effective_args
         .fault_inject
         .iter()
         .map(|s| s.trim().to_string())
@@ -140,21 +149,21 @@ pub fn execute_check_with_backend(
         runtime: ctx.runtime,
         target: ctx.target.clone(),
         mode: RunMode::Check,
-        strategy: args.strategy.into(),
-        seed: args.seed,
-        depth: args.depth,
-        max_steps: args.max_steps,
+        strategy: effective_args.strategy.into(),
+        seed: effective_args.seed,
+        depth: effective_args.depth,
+        max_steps: effective_args.max_steps,
         timeout_virtual_ns,
-        debug: args.debug,
+        debug: effective_args.debug,
         inputs_hash: ctx.inputs_hash,
         runtime_version: ctx.runtime_version,
         unmanaged_block_ms: unmanaged_block_ms_from_env(),
         target_kind: ctx.target_kind,
         preempt_on: ctx.preempt_on,
-        detect_external_io: args.detect_external_io,
-        fail_on_external_io: args.fail_on_external_io,
+        detect_external_io: effective_args.detect_external_io,
+        fail_on_external_io: effective_args.fail_on_external_io,
         fault_inject,
-        granularity: args.granularity.as_str().to_string(),
+        granularity: effective_args.granularity.as_str().to_string(),
         virtual_cpus: if ctx.virtual_cpus == 0 {
             DEFAULT_VIRTUAL_CPUS
         } else {
@@ -175,13 +184,20 @@ pub fn execute_check_with_backend(
         conflict_sites: Vec::new(),
     };
 
-    let batch = execute_check_batch(
+    let portfolio = if effective_args.uses_deterministic_portfolio() {
+        Some(DETERMINISTIC_PORTFOLIO)
+    } else {
+        None
+    };
+
+    let batch = execute_check_batch_portfolio(
         &store,
         ctx.adapter.as_ref(),
         &template_req,
-        args.seeds,
+        effective_args.seeds,
         Some(jobs),
-        args.keep_passing,
+        effective_args.keep_passing,
+        portfolio,
     )?;
 
     if let Some(junit_path) = &args.junit_xml {
@@ -945,6 +961,60 @@ fn handle_ls(args: &LsArgs) -> Result<i32> {
 mod tests {
     use super::*;
 
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new() -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "rewind_cli_common_test_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct EchoConfigAdapter;
+
+    impl WorkerAdapter for EchoConfigAdapter {
+        fn build_command(
+            &self,
+            _req: &RunRequest,
+            _run_dir: &Path,
+            _config_path: &Path,
+        ) -> Result<rewind_core::runner::WorkerCommand> {
+            let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cp "$cfg" "$run_dir/captured_config.json"
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+{"step":1,"t":0,"tid":"T0","kind":"EXTERNAL_IO","op":"socket.connect","loc":"app.py:5","res":"example.com:80","detail":""}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}
+EOF
+"#;
+            Ok(rewind_core::runner::WorkerCommand {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), script.to_string()],
+                env: Vec::new(),
+                cwd: None,
+            })
+        }
+    }
+
     #[test]
     fn resolve_jobs_uses_explicit_or_available_parallelism() {
         let expected_default = std::thread::available_parallelism()
@@ -959,63 +1029,7 @@ mod tests {
     #[test]
     fn check_replay_and_fork_inherit_external_io_and_fault_inject_settings() {
         use crate::cli::{CliClockEpoch, CliGranularity, CliStrategy, PerturbationArgs};
-        use rewind_core::runner::WorkerCommand;
         use rewind_core::schema::ClockEpoch;
-        use std::path::{Path, PathBuf};
-
-        struct TempDir(PathBuf);
-        impl TempDir {
-            fn new() -> Self {
-                let p = std::env::temp_dir().join(format!(
-                    "rewind_cli_common_test_{}_{}",
-                    std::process::id(),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_nanos()
-                ));
-                std::fs::create_dir_all(&p).unwrap();
-                Self(p)
-            }
-            fn path(&self) -> &Path {
-                &self.0
-            }
-        }
-        impl Drop for TempDir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-
-        struct EchoConfigAdapter;
-
-        impl WorkerAdapter for EchoConfigAdapter {
-            fn build_command(
-                &self,
-                _req: &RunRequest,
-                _run_dir: &Path,
-                _config_path: &Path,
-            ) -> Result<WorkerCommand> {
-                let script = r#"
-cfg="$REWIND_CONFIG"
-run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
-cp "$cfg" "$run_dir/captured_config.json"
-cat > "$run_dir/events.jsonl" <<EOF
-{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
-{"step":1,"t":0,"tid":"T0","kind":"EXTERNAL_IO","op":"socket.connect","loc":"app.py:5","res":"example.com:80","detail":""}
-EOF
-cat > "$run_dir/.worker_result.json" <<EOF
-{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}
-EOF
-"#;
-                Ok(WorkerCommand {
-                    program: "/bin/sh".to_string(),
-                    args: vec!["-c".to_string(), script.to_string()],
-                    env: Vec::new(),
-                    cwd: None,
-                })
-            }
-        }
 
         struct MockBackend;
 
@@ -1078,6 +1092,7 @@ EOF
             detect_external_io: true,
             fail_on_external_io: true,
             fault_inject: vec!["net-error".to_string(), "proc-latency".to_string()],
+            all_deterministic: false,
             perturbations: PerturbationArgs {
                 clock_chaos: true,
                 clock_epoch: Some(CliClockEpoch::Midnight),
@@ -1510,5 +1525,163 @@ EOF
             assert_eq!(outcome.run.strategy, parent_strategy);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_deterministic_and_strategy_all_wire_portfolio_flags_and_inputs_hash() {
+        use crate::cli::{CliClockEpoch, CliGranularity, CliStrategy, PerturbationArgs};
+        use rewind_core::hash::sha256_hex;
+        use rewind_core::schema::ClockEpoch;
+
+        struct HashBackend;
+        impl CliBackend for HashBackend {
+            fn tool_name(&self) -> &'static str {
+                "rewindpy"
+            }
+
+            fn resolve_for_check(
+                &self,
+                args: &CheckArgs,
+                _timeout_virtual_ns: u64,
+            ) -> Result<ResolvedRunContext> {
+                let perturbations = args.resolved_perturbations();
+                let encoded = serde_json::to_vec(&perturbations)?;
+                let inputs_hash = format!("sha256:{}", sha256_hex(&encoded));
+                Ok(ResolvedRunContext {
+                    runtime: RuntimeKind::Python,
+                    runtime_version: "3.12.0".to_string(),
+                    target: "tests/test_det.py::test_fn".to_string(),
+                    target_kind: "pytest".to_string(),
+                    preempt_on: "line".to_string(),
+                    inputs_hash,
+                    virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                    timezone: DEFAULT_TIMEZONE.to_string(),
+                    locale: DEFAULT_LOCALE.to_string(),
+                    perturbations,
+                    adapter: Box::new(EchoConfigAdapter),
+                })
+            }
+
+            fn resolve_for_existing(
+                &self,
+                _record: &RunRecord,
+            ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+                Ok((
+                    Box::new(EchoConfigAdapter),
+                    "pytest".to_string(),
+                    "line".to_string(),
+                ))
+            }
+        }
+
+        let base_args = |strategy: CliStrategy, all_deterministic: bool, store_path: PathBuf| CheckArgs {
+            seeds: 6,
+            seed: 0,
+            strategy,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual: "10s".to_string(),
+            granularity: CliGranularity::Full,
+            keep_passing: 6,
+            jobs: Some(1),
+            debug: false,
+            store: Some(store_path),
+            json: false,
+            junit_xml: None,
+            no_analyze: true,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            all_deterministic,
+            perturbations: PerturbationArgs::default(),
+            target: vec!["tests/test_det.py::test_fn".to_string()],
+        };
+
+        // 1. `--all-deterministic` enables exact 6 zero-false-positive flags, leaves adversarial false,
+        //    preserves extra flags, runs portfolio, and updates inputsHash.
+        let dir_det = TempDir::new();
+        let mut det_args = base_args(CliStrategy::Pct, true, dir_det.path().join("runs"));
+        det_args.perturbations.clock_epoch = Some(CliClockEpoch::Midnight);
+        let outcome_det = execute_check_with_backend(&det_args, &HashBackend).unwrap();
+        assert_eq!(outcome_det.batch.records.len(), 6);
+        let strategies: Vec<StrategyKind> =
+            outcome_det.batch.records.iter().map(|r| r.strategy).collect();
+        assert_eq!(
+            strategies,
+            vec![
+                StrategyKind::Pct,
+                StrategyKind::Wakeup,
+                StrategyKind::PctSync,
+                StrategyKind::Conflict,
+                StrategyKind::Starve,
+                StrategyKind::Pct,
+            ]
+        );
+        let p = &outcome_det.batch.records[0].perturbations;
+        assert!(p.spurious_wakeups);
+        assert!(p.stale_reads);
+        assert!(p.listdir_shuffle);
+        assert!(p.detect_lock_cycles);
+        assert!(p.detect_races);
+        assert!(p.check_state_leak);
+        assert_eq!(p.clock_epoch, Some(ClockEpoch::Midnight));
+        // Adversarial flags must remain false/empty.
+        assert!(!p.timeout_chaos);
+        assert!(!p.interrupt_chaos);
+        assert!(!p.cancel_chaos);
+        assert!(!p.clock_chaos);
+        assert!(!p.scrub_env);
+        assert!(!p.gc_chaos);
+        assert!(!p.hermetic_fs);
+        assert!(!p.fail_on_unhermetic_fs);
+        assert!(!p.detect_subprocess);
+        assert!(!p.check_resource_leaks);
+        assert!(!p.seed_entropy);
+        assert!(outcome_det.batch.records[0].fault_inject.is_empty());
+
+        // Compare inputsHash against baseline without `--all-deterministic`.
+        let dir_plain = TempDir::new();
+        let plain_args = base_args(CliStrategy::Pct, false, dir_plain.path().join("runs"));
+        let outcome_plain = execute_check_with_backend(&plain_args, &HashBackend).unwrap();
+        assert_ne!(
+            outcome_det.batch.records[0].inputs_hash,
+            outcome_plain.batch.records[0].inputs_hash
+        );
+
+        // 2. `--all-deterministic --strategy starve` uses single strategy while still setting the 6 flags.
+        let dir_single = TempDir::new();
+        let single_args = base_args(CliStrategy::Starve, true, dir_single.path().join("runs"));
+        let outcome_single = execute_check_with_backend(&single_args, &HashBackend).unwrap();
+        assert!(outcome_single
+            .batch
+            .records
+            .iter()
+            .all(|r| r.strategy == StrategyKind::Starve && r.perturbations.detect_races));
+
+        // 3. `--strategy all` runs portfolio without forcing extra perturbation flags.
+        let dir_all = TempDir::new();
+        let all_args = base_args(CliStrategy::All, false, dir_all.path().join("runs"));
+        let outcome_all = execute_check_with_backend(&all_args, &HashBackend).unwrap();
+        let all_strategies: Vec<StrategyKind> =
+            outcome_all.batch.records.iter().map(|r| r.strategy).collect();
+        assert_eq!(
+            all_strategies,
+            vec![
+                StrategyKind::Pct,
+                StrategyKind::Wakeup,
+                StrategyKind::PctSync,
+                StrategyKind::Conflict,
+                StrategyKind::Starve,
+                StrategyKind::Pct,
+            ]
+        );
+        assert_eq!(
+            outcome_all.batch.records[0].perturbations,
+            PerturbationConfig::default()
+        );
+        assert_eq!(
+            outcome_all.batch.records[0].inputs_hash,
+            outcome_plain.batch.records[0].inputs_hash
+        );
     }
 }

@@ -635,17 +635,94 @@ pub fn extract_conflict_sites(events: &[CanonicalEvent]) -> Vec<String> {
         .collect()
 }
 
+/// Ordered deterministic strategy portfolio used by `--strategy all` and `--all-deterministic`.
+pub const DETERMINISTIC_PORTFOLIO: &[StrategyKind] = &[
+    StrategyKind::Wakeup,
+    StrategyKind::PctSync,
+    StrategyKind::Conflict,
+    StrategyKind::Starve,
+    StrategyKind::Pct,
+];
+
+fn run_items_with_jobs<T, F>(items: Vec<T>, jobs: Option<usize>, run_one: F) -> Result<Vec<RunRecord>>
+where
+    T: Send,
+    F: Fn(T) -> Result<RunRecord> + Sync + Send,
+{
+    match jobs {
+        Some(1) => items.into_iter().map(run_one).collect::<Result<Vec<_>>>(),
+        Some(n) if n > 1 => {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(n).build()?;
+            pool.install(|| items.into_par_iter().map(run_one).collect::<Result<Vec<_>>>())
+        }
+        _ => items.into_par_iter().map(run_one).collect::<Result<Vec<_>>>(),
+    }
+}
+
 fn run_seeds_with_jobs<F>(seeds: Vec<u64>, jobs: Option<usize>, run_one: F) -> Result<Vec<RunRecord>>
 where
     F: Fn(u64) -> Result<RunRecord> + Sync + Send,
 {
-    match jobs {
-        Some(1) => seeds.into_iter().map(run_one).collect::<Result<Vec<_>>>(),
-        Some(n) if n > 1 => {
-            let pool = rayon::ThreadPoolBuilder::new().num_threads(n).build()?;
-            pool.install(|| seeds.into_par_iter().map(run_one).collect::<Result<Vec<_>>>())
+    run_items_with_jobs(seeds, jobs, run_one)
+}
+
+fn calibrate_horizon_from_first(
+    template_req: &RunRequest,
+    first_rec: &RunRecord,
+) -> Option<u64> {
+    template_req.pct_horizon.or_else(|| {
+        if first_rec.steps > 0 || first_rec.status.is_pass() {
+            Some(first_rec.steps.max(8))
+        } else {
+            None
         }
-        _ => seeds.into_par_iter().map(run_one).collect::<Result<Vec<_>>>(),
+    })
+}
+
+fn calibrate_conflict_sites_from_first(
+    store: &RunStore,
+    template_req: &RunRequest,
+    first_rec: &RunRecord,
+) -> Vec<String> {
+    if !template_req.conflict_sites.is_empty() {
+        return template_req.conflict_sites.clone();
+    }
+    let Ok((_, run_dir)) = store.resolve_run(&first_rec.run_id) else {
+        return Vec::new();
+    };
+    let Ok((events, _)) = store.read_run_events(&run_dir) else {
+        return Vec::new();
+    };
+    extract_conflict_sites(&events)
+}
+
+fn finalize_batch_records(
+    store: &RunStore,
+    mut records: Vec<RunRecord>,
+    keep_passing: usize,
+) -> CheckBatchResult {
+    // Sort deterministically by seed order
+    records.sort_by_key(|r| r.seed);
+
+    let mut retained_passing = Vec::new();
+    let mut failed_runs = Vec::new();
+
+    for rec in &records {
+        if rec.status.is_pass() {
+            if retained_passing.len() < keep_passing {
+                retained_passing.push(rec.clone());
+            } else {
+                let _ = store.delete_run(&rec.run_id);
+            }
+        } else {
+            failed_runs.push(rec.clone());
+        }
+    }
+
+    CheckBatchResult {
+        records,
+        retained_passing,
+        failed_runs,
     }
 }
 
@@ -661,7 +738,7 @@ pub fn execute_check_batch(
         .map(|i| template_req.seed.wrapping_add(i))
         .collect();
 
-    let mut records: Vec<RunRecord> = if num_seeds > 1
+    let records: Vec<RunRecord> = if num_seeds > 1
         && matches!(
             template_req.strategy,
             StrategyKind::Pct | StrategyKind::PctSync | StrategyKind::Conflict
@@ -670,26 +747,9 @@ pub fn execute_check_batch(
         first_req.seed = seeds[0];
         let first_rec = execute_single_run(store, adapter, &first_req)?;
 
-        let calibrated_horizon = template_req.pct_horizon.or_else(|| {
-            if first_rec.steps > 0 || first_rec.status.is_pass() {
-                Some(first_rec.steps.max(8))
-            } else {
-                None
-            }
-        });
-
+        let calibrated_horizon = calibrate_horizon_from_first(template_req, &first_rec);
         let calibrated_sites = if template_req.strategy == StrategyKind::Conflict {
-            if !template_req.conflict_sites.is_empty() {
-                template_req.conflict_sites.clone()
-            } else if let Ok((_, run_dir)) = store.resolve_run(&first_rec.run_id) {
-                if let Ok((events, _)) = store.read_run_events(&run_dir) {
-                    extract_conflict_sites(&events)
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
-            }
+            calibrate_conflict_sites_from_first(store, template_req, &first_rec)
         } else {
             template_req.conflict_sites.clone()
         };
@@ -714,29 +774,75 @@ pub fn execute_check_batch(
         })?
     };
 
-    // Sort deterministically by seed order
-    records.sort_by_key(|r| r.seed);
+    Ok(finalize_batch_records(store, records, keep_passing))
+}
 
-    let mut retained_passing = Vec::new();
-    let mut failed_runs = Vec::new();
+/// Execute a batch of `check` runs, optionally cycling through a deterministic strategy portfolio.
+///
+/// When `portfolio` is `None`, delegates directly to [`execute_check_batch`].
+/// When `portfolio` is `Some(strategies)` and `num_seeds > 1`, seed 0 runs with
+/// `StrategyKind::Pct` to auto-calibrate `pct_horizon` and `conflict_sites`, and
+/// remaining seeds `1..num_seeds` cycle across `strategies` while receiving both calibrations.
+pub fn execute_check_batch_portfolio(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    template_req: &RunRequest,
+    num_seeds: u64,
+    jobs: Option<usize>,
+    keep_passing: usize,
+    portfolio: Option<&[StrategyKind]>,
+) -> Result<CheckBatchResult> {
+    let Some(strategies) = portfolio.filter(|s| !s.is_empty()) else {
+        return execute_check_batch(store, adapter, template_req, num_seeds, jobs, keep_passing);
+    };
 
-    for rec in &records {
-        if rec.status.is_pass() {
-            if retained_passing.len() < keep_passing {
-                retained_passing.push(rec.clone());
-            } else {
-                let _ = store.delete_run(&rec.run_id);
-            }
-        } else {
-            failed_runs.push(rec.clone());
-        }
+    if num_seeds == 0 {
+        return Ok(finalize_batch_records(store, Vec::new(), keep_passing));
     }
 
-    Ok(CheckBatchResult {
-        records,
-        retained_passing,
-        failed_runs,
-    })
+    if num_seeds == 1 {
+        let mut req = template_req.clone();
+        req.strategy = strategies
+            .first()
+            .copied()
+            .unwrap_or(StrategyKind::Wakeup);
+        let rec = execute_single_run(store, adapter, &req)?;
+        return Ok(finalize_batch_records(store, vec![rec], keep_passing));
+    }
+
+    let seeds: Vec<u64> = (0..num_seeds)
+        .map(|i| template_req.seed.wrapping_add(i))
+        .collect();
+
+    let mut first_req = template_req.clone();
+    first_req.seed = seeds[0];
+    first_req.strategy = StrategyKind::Pct;
+    let first_rec = execute_single_run(store, adapter, &first_req)?;
+
+    let calibrated_horizon = calibrate_horizon_from_first(template_req, &first_rec);
+    let calibrated_sites = calibrate_conflict_sites_from_first(store, template_req, &first_rec);
+
+    let indexed_rest: Vec<(usize, u64)> = seeds
+        .iter()
+        .copied()
+        .enumerate()
+        .skip(1)
+        .collect();
+
+    let rest_records = run_items_with_jobs(indexed_rest, jobs, |(idx, seed)| {
+        let mut req = template_req.clone();
+        req.seed = seed;
+        req.strategy = strategies[(idx - 1) % strategies.len()];
+        req.pct_horizon = calibrated_horizon;
+        req.conflict_sites = calibrated_sites.clone();
+        execute_single_run(store, adapter, &req)
+    })?;
+
+    let mut all = Vec::with_capacity(1 + rest_records.len());
+    all.push(first_rec);
+    all.extend(rest_records);
+
+    Ok(finalize_batch_records(store, all, keep_passing))
 }
 
 fn xml_escape(s: &str) -> String {
@@ -1424,6 +1530,92 @@ EOF
                 assert_eq!(cfg["pctHorizon"], 19);
                 assert_eq!(cfg["conflictSites"], expected_sites);
             }
+        }
+    }
+
+    #[test]
+    fn check_batch_portfolio_cycles_all_five_strategies_and_propagates_calibration() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = CalibrationInspectAdapter { observed_steps: 23 };
+        let req = test_req(RunMode::Check, 0);
+
+        let batch = execute_check_batch_portfolio(
+            &store,
+            &adapter,
+            &req,
+            6,
+            Some(2),
+            6,
+            Some(DETERMINISTIC_PORTFOLIO),
+        )
+        .unwrap();
+        assert_eq!(batch.records.len(), 6);
+
+        let expected_strategies = [
+            StrategyKind::Pct,
+            StrategyKind::Wakeup,
+            StrategyKind::PctSync,
+            StrategyKind::Conflict,
+            StrategyKind::Starve,
+            StrategyKind::Pct,
+        ];
+        let expected_sites = serde_json::json!(["L1", "shared.py:10", "shared_x"]);
+
+        for (idx, rec) in batch.records.iter().enumerate() {
+            assert_eq!(rec.seed, idx as u64);
+            assert_eq!(
+                rec.strategy, expected_strategies[idx],
+                "seed {} expected strategy {:?}",
+                rec.seed, expected_strategies[idx]
+            );
+            let (_, run_dir) = store.resolve_run(&rec.run_id).unwrap();
+            let cfg: serde_json::Value = serde_json::from_str(
+                &fs::read_to_string(run_dir.join("captured_config.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(cfg["strategy"], expected_strategies[idx].to_string());
+            if idx == 0 {
+                assert!(cfg.get("pctHorizon").is_none());
+                assert!(cfg.get("conflictSites").is_none());
+            } else {
+                assert_eq!(cfg["pctHorizon"], 23);
+                assert_eq!(cfg["conflictSites"], expected_sites);
+            }
+        }
+
+        // Single-seed portfolio runs seed 0 with Wakeup.
+        {
+            let dir_single = tempdir().unwrap();
+            let store_single = RunStore::new(dir_single.path().join("runs"));
+            let batch_single = execute_check_batch_portfolio(
+                &store_single,
+                &adapter,
+                &req,
+                1,
+                Some(1),
+                1,
+                Some(DETERMINISTIC_PORTFOLIO),
+            )
+            .unwrap();
+            assert_eq!(batch_single.records.len(), 1);
+            assert_eq!(batch_single.records[0].strategy, StrategyKind::Wakeup);
+        }
+
+        // portfolio = None delegates to single-strategy execute_check_batch.
+        {
+            let dir_none = tempdir().unwrap();
+            let store_none = RunStore::new(dir_none.path().join("runs"));
+            let mut single_req = test_req(RunMode::Check, 0);
+            single_req.strategy = StrategyKind::Starve;
+            let batch_none =
+                execute_check_batch_portfolio(&store_none, &adapter, &single_req, 3, Some(1), 3, None)
+                    .unwrap();
+            assert_eq!(batch_none.records.len(), 3);
+            assert!(batch_none
+                .records
+                .iter()
+                .all(|r| r.strategy == StrategyKind::Starve));
         }
     }
 }

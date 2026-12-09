@@ -109,7 +109,7 @@ Examples:
     )]
     Diagnose(DiagnoseArgs),
 
-    /// Search deterministic schedules (`pct`/`pct-sync`/`wakeup`/`conflict`/`starve`/`random`) and localize decidingStep.
+    /// Search deterministic schedules (`pct`/`pct-sync`/`wakeup`/`conflict`/`starve`/`random`/`all`) and localize decidingStep.
     #[command(
         long_about = "\
 Intent & Outcome:
@@ -119,15 +119,23 @@ Intent & Outcome:
 
 How It Works:
   Runs threads under a single cooperative scheduler token using `pct`, `pct-sync`,
-  `wakeup`, `conflict`, `starve`, or `random` scheduling, virtual clocks (`Thread.sleep` /
-  `time.sleep`), and optional Layer 0 passive detectors (`--detect-lock-cycles`
-  Goodlock, `--detect-races` lockset) plus chaos perturbations (`--spurious-wakeups`,
-  `--stale-reads`, `--timeout-chaos`, `--interrupt-chaos`, `--cancel-chaos`,
-  `--clock-chaos`). Multi-seed `pct` / `pct-sync` / `conflict` batches auto-calibrate
-  `pctHorizon` from seed 0 and binary-search `decidingStep` on the first failure.",
+  `wakeup`, `conflict`, `starve`, `random`, or `all` (deterministic portfolio cycling
+  `pct`, `wakeup`, `pct-sync`, `conflict`, `starve` with seed-0 `pctHorizon` and
+  `conflictSites` calibration), virtual clocks (`Thread.sleep` / `time.sleep`), and
+  optional Layer 0 passive detectors (`--detect-lock-cycles` Goodlock, `--detect-races`
+  lockset) plus chaos perturbations (`--spurious-wakeups`, `--stale-reads`,
+  `--timeout-chaos`, `--interrupt-chaos`, `--cancel-chaos`, `--clock-chaos`).
+  Use `--all-deterministic` to enable the deterministic strategy portfolio plus all
+  zero-false-positive detectors (`--spurious-wakeups`, `--stale-reads`,
+  `--listdir-shuffle`, `--detect-lock-cycles`, `--detect-races`, `--check-state-leak`)
+  without adversarial fault injection. Multi-seed `pct` / `pct-sync` / `conflict` /
+  `all` batches auto-calibrate `pctHorizon` from seed 0 and binary-search `decidingStep`
+  on the first failure.",
         after_help = "\
 Examples:
   rewind check --seeds 50 -- tests/test_counter.py::test_counter_buggy
+  rewind check --strategy all --seeds 50 -- tests/test_counter.py::test_counter_buggy
+  rewind check --all-deterministic --seeds 50 -- tests/test_counter.py::test_counter_buggy
   rewind check --runtime jvm --cp build/classes/java/test --junit --seeds 50 -- com.example.MyTest#myTest
   rewind check --strategy pct-sync --detect-lock-cycles --detect-races --seeds 200 -- tests/test_lock.py::test_pair"
     )]
@@ -876,6 +884,14 @@ mod tests {
                     assert!(
                         help.contains(needle),
                         "`rewind {name} --help` missing `{needle}`:\n{help}"
+                    );
+                }
+            }
+            if name == "check" {
+                for needle in ["--strategy all", "--all-deterministic"] {
+                    assert!(
+                        help.contains(needle),
+                        "`rewind check --help` missing `{needle}`:\n{help}"
                     );
                 }
             }

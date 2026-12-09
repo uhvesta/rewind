@@ -49,7 +49,7 @@ impl CliBackend for JvmBackend {
         let target = args.target.join(" ");
         let env_info = discover_jvm_env(self.extra.cp.as_deref(), self.extra.agent_jar.as_deref())?;
 
-        let perturbations = args.perturbations.to_config();
+        let perturbations = args.resolved_perturbations();
         let inputs_hash = hash_jvm_inputs_with_config(
             &env_info.agent_jar,
             &env_info.classpath_entries,

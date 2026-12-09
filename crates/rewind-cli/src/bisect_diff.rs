@@ -183,6 +183,7 @@ pub fn execute_bisect_order_with_backend(
             detect_external_io: args.detect_external_io,
             fail_on_external_io: args.fail_on_external_io,
             fault_inject: fault_inject.clone(),
+            all_deterministic: false,
             // Keep test_order_seed=None for candidate runs so workers execute `seq` verbatim.
             perturbations: args.perturbations.to_perturbation_args(None),
             target: seq.to_vec(),

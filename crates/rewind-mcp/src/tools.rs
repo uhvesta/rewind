@@ -15,6 +15,8 @@ use std::process::Command;
 
 const SUPPORTED_STRATEGIES: &[&str] =
     &["pct", "pct-sync", "wakeup", "conflict", "starve", "random"];
+const SUPPORTED_CHECK_STRATEGIES: &[&str] =
+    &["pct", "pct-sync", "wakeup", "conflict", "starve", "random", "all"];
 
 pub enum ToolDispatchError {
     UnknownTool(String),
@@ -53,9 +55,9 @@ pub fn tool_definitions() -> Value {
         },
         "strategy": {
             "type": "string",
-            "enum": SUPPORTED_STRATEGIES,
+            "enum": SUPPORTED_CHECK_STRATEGIES,
             "default": "pct",
-            "description": "Scheduling strategy (`pct`, `pct-sync`, `wakeup`, `conflict`, `starve`, or `random`)."
+            "description": "Scheduling strategy (`pct`, `pct-sync`, `wakeup`, `conflict`, `starve`, `random`, or `all` for deterministic portfolio)."
         },
         "depth": {
             "type": "integer",
@@ -117,6 +119,7 @@ pub fn tool_definitions() -> Value {
         ("stale_reads", "Opt-in: perturb unsynchronized or volatile memory reads to expose stale-read visibility bugs."),
         ("timeout_chaos", "Opt-in: inject deterministic virtual-timeout expirations on timed waits, joins, and locks."),
         ("interrupt_chaos", "Opt-in: inject deterministic thread interruptions at interruptible blocking points."),
+        ("all_deterministic", "Opt-in: enable all zero-false-positive deterministic strategies (`pct`, `wakeup`, `pct-sync`, `conflict`, `starve`) and spec-legal detectors (`--spurious-wakeups`, `--stale-reads`, `--listdir-shuffle`, `--detect-lock-cycles`, `--detect-races`, `--check-state-leak`), excluding adversarial fault-injection modes."),
     ] {
         check_props.insert(
             name.to_string(),
@@ -507,6 +510,7 @@ struct CheckParams {
     stale_reads: Option<bool>,
     timeout_chaos: Option<bool>,
     interrupt_chaos: Option<bool>,
+    all_deterministic: Option<bool>,
 }
 
 fn default_check_seeds() -> u64 {
@@ -726,9 +730,12 @@ fn build_check_args(runtime: RuntimeKind, p: CheckParams) -> Result<Vec<String>>
         args.push(seed.to_string());
     }
     if let Some(strategy) = p.strategy {
-        validate_strategy(&strategy)?;
+        validate_check_strategy(&strategy)?;
         args.push("--strategy".to_string());
         args.push(strategy);
+    }
+    if p.all_deterministic.unwrap_or(false) {
+        args.push("--all-deterministic".to_string());
     }
     if let Some(depth) = p.depth {
         args.push("--depth".to_string());
@@ -1059,17 +1066,25 @@ fn run_rewind_ls(p: LsParams) -> Result<Value> {
     Ok(payload)
 }
 
-fn validate_strategy(s: &str) -> Result<()> {
-    if SUPPORTED_STRATEGIES.contains(&s) {
+fn validate_strategy_in(s: &str, allowed: &[&str]) -> Result<()> {
+    if allowed.contains(&s) {
         Ok(())
     } else {
-        let expected = SUPPORTED_STRATEGIES
+        let expected = allowed
             .iter()
             .map(|name| format!("'{name}'"))
             .collect::<Vec<_>>()
             .join(", ");
         bail!("unsupported strategy '{s}' (expected {expected})")
     }
+}
+
+fn validate_strategy(s: &str) -> Result<()> {
+    validate_strategy_in(s, SUPPORTED_STRATEGIES)
+}
+
+fn validate_check_strategy(s: &str) -> Result<()> {
+    validate_strategy_in(s, SUPPORTED_CHECK_STRATEGIES)
 }
 
 #[cfg(test)]
@@ -1354,21 +1369,41 @@ mod tests {
     fn check_and_fork_schemas_and_validators_support_wakeup_and_pct_sync() {
         let defs = tool_definitions();
         let tools = defs.as_array().unwrap();
-        let expected_strategies = json!(["pct", "pct-sync", "wakeup", "conflict", "starve", "random"]);
-        for tool_name in ["rewind_check", "rewind_fork"] {
-            let tool = tools
-                .iter()
-                .find(|t| t["name"] == tool_name)
-                .unwrap_or_else(|| panic!("missing tool {tool_name}"));
-            assert_eq!(
-                tool["inputSchema"]["properties"]["strategy"]["enum"],
-                expected_strategies,
-                "unexpected enum on {tool_name}"
-            );
-        }
+        let expected_check_strategies =
+            json!(["pct", "pct-sync", "wakeup", "conflict", "starve", "random", "all"]);
+        let expected_fork_strategies =
+            json!(["pct", "pct-sync", "wakeup", "conflict", "starve", "random"]);
 
-        for strat in ["pct", "pct-sync", "wakeup", "conflict", "starve", "random"] {
-            assert!(validate_strategy(strat).is_ok(), "strategy {strat}");
+        let check_tool = tools
+            .iter()
+            .find(|t| t["name"] == "rewind_check")
+            .expect("missing tool rewind_check");
+        assert_eq!(
+            check_tool["inputSchema"]["properties"]["strategy"]["enum"],
+            expected_check_strategies,
+            "unexpected enum on rewind_check"
+        );
+        assert_eq!(
+            check_tool["inputSchema"]["properties"]["all_deterministic"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            check_tool["inputSchema"]["properties"]["all_deterministic"]["default"],
+            false
+        );
+
+        let fork_tool = tools
+            .iter()
+            .find(|t| t["name"] == "rewind_fork")
+            .expect("missing tool rewind_fork");
+        assert_eq!(
+            fork_tool["inputSchema"]["properties"]["strategy"]["enum"],
+            expected_fork_strategies,
+            "unexpected enum on rewind_fork"
+        );
+
+        for strat in ["pct", "pct-sync", "wakeup", "conflict", "starve", "random", "all"] {
+            assert!(validate_check_strategy(strat).is_ok(), "strategy {strat}");
             let params: CheckParams = parse_params(json!({
                 "target": "tests/test_p.py::test_fn",
                 "strategy": strat
@@ -1377,6 +1412,18 @@ mod tests {
             let args = build_check_args(RuntimeKind::Python, params).unwrap();
             assert!(args.windows(2).any(|w| w == ["--strategy", strat]));
         }
+        assert!(validate_strategy("all").is_err());
+        assert!(validate_check_strategy("bogus").is_err());
         assert!(validate_strategy("bogus").is_err());
+
+        let det_params: CheckParams = parse_params(json!({
+            "target": "tests/test_p.py::test_fn",
+            "strategy": "all",
+            "all_deterministic": true
+        }))
+        .unwrap_or_else(|_| unreachable!());
+        let det_args = build_check_args(RuntimeKind::Python, det_params).unwrap();
+        assert!(det_args.windows(2).any(|w| w == ["--strategy", "all"]));
+        assert!(det_args.iter().any(|a| a == "--all-deterministic"));
     }
 }

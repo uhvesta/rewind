@@ -164,6 +164,7 @@ pub fn execute_bisect_parallel_with_backend(
             detect_external_io: args.detect_external_io,
             fail_on_external_io: args.fail_on_external_io,
             fault_inject: fault_inject.clone(),
+            all_deterministic: false,
             perturbations: args.perturbations.clone(),
             target: vec![t.to_string()],
         };
