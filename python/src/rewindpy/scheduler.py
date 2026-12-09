@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import _thread
 import ctypes
+import fcntl
 import gc
 import math
 import os
@@ -14,13 +15,16 @@ import sysconfig
 import tempfile
 import threading
 import traceback
+import weakref
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from . import _orig
 from .prng import (
+    CANCEL_CHAOS_SEED_MASK,
     CLOCK_SEED_MASK,
+    ENTROPY_SEED_MASK,
     FS_SEED_MASK,
     GC_SEED_MASK,
     SCHED_SEED_MASK,
@@ -42,6 +46,7 @@ from .protocol import (
     LocationInfo,
     ScheduleDecision,
     ScheduleWriter,
+    normalize_fs_path,
     normalize_loc,
     read_schedule_bin,
 )
@@ -130,6 +135,8 @@ class ManagedThread:
     consecutive_sync_steps: int = 0
     in_selector_yield: bool = False
     daemon: bool = False
+    vc: dict[int, int] = field(default_factory=dict)
+    exit_vc: dict[int, int] = field(default_factory=dict)
 
 
 class _TrackedLock:
@@ -177,6 +184,7 @@ class LockState:
 class ConditionState:
     res_id: str
     waiters: deque[int] = field(default_factory=deque)
+    notify_vc: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -184,6 +192,7 @@ class EventState:
     res_id: str
     flag: bool = False
     waiters: deque[int] = field(default_factory=deque)
+    set_vc: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -193,6 +202,7 @@ class SemaphoreState:
     initial_value: int
     bounded: bool = False
     waiters: deque[int] = field(default_factory=deque)
+    release_vc: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -208,6 +218,8 @@ class BarrierState:
     waiters: deque[int] = field(default_factory=deque)
     releasing_waiters: deque[int] = field(default_factory=deque)
     broken_gens: set[int] = field(default_factory=set)
+    gen_vc: dict[int, int] = field(default_factory=dict)
+    last_vc: dict[int, int] = field(default_factory=dict)
 
 
 class RewindScheduler:
@@ -245,6 +257,13 @@ class RewindScheduler:
         test_order_seed: int | None = None,
         check_state_leak: bool = False,
         detect_subprocess: bool = False,
+        detect_lock_cycles: bool = False,
+        detect_races: bool = False,
+        check_resource_leaks: bool = False,
+        cancel_chaos: bool = False,
+        seed_entropy: bool = False,
+        pct_horizon: int | None = None,
+        conflict_sites: list[str] | tuple[str, ...] | None = None,
     ) -> None:
         self.mode = "run" if mode == "check" else mode
         norm_strategy = str(strategy or "pct").strip().lower() or "pct"
@@ -320,6 +339,21 @@ class RewindScheduler:
         self.test_order_seed: int | None = int(test_order_seed) if test_order_seed is not None else None
         self.check_state_leak: bool = bool(check_state_leak)
         self.detect_subprocess: bool = bool(detect_subprocess)
+        self.detect_lock_cycles: bool = bool(detect_lock_cycles)
+        self.detect_races: bool = bool(detect_races)
+        self.check_resource_leaks: bool = bool(check_resource_leaks)
+        self.cancel_chaos: bool = bool(cancel_chaos)
+        self.seed_entropy: bool = bool(seed_entropy)
+        if pct_horizon is not None:
+            pct_horizon_val = int(pct_horizon)
+            if pct_horizon_val < 1:
+                raise ValueError("pct_horizon must be >= 1")
+            self.pct_horizon: int | None = pct_horizon_val
+        else:
+            self.pct_horizon = None
+        self.conflict_sites: tuple[str, ...] = tuple(
+            dict.fromkeys(str(s).strip() for s in (conflict_sites or ()) if str(s).strip())
+        )
 
         rw_candidates: list[str] = [
             tempfile.gettempdir(),
@@ -398,14 +432,50 @@ class RewindScheduler:
         self._wall_chaos_rng = SplitMix64(init_seed ^ WALL_CHAOS_SEED_MASK)
         self._fs_rng = SplitMix64(init_seed ^ FS_SEED_MASK)
         self._gc_rng = SplitMix64(init_seed ^ GC_SEED_MASK)
+        self._cancel_rng = SplitMix64(init_seed ^ CANCEL_CHAOS_SEED_MASK)
+        self._entropy_rng = SplitMix64(init_seed ^ ENTROPY_SEED_MASK)
 
-        # PCT & Wakeup state
+        # PCT, Wakeup & Conflict state
         self._pct_initialized: bool = False
         self._pct_change_points: list[int] = []
         self._pct_cursor: int = 0
         self._pct_lowest_band: int = 0
         self._preferred_wakeup_tid: int | None = None
         self._wakeup_skip_steps: int = 0
+        self._res_touch_tids: dict[str, set[int]] = {}
+        self._dynamic_conflict_resources: set[str] = set()
+        self._conflict_step: int = 0
+
+        # Lock-order cycle detector state
+        self._lock_order_graph: dict[str, dict[str, tuple[str, str]]] = {}
+        self._reported_lock_cycles: set[tuple[str, ...]] = set()
+
+        # Passive data-race detector state
+        self._queue_hb_vcs: dict[int, deque[dict[int, int]]] = {}
+        self._race_obj_ids: dict[int, str] = {}
+        self._race_obj_keepalive: list[Any] = []
+        self._race_obj_counter: dict[str, int] = {}
+        self._race_accesses: dict[
+            Any,
+            tuple[
+                dict[int, tuple[int, frozenset[str], str]],
+                dict[int, tuple[int, frozenset[str], str]],
+            ],
+        ] = {}
+        self._container_keys: dict[str, set[Any]] = {}
+        self._reported_races: set[Any] = set()
+        self._dynamic_conflict_locs: set[str] = set()
+
+        # Resource leak & asyncio cancel-chaos state
+        self._baseline_fds: set[int] = set()
+        self._tracked_thread_pools: list[tuple[Any, str]] = []
+        self._tracked_sockets: list[tuple[weakref.ref[Any], str]] = []
+        self._asyncio_task_ids: dict[int, str] = {}
+        self._next_asyncio_task_id: int = 0
+        self._chaos_cancelled_tasks: set[str] = set()
+        self._reported_orphan_tasks: set[str] = set()
+        self._tracked_asyncio_loops: dict[int, weakref.ref[Any]] = {}
+        self._chaos_cancel_count: int = 0
 
         # Logical resource registries (deterministic first-touch order)
         self._res_counters: dict[str, int] = {}
@@ -425,7 +495,7 @@ class RewindScheduler:
         # Register T0 (the main caller thread)
         t0_prio = (
             (0, self._sched_rng.next_u64())
-            if (self.strategy in ("pct", "pct-sync", "wakeup") or self._in_prefix)
+            if (self.strategy in ("pct", "pct-sync", "wakeup", "conflict") or self._in_prefix)
             else (0, 0)
         )
         t0 = ManagedThread(
@@ -436,6 +506,7 @@ class RewindScheduler:
             os_thread_ident=_orig.orig_get_ident(),
             state="runnable",
             started_emitted=True,
+            vc={0: 1},
         )
         self._threads[0] = t0
         self._os_to_managed[t0.os_thread_ident] = t0
@@ -466,6 +537,8 @@ class RewindScheduler:
         )
 
     def start(self) -> None:
+        if self.check_resource_leaks:
+            self._baseline_fds = self._snapshot_open_fds()
         _set_active_scheduler(self)
         self.event_writer.emit(
             step=0,
@@ -678,6 +751,7 @@ class RewindScheduler:
             self._watchdog_done.wait(timeout=0.5)
 
         with self._sched_lock:
+            aborted_early = self._abort_requested
             self._finished = True
             if self.result_status is None:
                 if isinstance(exc, RewindAbortError):
@@ -706,6 +780,13 @@ class RewindScheduler:
 
             _set_active_scheduler(None)
             self._cleanup_and_check_spawned_procs()
+            if self.check_resource_leaks:
+                self._check_and_cleanup_resource_leaks()
+            if self.cancel_chaos and not aborted_early:
+                for loop_ref in list(self._tracked_asyncio_loops.values()):
+                    loop = loop_ref()
+                    if loop is not None and not loop.is_closed():
+                        self._check_orphan_asyncio_tasks_impl(loop)
 
             status = self.result_status or "error"
             exit_code = 0 if status == "pass" else (2 if status == "divergence" else 1)
@@ -784,9 +865,14 @@ class RewindScheduler:
             self._next_tid += 1
             prio = (
                 (0, self._sched_rng.next_u64())
-                if (self.strategy in ("pct", "pct-sync", "wakeup") or self._in_prefix)
+                if (self.strategy in ("pct", "pct-sync", "wakeup", "conflict") or self._in_prefix)
                 else (0, 0)
             )
+            child_vc: dict[int, int] = {}
+            if self.detect_races:
+                child_vc = dict(caller.vc)
+                child_vc[tid] = 1
+                caller.vc[caller.tid] = caller.vc.get(caller.tid, 0) + 1
             mt = ManagedThread(
                 tid=tid,
                 name=f"T{tid}",
@@ -796,6 +882,7 @@ class RewindScheduler:
                 loc=self._target_entry_loc(thread_obj, caller_loc),
                 os_done_event=done_event,
                 daemon=bool(getattr(thread_obj, "daemon", False)),
+                vc=child_vc,
             )
             self._threads[tid] = mt
             thread_obj._managed = mt
@@ -927,6 +1014,8 @@ class RewindScheduler:
             if mt.state == "finished":
                 return
             mt.state = "finished"
+            if self.detect_races:
+                mt.exit_vc = dict(mt.vc)
             self.live_thread_count = max(0, self.live_thread_count - 1)
             # Wake any join() waiters
             woken_join_tids: list[int] = []
@@ -975,11 +1064,15 @@ class RewindScheduler:
         with self._sched_lock:
             caller = self._require_caller_locked()
             if mt.state == "finished":
+                if self.detect_races:
+                    self._merge_vc(caller.vc, mt.exit_vc)
                 return
             deadline_ns = self._deadline_ns(timeout)
+            timed_out = False
 
             while mt.state != "finished":
                 if deadline_ns is not None and self.virtual_time_ns >= deadline_ns:
+                    timed_out = True
                     break
                 caller.state = "blocked"
                 caller.blocked_res = f"join:{mt.name}"
@@ -1007,7 +1100,10 @@ class RewindScheduler:
                 )
                 if caller.timed_out:
                     caller.timed_out = False
+                    timed_out = True
                     break
+            if not timed_out and mt.state == "finished" and self.detect_races:
+                self._merge_vc(caller.vc, mt.exit_vc)
         if did_yield:
             self.maybe_run_gc_chaos(loc=loc)
 
@@ -1174,7 +1270,7 @@ class RewindScheduler:
             self.sync_step += 1
 
             if not self._pct_initialized:
-                if self.strategy in ("pct", "pct-sync"):
+                if self.strategy in ("pct", "pct-sync", "conflict"):
                     self._init_pct_locked(base_step=0)
                 elif self.strategy == "wakeup" and self.seed > 0:
                     self._init_pct_locked(base_step=0)
@@ -1376,7 +1472,7 @@ class RewindScheduler:
                     kind="RANDOM",
                     op="fs.listdir_shuffle",
                     loc=eff_loc,
-                    res=path_str,
+                    res=normalize_fs_path(path_str),
                     detail=f"count={len(entries)}",
                 )
             return entries
@@ -1412,7 +1508,7 @@ class RewindScheduler:
                 op=op,
                 loc=eff_loc,
                 res="fs",
-                detail=f"path={real_path}",
+                detail=f"path={normalize_fs_path(real_path)}",
             )
             if self.fail_on_unhermetic_fs:
                 raise RuntimeError(
@@ -1675,6 +1771,408 @@ class RewindScheduler:
         with self._sched_lock:
             return self._user_rng.next_bound(bound)
 
+    def next_entropy_u64(self) -> int:
+        with self._sched_lock:
+            return self._entropy_rng.next_u64()
+
+    def next_entropy_bound(self, bound: int) -> int:
+        with self._sched_lock:
+            return self._entropy_rng.next_bound(bound)
+
+    def next_entropy_bytes(self, n: int) -> bytes:
+        if n < 0:
+            raise ValueError("negative argument not allowed")
+        if n == 0:
+            return b""
+        out = bytearray()
+        with self._sched_lock:
+            while len(out) < n:
+                out.extend(self._entropy_rng.next_u64().to_bytes(8, "little"))
+        return bytes(out[:n])
+
+    # ------------------------------------------------------------------
+    # Resource Leak Detection & Asyncio Cancel Chaos
+    # ------------------------------------------------------------------
+
+    def _snapshot_open_fds(self) -> set[int]:
+        excluded: set[int] = set()
+        for fp in (
+            getattr(self.schedule_writer, "_fp", None),
+            getattr(self.event_writer, "_fp", None),
+        ):
+            if fp is not None and not getattr(fp, "closed", True):
+                try:
+                    excluded.add(fp.fileno())
+                except Exception:
+                    pass
+        fd_dir = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
+        if not os.path.isdir(fd_dir):
+            return set()
+        open_fds: set[int] = set()
+        try:
+            names = _orig.orig_listdir(fd_dir)
+        except OSError:
+            return set()
+        for name in names:
+            try:
+                fd = int(name)
+            except ValueError:
+                continue
+            if fd in excluded:
+                continue
+            try:
+                fcntl.fcntl(fd, fcntl.F_GETFD)
+                open_fds.add(fd)
+            except OSError:
+                pass
+        return open_fds
+
+    def register_thread_pool(self, pool: Any, loc: str = "") -> None:
+        if not self.check_resource_leaks:
+            return
+        with self._sched_lock:
+            self._tracked_thread_pools.append((pool, loc))
+
+    def register_socket(self, sock: Any, loc: str = "") -> None:
+        if not self.check_resource_leaks:
+            return
+        with self._sched_lock:
+            self._tracked_sockets.append((weakref.ref(sock), loc))
+
+    def _check_and_cleanup_resource_leaks(self) -> None:
+        if not self.check_resource_leaks:
+            return
+        leaked_pools = [
+            (pool, pool_loc)
+            for pool, pool_loc in self._tracked_thread_pools
+            if not getattr(pool, "_shutdown", True)
+        ]
+        if leaked_pools:
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid="T0",
+                kind="STEP",
+                op="diag.resource_leak",
+                loc=leaked_pools[0][1],
+                res="threadpool",
+                detail=f"count={len(leaked_pools)}",
+            )
+            for pool, _ in leaked_pools:
+                try:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                except Exception:
+                    pass
+
+        leaked_sockets: list[tuple[Any, str]] = []
+        sock_fds: set[int] = set()
+        for sock_ref, sock_loc in self._tracked_sockets:
+            sock = sock_ref()
+            if sock is None:
+                continue
+            try:
+                fd = sock.fileno()
+            except Exception:
+                fd = -1
+            if fd != -1 and fd not in self._baseline_fds:
+                sock_fds.add(fd)
+                leaked_sockets.append((sock, sock_loc))
+        if leaked_sockets:
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid="T0",
+                kind="STEP",
+                op="diag.resource_leak",
+                loc=leaked_sockets[0][1],
+                res="socket",
+                detail=f"count={len(leaked_sockets)}",
+            )
+            for sock, _ in leaked_sockets:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+        after_fds = self._snapshot_open_fds()
+        extra_fds = after_fds - self._baseline_fds - sock_fds
+        if extra_fds:
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid="T0",
+                kind="STEP",
+                op="diag.resource_leak",
+                loc="",
+                res="fd",
+                detail=f"count={len(extra_fds)}",
+            )
+
+        if (leaked_pools or leaked_sockets or extra_fds) and self.result_status == "pass":
+            if leaked_pools:
+                msg = f"Resource leak detected: {len(leaked_pools)} unclosed threadpool(s)"
+                first_loc = leaked_pools[0][1]
+            elif leaked_sockets:
+                msg = f"Resource leak detected: {len(leaked_sockets)} unclosed socket(s)"
+                first_loc = leaked_sockets[0][1]
+            else:
+                msg = f"Resource leak detected: {len(extra_fds)} leaked file descriptor(s)"
+                first_loc = ""
+            self.result_status = "fail"
+            self.failure_info = FailureInfo(
+                kind="resource_leak",
+                message=msg,
+                step=self.current_step,
+                thread="T0",
+                location=self._parse_loc_info(first_loc),
+            )
+
+    def register_asyncio_loop(self, loop: Any) -> None:
+        if not self.cancel_chaos:
+            return
+        with self._sched_lock:
+            loop_id = id(loop)
+            if loop_id not in self._tracked_asyncio_loops:
+                self._tracked_asyncio_loops[loop_id] = weakref.ref(loop)
+
+    def _get_asyncio_task_label_locked(self, task: Any) -> str:
+        raw_id = id(task)
+        label = self._asyncio_task_ids.get(raw_id)
+        if label is None:
+            self._next_asyncio_task_id += 1
+            label = f"task:{self._next_asyncio_task_id}"
+            self._asyncio_task_ids[raw_id] = label
+            try:
+                weakref.finalize(task, self._asyncio_task_ids.pop, raw_id, None)
+            except TypeError:
+                pass
+        return label
+
+    def get_asyncio_task_label(self, task: Any) -> str:
+        with self._sched_lock:
+            return self._get_asyncio_task_label_locked(task)
+
+    @staticmethod
+    def _asyncio_coro_name(task: Any) -> str:
+        get_coro = getattr(task, "get_coro", None)
+        coro = get_coro() if callable(get_coro) else getattr(task, "_coro", None)
+        if coro is not None:
+            return getattr(coro, "__qualname__", None) or getattr(coro, "__name__", None) or type(coro).__name__
+        get_name = getattr(task, "get_name", None)
+        return str(get_name()) if callable(get_name) else type(task).__name__
+
+    def maybe_asyncio_cancel_chaos(self, loop: Any, candidates: list[Any], loc: str = "") -> None:
+        if not self.cancel_chaos or not candidates:
+            return
+        target: Any = None
+        with self._sched_lock:
+            if (
+                not self.cancel_chaos
+                or self._abort_requested
+                or self._finished
+                or self._chaos_cancel_count >= 2
+            ):
+                return
+            eligible: list[tuple[Any, str]] = []
+            for task in candidates:
+                label = self._get_asyncio_task_label_locked(task)
+                if not task.done() and label not in self._chaos_cancelled_tasks:
+                    eligible.append((task, label))
+            if not eligible:
+                return
+            if self._cancel_rng.next_bound(2) == 0:
+                chosen_task, chosen_label = eligible[self._cancel_rng.next_bound(len(eligible))]
+                self._chaos_cancelled_tasks.add(chosen_label)
+                self._chaos_cancel_count += 1
+                caller = self.get_managed_thread()
+                tid_name = caller.name if caller is not None else "T0"
+                eff_loc = loc or (caller.loc if caller is not None else "")
+                coro_name = self._asyncio_coro_name(chosen_task)
+                self.event_writer.emit(
+                    step=self.current_step,
+                    t=self.virtual_time_ns,
+                    tid=tid_name,
+                    kind="STEP",
+                    op="asyncio.cancel_chaos",
+                    loc=eff_loc,
+                    res=chosen_label,
+                    detail=f"coro={coro_name}",
+                )
+                target = chosen_task
+        if target is not None:
+            target.cancel("rewind cancel_chaos")
+
+    def check_orphan_asyncio_tasks(self, loop: Any, loc: str = "") -> None:
+        if not self.cancel_chaos or self._abort_requested:
+            return
+        self._check_orphan_asyncio_tasks_impl(loop, loc=loc)
+
+    def _check_orphan_asyncio_tasks_impl(self, loop: Any, loc: str = "") -> None:
+        import asyncio as _asyncio
+
+        try:
+            candidates = list(_asyncio.all_tasks(loop))
+        except Exception:
+            return
+        with self._sched_lock:
+            pending: list[tuple[tuple[int, str], str, Any]] = []
+            for task in candidates:
+                if task.done():
+                    continue
+                label = self._get_asyncio_task_label_locked(task)
+                if label in self._reported_orphan_tasks:
+                    continue
+                try:
+                    num = int(label.split(":", 1)[1])
+                except (IndexError, ValueError):
+                    num = 0
+                pending.append(((num, label), label, task))
+            pending.sort(key=lambda item: item[0])
+            caller = self.get_managed_thread()
+            tid_name = caller.name if caller is not None else "T0"
+            eff_loc = loc or (caller.loc if caller is not None else "")
+            for _, label, task in pending:
+                self._reported_orphan_tasks.add(label)
+                coro_name = self._asyncio_coro_name(task)
+                self.event_writer.emit(
+                    step=self.current_step,
+                    t=self.virtual_time_ns,
+                    tid=tid_name,
+                    kind="STEP",
+                    op="diag.orphan_task",
+                    loc=eff_loc,
+                    res=label,
+                    detail=f"coro={coro_name}",
+                )
+
+    # ------------------------------------------------------------------
+    # Passive Data-Race Detector & Happens-Before Tracking
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _merge_vc(dst: dict[int, int], src: dict[int, int]) -> None:
+        for tid, clk in src.items():
+            if clk > dst.get(tid, 0):
+                dst[tid] = clk
+
+    def hb_queue_put(self, q_obj: Any) -> None:
+        if not self.detect_races or self._should_bypass_sync():
+            return
+        with self._sched_lock:
+            caller = self.get_managed_thread()
+            if caller is None:
+                return
+            q = self._queue_hb_vcs.setdefault(id(q_obj), deque())
+            q.append(dict(caller.vc))
+            caller.vc[caller.tid] = caller.vc.get(caller.tid, 0) + 1
+
+    def hb_queue_get(self, q_obj: Any) -> None:
+        if not self.detect_races or self._should_bypass_sync():
+            return
+        with self._sched_lock:
+            caller = self.get_managed_thread()
+            if caller is None:
+                return
+            q = self._queue_hb_vcs.get(id(q_obj))
+            if q:
+                put_vc = q.popleft()
+                self._merge_vc(caller.vc, put_vc)
+
+    def alloc_race_obj_id(self, obj: Any, prefix: str = "obj") -> str:
+        with self._sched_lock:
+            raw_id = id(obj)
+            existing = self._race_obj_ids.get(raw_id)
+            if existing is not None:
+                return existing
+            n = self._race_obj_counter.get(prefix, 0) + 1
+            self._race_obj_counter[prefix] = n
+            logical_id = f"{prefix}:{n}"
+            self._race_obj_ids[raw_id] = logical_id
+            if len(self._race_obj_keepalive) < 50_000:
+                self._race_obj_keepalive.append(obj)
+            return logical_id
+
+    def record_mem_access(
+        self,
+        obj_key: Any,
+        obj_label: str,
+        is_write: bool,
+        loc: str,
+        container_id: str | None = None,
+        sub_key: Any = None,
+    ) -> None:
+        if not self.detect_races or self._next_tid <= 1 or self._should_bypass_sync():
+            return
+        with self._sched_lock:
+            if self._abort_requested or self._finished:
+                return
+            caller = self.get_managed_thread()
+            if caller is None:
+                return
+            eff_loc = loc or caller.loc
+            curr_locks = frozenset(caller.holds)
+            curr_clk = caller.vc.get(caller.tid, 1)
+            curr_op = "write" if is_write else "read"
+
+            keys_to_check: list[Any] = [obj_key]
+            if container_id is not None:
+                is_subscr_key = isinstance(obj_key, tuple) and len(obj_key) == 3 and obj_key[0] == "subscr"
+                if sub_key == "*":
+                    for k in sorted(self._container_keys.get(container_id, ()), key=repr):
+                        ck = ("subscr", container_id, k) if is_subscr_key else (container_id, k)
+                        if ck != obj_key:
+                            keys_to_check.append(ck)
+                else:
+                    self._container_keys.setdefault(container_id, set()).add(sub_key)
+                    wildcard_key = ("subscr", container_id, "*") if is_subscr_key else (container_id, "*")
+                    if wildcard_key != obj_key:
+                        keys_to_check.append(wildcard_key)
+
+            reported_now = obj_key in self._reported_races
+            for check_key in keys_to_check:
+                if reported_now:
+                    break
+                entry = self._race_accesses.get(check_key)
+                if entry is None:
+                    continue
+                last_writes, last_reads = entry
+                maps_to_check: list[tuple[str, dict[int, tuple[int, frozenset[str], str]]]] = [
+                    ("write", last_writes)
+                ]
+                if is_write:
+                    maps_to_check.append(("read", last_reads))
+                for prev_op, access_map in maps_to_check:
+                    if reported_now:
+                        break
+                    for other_tid, (prev_clk, prev_locks, prev_loc) in access_map.items():
+                        if other_tid == caller.tid:
+                            continue
+                        if prev_clk > caller.vc.get(other_tid, 0) and not (prev_locks & curr_locks):
+                            self._reported_races.add(obj_key)
+                            if eff_loc:
+                                self._dynamic_conflict_locs.add(eff_loc)
+                            if prev_loc:
+                                self._dynamic_conflict_locs.add(prev_loc)
+                            self.event_writer.emit(
+                                step=self.current_step,
+                                t=self.virtual_time_ns,
+                                tid=caller.name,
+                                kind="STEP",
+                                op="diag.data_race",
+                                loc=eff_loc,
+                                res=obj_label,
+                                detail=(
+                                    f"threads=T{other_tid},{caller.name} "
+                                    f"prev={prev_op}@{prev_loc} curr={curr_op}@{eff_loc}"
+                                ),
+                            )
+                            reported_now = True
+                            break
+
+            last_writes, last_reads = self._race_accesses.setdefault(obj_key, ({}, {}))
+            target_map = last_writes if is_write else last_reads
+            target_map[caller.tid] = (curr_clk, curr_locks, eff_loc)
+
     def emit_random_event(self, op: str, loc: str = "", detail: str = "") -> None:
         with self._sched_lock:
             caller = self.get_managed_thread()
@@ -1785,6 +2283,61 @@ class RewindScheduler:
         self.maybe_run_gc_chaos(loc=loc)
         return acquired
 
+    def _record_lock_order_edge_locked(self, src: str, dst: str, tid_name: str, loc: str) -> None:
+        adj = self._lock_order_graph.setdefault(src, {})
+        if dst in adj:
+            return
+        adj[dst] = (tid_name, loc)
+
+        # BFS from dst to src to detect shortest lock-order cycle
+        q: deque[str] = deque([dst])
+        parent: dict[str, str | None] = {dst: None}
+        found = False
+        while q:
+            cur = q.popleft()
+            if cur == src:
+                found = True
+                break
+            for nxt in sorted(self._lock_order_graph.get(cur, {}).keys()):
+                if nxt not in parent:
+                    parent[nxt] = cur
+                    q.append(nxt)
+        if not found:
+            return
+
+        path: list[str] = []
+        node: str | None = src
+        while node is not None:
+            path.append(node)
+            node = parent[node]
+        path.reverse()
+
+        loop = [src] + path[:-1]
+        min_idx = loop.index(min(loop))
+        rotated = loop[min_idx:] + loop[:min_idx]
+        canon = tuple(rotated)
+        if canon in self._reported_lock_cycles:
+            return
+        self._reported_lock_cycles.add(canon)
+
+        cycle_seq = list(rotated) + [rotated[0]]
+        res_str = "->".join(cycle_seq)
+        edge_parts: list[str] = []
+        for u, v in zip(cycle_seq, cycle_seq[1:]):
+            edge_tid, edge_loc = self._lock_order_graph[u][v]
+            edge_parts.append(f"{u}->{v}({edge_tid}@{edge_loc})")
+        detail = "; ".join(edge_parts)
+        self.event_writer.emit(
+            step=self.current_step,
+            t=self.virtual_time_ns,
+            tid=tid_name,
+            kind="STEP",
+            op="diag.lock_cycle",
+            loc=loc,
+            res=res_str,
+            detail=detail,
+        )
+
     def _lock_acquire_impl(
         self,
         lock_obj: Any,
@@ -1832,6 +2385,11 @@ class RewindScheduler:
                     detail=f"count={st.count}",
                 )
                 return True
+
+            if self.detect_lock_cycles and blocking:
+                for held_res in caller.holds:
+                    if held_res != st.res_id:
+                        self._record_lock_order_edge_locked(held_res, st.res_id, caller.name, eff_loc)
 
             if st.owner is None:
                 st.owner = caller.tid
@@ -2156,6 +2714,8 @@ class RewindScheduler:
                     notified = False
                 else:
                     notified = True
+                    if self.detect_races and cst.notify_vc:
+                        self._merge_vc(caller.vc, cst.notify_vc)
         finally:
             if hasattr(lock_obj, "_acquire_restore") and saved_state is not None:
                 lock_obj._acquire_restore(saved_state)
@@ -2194,6 +2754,9 @@ class RewindScheduler:
                 detail=f"woke={','.join(woke)}" if woke else "",
             )
             if woke:
+                if self.detect_races:
+                    self._merge_vc(cst.notify_vc, caller.vc)
+                    caller.vc[caller.tid] = caller.vc.get(caller.tid, 0) + 1
                 self._record_wakeup_locked(woken_tids)
                 did_yield = True
                 self._schedule_decision_locked(
@@ -2226,6 +2789,10 @@ class RewindScheduler:
                     res=est.res_id,
                 )
             flag = est.flag
+            if flag and self.detect_races and est.set_vc:
+                caller = self.get_managed_thread()
+                if caller is not None:
+                    self._merge_vc(caller.vc, est.set_vc)
         if did_yield:
             self.maybe_run_gc_chaos(loc=loc)
         return flag
@@ -2237,6 +2804,9 @@ class RewindScheduler:
             caller = self._require_caller_locked()
             est = self._get_event_state(event_obj)
             est.flag = True
+            if self.detect_races:
+                self._merge_vc(est.set_vc, caller.vc)
+                caller.vc[caller.tid] = caller.vc.get(caller.tid, 0) + 1
             woken_tids: list[int] = []
             while est.waiters:
                 wtid = est.waiters.popleft()
@@ -2271,7 +2841,10 @@ class RewindScheduler:
         if self._should_bypass_sync():
             return
         with self._sched_lock:
-            self._get_event_state(event_obj).flag = False
+            est = self._get_event_state(event_obj)
+            est.flag = False
+            if self.detect_races:
+                est.set_vc.clear()
 
     def event_wait(self, event_obj: Any, timeout: float | None = None, loc: str = "") -> bool:
         if self._should_bypass_sync():
@@ -2286,6 +2859,8 @@ class RewindScheduler:
             caller = self._require_caller_locked()
             est = self._get_event_state(event_obj)
             if est.flag:
+                if self.detect_races and est.set_vc:
+                    self._merge_vc(caller.vc, est.set_vc)
                 return True
             deadline_ns = self._deadline_ns(timeout)
             while not est.flag:
@@ -2320,7 +2895,11 @@ class RewindScheduler:
                     caller.timed_out = False
                     if caller.tid in est.waiters:
                         est.waiters.remove(caller.tid)
+                    if est.flag and self.detect_races and est.set_vc:
+                        self._merge_vc(caller.vc, est.set_vc)
                     return est.flag
+            if self.detect_races and est.set_vc:
+                self._merge_vc(caller.vc, est.set_vc)
             return True
 
     def sem_acquire(
@@ -2363,6 +2942,8 @@ class RewindScheduler:
 
             if sst.value > 0:
                 sst.value -= 1
+                if self.detect_races and sst.release_vc:
+                    self._merge_vc(caller.vc, sst.release_vc)
                 self.event_writer.emit(
                     step=self.current_step,
                     t=self.virtual_time_ns,
@@ -2419,6 +3000,8 @@ class RewindScheduler:
             if caller.tid in sst.waiters:
                 sst.waiters.remove(caller.tid)
             sst.value -= 1
+            if self.detect_races and sst.release_vc:
+                self._merge_vc(caller.vc, sst.release_vc)
             self.event_writer.emit(
                 step=self.current_step,
                 t=self.virtual_time_ns,
@@ -2443,6 +3026,9 @@ class RewindScheduler:
             if sst.bounded and sst.value + n > sst.initial_value:
                 raise ValueError("Semaphore released too many times")
             sst.value += n
+            if self.detect_races:
+                self._merge_vc(sst.release_vc, caller.vc)
+                caller.vc[caller.tid] = caller.vc.get(caller.tid, 0) + 1
             woken_tids: list[int] = []
             to_wake = n
             while to_wake > 0 and sst.waiters:
@@ -2542,6 +3128,8 @@ class RewindScheduler:
             gen = bst.generation
             idx = bst.count
             bst.count += 1
+            if self.detect_races:
+                self._merge_vc(bst.gen_vc, caller.vc)
             if bst.count == bst.parties:
                 act = bst.action
                 if act is not None:
@@ -2566,6 +3154,11 @@ class RewindScheduler:
                 if bst.generation == gen:
                     bst.count = 0
                     bst.generation += 1
+                    if self.detect_races:
+                        bst.last_vc = dict(bst.gen_vc)
+                        bst.gen_vc.clear()
+                        self._merge_vc(caller.vc, bst.last_vc)
+                        caller.vc[caller.tid] = caller.vc.get(caller.tid, 0) + 1
                 woken_tids = self._wake_barrier_waiters_locked(bst)
                 if woken_tids:
                     self._record_wakeup_locked(woken_tids)
@@ -2633,6 +3226,9 @@ class RewindScheduler:
                         raise _t.BrokenBarrierError()
             if bst.broken or gen in bst.broken_gens:
                 raise _t.BrokenBarrierError()
+            if self.detect_races and bst.last_vc:
+                self._merge_vc(caller.vc, bst.last_vc)
+                caller.vc[caller.tid] = caller.vc.get(caller.tid, 0) + 1
             return idx
 
     def barrier_reset(self, barrier_obj: Any, parties: int, action: Callable[[], Any] | None, timeout: float | None) -> None:
@@ -2646,6 +3242,8 @@ class RewindScheduler:
             bst.broken = False
             bst.count = 0
             bst.generation += 1
+            if self.detect_races:
+                bst.gen_vc.clear()
             woken_tids = self._wake_barrier_waiters_locked(bst)
             self.event_writer.emit(
                 step=self.current_step,
@@ -2725,14 +3323,19 @@ class RewindScheduler:
             self._wakeup_skip_steps = 0 if roll == 0 else (1 + self._sched_rng.next_bound(8))
 
     def _init_pct_locked(self, base_step: int) -> None:
-        if self.strategy in ("pct-sync", "wakeup"):
-            horizons = [16, 32, 64, 128, min(self.max_steps, 512)]
+        if self.pct_horizon is not None:
+            h = min(self.max_steps, max(1, self.pct_horizon))
         else:
-            horizons = [64, 256, 1024, 4096, min(self.max_steps, 16384)]
-        idx = self._sched_rng.next_bound(len(horizons))
-        h = min(self.max_steps, horizons[idx])
-        if h < 4:
-            h = 4
+            if self.strategy == "conflict":
+                horizons = [4, 8, 16, 32, min(self.max_steps, 64)]
+            elif self.strategy in ("pct-sync", "wakeup"):
+                horizons = [16, 32, 64, 128, min(self.max_steps, 512)]
+            else:
+                horizons = [64, 256, 1024, 4096, min(self.max_steps, 16384)]
+            idx = self._sched_rng.next_bound(len(horizons))
+            h = min(self.max_steps, horizons[idx])
+            if h < 4:
+                h = 4
         self._pct_change_points = sorted(
             base_step + 1 + self._sched_rng.next_bound(h)
             for _ in range(self.depth - 1)
@@ -2749,7 +3352,9 @@ class RewindScheduler:
         self._wall_chaos_rng = SplitMix64(self.seed ^ WALL_CHAOS_SEED_MASK)
         self._fs_rng = SplitMix64(self.seed ^ FS_SEED_MASK)
         self._gc_rng = SplitMix64(self.seed ^ GC_SEED_MASK)
-        if self.strategy in ("pct", "pct-sync", "wakeup"):
+        self._cancel_rng = SplitMix64(self.seed ^ CANCEL_CHAOS_SEED_MASK)
+        self._entropy_rng = SplitMix64(self.seed ^ ENTROPY_SEED_MASK)
+        if self.strategy in ("pct", "pct-sync", "wakeup", "conflict"):
             for tid in sorted(self._threads.keys()):
                 t = self._threads[tid]
                 if t.state != "finished":
@@ -2758,11 +3363,25 @@ class RewindScheduler:
                 self._init_pct_locked(base_step=k)
             elif self.strategy == "pct-sync":
                 self._init_pct_locked(base_step=self.sync_step)
+            elif self.strategy == "conflict":
+                self._init_pct_locked(base_step=self._conflict_step)
             else:
                 self._preferred_wakeup_tid = None
                 self._wakeup_skip_steps = 0
                 if self.seed > 0:
                     self._init_pct_locked(base_step=self.sync_step)
+
+    def _is_conflict_event_locked(self, op: str, loc: str, res: str) -> bool:
+        eff_loc = loc or ""
+        eff_res = res or ""
+        if eff_res and eff_res in self._dynamic_conflict_resources:
+            return True
+        if eff_loc and eff_loc in self._dynamic_conflict_locs:
+            return True
+        for site in self.conflict_sites:
+            if site in eff_loc or site in eff_res:
+                return True
+        return False
 
     def _schedule_decision_locked(
         self,
@@ -2787,10 +3406,23 @@ class RewindScheduler:
             self.sync_step += 1
 
         if not self._pct_initialized:
-            if self.strategy in ("pct", "pct-sync"):
+            if self.strategy in ("pct", "pct-sync", "conflict"):
                 self._init_pct_locked(base_step=0)
             elif self.strategy == "wakeup" and self.seed > 0:
                 self._init_pct_locked(base_step=0)
+
+        if res and not (
+            res.startswith(("duration_ns=", "delta_ns=", "idx="))
+            or (res.startswith("T") and res[1:].isdigit())
+        ):
+            tids = self._res_touch_tids.setdefault(res, set())
+            tids.add(caller.tid)
+            if len(tids) >= 2:
+                self._dynamic_conflict_resources.add(res)
+
+        is_conflict = self._is_conflict_event_locked(op, loc or caller.loc, res)
+        if is_conflict:
+            self._conflict_step += 1
 
         if op != "selector.yield":
             caller.in_selector_yield = False
@@ -2861,7 +3493,12 @@ class RewindScheduler:
                     ",".join(t.name for t in runnable),
                 )
         else:
-            chosen = self._select_thread_locked(step, runnable, is_sync=is_sync)
+            chosen = self._select_thread_locked(
+                step,
+                runnable,
+                is_sync=is_sync,
+                is_conflict=is_conflict,
+            )
 
         self.schedule_writer.write_decision(chosen.tid, actual_kind, clock_delta_ns)
 
@@ -2999,10 +3636,14 @@ class RewindScheduler:
         raise RewindAbortError()
 
     def _demote_pct_priority_locked(self, t: ManagedThread) -> None:
-        if self.strategy not in ("pct", "pct-sync", "wakeup"):
+        if self.strategy not in ("pct", "pct-sync", "wakeup", "conflict"):
             return
         if not self._pct_initialized:
-            base = self.sync_step if self.strategy in ("pct-sync", "wakeup") else self.current_step
+            base = (
+                self._conflict_step
+                if self.strategy == "conflict"
+                else (self.sync_step if self.strategy in ("pct-sync", "wakeup") else self.current_step)
+            )
             self._init_pct_locked(base_step=base)
         min_band = min(
             (other.prio[0] for other in self._threads.values() if other.state != "finished"),
@@ -3020,6 +3661,7 @@ class RewindScheduler:
         runnable: list[ManagedThread],
         *,
         is_sync: bool = True,
+        is_conflict: bool = False,
     ) -> ManagedThread:
         if self.strategy == "random":
             if len(runnable) == 1:
@@ -3105,6 +3747,30 @@ class RewindScheduler:
                     active_t is not None
                     and active_t.state == "runnable"
                     and active_t.consecutive_steps >= 2048
+                ):
+                    self._demote_pct_priority_locked(active_t)
+                    active_t.consecutive_steps = 0
+                    active_t.consecutive_sync_steps = 0
+
+            return max(runnable, key=lambda t: (t.prio, -t.tid))
+
+        if self.strategy == "conflict":
+            if is_conflict:
+                while (
+                    self._pct_cursor < len(self._pct_change_points)
+                    and self._pct_change_points[self._pct_cursor] <= self._conflict_step
+                ):
+                    t_top = max(runnable, key=lambda t: (t.prio, -t.tid))
+                    self._pct_lowest_band -= 1
+                    t_top.prio = (self._pct_lowest_band, 0)
+                    self._pct_cursor += 1
+
+            if self._active_tid is not None and len(runnable) > 1:
+                active_t = self._threads.get(self._active_tid)
+                if (
+                    active_t is not None
+                    and active_t.state == "runnable"
+                    and active_t.consecutive_steps >= 64
                 ):
                     self._demote_pct_priority_locked(active_t)
                     active_t.consecutive_steps = 0

@@ -180,6 +180,8 @@ pub fn execute_fork_sweep(
         timezone: timezone.clone(),
         locale: locale.clone(),
         perturbations: parent_record.perturbations.clone(),
+        pct_horizon: None,
+        conflict_sites: Vec::new(),
     };
 
     let stop_flag = AtomicBool::new(false);

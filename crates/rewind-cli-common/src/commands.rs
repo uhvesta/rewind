@@ -171,6 +171,8 @@ pub fn execute_check_with_backend(
             ctx.locale
         },
         perturbations: ctx.perturbations,
+        pct_horizon: None,
+        conflict_sites: Vec::new(),
     };
 
     let batch = execute_check_batch(
@@ -433,6 +435,8 @@ pub fn execute_replay_with_backend(
             parent.locale.clone()
         },
         perturbations: parent.perturbations.clone(),
+        pct_horizon: None,
+        conflict_sites: Vec::new(),
     };
 
     let rec = execute_single_run(store, adapter.as_ref(), &req)?;
@@ -551,7 +555,8 @@ pub fn execute_fork_with_backend(
             StrategyKind::Pct
             | StrategyKind::Random
             | StrategyKind::Wakeup
-            | StrategyKind::PctSync => parent.strategy,
+            | StrategyKind::PctSync
+            | StrategyKind::Conflict => parent.strategy,
             _ => StrategyKind::Pct,
         });
     let seed = args.seed.unwrap_or_else(|| parent.seed.wrapping_add(1));
@@ -610,6 +615,8 @@ pub fn execute_fork_with_backend(
             parent.locale.clone()
         },
         perturbations: parent.perturbations.clone(),
+        pct_horizon: None,
+        conflict_sites: Vec::new(),
     };
 
     let rec = execute_single_run(store, adapter.as_ref(), &req)?;
@@ -1073,6 +1080,11 @@ EOF
                 test_order_seed: Some(77),
                 check_state_leak: true,
                 detect_subprocess: true,
+                detect_lock_cycles: true,
+                detect_races: true,
+                check_resource_leaks: true,
+                cancel_chaos: true,
+                seed_entropy: true,
             },
             target: vec!["tests/test_net.py::test_fetch".to_string()],
         };
@@ -1099,6 +1111,11 @@ EOF
             test_order_seed: Some(77),
             check_state_leak: true,
             detect_subprocess: true,
+            detect_lock_cycles: true,
+            detect_races: true,
+            check_resource_leaks: true,
+            cancel_chaos: true,
+            seed_entropy: true,
         };
         assert_eq!(parent.perturbations, expected_perturbations);
 
@@ -1128,6 +1145,11 @@ EOF
         assert_eq!(captured_cfg["testOrderSeed"], 77);
         assert_eq!(captured_cfg["checkStateLeak"], true);
         assert_eq!(captured_cfg["detectSubprocess"], true);
+        assert_eq!(captured_cfg["detectLockCycles"], true);
+        assert_eq!(captured_cfg["detectRaces"], true);
+        assert_eq!(captured_cfg["checkResourceLeaks"], true);
+        assert_eq!(captured_cfg["cancelChaos"], true);
+        assert_eq!(captured_cfg["seedEntropy"], true);
 
         // Replay inherits the exact same opt-in settings from parent RunRecord.
         let replay_args = ReplayArgs {
@@ -1325,5 +1347,130 @@ EOF
         };
         write_fork_output("run001", 2, &fail_rec, false, &mut fork_writer).unwrap();
         write_fork_output("run001", 2, &fail_rec, true, &mut fork_writer).unwrap();
+    }
+
+    #[test]
+    fn fork_preserves_conflict_strategy_from_parent() {
+        use crate::cli::CliGranularity;
+        use rewind_core::runner::WorkerCommand;
+        use std::path::{Path, PathBuf};
+
+        struct DummyAdapter;
+        impl WorkerAdapter for DummyAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":0,"virtualTimeNs":0,"failure":null}
+EOF
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        struct DummyBackend;
+        impl CliBackend for DummyBackend {
+            fn tool_name(&self) -> &'static str {
+                "rewindpy"
+            }
+            fn resolve_for_check(
+                &self,
+                _args: &CheckArgs,
+                _timeout_virtual_ns: u64,
+            ) -> Result<ResolvedRunContext> {
+                unreachable!()
+            }
+            fn resolve_for_existing(
+                &self,
+                _record: &RunRecord,
+            ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+                Ok((Box::new(DummyAdapter), "pytest".to_string(), "line".to_string()))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "rewind_fork_conflict_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = RunStore::new(dir.join("runs"));
+        let (parent_id, parent_dir) = store.allocate_run_dir("parent01").unwrap();
+        let parent = RunRecord {
+            format_version: 1,
+            run_id: parent_id.clone(),
+            runtime: RuntimeKind::Python,
+            runtime_version: "3.12.0".to_string(),
+            target: "t.py::test_fn".to_string(),
+            command: vec![],
+            inputs_hash: "sha256:00".to_string(),
+            strategy: StrategyKind::Conflict,
+            seed: 0,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual_ns: 1_000_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Pass,
+            exit_code: 0,
+            steps: 0,
+            virtual_time_ns: 0,
+            event_count: 1,
+            event_hash: "sha256:11".to_string(),
+            failure: None,
+            started_at_utc: "2026-12-09T00:00:00Z".to_string(),
+            duration_ms: 1,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: vec![],
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
+        };
+        store.write_run_record(&parent_dir, &parent).unwrap();
+        std::fs::write(
+            parent_dir.join("events.jsonl"),
+            "{\"step\":0,\"t\":0,\"tid\":\"T0\",\"kind\":\"RUN_START\",\"op\":\"start\",\"loc\":\"\",\"res\":\"\",\"detail\":\"ok\"}\n",
+        )
+        .unwrap();
+
+        let fork_args = ForkArgs {
+            run_id: parent_id,
+            step_pos: Some(0),
+            from_flag: None,
+            seed: Some(1),
+            strategy: None,
+            depth: None,
+            max_steps: None,
+            timeout_virtual: None,
+            granularity: Some(CliGranularity::Full),
+            debug: false,
+            store: Some(PathBuf::from(store.root())),
+            json: false,
+        };
+        let outcome =
+            execute_fork_with_backend(&fork_args, &DummyBackend, &store, &parent, parent_dir, 0)
+                .unwrap();
+        assert_eq!(outcome.run.strategy, StrategyKind::Conflict);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

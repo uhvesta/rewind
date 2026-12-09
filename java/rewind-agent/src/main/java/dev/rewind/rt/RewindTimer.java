@@ -22,7 +22,7 @@ public class RewindTimer extends Timer {
     static final int STATE_EXECUTED = 2;
     static final int STATE_CANCELLED = 3;
 
-    private final RewindReentrantLock lock = new RewindReentrantLock();
+    private final RewindReentrantLock lock = new RewindReentrantLock(false, true);
     private final List<TimerEntry> entries = new ArrayList<>();
     private final RewindExecutor executor;
     private volatile boolean cancelled = false;

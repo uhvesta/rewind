@@ -11,6 +11,7 @@ pub enum CliStrategy {
     Wakeup,
     #[value(name = "pct-sync", alias = "pct_sync")]
     PctSync,
+    Conflict,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -35,6 +36,7 @@ impl From<CliStrategy> for StrategyKind {
             CliStrategy::Random => StrategyKind::Random,
             CliStrategy::Wakeup => StrategyKind::Wakeup,
             CliStrategy::PctSync => StrategyKind::PctSync,
+            CliStrategy::Conflict => StrategyKind::Conflict,
         }
     }
 }
@@ -103,6 +105,26 @@ pub struct PerturbationArgs {
     /// Detect child subprocess spawning during test execution.
     #[arg(long)]
     pub detect_subprocess: bool,
+
+    /// Detect potential lock-order inversion cycles across threads.
+    #[arg(long)]
+    pub detect_lock_cycles: bool,
+
+    /// Detect unsynchronized conflicting memory accesses across threads.
+    #[arg(long)]
+    pub detect_races: bool,
+
+    /// Check for unclosed/leaked resources at test end.
+    #[arg(long)]
+    pub check_resource_leaks: bool,
+
+    /// Inject deterministic task/thread cancellation chaos.
+    #[arg(long)]
+    pub cancel_chaos: bool,
+
+    /// Perturb RNG / entropy sources deterministically across seeds.
+    #[arg(long)]
+    pub seed_entropy: bool,
 }
 
 impl PerturbationArgs {
@@ -119,6 +141,11 @@ impl PerturbationArgs {
             test_order_seed: self.test_order_seed,
             check_state_leak: self.check_state_leak,
             detect_subprocess: self.detect_subprocess,
+            detect_lock_cycles: self.detect_lock_cycles,
+            detect_races: self.detect_races,
+            check_resource_leaks: self.check_resource_leaks,
+            cancel_chaos: self.cancel_chaos,
+            seed_entropy: self.seed_entropy,
         }
     }
 }
@@ -162,6 +189,26 @@ pub struct CommonPerturbationArgs {
     /// Detect child subprocess spawning during test execution.
     #[arg(long)]
     pub detect_subprocess: bool,
+
+    /// Detect potential lock-order inversion cycles across threads.
+    #[arg(long)]
+    pub detect_lock_cycles: bool,
+
+    /// Detect unsynchronized conflicting memory accesses across threads.
+    #[arg(long)]
+    pub detect_races: bool,
+
+    /// Check for unclosed/leaked resources at test end.
+    #[arg(long)]
+    pub check_resource_leaks: bool,
+
+    /// Inject deterministic task/thread cancellation chaos.
+    #[arg(long)]
+    pub cancel_chaos: bool,
+
+    /// Perturb RNG / entropy sources deterministically across seeds.
+    #[arg(long)]
+    pub seed_entropy: bool,
 }
 
 impl CommonPerturbationArgs {
@@ -178,6 +225,11 @@ impl CommonPerturbationArgs {
             test_order_seed,
             check_state_leak: self.check_state_leak,
             detect_subprocess: self.detect_subprocess,
+            detect_lock_cycles: self.detect_lock_cycles,
+            detect_races: self.detect_races,
+            check_resource_leaks: self.check_resource_leaks,
+            cancel_chaos: self.cancel_chaos,
+            seed_entropy: self.seed_entropy,
         }
     }
 }
@@ -369,7 +421,7 @@ pub struct ForkSweepArgs {
     #[arg(long, default_value_t = 0, value_name = "S")]
     pub seed: u64,
 
-    /// Scheduling strategy (`wakeup`, `pct`, `pct-sync`, or `random`).
+    /// Scheduling strategy (`wakeup`, `pct`, `pct-sync`, `conflict`, or `random`).
     #[arg(long, value_enum, default_value_t = CliStrategy::Wakeup)]
     pub strategy: CliStrategy,
 
@@ -676,6 +728,11 @@ mod tests {
             "12345",
             "--check-state-leak",
             "--detect-subprocess",
+            "--detect-lock-cycles",
+            "--detect-races",
+            "--check-resource-leaks",
+            "--cancel-chaos",
+            "--seed-entropy",
             "--",
             "tests/test_p.py::test_fn",
         ])
@@ -697,6 +754,11 @@ mod tests {
                         test_order_seed: Some(12345),
                         check_state_leak: true,
                         detect_subprocess: true,
+                        detect_lock_cycles: true,
+                        detect_races: true,
+                        check_resource_leaks: true,
+                        cancel_chaos: true,
+                        seed_entropy: true,
                     }
                 );
             }
@@ -848,6 +910,23 @@ mod tests {
                 assert!(fs.json);
             }
             _ => panic!("expected fork-sweep"),
+        }
+
+        let cli_conflict = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindpy",
+            "check",
+            "--strategy",
+            "conflict",
+            "--",
+            "tests/test_a.py::test_fn",
+        ])
+        .unwrap();
+        match cli_conflict.command {
+            CliCommand::Check(c) => {
+                assert_eq!(c.strategy, CliStrategy::Conflict);
+                assert_eq!(StrategyKind::from(c.strategy), StrategyKind::Conflict);
+            }
+            _ => panic!("expected check"),
         }
     }
 }

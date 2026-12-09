@@ -25,6 +25,7 @@ pub enum StrategyKind {
     Wakeup,
     #[serde(rename = "pct-sync", alias = "pct_sync")]
     PctSync,
+    Conflict,
     Replay,
     Fork,
 }
@@ -36,6 +37,7 @@ impl fmt::Display for StrategyKind {
             StrategyKind::Random => write!(f, "random"),
             StrategyKind::Wakeup => write!(f, "wakeup"),
             StrategyKind::PctSync => write!(f, "pct-sync"),
+            StrategyKind::Conflict => write!(f, "conflict"),
             StrategyKind::Replay => write!(f, "replay"),
             StrategyKind::Fork => write!(f, "fork"),
         }
@@ -286,6 +288,16 @@ pub struct PerturbationConfig {
     pub check_state_leak: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub detect_subprocess: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub detect_lock_cycles: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub detect_races: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub check_resource_leaks: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cancel_chaos: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub seed_entropy: bool,
 }
 
 impl PerturbationConfig {
@@ -301,6 +313,11 @@ impl PerturbationConfig {
             && self.test_order_seed.is_none()
             && !self.check_state_leak
             && !self.detect_subprocess
+            && !self.detect_lock_cycles
+            && !self.detect_races
+            && !self.check_resource_leaks
+            && !self.cancel_chaos
+            && !self.seed_entropy
     }
 }
 
@@ -427,6 +444,20 @@ pub struct WorkerConfig {
     pub check_state_leak: bool,
     #[serde(default)]
     pub detect_subprocess: bool,
+    #[serde(default)]
+    pub detect_lock_cycles: bool,
+    #[serde(default)]
+    pub detect_races: bool,
+    #[serde(default)]
+    pub check_resource_leaks: bool,
+    #[serde(default)]
+    pub cancel_chaos: bool,
+    #[serde(default)]
+    pub seed_entropy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pct_horizon: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_sites: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -549,6 +580,11 @@ mod tests {
             "testOrderSeed",
             "checkStateLeak",
             "detectSubprocess",
+            "detectLockCycles",
+            "detectRaces",
+            "checkResourceLeaks",
+            "cancelChaos",
+            "seedEntropy",
         ] {
             assert!(
                 !reserialized.contains(key),
@@ -598,6 +634,11 @@ mod tests {
             test_order_seed: Some(99),
             check_state_leak: true,
             detect_subprocess: true,
+            detect_lock_cycles: true,
+            detect_races: true,
+            check_resource_leaks: true,
+            cancel_chaos: true,
+            seed_entropy: true,
         };
         assert!(!rec.perturbations.is_default());
 
@@ -612,6 +653,11 @@ mod tests {
         assert_eq!(val["testOrderSeed"], 99);
         assert_eq!(val["checkStateLeak"], true);
         assert_eq!(val["detectSubprocess"], true);
+        assert_eq!(val["detectLockCycles"], true);
+        assert_eq!(val["detectRaces"], true);
+        assert_eq!(val["checkResourceLeaks"], true);
+        assert_eq!(val["cancelChaos"], true);
+        assert_eq!(val["seedEntropy"], true);
 
         let decoded: RunRecord = serde_json::from_value(val).unwrap();
         assert_eq!(decoded.perturbations, rec.perturbations);
@@ -664,11 +710,29 @@ mod tests {
         assert_eq!(cfg.test_order_seed, None);
         assert!(!cfg.check_state_leak);
         assert!(!cfg.detect_subprocess);
+        assert!(!cfg.detect_lock_cycles);
+        assert!(!cfg.detect_races);
+        assert!(!cfg.check_resource_leaks);
+        assert!(!cfg.cancel_chaos);
+        assert!(!cfg.seed_entropy);
+        assert_eq!(cfg.pct_horizon, None);
+        assert!(cfg.conflict_sites.is_empty());
+
+        let default_json = serde_json::to_string(&cfg).unwrap();
+        assert!(!default_json.contains("pctHorizon"));
+        assert!(!default_json.contains("conflictSites"));
 
         cfg.clock_chaos = true;
         cfg.clock_epoch = Some(ClockEpoch::Dst);
         cfg.clock_epoch_preset = Some(ClockEpoch::Dst);
         cfg.test_order_seed = Some(7);
+        cfg.detect_lock_cycles = true;
+        cfg.detect_races = true;
+        cfg.check_resource_leaks = true;
+        cfg.cancel_chaos = true;
+        cfg.seed_entropy = true;
+        cfg.pct_horizon = Some(64);
+        cfg.conflict_sites = vec!["L1".to_string(), "app.py:12".to_string()];
         let val: serde_json::Value = serde_json::to_value(&cfg).unwrap();
         assert_eq!(val["clockChaos"], true);
         assert_eq!(val["clockEpoch"], "dst");
@@ -681,6 +745,25 @@ mod tests {
         assert_eq!(val["testOrderSeed"], 7);
         assert_eq!(val["checkStateLeak"], false);
         assert_eq!(val["detectSubprocess"], false);
+        assert_eq!(val["detectLockCycles"], true);
+        assert_eq!(val["detectRaces"], true);
+        assert_eq!(val["checkResourceLeaks"], true);
+        assert_eq!(val["cancelChaos"], true);
+        assert_eq!(val["seedEntropy"], true);
+        assert_eq!(val["pctHorizon"], 64);
+        assert_eq!(val["conflictSites"], serde_json::json!(["L1", "app.py:12"]));
+
+        let decoded: WorkerConfig = serde_json::from_value(val).unwrap();
+        assert_eq!(decoded.pct_horizon, Some(64));
+        assert_eq!(
+            decoded.conflict_sites,
+            vec!["L1".to_string(), "app.py:12".to_string()]
+        );
+        assert!(decoded.detect_lock_cycles);
+        assert!(decoded.detect_races);
+        assert!(decoded.check_resource_leaks);
+        assert!(decoded.cancel_chaos);
+        assert!(decoded.seed_entropy);
     }
 
     #[test]
@@ -690,6 +773,7 @@ mod tests {
             (StrategyKind::Random, "random"),
             (StrategyKind::Wakeup, "wakeup"),
             (StrategyKind::PctSync, "pct-sync"),
+            (StrategyKind::Conflict, "conflict"),
             (StrategyKind::Replay, "replay"),
             (StrategyKind::Fork, "fork"),
         ];

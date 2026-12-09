@@ -1448,8 +1448,459 @@ abstract class RewindDiffArtifactsTask : DefaultTask() {
     }
 }
 
+/**
+ * Explains incremental/build-cache misses by snapshotting and diffing task input fingerprints (`rewindExplainCache`).
+ */
+abstract class RewindExplainCacheTask : DefaultTask() {
+    @get:Input
+    @get:Optional
+    abstract val buildTasks: Property<String>
+
+    @get:Input
+    abstract val defaultAssembleAvailable: Property<Boolean>
+
+    @get:Input
+    abstract val defaultClassesAvailable: Property<Boolean>
+
+    @get:Input
+    @get:Optional
+    abstract val baselineFingerprints: Property<String>
+
+    @get:Input
+    @get:Optional
+    abstract val currentFingerprints: Property<String>
+
+    @get:Input
+    @get:Optional
+    abstract val noDaemon: Property<Boolean>
+
+    @get:Input
+    @get:Optional
+    abstract val maxWorkers: Property<Int>
+
+    @get:Internal
+    abstract val initScripts: ListProperty<String>
+
+    @get:Internal
+    abstract val pluginJarProp: Property<String>
+
+    @get:Internal
+    abstract val gradleHomeDir: DirectoryProperty
+
+    @get:Internal
+    abstract val projectRootDir: DirectoryProperty
+
+    @get:Internal
+    abstract val fingerprintsJson: RegularFileProperty
+
+    @get:Internal
+    abstract val prevFingerprintsJson: RegularFileProperty
+
+    @get:OutputFile
+    abstract val reportJson: RegularFileProperty
+
+    @TaskAction
+    fun runExplainCache() {
+        val rootDir = projectRootDir.get().asFile
+        val explainFile = reportJson.get().asFile
+        val rawBase = baselineFingerprints.orNull?.trim()?.takeIf { it.isNotEmpty() }
+        val rawCur = currentFingerprints.orNull?.trim()?.takeIf { it.isNotEmpty() }
+
+        if (rawBase != null || rawCur != null) {
+            if (rawBase == null || rawCur == null) {
+                throw GradleException(
+                    "rewindExplainCache requires both -Prewind.baselineFingerprints and -Prewind.currentFingerprints."
+                )
+            }
+            val baseFile = File(rawBase).let { if (it.isAbsolute) it else File(rootDir, rawBase) }
+            val curFile = File(rawCur).let { if (it.isAbsolute) it else File(rootDir, rawCur) }
+            if (!baseFile.isFile) {
+                throw GradleException("Baseline fingerprints file not found: ${baseFile.absolutePath}")
+            }
+            if (!curFile.isFile) {
+                throw GradleException("Current fingerprints file not found: ${curFile.absolutePath}")
+            }
+            val report = RewindCacheExplainSupport.diffFingerprintsFiles(baseFile, curFile, explainFile)
+            logExplainSummary(report, explainFile)
+            return
+        }
+
+        val parsedTasks = RewindCheckBuildTask.parseBuildTasks(buildTasks.orNull)
+        val tasks = when {
+            parsedTasks.isNotEmpty() -> parsedTasks
+            defaultAssembleAvailable.getOrElse(false) -> listOf("assemble")
+            defaultClassesAvailable.getOrElse(false) -> listOf("classes")
+            else -> throw GradleException(
+                "rewindExplainCache requires -Prewind.buildTasks=<task1,task2,...> (no 'assemble' or 'classes' task found)."
+            )
+        }
+
+        val fingerprintsFile = fingerprintsJson.get().asFile
+        val prevFile = prevFingerprintsJson.get().asFile
+        if (fingerprintsFile.exists()) fingerprintsFile.delete()
+        if (prevFile.exists()) prevFile.delete()
+        if (explainFile.exists()) explainFile.delete()
+
+        val gradleCmd = RewindTaskSupport.resolveGradleCommand(rootDir, gradleHomeDir.orNull?.asFile)
+        val cmd = RewindTaskSupport.buildChildGradleBaseCommand(
+            gradleCmd = gradleCmd,
+            tasks = tasks,
+            initScripts = initScripts.getOrElse(emptyList()),
+            pluginJar = pluginJarProp.orNull,
+            noDaemon = noDaemon.getOrElse(false),
+            maxWorkers = maxWorkers.orNull
+        ) + listOf(
+            "--no-configuration-cache",
+            "-Prewind.explainCache=true",
+            "-Prewind.preserveCache=true",
+            "-Prewind.autoSeed=false",
+            "--console=plain"
+        )
+
+        for (runIdx in 0..1) {
+            val proc = ProcessBuilder(cmd)
+                .directory(rootDir)
+                .redirectErrorStream(true)
+                .start()
+            val output = proc.inputStream.bufferedReader().readText()
+            val exitCode = proc.waitFor()
+            logger.lifecycle("[rewind] rewindExplainCache run-$runIdx -> ${if (exitCode == 0) "PASS" else "FAIL (exit=$exitCode)"}")
+            if (exitCode != 0) {
+                val errLine = RewindTaskSupport.extractFailureLine(output) ?: "exitCode=$exitCode"
+                throw GradleException(
+                    "rewindExplainCache run-$runIdx failed ($errLine). Report: file://${explainFile.absolutePath}"
+                )
+            }
+        }
+
+        if (!explainFile.isFile) {
+            throw GradleException("rewindExplainCache did not produce ${explainFile.absolutePath}")
+        }
+        val parsed = RewindJson.asObject(RewindJson.parse(explainFile.readText()))
+        val summaryObj = RewindJson.asObject(parsed["summary"])
+        val misses = RewindJson.asArray(parsed["cacheMisses"])
+        logger.lifecycle(
+            "[rewind] rewindExplainCache summary: totalTasks=${RewindJson.asInt(summaryObj["totalTasks"])}, " +
+                "explainedMisses=${RewindJson.asInt(summaryObj["explainedMissCount"])}, " +
+                "upToDate=${RewindJson.asInt(summaryObj["upToDateCount"])}, " +
+                "fromCache=${RewindJson.asInt(summaryObj["fromCacheCount"])}, " +
+                "changedFiles=${RewindJson.asInt(summaryObj["changedInputFilesCount"])}, " +
+                "changedProps=${RewindJson.asInt(summaryObj["changedInputPropertiesCount"])}, " +
+                "absPathLeaks=${RewindJson.asInt(summaryObj["absolutePathLeaksCount"])}"
+        )
+        for (item in misses) {
+            val m = RewindJson.asObject(item)
+            logger.lifecycle(
+                "[rewind]   cache miss ${RewindJson.asString(m["taskPath"])}: ${RewindJson.asString(m["summary"])}"
+            )
+        }
+        logger.lifecycle("[rewind] Cache explain report: file://${explainFile.absolutePath}")
+    }
+
+    private fun logExplainSummary(report: RewindCacheExplainSupport.CacheExplainReport, explainFile: File) {
+        val s = report.summary
+        logger.lifecycle(
+            "[rewind] rewindExplainCache summary: totalTasks=${s.totalTasks}, " +
+                "explainedMisses=${s.explainedMissCount}, upToDate=${s.upToDateCount}, " +
+                "fromCache=${s.fromCacheCount}, changedFiles=${s.changedInputFilesCount}, " +
+                "changedProps=${s.changedInputPropertiesCount}, absPathLeaks=${s.absolutePathLeaksCount}"
+        )
+        for (m in report.cacheMisses) {
+            logger.lifecycle("[rewind]   cache miss ${m.taskPath}: ${m.summary}")
+        }
+        logger.lifecycle("[rewind] Cache explain report: file://${explainFile.absolutePath}")
+    }
+}
+
+/**
+ * Audits code generation and compilation determinism across clean seeded runs (`rewindAuditCodegen`).
+ */
+abstract class RewindAuditCodegenTask : DefaultTask() {
+    @get:Input
+    @get:Optional
+    abstract val codegenTasks: Property<String>
+
+    @get:Input
+    abstract val defaultCodegenTasks: ListProperty<String>
+
+    @get:Input
+    abstract val baseSeed: Property<Long>
+
+    @get:Input
+    abstract val failOnViolation: Property<Boolean>
+
+    @get:Input
+    @get:Optional
+    abstract val noDaemon: Property<Boolean>
+
+    @get:Input
+    @get:Optional
+    abstract val maxWorkers: Property<Int>
+
+    @get:Internal
+    abstract val initScripts: ListProperty<String>
+
+    @get:Internal
+    abstract val pluginJarProp: Property<String>
+
+    @get:Internal
+    abstract val gradleHomeDir: DirectoryProperty
+
+    @get:Internal
+    abstract val projectRootDir: DirectoryProperty
+
+    @get:Internal
+    abstract val projectDirs: ListProperty<String>
+
+    @get:OutputFile
+    abstract val reportJson: RegularFileProperty
+
+    private data class CodegenRunRecord(
+        val runIndex: Int,
+        val seed: Long,
+        val passed: Boolean,
+        val exitCode: Int,
+        val filesCaptured: Int,
+        val errorSummary: String?
+    )
+
+    @TaskAction
+    fun runAuditCodegen() {
+        val explicit = RewindCheckBuildTask.parseBuildTasks(codegenTasks.orNull)
+        val tasks = if (explicit.isNotEmpty()) explicit else defaultCodegenTasks.getOrElse(emptyList())
+        if (tasks.isEmpty()) {
+            throw GradleException(
+                "rewindAuditCodegen requires -Prewind.codegenTasks=<task1,task2,...> " +
+                    "(no compileJava/compileKotlin/compileTestJava/compileTestKotlin tasks discovered)."
+            )
+        }
+
+        val rootDir = projectRootDir.get().asFile
+        val rootCanonPath = rootDir.canonicalFile.toPath().normalize()
+        val reportFile = reportJson.get().asFile
+        val workDir = File(reportFile.parentFile.parentFile.parentFile, "tmp/rewind-codegen-audit")
+        workDir.deleteRecursively()
+        workDir.mkdirs()
+
+        val projDirFiles = projectDirs.getOrElse(listOf(rootDir.absolutePath))
+            .map { File(it) }
+            .distinctBy { it.canonicalFile }
+        val gradleCmd = RewindTaskSupport.resolveGradleCommand(rootDir, gradleHomeDir.orNull?.asFile)
+        val startSeed = baseSeed.get()
+
+        val runRecords = mutableListOf<CodegenRunRecord>()
+        val capturedSets = mutableListOf<Set<String>>()
+        val seeds = mutableListOf<Long>()
+
+        for (runIndex in 0..1) {
+            val seed = startSeed + runIndex
+            seeds.add(seed)
+
+            // Clean ONLY <proj>/build/classes and <proj>/build/generated* before each run
+            cleanCodegenDirs(projDirFiles)
+
+            val cmd = RewindTaskSupport.buildChildGradleBaseCommand(
+                gradleCmd = gradleCmd,
+                tasks = tasks,
+                initScripts = initScripts.getOrElse(emptyList()),
+                pluginJar = pluginJarProp.orNull,
+                noDaemon = noDaemon.getOrElse(false),
+                maxWorkers = maxWorkers.orNull
+            ) + listOf(
+                "--rerun-tasks",
+                "--no-build-cache",
+                "--no-configuration-cache",
+                "-Prewind.seed=$seed",
+                "-Prewind.taskOrderSeed=$seed",
+                "--console=plain"
+            )
+
+            val proc = ProcessBuilder(cmd)
+                .directory(rootDir)
+                .redirectErrorStream(true)
+                .start()
+            val output = proc.inputStream.bufferedReader().readText()
+            val exitCode = proc.waitFor()
+            val passed = exitCode == 0
+            val errorSummary = if (passed) null else RewindTaskSupport.extractFailureLine(output)
+
+            val snapDir = File(workDir, "run-$runIndex")
+            val captured = snapshotCodegenOutputs(projDirFiles, rootCanonPath, snapDir)
+            capturedSets.add(captured)
+            runRecords.add(
+                CodegenRunRecord(
+                    runIndex = runIndex,
+                    seed = seed,
+                    passed = passed,
+                    exitCode = exitCode,
+                    filesCaptured = captured.size,
+                    errorSummary = errorSummary
+                )
+            )
+            logger.lifecycle(
+                "[rewind] rewindAuditCodegen run-$runIndex (seed=$seed) -> " +
+                    "${if (passed) "PASS" else "FAIL"} (files=${captured.size})"
+            )
+        }
+
+        val filesCompared = (capturedSets[0] + capturedSets[1]).size
+        val diffs = RewindArtifactAuditor.diffDirectories(
+            baselineDir = File(workDir, "run-0"),
+            comparedDir = File(workDir, "run-1"),
+            baselineLabel = "run-0-seed-${seeds[0]}",
+            comparedLabel = "run-1-seed-${seeds[1]}",
+            includeTestReports = false
+        )
+
+        val anyFailed = runRecords.any { !it.passed }
+        val status = when {
+            anyFailed -> "failed"
+            diffs.isNotEmpty() -> "nondeterministic_codegen"
+            else -> "clean"
+        }
+
+        reportFile.parentFile.mkdirs()
+        reportFile.writeText(
+            RewindJson.write(
+                linkedMapOf(
+                    "schemaVersion" to "rewind-codegen-audit/v1",
+                    "status" to status,
+                    "codegenTasks" to tasks,
+                    "seeds" to seeds,
+                    "filesCompared" to filesCompared,
+                    "nondeterministicCount" to diffs.size,
+                    "runs" to runRecords.map { r ->
+                        linkedMapOf(
+                            "runIndex" to r.runIndex,
+                            "seed" to r.seed,
+                            "passed" to r.passed,
+                            "exitCode" to r.exitCode,
+                            "filesCaptured" to r.filesCaptured,
+                            "errorSummary" to r.errorSummary
+                        )
+                    },
+                    "nondeterministicFiles" to RewindHermeticityAuditor.serializeArtifactReports(diffs)
+                )
+            )
+        )
+
+        logger.lifecycle(
+            "[rewind] rewindAuditCodegen summary: status=$status, filesCompared=$filesCompared, " +
+                "nondeterministicCount=${diffs.size}"
+        )
+        for (d in diffs) {
+            logger.lifecycle("[rewind]   nondeterministic file: ${d.artifactPath} (${d.summaryKinds.joinToString(", ")})")
+        }
+        logger.lifecycle("[rewind] Codegen audit report: file://${reportFile.absolutePath}")
+
+        if (anyFailed) {
+            val detail = runRecords.firstOrNull { !it.passed }?.errorSummary ?: "compilation failed"
+            throw GradleException(
+                "rewindAuditCodegen compilation run failed ($detail). Report: file://${reportFile.absolutePath}"
+            )
+        }
+        if (failOnViolation.getOrElse(true) && diffs.isNotEmpty()) {
+            throw GradleException(
+                "rewindAuditCodegen detected ${diffs.size} nondeterministic compiled/generated file(s). " +
+                    "Report: file://${reportFile.absolutePath}"
+            )
+        }
+    }
+
+    private fun cleanCodegenDirs(projDirs: List<File>) {
+        for (projDir in projDirs) {
+            val buildDir = File(projDir, "build")
+            if (!buildDir.isDirectory) continue
+            buildDir.listFiles()?.forEach { child ->
+                if (child.isDirectory && (child.name == "classes" || child.name.startsWith("generated"))) {
+                    child.deleteRecursively()
+                }
+            }
+        }
+    }
+
+    private fun snapshotCodegenOutputs(
+        projDirs: List<File>,
+        rootCanonPath: java.nio.file.Path,
+        destDir: File
+    ): Set<String> {
+        destDir.mkdirs()
+        val captured = LinkedHashSet<String>()
+        for (projDir in projDirs) {
+            val buildDir = File(projDir, "build")
+            if (!buildDir.isDirectory) continue
+            val projCanonPath = projDir.canonicalFile.toPath().normalize()
+            buildDir.listFiles()?.forEach { child ->
+                if (child.isDirectory && (child.name == "classes" || child.name.startsWith("generated"))) {
+                    val childPath = child.canonicalFile.toPath().normalize()
+                    java.nio.file.Files.walk(childPath).use { stream ->
+                        stream.filter { java.nio.file.Files.isRegularFile(it) }.forEach { filePath ->
+                            val rel = if (filePath.startsWith(rootCanonPath)) {
+                                rootCanonPath.relativize(filePath).toString().replace(File.separatorChar, '/')
+                            } else {
+                                val projRel = projCanonPath.relativize(filePath).toString().replace(File.separatorChar, '/')
+                                "${projDir.name}/$projRel"
+                            }
+                            if (captured.add(rel)) {
+                                val dest = File(destDir, rel)
+                                dest.parentFile.mkdirs()
+                                java.nio.file.Files.copy(
+                                    filePath,
+                                    dest.toPath(),
+                                    java.nio.file.StandardCopyOption.REPLACE_EXISTING
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return captured
+    }
+}
+
 internal object RewindTaskSupport {
     private val PREFERRED_TEST_SUFFIXES = listOf("Test", "Tests", "Spec", "IT")
+
+    fun buildChildGradleBaseCommand(
+        gradleCmd: String,
+        tasks: List<String>,
+        initScripts: List<String>,
+        pluginJar: String?,
+        noDaemon: Boolean,
+        maxWorkers: Int?
+    ): MutableList<String> {
+        val cmd = mutableListOf(gradleCmd)
+        cmd.addAll(tasks)
+        for (scriptPath in initScripts) {
+            cmd.add("-I")
+            cmd.add(scriptPath)
+        }
+        pluginJar?.takeIf { it.isNotBlank() }?.let { pj ->
+            cmd.add("-Drewind.pluginJar=$pj")
+        }
+        if (noDaemon) {
+            cmd.add("--no-daemon")
+        }
+        if (maxWorkers != null && maxWorkers > 0) {
+            cmd.add("--max-workers=$maxWorkers")
+        }
+        return cmd
+    }
+
+    fun extractFailureLine(output: String): String? {
+        val lines = output.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val idx = lines.indexOfFirst { it.startsWith("* What went wrong:") }
+        if (idx >= 0) {
+            val section = lines.drop(idx + 1)
+            return section.firstOrNull { it.startsWith("> ") }
+                ?: section.firstOrNull { it.startsWith("Execution failed") }
+                ?: section.firstOrNull()
+        }
+        return lines.firstOrNull { it.startsWith("> ") && !it.startsWith("> Task ") }
+            ?: lines.lastOrNull { it.contains("FAILED") || it.contains("Exception") }
+            ?: lines.lastOrNull()
+    }
 
     internal data class TargetCheckResult(
         val target: String,

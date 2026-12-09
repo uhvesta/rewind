@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio as _asyncio
 import asyncio.base_events as _asyncio_base_events
+import asyncio.runners as _asyncio_runners
 import builtins as _builtins
 import concurrent.futures
 import concurrent.futures.thread
@@ -141,19 +142,26 @@ for _name in (
     if hasattr(_random, _name):
         orig_random_funcs[_name] = getattr(_random, _name)
 
-# Original uuid / secrets
+# Original uuid / secrets / entropy
 orig_uuid4 = _uuid.uuid4
+orig_os_urandom = _os.urandom
 orig_secrets_token_bytes = _secrets.token_bytes
 orig_secrets_token_hex = _secrets.token_hex
 orig_secrets_token_urlsafe = _secrets.token_urlsafe
 orig_secrets_randbelow = _secrets.randbelow
 orig_secrets_choice = _secrets.choice
 
-# Original asyncio BaseEventLoop._run_once
+# Original asyncio BaseEventLoop / runners
 orig_BaseEventLoop_run_once = _asyncio.BaseEventLoop._run_once
+orig_BaseEventLoop_run_until_complete = _asyncio.BaseEventLoop.run_until_complete
+orig_BaseEventLoop_close = _asyncio.BaseEventLoop.close
+orig_asyncio_cancel_all_tasks = getattr(_asyncio_runners, "_cancel_all_tasks", None)
 
 # Original socket / subprocess / os / select / selectors
 orig_select_select = _select.select
+orig_socket_init = _socket.socket.__init__
+orig_socket_close = _socket.socket.close
+orig_socket_detach = _socket.socket.detach
 orig_socket_bind = _socket.socket.bind
 orig_socket_connect = _socket.socket.connect
 orig_socket_accept = _socket.socket.accept

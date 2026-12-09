@@ -13,7 +13,7 @@ import java.util.concurrent.locks.Condition;
  * on RewindReentrantLock/Condition instead of OS-level LockSupport.park().
  */
 public class RewindCompletableFuture<T> extends CompletableFuture<T> {
-    private final RewindReentrantLock lock = new RewindReentrantLock();
+    private final RewindReentrantLock lock = new RewindReentrantLock(false, true);
     private final Condition doneCond = lock.newCondition();
     private final AtomicBoolean signalAttached = new AtomicBoolean(false);
     private boolean attaching = false;

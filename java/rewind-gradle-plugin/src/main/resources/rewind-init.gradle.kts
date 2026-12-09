@@ -108,7 +108,7 @@ if (gradle.parent == null) {
                                 "-Djunit.jupiter.extensions.autodetection.enabled=true",
                                 "-Djunit.jupiter.execution.parallel.enabled=false",
                                 "-Drewind.active=true",
-                                "-Drewind.strategy=${providers.gradleProperty("rewind.strategy").orNull ?: "pct"}",
+                                "-Drewind.strategy=${providers.gradleProperty("rewind.strategy").orNull?.trim()?.takeIf { it.isNotEmpty() } ?: "pct"}",
                                 "-Drewind.seed=$seed",
                                 "-Drewind.seeds=$seeds",
                                 "-Drewind.depth=${providers.gradleProperty("rewind.depth").orNull ?: "3"}",
@@ -125,6 +125,10 @@ if (gradle.parent == null) {
                                 "rewind.gcChaos",
                                 "rewind.checkStateLeak",
                                 "rewind.detectSubprocess",
+                                "rewind.detectLockCycles",
+                                "rewind.detectRaces",
+                                "rewind.checkResourceLeaks",
+                                "rewind.seedEntropy",
                                 "rewind.testngGroups",
                                 "rewind.testngExcludedGroups"
                             )

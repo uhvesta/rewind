@@ -1,0 +1,201 @@
+package dev.rewind.junit4;
+
+import dev.rewind.rt.RewindScheduler;
+import dev.rewind.rt.RewindScheduler.Mode;
+import dev.rewind.rt.RewindScheduler.SessionConfig;
+import dev.rewind.rt.RewindScheduler.SessionResult;
+import org.junit.AssumptionViolatedException;
+import org.junit.rules.TestRule;
+import org.junit.runner.Description;
+import org.junit.runners.model.Statement;
+
+import java.nio.file.Path;
+
+/**
+ * JUnit 4 {@link TestRule} that wraps each test method in one or more deterministic
+ * {@link RewindScheduler} sessions when {@code -Drewind.active=true} (or {@code REWIND_ACTIVE})
+ * is set and no outer Rewind session is already active.
+ */
+public final class RewindJUnit4Rule implements TestRule {
+
+    public RewindJUnit4Rule() {
+    }
+
+    private static boolean isRewindEnabled() {
+        if (Boolean.parseBoolean(System.getProperty("rewind.active", "false"))) {
+            return true;
+        }
+        String env = System.getenv("REWIND_ACTIVE");
+        return "true".equalsIgnoreCase(env) || "1".equals(env);
+    }
+
+    private static long parseSeedsCount() {
+        String raw = System.getProperty("rewind.seeds",
+                System.getenv().getOrDefault("REWIND_SEEDS", "1")).trim();
+        if (raw.isEmpty()) {
+            return 1L;
+        }
+        try {
+            long parsed = Long.parseLong(raw);
+            return parsed > 1L ? parsed : 1L;
+        } catch (NumberFormatException ignored) {
+            return 1L;
+        }
+    }
+
+    private static long parseBaseSeed() {
+        String raw = System.getProperty("rewind.seed",
+                System.getenv().getOrDefault("REWIND_SEED", "0")).trim();
+        if (raw.isEmpty()) {
+            return 0L;
+        }
+        return Long.parseUnsignedLong(raw);
+    }
+
+    @Override
+    public Statement apply(Statement base, Description description) {
+        if (!isRewindEnabled() || RewindScheduler.current() != null) {
+            return base;
+        }
+        return new Statement() {
+            @Override
+            public void evaluate() throws Throwable {
+                if (!isRewindEnabled() || RewindScheduler.current() != null) {
+                    base.evaluate();
+                    return;
+                }
+                executeWithRewind(base, description);
+            }
+        };
+    }
+
+    private static void executeWithRewind(Statement base, Description description) throws Throwable {
+        String className = resolveClassName(description);
+        String methodName = resolveMethodName(description);
+        String testId = className + "#" + methodName;
+
+        long baseSeed = parseBaseSeed();
+        long seeds = parseSeedsCount();
+        if (seeds <= 1L) {
+            SessionConfig cfg = buildSessionConfig(className, methodName, baseSeed);
+            RewindScheduler sched = RewindScheduler.startSession(cfg);
+            Throwable failure = null;
+            boolean assumptionViolated = false;
+            SessionResult result;
+            try {
+                base.evaluate();
+            } catch (AssumptionViolatedException ave) {
+                assumptionViolated = true;
+                throw ave;
+            } catch (Throwable t) {
+                failure = t;
+                throw t;
+            } finally {
+                result = sched.endSession(assumptionViolated ? null : failure);
+                printSummary(testId, result);
+            }
+            if (!"pass".equals(result.status)) {
+                throw buildSessionFailureThrowable(result, null);
+            }
+            return;
+        }
+
+        long executedSeeds = 0L;
+        for (long i = 0L; i < seeds; i++) {
+            long curSeed = baseSeed + i;
+            executedSeeds = i + 1L;
+            SessionConfig cfg = buildSessionConfig(className, methodName, curSeed);
+            RewindScheduler sched = RewindScheduler.startSession(cfg);
+            Throwable iterFailure = null;
+            boolean assumptionViolated = false;
+            SessionResult result;
+            try {
+                base.evaluate();
+            } catch (AssumptionViolatedException ave) {
+                assumptionViolated = true;
+                throw ave;
+            } catch (Throwable t) {
+                iterFailure = t;
+            } finally {
+                result = sched.endSession(assumptionViolated ? null : iterFailure);
+            }
+
+            if (iterFailure != null || !"pass".equals(result.status)) {
+                printMultiSeedFailure(testId, curSeed, result);
+                throw iterFailure != null ? iterFailure : buildSessionFailureThrowable(result, curSeed);
+            }
+        }
+        System.out.println("[rewind] " + testId + " status=pass seeds=" + executedSeeds + "/" + seeds);
+    }
+
+    private static SessionConfig buildSessionConfig(String className, String methodName, long seed) {
+        SessionConfig cfg = new SessionConfig();
+        RewindScheduler.applySystemProperties(cfg);
+        cfg.mode = Mode.RUN;
+        cfg.seed = seed;
+
+        String storeDir = System.getProperty("rewind.storeDir", System.getenv("REWIND_STORE_DIR"));
+        if (storeDir != null && !storeDir.isBlank()) {
+            String testSlug = className + "_" + methodName + "_seed" + Long.toUnsignedString(cfg.seed);
+            cfg.runDir = Path.of(storeDir).resolve(testSlug).toAbsolutePath();
+            cfg.runId = testSlug;
+        }
+        return cfg;
+    }
+
+    private static String resolveClassName(Description description) {
+        if (description != null) {
+            if (description.getClassName() != null && !description.getClassName().isBlank()) {
+                return description.getClassName();
+            }
+            if (description.getTestClass() != null) {
+                return description.getTestClass().getName();
+            }
+        }
+        return "UnknownClass";
+    }
+
+    private static String resolveMethodName(Description description) {
+        if (description != null && description.getMethodName() != null && !description.getMethodName().isBlank()) {
+            return description.getMethodName();
+        }
+        return "class";
+    }
+
+    private static Throwable buildSessionFailureThrowable(SessionResult result, Long failingSeed) {
+        String seedSuffix = failingSeed != null ? (" (seed=" + Long.toUnsignedString(failingSeed) + ")") : "";
+        if (result.failure != null) {
+            String detail = result.failure.message != null && !result.failure.message.isBlank()
+                    ? result.failure.message
+                    : result.status;
+            return new AssertionError("[rewind:" + result.failure.kind + "]" + seedSuffix + " " + detail);
+        }
+        return new AssertionError("[rewind] Session failed with status=" + result.status + seedSuffix);
+    }
+
+    private static void printSummary(String testId, SessionResult result) {
+        StringBuilder msg = new StringBuilder();
+        msg.append("[rewind] ").append(testId)
+                .append(" status=").append(result.status)
+                .append(" steps=").append(result.steps);
+        appendRunDirLinks(msg, result);
+        System.out.println(msg);
+    }
+
+    private static void printMultiSeedFailure(String testId, long seed, SessionResult result) {
+        StringBuilder msg = new StringBuilder();
+        msg.append("[rewind] FAIL ").append(testId)
+                .append(" seed=").append(Long.toUnsignedString(seed))
+                .append(" status=").append(result.status)
+                .append(" steps=").append(result.steps);
+        appendRunDirLinks(msg, result);
+        System.out.println(msg);
+    }
+
+    private static void appendRunDirLinks(StringBuilder msg, SessionResult result) {
+        if (result.runDir != null) {
+            msg.append(" events=file://").append(result.runDir.resolve("events.jsonl").toAbsolutePath())
+                    .append(" schedule=file://").append(result.runDir.resolve("schedule.bin").toAbsolutePath());
+        }
+    }
+}

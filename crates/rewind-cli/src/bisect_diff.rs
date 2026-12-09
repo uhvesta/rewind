@@ -224,6 +224,8 @@ pub fn execute_bisect_order_with_backend(
                 ctx.locale
             },
             perturbations: ctx.perturbations,
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
         };
 
         let rec = execute_single_run(&store, ctx.adapter.as_ref(), &req)?;

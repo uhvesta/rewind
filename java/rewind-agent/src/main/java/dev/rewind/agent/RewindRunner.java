@@ -22,8 +22,10 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Standalone worker entrypoint invoked by `rewindjvm` CLI:
@@ -558,6 +560,23 @@ public final class RewindRunner {
 
         String projectRoot = strVal(m.get("projectRoot"));
         if (projectRoot != null && !projectRoot.isBlank()) cfg.projectRoot = Path.of(projectRoot);
+
+        Boolean detectLockCycles = boolVal(m.get("detectLockCycles"));
+        if (detectLockCycles != null) cfg.detectLockCycles = detectLockCycles;
+
+        Boolean detectRaces = boolVal(m.get("detectRaces"));
+        if (detectRaces != null) cfg.detectRaces = detectRaces;
+
+        Boolean checkResourceLeaks = boolVal(m.get("checkResourceLeaks"));
+        if (checkResourceLeaks != null) cfg.checkResourceLeaks = checkResourceLeaks;
+
+        Boolean seedEntropy = boolVal(m.get("seedEntropy"));
+        if (seedEntropy != null) cfg.seedEntropy = seedEntropy;
+
+        cfg.pctHorizon = longVal(m.get("pctHorizon"));
+
+        List<String> conflictSites = strListVal(m.get("conflictSites"));
+        if (!conflictSites.isEmpty()) cfg.conflictSites = new LinkedHashSet<>(conflictSites);
         return cfg;
     }
 
@@ -611,6 +630,27 @@ public final class RewindRunner {
         String projectRootEnv = System.getenv("REWIND_PROJECT_ROOT");
         if (projectRootEnv != null && !projectRootEnv.isBlank()) {
             cfg.projectRoot = Path.of(projectRootEnv.trim());
+        }
+        if (parseEnvBool("REWIND_DETECT_LOCK_CYCLES")) cfg.detectLockCycles = true;
+        if (parseEnvBool("REWIND_DETECT_RACES")) cfg.detectRaces = true;
+        if (parseEnvBool("REWIND_CHECK_RESOURCE_LEAKS")) cfg.checkResourceLeaks = true;
+        if (parseEnvBool("REWIND_SEED_ENTROPY")) cfg.seedEntropy = true;
+        String pctHorizonEnv = System.getenv("REWIND_PCT_HORIZON");
+        if (pctHorizonEnv != null && !pctHorizonEnv.isBlank()) {
+            cfg.pctHorizon = Long.parseLong(pctHorizonEnv.trim());
+        }
+        String conflictSitesEnv = System.getenv("REWIND_CONFLICT_SITES");
+        if (conflictSitesEnv != null && !conflictSitesEnv.isBlank()) {
+            Set<String> sites = new LinkedHashSet<>();
+            for (String site : conflictSitesEnv.split(",")) {
+                String trimmed = site.trim();
+                if (!trimmed.isEmpty()) {
+                    sites.add(trimmed);
+                }
+            }
+            if (!sites.isEmpty()) {
+                cfg.conflictSites = sites;
+            }
         }
         return cfg;
     }

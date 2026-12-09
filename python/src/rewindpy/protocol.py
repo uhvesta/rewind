@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,7 +16,7 @@ SCHEDULE_VERSION = 1
 SCHEDULE_HEADER_FMT = "<4sHHQ"
 SCHEDULE_HEADER_SIZE = struct.calcsize(SCHEDULE_HEADER_FMT)
 
-VALID_STRATEGIES = ("pct", "pct-sync", "wakeup", "random")
+VALID_STRATEGIES = ("pct", "pct-sync", "wakeup", "random", "conflict")
 
 DECISION_YIELD = 0
 DECISION_CLOCK_JUMP = 1
@@ -152,6 +153,11 @@ class EventWriter:
         res: str = "",
         detail: str = "",
     ) -> None:
+        if op.startswith("fs."):
+            if res:
+                res = normalize_fs_path(res)
+            if detail:
+                detail = normalize_fs_path(detail)
         # Strict field order matching crates/rewind-core/src/events.rs
         record = {
             "step": step,
@@ -191,6 +197,26 @@ def compute_event_hash(path: str | Path) -> str:
     return f"sha256:{h.hexdigest()}"
 
 
+_RE_PYTEST_OF_NUM = re.compile(r"(pytest-of-[^/]+/)pytest-\d+(?=/|$)")
+_RE_PYTEST_NUM = re.compile(r"(?<=/)pytest-\d+(?=/|$)")
+_RE_REWINDPY_TMP = re.compile(r"(?<=/)rewindpy-pytest-[A-Za-z0-9_-]+(?=/|$)")
+_RE_TEMPFILE_ALNUM = re.compile(r"(?:(?<=[/=])|^)tmp[A-Za-z0-9]{6,}(?=/|$)")
+_RE_TEMPFILE_IN_TMPDIR = re.compile(r"(/(?:tmp|T)/)tmp[A-Za-z0-9_]{6,}(?=/|$)")
+
+
+def normalize_fs_path(raw: str) -> str:
+    """Normalize ephemeral temp directory and Windows path separators for deterministic FS event logs."""
+    if not raw:
+        return raw
+    s = raw.replace("\\", "/")
+    s = _RE_PYTEST_OF_NUM.sub(r"\1pytest-<N>", s)
+    s = _RE_PYTEST_NUM.sub("pytest-<N>", s)
+    s = _RE_REWINDPY_TMP.sub("rewindpy-pytest-<TMP>", s)
+    s = _RE_TEMPFILE_ALNUM.sub("tmp<TMP>", s)
+    s = _RE_TEMPFILE_IN_TMPDIR.sub(r"\1tmp<TMP>", s)
+    return s
+
+
 def normalize_loc(filename: str | None, lineno: int | None, project_root: str | Path | None = None) -> str:
     """Normalize a source location to project-relative POSIX path:line."""
     if not filename:
@@ -218,7 +244,7 @@ class WorkerConfig:
     run_id: str
     run_dir: Path
     mode: str  # "run" | "check" | "replay" | "fork"
-    strategy: str  # "pct" | "pct-sync" | "wakeup" | "random"
+    strategy: str  # "pct" | "pct-sync" | "wakeup" | "random" | "conflict"
     seed: int
     depth: int
     max_steps: int
@@ -248,6 +274,13 @@ class WorkerConfig:
     test_order_seed: int | None = None
     check_state_leak: bool = False
     detect_subprocess: bool = False
+    detect_lock_cycles: bool = False
+    detect_races: bool = False
+    check_resource_leaks: bool = False
+    cancel_chaos: bool = False
+    seed_entropy: bool = False
+    pct_horizon: int | None = None
+    conflict_sites: list[str] = field(default_factory=list)
 
 
 def read_worker_config(path: str | Path) -> WorkerConfig:
@@ -300,6 +333,26 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
     raw_test_order_seed = raw.get("testOrderSeed")
     test_order_seed = int(raw_test_order_seed) if raw_test_order_seed is not None else None
 
+    raw_pct_horizon = raw.get("pctHorizon")
+    if raw_pct_horizon is None or (isinstance(raw_pct_horizon, str) and not raw_pct_horizon.strip()):
+        pct_horizon = None
+    else:
+        pct_horizon = int(raw_pct_horizon)
+        if pct_horizon < 1:
+            raise ValueError("pctHorizon must be >= 1")
+
+    raw_conflict_sites = raw.get("conflictSites")
+    if raw_conflict_sites is None:
+        conflict_sites: list[str] = []
+    elif isinstance(raw_conflict_sites, str):
+        conflict_sites = [part.strip() for part in raw_conflict_sites.split(",") if part.strip()]
+    elif isinstance(raw_conflict_sites, list):
+        conflict_sites = [str(part).strip() for part in raw_conflict_sites if str(part).strip()]
+    else:
+        raise ValueError(
+            f"conflictSites must be a list of strings, got {type(raw_conflict_sites).__name__}"
+        )
+
     raw_strategy = raw.get("strategy", "pct")
     strategy = str(raw_strategy).strip().lower() if raw_strategy is not None else "pct"
     if not strategy:
@@ -345,6 +398,13 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
         test_order_seed=test_order_seed,
         check_state_leak=bool(raw.get("checkStateLeak", False)),
         detect_subprocess=bool(raw.get("detectSubprocess", False)),
+        detect_lock_cycles=bool(raw.get("detectLockCycles", False)),
+        detect_races=bool(raw.get("detectRaces", False)),
+        check_resource_leaks=bool(raw.get("checkResourceLeaks", False)),
+        cancel_chaos=bool(raw.get("cancelChaos", False)),
+        seed_entropy=bool(raw.get("seedEntropy", False)),
+        pct_horizon=pct_horizon,
+        conflict_sites=conflict_sites,
     )
 
 

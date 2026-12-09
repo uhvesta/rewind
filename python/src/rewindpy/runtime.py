@@ -183,6 +183,13 @@ class RewindSession:
         test_order_seed: int | None = None,
         check_state_leak: bool = False,
         detect_subprocess: bool = False,
+        detect_lock_cycles: bool = False,
+        detect_races: bool = False,
+        check_resource_leaks: bool = False,
+        cancel_chaos: bool = False,
+        seed_entropy: bool = False,
+        pct_horizon: int | None = None,
+        conflict_sites: list[str] | tuple[str, ...] | None = None,
         _state_leak_threads_only: bool = False,
     ) -> None:
         ensure_supported_python()
@@ -236,6 +243,21 @@ class RewindSession:
         self.test_order_seed: int | None = int(test_order_seed) if test_order_seed is not None else None
         self.check_state_leak = bool(check_state_leak)
         self.detect_subprocess = bool(detect_subprocess)
+        self.detect_lock_cycles = bool(detect_lock_cycles)
+        self.detect_races = bool(detect_races)
+        self.check_resource_leaks = bool(check_resource_leaks)
+        self.cancel_chaos = bool(cancel_chaos)
+        self.seed_entropy = bool(seed_entropy)
+        if pct_horizon is not None:
+            pct_horizon_val = int(pct_horizon)
+            if pct_horizon_val < 1:
+                raise ValueError("pct_horizon must be >= 1")
+            self.pct_horizon: int | None = pct_horizon_val
+        else:
+            self.pct_horizon = None
+        self.conflict_sites = tuple(
+            dict.fromkeys(str(s).strip() for s in (conflict_sites or ()) if str(s).strip())
+        )
         self._state_leak_threads_only = bool(_state_leak_threads_only)
 
         self._schedule_writer: ScheduleWriter | None = None
@@ -287,6 +309,13 @@ class RewindSession:
                 test_order_seed=self.test_order_seed,
                 check_state_leak=self.check_state_leak,
                 detect_subprocess=self.detect_subprocess,
+                detect_lock_cycles=self.detect_lock_cycles,
+                detect_races=self.detect_races,
+                check_resource_leaks=self.check_resource_leaks,
+                cancel_chaos=self.cancel_chaos,
+                seed_entropy=self.seed_entropy,
+                pct_horizon=self.pct_horizon,
+                conflict_sites=self.conflict_sites,
             )
             self.monitor = RewindMonitor(
                 self.scheduler,

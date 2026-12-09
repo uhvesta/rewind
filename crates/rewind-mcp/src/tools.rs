@@ -20,8 +20,8 @@ pub enum ToolDispatchError {
 }
 
 pub fn tool_definitions() -> Value {
-    json!([
-        {
+    Value::Array(vec![
+        json!({
             "name": "rewind_check",
             "description": "Run deterministic concurrency schedules (PCT depth=3 or random) on a Python (rewindpy) or JVM (rewindjvm) target to reproduce races, deadlocks, virtual-clock timeouts, unseeded randomness, or opt-in external-boundary I/O flakiness (`detect_external_io`, `fail_on_external_io`, `fault_inject`).\nWhen to call: First to capture a failing `runId` and `decidingStep`, and always after editing code with `seeds >= 200` to verify the fix holds across schedules. (For Gradle build task-order flakiness, use `rewind_gradle_check_build`.)\nReturns: `totalSchedules`, `passed`, `failed`, `firstFailure` (`runId`, `seed`, `status`, `failure`), and root-cause analysis (`decidingStep`, `decidingRange`, `decidingEvent`, `firstDivergence`, `passingForkRunId`, `passingForkStep`).\nWhat to do next: If any seed fails, immediately call `rewind_where(run_id=firstFailure.runId, step=decidingStep)` before reading full files or editing code. Never edit code blind without inspecting `decidingStep`.",
             "inputSchema": {
@@ -56,9 +56,9 @@ pub fn tool_definitions() -> Value {
                     },
                     "strategy": {
                         "type": "string",
-                        "enum": ["pct", "random", "wakeup", "pct-sync"],
+                        "enum": ["pct", "random", "wakeup", "pct-sync", "conflict"],
                         "default": "pct",
-                        "description": "Scheduling strategy (`pct`, `random`, `wakeup`, or `pct-sync`)."
+                        "description": "Scheduling strategy (`pct`, `random`, `wakeup`, `pct-sync`, or `conflict`)."
                     },
                     "depth": {
                         "type": "integer",
@@ -149,13 +149,38 @@ pub fn tool_definitions() -> Value {
                         "type": "boolean",
                         "default": false,
                         "description": "Opt-in: detect child subprocess spawning during test execution."
+                    },
+                    "detect_lock_cycles": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Opt-in: detect potential lock-order inversion cycles across threads."
+                    },
+                    "detect_races": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Opt-in: detect unsynchronized conflicting memory accesses across threads."
+                    },
+                    "check_resource_leaks": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Opt-in: check for unclosed/leaked resources at test end."
+                    },
+                    "cancel_chaos": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Opt-in: inject deterministic task/thread cancellation chaos."
+                    },
+                    "seed_entropy": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Opt-in: perturb RNG / entropy sources deterministically across seeds."
                     }
                 },
                 "required": ["target"],
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "rewind_replay",
             "description": "Deterministically replay a recorded `run_id` from its binary `schedule.bin` and verify byte-exact SHA-256 `eventHash` parity.\nWhen to call: When you suspect external/uninstrumented non-determinism (wall clock, native threads, unpatched I/O, shared cross-test static state) or need to confirm a trace is 100% reproducible.\nReturns: `identical` (boolean), `parentRunId`, and `run` (including `eventHash` and `failure.divergence` if parity failed).\nWhat to do next: If `identical=true`, inspect `decidingStep` with `rewind_where`. If `identical=false`, immediately call `rewind_where(run_id=run.runId, step=run.failure.divergence.step)` to isolate the non-determinism leak.",
             "inputSchema": {
@@ -183,8 +208,8 @@ pub fn tool_definitions() -> Value {
                 "required": ["run_id"],
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "rewind_fork",
             "description": "Replay a recorded `run_id` deterministically through `step`, then explore a new schedule (`seed`, `strategy`) from `step + 1` onward.\nWhen to call: To prove causality around `decidingStep` (e.g. confirming `step = decidingStep - 1` produces a passing interleaving while `decidingStep` fails), or to branch from a long deterministic prefix.\nReturns: Forked `RunRecord` (`runId`, `parentRunId`, `forkFromStep`, `status`, `seed`, `steps`, `eventHash`, `failure`).\nWhat to do next: Inspect the parent failing run at `forkFromStep + 1` with `rewind_where`, or fix the code and run `rewind_check(seeds >= 200)`.",
             "inputSchema": {
@@ -212,8 +237,8 @@ pub fn tool_definitions() -> Value {
                     },
                     "strategy": {
                         "type": "string",
-                        "enum": ["pct", "random", "wakeup", "pct-sync"],
-                        "description": "Scheduling strategy for the forked suffix (`pct`, `random`, `wakeup`, or `pct-sync`)."
+                        "enum": ["pct", "random", "wakeup", "pct-sync", "conflict"],
+                        "description": "Scheduling strategy for the forked suffix (`pct`, `random`, `wakeup`, `pct-sync`, or `conflict`)."
                     },
                     "working_dir": {
                         "type": "string",
@@ -227,8 +252,8 @@ pub fn tool_definitions() -> Value {
                 "required": ["run_id", "step"],
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "rewind_events",
             "description": "Query filtered, bounded slices of canonical execution events (`events.jsonl`) without loading the full trace into context.\nWhen to call: Only when `rewind_where` lacks sufficient earlier/later context (e.g. tracing all `SYNC_ACQUIRE`/`SYNC_BLOCK` ops on a lock or all `CLOCK_JUMP`/`SLEEP` steps). Always call `rewind_where` first.\nReturns: Bounded `events` array (`limit` default 50, max 200), `totalMatched`, `returned`, and `truncated`.\nWhat to do next: Narrow `[from, to]` or filter by `thread` or `kind` if `truncated=true`. Once you see the bad interleaving, fix the code and verify with `rewind_check(seeds >= 200)`.",
             "inputSchema": {
@@ -275,8 +300,8 @@ pub fn tool_definitions() -> Value {
                 "required": ["run_id"],
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "rewind_where",
             "description": "Reconstruct a debugger-grade snapshot at `step` (pass `decidingStep` from `rewind_check`, or omit `step` to inspect `failure.step`) showing thread states (`runnable`/`blocked`/`sleeping`/`finished`), `last_loc`, `last_op`, `held_resources`, `waiting_on`, and tight `surrounding_events` (`±context_window`).\nWhen to call: Immediately after `rewind_check` or `rewind_ls` yields a failing `runId` — always call `rewind_where` at `decidingStep` before editing source code.\nReturns: `active_thread`, `virtual_time_ns`, `event_at_step`, `surrounding_events`, `threads`, and `failure`.\nWhat to do next: Identify the unsynchronized read/write, lock-order cycle, sleep race, or unseeded RNG from the interleaving and locations. Use `rewind_fork` from `step - 1` if causality needs confirmation, or fix the code and run `rewind_check(seeds >= 200)`.",
             "inputSchema": {
@@ -309,8 +334,8 @@ pub fn tool_definitions() -> Value {
                 "required": ["run_id"],
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "rewind_ls",
             "description": "List recorded Rewind runs in `.rewind-rt/runs` or `.rewind/runs` sorted newest-first, optionally filtered by `status` or `target` substring.\nWhen to call: At the start of a session to find existing failing `runId`s (from CLI or `./gradlew rewindCheck`) or locate retained passing runs for comparison.\nReturns: `storeDir`, `count`, and compact `runs` summaries (`runId`, `runtime`, `status`, `strategy`, `seed`, `steps`, `virtualTimeNs`, `target`, `failure`, `startedAtUtc`).\nWhat to do next: Pass a failing `runId` to `rewind_where`, or call `rewind_check` if no failing runs are recorded yet.",
             "inputSchema": {
@@ -347,8 +372,8 @@ pub fn tool_definitions() -> Value {
                 },
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "rewind_gradle_check_build",
             "description": "Detect Gradle build-order flakiness or nondeterministic build outputs by running `./gradlew <tasks> --rerun-tasks --no-build-cache -Prewind.taskOrderSeed=<seed>` across `seeds`, parsing `build/reports/rewind/task-order.txt`, optionally SHA-256 hashing `output_files`, and pinpointing `conflicting_task_pairs` (`earlier_in_pass`, `later_in_pass`). (For flaky JUnit test concurrency under Gradle, use `rewind_check` or `./gradlew rewindCheck`.)\nWhen to call: When a multi-project Gradle build passes/fails depending on task order or produces inconsistent artifacts across clean builds, and after fixing `build.gradle.kts` with `seeds >= 10` to verify 100% pass rate & deterministic outputs.\nReturns: `total_seeds`, `passed`, `failed`, `output_variants`, `unique_task_orders`, `total_duration_ms`, `first_failure`, `first_passing`, `conflicting_task_pairs`, and `diagnosis`.\nWhat to do next: For each pair `(earlier_in_pass, later_in_pass)` in `conflicting_task_pairs`, inspect both tasks in `build.gradle.kts`, add explicit `dependsOn`/`mustRunAfter` or wire typed outputs-to-inputs (or isolate shared directories), then re-run `rewind_gradle_check_build` with `seeds >= 10`.",
             "inputSchema": {
@@ -395,8 +420,8 @@ pub fn tool_definitions() -> Value {
                 "required": ["project_dir", "tasks"],
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "rewind_gradle_diagnose",
             "description": "Diagnose a failed or flaky Gradle build by reading `<project_dir>/build/reports/rewind/failure-report.json` (when `dev.rewind.diagnose` is applied) and scanning `<project_dir>/**/build/test-results/**/TEST-*.xml` (works on plain Gradle builds too).\nWhen to call: First when a Gradle build or test suite fails, before guessing which Rewind check to run.\nReturns: `status` (`failed` or `no_failures_found`), `kind`, Gradle/Java versions, `task_order_seed`, `rewind_seed`, `executed_tasks`, `failed_tasks`, deduplicated `failed_tests` (stack traces truncated to `max_stack_frames`), and `next_actions`.\nWhat to do next: Run the synthesized `next_actions` — `rewind_check` (`runtime=\"jvm\"`, `seeds=50`) for failed tests to locate `decidingStep`, or `rewind_gradle_check_build` (`seeds=10`) for non-test failed tasks to detect task-order/missing-dependency build flakes.",
             "inputSchema": {
@@ -419,7 +444,7 @@ pub fn tool_definitions() -> Value {
                 },
                 "additionalProperties": false
             }
-        }
+        })
     ])
 }
 
@@ -514,6 +539,11 @@ struct CheckParams {
     test_order_seed: Option<u64>,
     check_state_leak: Option<bool>,
     detect_subprocess: Option<bool>,
+    detect_lock_cycles: Option<bool>,
+    detect_races: Option<bool>,
+    check_resource_leaks: Option<bool>,
+    cancel_chaos: Option<bool>,
+    seed_entropy: Option<bool>,
 }
 
 fn default_check_seeds() -> u64 {
@@ -803,6 +833,21 @@ fn build_check_args(runtime: RuntimeKind, p: CheckParams) -> Result<Vec<String>>
     if p.detect_subprocess.unwrap_or(false) {
         args.push("--detect-subprocess".to_string());
     }
+    if p.detect_lock_cycles.unwrap_or(false) {
+        args.push("--detect-lock-cycles".to_string());
+    }
+    if p.detect_races.unwrap_or(false) {
+        args.push("--detect-races".to_string());
+    }
+    if p.check_resource_leaks.unwrap_or(false) {
+        args.push("--check-resource-leaks".to_string());
+    }
+    if p.cancel_chaos.unwrap_or(false) {
+        args.push("--cancel-chaos".to_string());
+    }
+    if p.seed_entropy.unwrap_or(false) {
+        args.push("--seed-entropy".to_string());
+    }
 
     args.push("--".to_string());
     args.push(p.target);
@@ -1041,9 +1086,9 @@ fn run_rewind_ls(p: LsParams) -> Result<Value> {
 
 fn validate_strategy(s: &str) -> Result<()> {
     match s {
-        "pct" | "random" | "wakeup" | "pct-sync" => Ok(()),
+        "pct" | "random" | "wakeup" | "pct-sync" | "conflict" => Ok(()),
         other => bail!(
-            "unsupported strategy '{other}' (expected 'pct', 'random', 'wakeup', or 'pct-sync')"
+            "unsupported strategy '{other}' (expected 'pct', 'random', 'wakeup', 'pct-sync', or 'conflict')"
         ),
     }
 }
@@ -1247,6 +1292,11 @@ mod tests {
             "gc_chaos",
             "check_state_leak",
             "detect_subprocess",
+            "detect_lock_cycles",
+            "detect_races",
+            "check_resource_leaks",
+            "cancel_chaos",
+            "seed_entropy",
         ] {
             assert_eq!(props[bool_prop]["type"], "boolean", "prop {bool_prop}");
         }
@@ -1268,7 +1318,12 @@ mod tests {
             "gc_chaos": true,
             "test_order_seed": 42,
             "check_state_leak": true,
-            "detect_subprocess": true
+            "detect_subprocess": true,
+            "detect_lock_cycles": true,
+            "detect_races": true,
+            "check_resource_leaks": true,
+            "cancel_chaos": true,
+            "seed_entropy": true
         }))
         .unwrap_or_else(|_| unreachable!());
 
@@ -1292,6 +1347,11 @@ mod tests {
                 "42",
                 "--check-state-leak",
                 "--detect-subprocess",
+                "--detect-lock-cycles",
+                "--detect-races",
+                "--check-resource-leaks",
+                "--cancel-chaos",
+                "--seed-entropy",
                 "--",
                 "tests/test_p.py::test_fn",
             ]
@@ -1309,12 +1369,12 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing tool {tool_name}"));
             assert_eq!(
                 tool["inputSchema"]["properties"]["strategy"]["enum"],
-                json!(["pct", "random", "wakeup", "pct-sync"]),
+                json!(["pct", "random", "wakeup", "pct-sync", "conflict"]),
                 "unexpected enum on {tool_name}"
             );
         }
 
-        for strat in ["pct", "random", "wakeup", "pct-sync"] {
+        for strat in ["pct", "random", "wakeup", "pct-sync", "conflict"] {
             assert!(validate_strategy(strat).is_ok(), "strategy {strat}");
             let params: CheckParams = parse_params(json!({
                 "target": "tests/test_p.py::test_fn",

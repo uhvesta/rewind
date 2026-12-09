@@ -967,6 +967,313 @@ class RewindDiagnosePluginTest {
         assertTrue(File(xmlPath!!).isFile, "Expected junitXmlPath to exist: $xmlPath")
     }
 
+    @Test
+    fun `explainCache records fingerprints on run 1 and explains misses on run 2`(@TempDir projectDir: File) {
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"explain-cache-test\"\n")
+        val modeFile = File(projectDir, "mode.txt").apply { writeText("v1") }
+        val changingInput = File(projectDir, "inputs/changing.txt").apply {
+            parentFile.mkdirs()
+            writeText("alpha")
+        }
+        File(projectDir, "inputs/stable.txt").apply {
+            parentFile.mkdirs()
+            writeText("constant")
+        }
+
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                id("dev.rewind.diagnose")
+            }
+
+            tasks.register("stableTask") {
+                val src = layout.projectDirectory.file("inputs/stable.txt")
+                val out = layout.buildDirectory.file("stable/out.txt")
+                inputs.file(src)
+                inputs.property("mode", "fixed")
+                outputs.file(out)
+                doLast {
+                    out.get().asFile.apply { parentFile.mkdirs(); writeText(src.asFile.readText()) }
+                }
+            }
+
+            tasks.register("changingTask") {
+                val src = layout.projectDirectory.file("inputs/changing.txt")
+                val out = layout.buildDirectory.file("changing/out.txt")
+                val currentMode = file("mode.txt").readText().trim()
+                inputs.file(src)
+                inputs.property("mode", currentMode)
+                inputs.property("leakedProjectPath", projectDir.absolutePath)
+                outputs.file(out)
+                doLast {
+                    out.get().asFile.apply {
+                        parentFile.mkdirs()
+                        writeText(src.asFile.readText() + ":" + currentMode)
+                    }
+                }
+            }
+
+            tasks.register("runAll") {
+                dependsOn("stableTask", "changingTask")
+            }
+            """.trimIndent()
+        )
+
+        val reportsDir = File(projectDir, "build/reports/rewind")
+        val fingerprintsFile = File(reportsDir, "cache-fingerprints.json")
+        val fingerprintsPrevFile = File(reportsDir, "cache-fingerprints.prev.json")
+        val explainFile = File(reportsDir, "cache-explain.json")
+        val hermeticityFile = File(reportsDir, "hermeticity-report.json")
+
+        val run1 = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("runAll", "-Prewind.explainCache=true")
+            .build()
+
+        assertTrue(fingerprintsFile.isFile, "Run 1 must write cache-fingerprints.json\n${run1.output}")
+        assertFalse(explainFile.exists(), "Run 1 must NOT write cache-explain.json\n${run1.output}")
+        assertFalse(fingerprintsPrevFile.exists(), "Run 1 must NOT write cache-fingerprints.prev.json")
+        assertFalse(hermeticityFile.exists(), "explainCache alone must NOT write hermeticity-report.json")
+
+        val fpJson = parseJsonObject(fingerprintsFile.readText())
+        assertEquals("rewind-cache-fingerprints/v1", fpJson["schemaVersion"])
+        @Suppress("UNCHECKED_CAST")
+        val fpTasks = fpJson["tasks"] as List<Map<String, Any?>>
+        val changingFp = fpTasks.first { it["taskPath"] == ":changingTask" }
+        @Suppress("UNCHECKED_CAST")
+        val fpInputFiles = changingFp["inputFiles"] as List<Map<String, Any?>>
+        assertEquals(listOf("inputs/changing.txt"), fpInputFiles.map { it["path"] })
+        assertTrue((fpInputFiles[0]["sha256"] as String).startsWith("sha256:"))
+        @Suppress("UNCHECKED_CAST")
+        val fpProps = changingFp["inputProperties"] as Map<String, Any?>
+        assertEquals("v1", fpProps["mode"])
+
+        // Modify input file and input property for Run 2; leave stableTask untouched.
+        changingInput.writeText("beta")
+        modeFile.writeText("v2")
+
+        val run2 = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("runAll", "-Prewind.explainCache=true")
+            .build()
+
+        assertTrue(fingerprintsFile.isFile)
+        assertTrue(fingerprintsPrevFile.isFile, "Run 2 must save cache-fingerprints.prev.json")
+        assertTrue(explainFile.isFile, "Run 2 must write cache-explain.json\n${run2.output}")
+        assertFalse(hermeticityFile.exists(), "explainCache alone must NOT write hermeticity-report.json")
+        assertTrue(
+            run2.output.contains("[rewind-diagnose] Cache explain report: file://${explainFile.canonicalPath}"),
+            run2.output
+        )
+
+        val explainJson = parseJsonObject(explainFile.readText())
+        assertEquals("rewind-cache-explain/v1", explainJson["schemaVersion"])
+        assertEquals("cache_misses_explained", explainJson["status"])
+
+        @Suppress("UNCHECKED_CAST")
+        val summary = explainJson["summary"] as Map<String, Any?>
+        assertEquals(1L, summary["upToDateCount"])
+        assertEquals(1L, summary["executedCount"])
+        assertEquals(1L, summary["explainedMissCount"])
+        assertEquals(1L, summary["changedInputFilesCount"])
+        assertEquals(1L, summary["changedInputPropertiesCount"])
+        assertEquals(1L, summary["absolutePathLeaksCount"])
+
+        @Suppress("UNCHECKED_CAST")
+        val misses = explainJson["cacheMisses"] as List<Map<String, Any?>>
+        assertEquals(1, misses.size, "UP-TO-DATE :stableTask must not appear in cacheMisses: $misses")
+        val miss = misses[0]
+        assertEquals(":changingTask", miss["taskPath"])
+        assertEquals("EXECUTED", miss["outcome"])
+        assertEquals("input_changed", miss["missKind"])
+
+        @Suppress("UNCHECKED_CAST")
+        val changedFiles = miss["changedInputFiles"] as List<Map<String, Any?>>
+        assertEquals(1, changedFiles.size)
+        assertEquals("inputs/changing.txt", changedFiles[0]["path"])
+        assertEquals("content_changed", changedFiles[0]["changeKind"])
+
+        @Suppress("UNCHECKED_CAST")
+        val changedProps = miss["changedInputProperties"] as List<Map<String, Any?>>
+        assertEquals(1, changedProps.size)
+        assertEquals("mode", changedProps[0]["key"])
+        assertEquals("changed", changedProps[0]["changeKind"])
+        assertEquals("v1", changedProps[0]["previousValue"])
+        assertEquals("v2", changedProps[0]["currentValue"])
+
+        @Suppress("UNCHECKED_CAST")
+        val leaks = miss["absolutePathLeaks"] as List<Map<String, Any?>>
+        assertEquals(1, leaks.size)
+        assertEquals("leakedProjectPath", leaks[0]["propertyKey"])
+        assertEquals("project_dir", leaks[0]["matchedKind"])
+    }
+
+    @Test
+    fun `auditConfigLeaks flags absolute path inputs, dynamic versions, disabled upToDateWhen, and missing outputs`(@TempDir projectDir: File) {
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"config-leaks-test\"\n")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+                id("dev.rewind.diagnose")
+            }
+
+            dependencies {
+                implementation("com.example:plus-lib:1.+")
+                implementation("com.example:latest-lib:latest.release")
+                implementation("com.example:snap-lib:2.0.0-SNAPSHOT")
+                implementation("com.example:pinned-semver:1.2.3+build.4")
+            }
+
+            tasks.register("leakyInputsTask") {
+                val out = layout.buildDirectory.file("leaky/out.txt")
+                inputs.property("projDir", projectDir.absolutePath)
+                inputs.property("tmpDir", System.getProperty("java.io.tmpdir"))
+                inputs.property("homeDir", System.getProperty("user.home"))
+                outputs.file(out)
+                doLast {
+                    out.get().asFile.apply { parentFile.mkdirs(); writeText("ok") }
+                }
+            }
+
+            tasks.register("disabledUpToDateTask") {
+                val out = layout.buildDirectory.file("noupdate/out.txt")
+                outputs.file(out)
+                outputs.upToDateWhen { false }
+                doLast {
+                    out.get().asFile.apply { parentFile.mkdirs(); writeText("ok") }
+                }
+            }
+
+            tasks.register("noOutputsTask") {
+                doLast {
+                    println("no outputs")
+                }
+            }
+
+            tasks.register("auditLeaks") {
+                dependsOn("leakyInputsTask", "disabledUpToDateTask", "noOutputsTask")
+            }
+            """.trimIndent()
+        )
+
+        val result = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("auditLeaks", "-Prewind.auditConfigLeaks=true")
+            .build()
+
+        val hermeticityFile = File(projectDir, "build/reports/rewind/hermeticity-report.json")
+        assertTrue(hermeticityFile.isFile, "Expected hermeticity-report.json\n${result.output}")
+
+        val json = parseJsonObject(hermeticityFile.readText())
+        assertEquals("violations_found", json["status"], "json=$json")
+
+        @Suppress("UNCHECKED_CAST")
+        val configLeaks = json["configLeaks"] as List<Map<String, Any?>>
+        assertTrue(configLeaks.isNotEmpty(), "Expected configLeaks findings: $json")
+
+        // 1. Dynamic dependency versions (and SemVer 1.2.3+build.4 must NOT be flagged)
+        val depFindings = configLeaks.filter { it["kind"] == "dynamic_dependency_version" }
+        val flaggedDeps = depFindings.map { it["dependency"] as String }.toSet()
+        assertTrue(flaggedDeps.contains("com.example:plus-lib:1.+"), "depFindings=$depFindings")
+        assertTrue(flaggedDeps.contains("com.example:latest-lib:latest.release"), "depFindings=$depFindings")
+        assertTrue(flaggedDeps.contains("com.example:snap-lib:2.0.0-SNAPSHOT"), "depFindings=$depFindings")
+        assertFalse(flaggedDeps.any { it.contains("pinned-semver") }, "SemVer +meta must not be flagged: $depFindings")
+
+        // 2. Absolute path input properties
+        val pathFindings = configLeaks.filter { it["kind"] == "absolute_path_input_property" }
+        val pathKindsByProp = pathFindings.associate { it["propertyKey"] to it["matchedKind"] }
+        assertEquals("project_dir", pathKindsByProp["projDir"], "pathFindings=$pathFindings")
+        assertEquals("tmp_dir", pathKindsByProp["tmpDir"], "pathFindings=$pathFindings")
+        assertEquals("user_home", pathKindsByProp["homeDir"], "pathFindings=$pathFindings")
+
+        // 3. upToDateWhen disabled
+        val upToDateFindings = configLeaks.filter { it["kind"] == "up_to_date_disabled" }
+        assertEquals(1, upToDateFindings.size, "upToDateFindings=$upToDateFindings")
+        assertEquals(":disabledUpToDateTask", upToDateFindings[0]["taskPath"])
+
+        // 4. missing_task_outputs
+        val missingOutFindings = configLeaks.filter { it["kind"] == "missing_task_outputs" }
+        assertEquals(1, missingOutFindings.size, "missingOutFindings=$missingOutFindings")
+        assertEquals(":noOutputsTask", missingOutFindings[0]["taskPath"])
+        assertEquals("warning", missingOutFindings[0]["severity"])
+
+        @Suppress("UNCHECKED_CAST")
+        val summary = json["summary"] as Map<String, Any?>
+        assertEquals(configLeaks.size.toLong(), summary["configLeaks"])
+        assertTrue((summary["totalFindings"] as Long) >= configLeaks.size.toLong())
+    }
+
+    @Test
+    fun `auditConfigLeaks on standard java project reports clean with zero false positives`(@TempDir projectDir: File) {
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"clean-config-leaks\"\n")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+                id("dev.rewind.diagnose")
+            }
+            repositories {
+                mavenCentral()
+            }
+            dependencies {
+                testImplementation("org.junit.jupiter:junit-jupiter:5.11.3")
+                testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+            }
+            tasks.test {
+                useJUnitPlatform()
+            }
+            """.trimIndent()
+        )
+        File(projectDir, "src/main/java/sample/App.java").apply {
+            parentFile.mkdirs()
+            writeText("package sample; public class App { public int v() { return 1; } }\n")
+        }
+        File(projectDir, "src/main/resources/app.properties").apply {
+            parentFile.mkdirs()
+            writeText("k=v\n")
+        }
+        File(projectDir, "src/test/java/sample/AppTest.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package sample;
+                import org.junit.jupiter.api.Test;
+                import static org.junit.jupiter.api.Assertions.assertEquals;
+                public class AppTest {
+                    @Test
+                    void ok() {
+                        assertEquals(1, new App().v());
+                    }
+                }
+                """.trimIndent()
+            )
+        }
+
+        val result = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("jar", "test", "-Prewind.auditConfigLeaks=true")
+            .build()
+
+        val hermeticityFile = File(projectDir, "build/reports/rewind/hermeticity-report.json")
+        assertTrue(hermeticityFile.isFile, "Expected hermeticity-report.json\n${result.output}")
+
+        val json = parseJsonObject(hermeticityFile.readText())
+        assertEquals("clean", json["status"], "Expected clean status on standard java build: $json")
+        @Suppress("UNCHECKED_CAST")
+        val configLeaks = json["configLeaks"] as List<Map<String, Any?>>
+        assertTrue(configLeaks.isEmpty(), "Expected zero configLeaks on standard Java build: $configLeaks")
+
+        @Suppress("UNCHECKED_CAST")
+        val summary = json["summary"] as Map<String, Any?>
+        assertEquals(0L, summary["configLeaks"])
+        assertEquals(0L, summary["totalFindings"])
+    }
+
     @Suppress("UNCHECKED_CAST")
     private fun parseJsonObject(text: String): Map<String, Any?> = JsonParser(text).parseObject()
 

@@ -2593,4 +2593,574 @@ class RewindPluginTest {
         assertTrue(result.output.contains("FB_THREAD_COUNT=1"), result.output)
         assertTrue(result.output.contains("-Drewind.seeds=3"), result.output)
     }
+
+    @Test
+    fun `forwards new agent flags, seeds, and strategy via RewindPlugin and init script fallback`(@TempDir tempDir: File) {
+        val pluginProjectDir = File(tempDir, "plugin-flags").apply { mkdirs() }
+        File(pluginProjectDir, "settings.gradle.kts").writeText("rootProject.name = \"plugin-flags\"\n")
+        File(pluginProjectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+                id("dev.rewind.jvm")
+            }
+            tasks.register("printTestJvmArgs") {
+                val argsProp = tasks.test.map { it.allJvmArgs.joinToString("|") }
+                doLast {
+                    println("JVM_ARGS=" + argsProp.get())
+                }
+            }
+            """.trimIndent()
+        )
+
+        for (strategyName in listOf("pct-sync", "wakeup", "conflict")) {
+            val res = GradleRunner.create()
+                .withProjectDir(pluginProjectDir)
+                .withPluginClasspath()
+                .withArguments(
+                    "printTestJvmArgs",
+                    "-Prewind.enabled=true",
+                    "-Prewind.seeds=7",
+                    "-Prewind.strategy=$strategyName",
+                    "-Prewind.detectLockCycles=true",
+                    "-Prewind.detectRaces=true",
+                    "-Prewind.checkResourceLeaks=true",
+                    "-Prewind.seedEntropy=true"
+                )
+                .build()
+            assertTrue(res.output.contains("-Drewind.seeds=7"), res.output)
+            assertTrue(res.output.contains("-Drewind.strategy=$strategyName"), res.output)
+            assertTrue(res.output.contains("-Drewind.detectLockCycles=true"), res.output)
+            assertTrue(res.output.contains("-Drewind.detectRaces=true"), res.output)
+            assertTrue(res.output.contains("-Drewind.checkResourceLeaks=true"), res.output)
+            assertTrue(res.output.contains("-Drewind.seedEntropy=true"), res.output)
+        }
+
+        // Fallback init script path (when plugin JAR is absent)
+        val initScriptText = checkNotNull(
+            javaClass.classLoader.getResource("rewind-init.gradle.kts")
+        ) { "rewind-init.gradle.kts resource missing" }.readText()
+        val fallbackInitFile = File(tempDir, "rewind-init-fallback.gradle.kts").apply {
+            writeText(
+                initScriptText.replace(
+                    "\"dev.rewind.gradle.RewindPlugin\"",
+                    "\"dev.rewind.gradle.NonExistentPlugin\""
+                )
+            )
+        }
+        val fakeAgent = File(tempDir, "fake-agent.jar").apply { writeText("stub") }
+        val fallbackProjectDir = File(tempDir, "fallback-flags").apply { mkdirs() }
+        File(fallbackProjectDir, "settings.gradle.kts").writeText("rootProject.name = \"fallback-flags\"\n")
+        File(fallbackProjectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+            }
+            tasks.register("printFallbackJvmArgs") {
+                val argsProp = tasks.test.map { it.allJvmArgs.joinToString("|") }
+                doLast {
+                    println("FB_JVM_ARGS=" + argsProp.get())
+                }
+            }
+            """.trimIndent()
+        )
+
+        val fbRes = GradleRunner.create()
+            .withProjectDir(fallbackProjectDir)
+            .withArguments(
+                "printFallbackJvmArgs",
+                "-I", fallbackInitFile.absolutePath,
+                "-Prewind.enabled=true",
+                "-Prewind.agentJar=${fakeAgent.absolutePath}",
+                "-Prewind.seeds=7",
+                "-Prewind.strategy=pct-sync",
+                "-Prewind.detectLockCycles=true",
+                "-Prewind.detectRaces=true",
+                "-Prewind.checkResourceLeaks=true",
+                "-Prewind.seedEntropy=true"
+            )
+            .build()
+
+        assertTrue(fbRes.output.contains("-Drewind.seeds=7"), fbRes.output)
+        assertTrue(fbRes.output.contains("-Drewind.strategy=pct-sync"), fbRes.output)
+        assertTrue(fbRes.output.contains("-Drewind.detectLockCycles=true"), fbRes.output)
+        assertTrue(fbRes.output.contains("-Drewind.detectRaces=true"), fbRes.output)
+        assertTrue(fbRes.output.contains("-Drewind.checkResourceLeaks=true"), fbRes.output)
+        assertTrue(fbRes.output.contains("-Drewind.seedEntropy=true"), fbRes.output)
+    }
+
+    @Test
+    fun `explainCache and rewindExplainCache pinpoint changed input file, changed input property, and absolute path leak`(
+        @TempDir tempDir: File
+    ) {
+        val projectDir = File(tempDir, "explain-cache").apply { mkdirs() }
+        val inputFile = File(projectDir, "src/data/input.txt").apply {
+            parentFile.mkdirs()
+            writeText("v1-content\n")
+        }
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"explain-cache\"\n")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+                id("dev.rewind.jvm")
+            }
+
+            val genTag = providers.gradleProperty("genTag").orElse("v1")
+            val genData by tasks.registering {
+                inputs.file("src/data/input.txt")
+                inputs.property("tag", genTag)
+                inputs.property("absLeakProp", project.projectDir.absolutePath + "/src/data")
+                val outFile = layout.buildDirectory.file("generated-data/out.txt")
+                outputs.file(outFile)
+                doLast {
+                    val f = outFile.get().asFile
+                    f.parentFile.mkdirs()
+                    f.writeText(file("src/data/input.txt").readText() + ":" + genTag.get())
+                }
+            }
+            """.trimIndent()
+        )
+
+        // Run 1: baseline fingerprint, must NOT create hermeticity-report.json
+        GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("genData", "-Prewind.explainCache=true", "-PgenTag=v1")
+            .build()
+
+        val fpFile = File(projectDir, "build/reports/rewind/cache-fingerprints.json")
+        val prevFpFile = File(projectDir, "build/reports/rewind/cache-fingerprints.prev.json")
+        val explainFile = File(projectDir, "build/reports/rewind/cache-explain.json")
+        val hermFile = File(projectDir, "build/reports/rewind/hermeticity-report.json")
+
+        assertTrue(fpFile.isFile, "Expected cache-fingerprints.json after run 1")
+        assertFalse(explainFile.exists(), "cache-explain.json should not exist on first run without baseline")
+        assertFalse(hermFile.exists(), "hermeticity-report.json must NOT be written when only explainCache=true")
+
+        val fpRoot = RewindJson.asObject(RewindJson.parse(fpFile.readText()))
+        assertEquals("rewind-cache-fingerprints/v1", RewindJson.asString(fpRoot["schemaVersion"]))
+        val fpTasks = RewindJson.asArray(fpRoot["tasks"]).map { RewindJson.asObject(it) }
+        val fpGenTask = fpTasks.first { RewindJson.asString(it["taskPath"]) == ":genData" }
+        assertTrue(fpGenTask["inputFiles"] is List<*>, "Expected inputFiles as JSON array in $fpGenTask")
+
+        // Modify input file and input property for Run 2
+        inputFile.writeText("v2-content-changed\n")
+        GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("genData", "-Prewind.explainCache=true", "-PgenTag=v2")
+            .build()
+
+        assertTrue(prevFpFile.isFile, "Expected cache-fingerprints.prev.json")
+        assertTrue(explainFile.isFile, "Expected cache-explain.json after run 2")
+        assertFalse(hermFile.exists(), "hermeticity-report.json must NOT be written when only explainCache=true")
+
+        val explainObj = RewindJson.asObject(RewindJson.parse(explainFile.readText()))
+        assertEquals("rewind-cache-explain/v1", RewindJson.asString(explainObj["schemaVersion"]))
+        assertEquals("cache_misses_explained", RewindJson.asString(explainObj["status"]))
+        val explainSummary = RewindJson.asObject(explainObj["summary"])
+        assertEquals(1, RewindJson.asInt(explainSummary["explainedMissCount"]), explainFile.readText())
+        assertEquals(1, RewindJson.asInt(explainSummary["changedInputFilesCount"]), explainFile.readText())
+        assertEquals(1, RewindJson.asInt(explainSummary["changedInputPropertiesCount"]), explainFile.readText())
+        assertEquals(1, RewindJson.asInt(explainSummary["absolutePathLeaksCount"]), explainFile.readText())
+
+        val misses = RewindJson.asArray(explainObj["cacheMisses"]).map { RewindJson.asObject(it) }
+        val genMiss = misses.firstOrNull { RewindJson.asString(it["taskPath"]) == ":genData" }
+        assertNotNull(genMiss, "Expected :genData in cacheMisses: ${explainFile.readText()}")
+        assertEquals("input_changed", RewindJson.asString(genMiss!!["missKind"]))
+
+        val changedFiles = RewindJson.asArray(genMiss["changedInputFiles"]).map { RewindJson.asObject(it) }
+        assertTrue(
+            changedFiles.any {
+                RewindJson.asString(it["path"]) == "src/data/input.txt" &&
+                    RewindJson.asString(it["changeKind"]) == "content_changed"
+            },
+            "Expected content_changed src/data/input.txt in $changedFiles"
+        )
+        val changedProps = RewindJson.asArray(genMiss["changedInputProperties"]).map { RewindJson.asObject(it) }
+        assertTrue(
+            changedProps.any {
+                RewindJson.asString(it["key"]) == "tag" &&
+                    RewindJson.asString(it["changeKind"]) == "changed" &&
+                    RewindJson.asString(it["previousValue"]) == "v1" &&
+                    RewindJson.asString(it["currentValue"]) == "v2"
+            },
+            "Expected changed tag property in $changedProps"
+        )
+        val absLeaks = RewindJson.asArray(genMiss["absolutePathLeaks"]).map { RewindJson.asObject(it) }
+        assertTrue(
+            absLeaks.any {
+                RewindJson.asString(it["propertyKey"]) == "absLeakProp" &&
+                    RewindJson.asString(it["matchedKind"]) == "project_dir"
+            },
+            "Expected absLeakProp project_dir leak in $absLeaks"
+        )
+
+        // Direct diff mode via rewindExplainCache -Prewind.baselineFingerprints & -Prewind.currentFingerprints
+        explainFile.delete()
+        val directResult = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                "rewindExplainCache",
+                "-Prewind.baselineFingerprints=${prevFpFile.absolutePath}",
+                "-Prewind.currentFingerprints=${fpFile.absolutePath}"
+            )
+            .build()
+        assertTrue(explainFile.isFile, "Expected cache-explain.json from direct diff mode")
+        assertTrue(directResult.output.contains("Cache explain report: file://"), directResult.output)
+
+        // Orchestrator rewindExplainCache running target tasks twice without --rerun-tasks
+        val (initScriptFile, pluginJar) = prepareInitAndPluginJar(tempDir)
+        val orchDir = File(tempDir, "explain-orch").apply { mkdirs() }
+        File(orchDir, "settings.gradle.kts").writeText("rootProject.name = \"explain-orch\"\n")
+        File(orchDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+            }
+            tasks.register("stableTask") {
+                inputs.property("fixed", "constant")
+                val out = layout.buildDirectory.file("stable/out.txt")
+                outputs.file(out)
+                doLast {
+                    out.get().asFile.apply { parentFile.mkdirs(); writeText("ok") }
+                }
+            }
+            tasks.register("volatileTask") {
+                inputs.property("ts", System.nanoTime().toString())
+                val out = layout.buildDirectory.file("volatile/out.txt")
+                outputs.file(out)
+                doLast {
+                    out.get().asFile.apply { parentFile.mkdirs(); writeText("ok") }
+                }
+            }
+            """.trimIndent()
+        )
+        val orchResult = GradleRunner.create()
+            .withProjectDir(orchDir)
+            .withArguments(
+                "rewindExplainCache",
+                "-I", initScriptFile.absolutePath,
+                "-Drewind.pluginJar=${pluginJar.absolutePath}",
+                "-Prewind.buildTasks=stableTask,volatileTask",
+                "-Dorg.gradle.daemon=false"
+            )
+            .build()
+
+        val orchExplainFile = File(orchDir, "build/reports/rewind/cache-explain.json")
+        assertTrue(orchExplainFile.isFile, "Expected cache-explain.json from orchestrator:\n${orchResult.output}")
+        val orchObj = RewindJson.asObject(RewindJson.parse(orchExplainFile.readText()))
+        val orchSummary = RewindJson.asObject(orchObj["summary"])
+        assertEquals(1, RewindJson.asInt(orchSummary["upToDateCount"]), orchExplainFile.readText())
+        val orchMisses = RewindJson.asArray(orchObj["cacheMisses"]).map { RewindJson.asObject(it) }
+        assertTrue(
+            orchMisses.any { RewindJson.asString(it["taskPath"]) == ":volatileTask" },
+            "Expected :volatileTask in cacheMisses: ${orchExplainFile.readText()}"
+        )
+        assertFalse(
+            orchMisses.any { RewindJson.asString(it["taskPath"]) == ":stableTask" },
+            ":stableTask should be UP-TO-DATE, not a cache miss: ${orchExplainFile.readText()}"
+        )
+    }
+
+    @Test
+    fun `auditConfigLeaks catches dynamic versions, absolute path leaks, upToDateWhen false, and missing outputs while clean project passes`(
+        @TempDir tempDir: File
+    ) {
+        // 1) Clean Java project reports 0 leaks
+        val cleanDir = File(tempDir, "clean-config-project").apply { mkdirs() }
+        File(cleanDir, "settings.gradle.kts").writeText("rootProject.name = \"clean-config-project\"\n")
+        File(cleanDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+                id("dev.rewind.jvm")
+            }
+            """.trimIndent()
+        )
+        File(cleanDir, "src/main/java/demo/CleanApp.java").apply {
+            parentFile.mkdirs()
+            writeText("package demo; public class CleanApp { public static int one() { return 1; } }\n")
+        }
+
+        GradleRunner.create()
+            .withProjectDir(cleanDir)
+            .withPluginClasspath()
+            .withArguments(
+                "assemble",
+                "-Prewind.auditConfigLeaks=true",
+                "-Prewind.failOnHermeticityViolation=true"
+            )
+            .build()
+
+        val cleanReportFile = File(cleanDir, "build/reports/rewind/hermeticity-report.json")
+        assertTrue(cleanReportFile.isFile, "Expected hermeticity-report.json on clean build")
+        val cleanReport = RewindJson.asObject(RewindJson.parse(cleanReportFile.readText()))
+        val cleanSummary = RewindJson.asObject(cleanReport["summary"])
+        assertEquals(0, RewindJson.asInt(cleanSummary["configLeaks"]), cleanReportFile.readText())
+        assertEquals(0, RewindJson.asInt(cleanReport["totalFindings"]), cleanReportFile.readText())
+        assertTrue(RewindJson.asArray(cleanReport["configLeaks"]).isEmpty(), cleanReportFile.readText())
+
+        // 2) Dirty project with all 4 leak kinds
+        val dirtyDir = File(tempDir, "dirty-config-project").apply { mkdirs() }
+        File(dirtyDir, "settings.gradle.kts").writeText("rootProject.name = \"dirty-config-project\"\n")
+        File(dirtyDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+                id("dev.rewind.jvm")
+            }
+
+            dependencies {
+                implementation("com.example:lib-snap:1.0-SNAPSHOT")
+                implementation("com.example:lib-plus:1.+")
+                testImplementation("com.example:lib-latest:latest.release")
+            }
+
+            tasks.register("leakyTask") {
+                inputs.property("projDirLeak", project.projectDir.absolutePath + "/src")
+                inputs.property("tmpLeak", "/tmp/leaky-cache-dir")
+                outputs.upToDateWhen { false }
+                val out = layout.buildDirectory.file("leaky/out.txt")
+                outputs.file(out)
+                doLast {
+                    out.get().asFile.apply { parentFile.mkdirs(); writeText("ok") }
+                }
+            }
+
+            tasks.register("noOutputTask") {
+                doLast {
+                    println("running custom task without outputs")
+                }
+            }
+            """.trimIndent()
+        )
+
+        GradleRunner.create()
+            .withProjectDir(dirtyDir)
+            .withPluginClasspath()
+            .withArguments(
+                "leakyTask",
+                "noOutputTask",
+                "-Prewind.auditConfigLeaks=true",
+                "-Prewind.failOnHermeticityViolation=false"
+            )
+            .build()
+
+        val dirtyReportFile = File(dirtyDir, "build/reports/rewind/hermeticity-report.json")
+        assertTrue(dirtyReportFile.isFile, "Expected hermeticity-report.json on dirty build")
+        val dirtyReport = RewindJson.asObject(RewindJson.parse(dirtyReportFile.readText()))
+        val leaks = RewindJson.asArray(dirtyReport["configLeaks"]).map { RewindJson.asObject(it) }
+        val dirtySummary = RewindJson.asObject(dirtyReport["summary"])
+        assertEquals(leaks.size, RewindJson.asInt(dirtySummary["configLeaks"]), dirtyReportFile.readText())
+
+        assertTrue(
+            leaks.any {
+                RewindJson.asString(it["kind"]) == "dynamic_dependency_version" &&
+                    RewindJson.asString(it["dependency"]) == "com.example:lib-snap:1.0-SNAPSHOT"
+            },
+            "Expected -SNAPSHOT finding in $leaks"
+        )
+        assertTrue(
+            leaks.any {
+                RewindJson.asString(it["kind"]) == "dynamic_dependency_version" &&
+                    RewindJson.asString(it["dependency"]) == "com.example:lib-plus:1.+"
+            },
+            "Expected + finding in $leaks"
+        )
+        assertTrue(
+            leaks.any {
+                RewindJson.asString(it["kind"]) == "dynamic_dependency_version" &&
+                    RewindJson.asString(it["dependency"]) == "com.example:lib-latest:latest.release"
+            },
+            "Expected latest.release finding in $leaks"
+        )
+        assertTrue(
+            leaks.any {
+                RewindJson.asString(it["kind"]) == "absolute_path_input_property" &&
+                    RewindJson.asString(it["taskPath"]) == ":leakyTask" &&
+                    RewindJson.asString(it["propertyKey"]) == "projDirLeak" &&
+                    RewindJson.asString(it["matchedKind"]) == "project_dir"
+            },
+            "Expected projDirLeak finding in $leaks"
+        )
+        assertTrue(
+            leaks.any {
+                RewindJson.asString(it["kind"]) == "absolute_path_input_property" &&
+                    RewindJson.asString(it["taskPath"]) == ":leakyTask" &&
+                    RewindJson.asString(it["propertyKey"]) == "tmpLeak" &&
+                    RewindJson.asString(it["matchedKind"]) == "tmp_dir"
+            },
+            "Expected tmpLeak finding in $leaks"
+        )
+        assertTrue(
+            leaks.any {
+                RewindJson.asString(it["kind"]) == "up_to_date_disabled" &&
+                    RewindJson.asString(it["taskPath"]) == ":leakyTask" &&
+                    RewindJson.asString(it["severity"]) == "error"
+            },
+            "Expected up_to_date_disabled finding in $leaks"
+        )
+        assertTrue(
+            leaks.any {
+                RewindJson.asString(it["kind"]) == "missing_task_outputs" &&
+                    RewindJson.asString(it["taskPath"]) == ":noOutputTask" &&
+                    RewindJson.asString(it["severity"]) == "warning"
+            },
+            "Expected missing_task_outputs finding in $leaks"
+        )
+
+        // Configuration-cache compatibility check for auditConfigLeaks (CC miss + CC hit)
+        for (ccPass in 0..1) {
+            dirtyReportFile.delete()
+            GradleRunner.create()
+                .withProjectDir(dirtyDir)
+                .withPluginClasspath()
+                .withArguments(
+                    "leakyTask",
+                    "noOutputTask",
+                    "--configuration-cache",
+                    "-Prewind.auditConfigLeaks=true",
+                    "-Prewind.failOnHermeticityViolation=false"
+                )
+                .build()
+            assertTrue(dirtyReportFile.isFile, "Expected hermeticity-report.json on CC pass $ccPass")
+            val ccLeaks = RewindJson.asArray(
+                RewindJson.asObject(RewindJson.parse(dirtyReportFile.readText()))["configLeaks"]
+            ).map { RewindJson.asObject(it) }
+            assertTrue(
+                ccLeaks.any { RewindJson.asString(it["kind"]) == "dynamic_dependency_version" },
+                "Expected dynamic_dependency_version under CC pass $ccPass in $ccLeaks"
+            )
+            assertTrue(
+                ccLeaks.any { RewindJson.asString(it["kind"]) == "absolute_path_input_property" },
+                "Expected absolute_path_input_property under CC pass $ccPass in $ccLeaks"
+            )
+            assertTrue(
+                ccLeaks.any { RewindJson.asString(it["kind"]) == "missing_task_outputs" },
+                "Expected missing_task_outputs under CC pass $ccPass in $ccLeaks"
+            )
+        }
+
+        // Fail when failOnHermeticityViolation=true
+        val failRes = GradleRunner.create()
+            .withProjectDir(dirtyDir)
+            .withPluginClasspath()
+            .withArguments(
+                "leakyTask",
+                "-Prewind.auditConfigLeaks=true",
+                "-Prewind.failOnHermeticityViolation=true"
+            )
+            .buildAndFail()
+        assertTrue(failRes.output.contains("configLeaks="), failRes.output)
+    }
+
+    @Test
+    fun `rewindAuditCodegen passes on deterministic compilation and catches nondeterministic codegen`(
+        @TempDir tempDir: File
+    ) {
+        val (initScriptFile, pluginJar) = prepareInitAndPluginJar(tempDir)
+
+        // 1) Clean deterministic Java project
+        val cleanDir = File(tempDir, "det-codegen").apply { mkdirs() }
+        File(cleanDir, "settings.gradle.kts").writeText("rootProject.name = \"det-codegen\"\n")
+        File(cleanDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+            }
+            """.trimIndent()
+        )
+        File(cleanDir, "src/main/java/demo/Deterministic.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package demo;
+                public class Deterministic {
+                    public static int add(int a, int b) { return a + b; }
+                }
+                """.trimIndent()
+            )
+        }
+
+        val cleanRes = GradleRunner.create()
+            .withProjectDir(cleanDir)
+            .withArguments(
+                "rewindAuditCodegen",
+                "-I", initScriptFile.absolutePath,
+                "-Drewind.pluginJar=${pluginJar.absolutePath}",
+                "-Dorg.gradle.daemon=false"
+            )
+            .build()
+
+        val cleanReportFile = File(cleanDir, "build/reports/rewind/codegen-audit.json")
+        assertTrue(cleanReportFile.isFile, "Expected codegen-audit.json:\n${cleanRes.output}")
+        val cleanReport = RewindJson.asObject(RewindJson.parse(cleanReportFile.readText()))
+        assertEquals("rewind-codegen-audit/v1", RewindJson.asString(cleanReport["schemaVersion"]))
+        assertEquals("clean", RewindJson.asString(cleanReport["status"]), cleanReportFile.readText())
+        assertEquals(0, RewindJson.asInt(cleanReport["nondeterministicCount"]), cleanReportFile.readText())
+        assertTrue(RewindJson.asInt(cleanReport["filesCompared"]) >= 1, cleanReportFile.readText())
+
+        // 2) Nondeterministic codegen task producing BuildInfo.java with System.nanoTime()
+        val nondetDir = File(tempDir, "nondet-codegen").apply { mkdirs() }
+        File(nondetDir, "settings.gradle.kts").writeText("rootProject.name = \"nondet-codegen\"\n")
+        File(nondetDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+            }
+
+            val generatedJavaDir = layout.buildDirectory.dir("generated/sources/buildinfo/java/main")
+            val generateBuildInfo by tasks.registering {
+                outputs.dir(generatedJavaDir)
+                doLast {
+                    val out = generatedJavaDir.get().file("demo/BuildInfo.java").asFile
+                    out.parentFile.mkdirs()
+                    out.writeText(
+                        "package demo;\n" +
+                            "public class BuildInfo {\n" +
+                            "    public static final long STAMP = " + System.nanoTime() + "L;\n" +
+                            "}\n"
+                    )
+                }
+            }
+
+            sourceSets.named("main") {
+                java.srcDir(generatedJavaDir)
+            }
+            tasks.named("compileJava") {
+                dependsOn(generateBuildInfo)
+            }
+            """.trimIndent()
+        )
+
+        val failRes = GradleRunner.create()
+            .withProjectDir(nondetDir)
+            .withArguments(
+                "rewindAuditCodegen",
+                "-I", initScriptFile.absolutePath,
+                "-Drewind.pluginJar=${pluginJar.absolutePath}",
+                "-Prewind.codegenTasks=compileJava",
+                "-Dorg.gradle.daemon=false"
+            )
+            .buildAndFail()
+
+        val nondetReportFile = File(nondetDir, "build/reports/rewind/codegen-audit.json")
+        assertTrue(nondetReportFile.isFile, "Expected codegen-audit.json:\n${failRes.output}")
+        val nondetReport = RewindJson.asObject(RewindJson.parse(nondetReportFile.readText()))
+        assertEquals("rewind-codegen-audit/v1", RewindJson.asString(nondetReport["schemaVersion"]))
+        assertEquals("nondeterministic_codegen", RewindJson.asString(nondetReport["status"]), nondetReportFile.readText())
+        assertTrue(RewindJson.asInt(nondetReport["nondeterministicCount"]) >= 2, nondetReportFile.readText())
+        val diffFiles = RewindJson.asArray(nondetReport["nondeterministicFiles"]).map { RewindJson.asObject(it) }
+        assertTrue(
+            diffFiles.any { RewindJson.asString(it["artifactPath"])?.endsWith("BuildInfo.java") == true },
+            "Expected BuildInfo.java in $diffFiles"
+        )
+        assertTrue(
+            diffFiles.any { RewindJson.asString(it["artifactPath"])?.endsWith("BuildInfo.class") == true },
+            "Expected BuildInfo.class in $diffFiles"
+        )
+    }
 }

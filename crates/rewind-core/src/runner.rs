@@ -5,14 +5,15 @@ use crate::events::{
 use crate::prng::{SplitMix64, SCRUB_ENV_SALT};
 use crate::schedule::Schedule;
 use crate::schema::{
-    CanonicalEvent, DivergenceInfo, FailureInfo, PerturbationConfig, RunRecord, RunStatus,
-    RuntimeKind, StrategyKind, WorkerConfig, WorkerResult, DEFAULT_LOCALE, DEFAULT_TIMEZONE,
-    DEFAULT_VIRTUAL_CPUS,
+    CanonicalEvent, DivergenceInfo, EventKind, FailureInfo, PerturbationConfig, RunRecord,
+    RunStatus, RuntimeKind, StrategyKind, WorkerConfig, WorkerResult, DEFAULT_LOCALE,
+    DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
 };
 use crate::store::RunStore;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use rayon::prelude::*;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -58,6 +59,8 @@ pub struct RunRequest {
     pub timezone: String,
     pub locale: String,
     pub perturbations: PerturbationConfig,
+    pub pct_horizon: Option<u64>,
+    pub conflict_sites: Vec<String>,
 }
 
 /// Deterministic `(USER, TZ, LANG)` tuple derived from `seed` for `--scrub-env`.
@@ -267,6 +270,13 @@ pub fn execute_single_run(
         test_order_seed: req.perturbations.test_order_seed,
         check_state_leak: req.perturbations.check_state_leak,
         detect_subprocess: req.perturbations.detect_subprocess,
+        detect_lock_cycles: req.perturbations.detect_lock_cycles,
+        detect_races: req.perturbations.detect_races,
+        check_resource_leaks: req.perturbations.check_resource_leaks,
+        cancel_chaos: req.perturbations.cancel_chaos,
+        seed_entropy: req.perturbations.seed_entropy,
+        pct_horizon: req.pct_horizon,
+        conflict_sites: req.conflict_sites.clone(),
     };
     fs::write(&config_path, serde_json::to_string_pretty(&worker_config)?)
         .with_context(|| format!("failed to write {}", config_path.display()))?;
@@ -585,6 +595,56 @@ pub struct CheckBatchResult {
     pub failed_runs: Vec<RunRecord>,
 }
 
+/// Extract resource and source-location sites touched by at least two distinct threads
+/// across memory and synchronization events, returned in sorted order.
+pub fn extract_conflict_sites(events: &[CanonicalEvent]) -> Vec<String> {
+    let mut sites: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for ev in events {
+        if !matches!(
+            ev.kind,
+            EventKind::MemRead
+                | EventKind::MemWrite
+                | EventKind::SyncTry
+                | EventKind::SyncAcquire
+                | EventKind::SyncBlock
+                | EventKind::SyncRelease
+        ) || ev.tid.is_empty()
+        {
+            continue;
+        }
+        if !ev.res.is_empty() {
+            sites
+                .entry(ev.res.clone())
+                .or_default()
+                .insert(ev.tid.clone());
+        }
+        if !ev.loc.is_empty() {
+            sites
+                .entry(ev.loc.clone())
+                .or_default()
+                .insert(ev.tid.clone());
+        }
+    }
+    sites
+        .into_iter()
+        .filter_map(|(site, tids)| (tids.len() >= 2).then_some(site))
+        .collect()
+}
+
+fn run_seeds_with_jobs<F>(seeds: Vec<u64>, jobs: Option<usize>, run_one: F) -> Result<Vec<RunRecord>>
+where
+    F: Fn(u64) -> Result<RunRecord> + Sync + Send,
+{
+    match jobs {
+        Some(1) => seeds.into_iter().map(run_one).collect::<Result<Vec<_>>>(),
+        Some(n) if n > 1 => {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(n).build()?;
+            pool.install(|| seeds.into_par_iter().map(run_one).collect::<Result<Vec<_>>>())
+        }
+        _ => seeds.into_par_iter().map(run_one).collect::<Result<Vec<_>>>(),
+    }
+}
+
 pub fn execute_check_batch(
     store: &RunStore,
     adapter: &dyn WorkerAdapter,
@@ -597,19 +657,57 @@ pub fn execute_check_batch(
         .map(|i| template_req.seed.wrapping_add(i))
         .collect();
 
-    let run_one = |seed: u64| -> Result<RunRecord> {
-        let mut req = template_req.clone();
-        req.seed = seed;
-        execute_single_run(store, adapter, &req)
-    };
+    let mut records: Vec<RunRecord> = if num_seeds > 1
+        && matches!(
+            template_req.strategy,
+            StrategyKind::Pct | StrategyKind::PctSync | StrategyKind::Conflict
+        ) {
+        let mut first_req = template_req.clone();
+        first_req.seed = seeds[0];
+        let first_rec = execute_single_run(store, adapter, &first_req)?;
 
-    let mut records: Vec<RunRecord> = match jobs {
-        Some(1) => seeds.into_iter().map(run_one).collect::<Result<Vec<_>>>()?,
-        Some(n) if n > 1 => {
-            let pool = rayon::ThreadPoolBuilder::new().num_threads(n).build()?;
-            pool.install(|| seeds.into_par_iter().map(run_one).collect::<Result<Vec<_>>>())?
-        }
-        _ => seeds.into_par_iter().map(run_one).collect::<Result<Vec<_>>>()?,
+        let calibrated_horizon = template_req.pct_horizon.or_else(|| {
+            if first_rec.steps > 0 || first_rec.status.is_pass() {
+                Some(first_rec.steps.max(8))
+            } else {
+                None
+            }
+        });
+
+        let calibrated_sites = if template_req.strategy == StrategyKind::Conflict {
+            if !template_req.conflict_sites.is_empty() {
+                template_req.conflict_sites.clone()
+            } else if let Ok((_, run_dir)) = store.resolve_run(&first_rec.run_id) {
+                if let Ok((events, _)) = store.read_run_events(&run_dir) {
+                    extract_conflict_sites(&events)
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            template_req.conflict_sites.clone()
+        };
+
+        let rest_records = run_seeds_with_jobs(seeds[1..].to_vec(), jobs, |seed| {
+            let mut req = template_req.clone();
+            req.seed = seed;
+            req.pct_horizon = calibrated_horizon;
+            req.conflict_sites = calibrated_sites.clone();
+            execute_single_run(store, adapter, &req)
+        })?;
+
+        let mut all = Vec::with_capacity(1 + rest_records.len());
+        all.push(first_rec);
+        all.extend(rest_records);
+        all
+    } else {
+        run_seeds_with_jobs(seeds, jobs, |seed| {
+            let mut req = template_req.clone();
+            req.seed = seed;
+            execute_single_run(store, adapter, &req)
+        })?
     };
 
     // Sort deterministically by seed order
@@ -824,6 +922,8 @@ fi
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
             perturbations: PerturbationConfig::default(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
         }
     }
 
@@ -1112,6 +1212,11 @@ EOF
             test_order_seed: Some(42),
             check_state_leak: true,
             detect_subprocess: true,
+            detect_lock_cycles: true,
+            detect_races: true,
+            check_resource_leaks: true,
+            cancel_chaos: true,
+            seed_entropy: true,
         };
 
         let rec = execute_single_run(&store, &EnvInspectAdapter, &req).unwrap();
@@ -1166,5 +1271,147 @@ EOF
         assert_eq!(cfg["testOrderSeed"], 42);
         assert_eq!(cfg["checkStateLeak"], true);
         assert_eq!(cfg["detectSubprocess"], true);
+        assert_eq!(cfg["detectLockCycles"], true);
+        assert_eq!(cfg["detectRaces"], true);
+        assert_eq!(cfg["checkResourceLeaks"], true);
+        assert_eq!(cfg["cancelChaos"], true);
+        assert_eq!(cfg["seedEntropy"], true);
+    }
+
+    struct CalibrationInspectAdapter {
+        observed_steps: u64,
+    }
+
+    impl WorkerAdapter for CalibrationInspectAdapter {
+        fn build_command(
+            &self,
+            _req: &RunRequest,
+            _run_dir: &Path,
+            _config_path: &Path,
+        ) -> Result<WorkerCommand> {
+            let steps = self.observed_steps;
+            let script = format!(
+                r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cp "$cfg" "$run_dir/captured_config.json"
+cat > "$run_dir/events.jsonl" <<EOF
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}}
+{{"step":1,"t":0,"tid":"T0","kind":"MEM_READ","op":"read","loc":"shared.py:10","res":"shared_x","detail":""}}
+{{"step":2,"t":0,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"shared.py:10","res":"shared_x","detail":""}}
+{{"step":3,"t":0,"tid":"T0","kind":"SYNC_ACQUIRE","op":"lock","loc":"lock.py:20","res":"L1","detail":""}}
+{{"step":4,"t":0,"tid":"T1","kind":"SYNC_BLOCK","op":"lock","loc":"lock.py:21","res":"L1","detail":""}}
+{{"step":5,"t":0,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"local.py:30","res":"only_t0","detail":""}}
+{{"step":6,"t":0,"tid":"T0","kind":"STEP","op":"line","loc":"step_only.py:40","res":"step_res","detail":""}}
+{{"step":7,"t":0,"tid":"T1","kind":"STEP","op":"line","loc":"step_only.py:40","res":"step_res","detail":""}}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"pass","exitCode":0,"steps":{steps},"virtualTimeNs":0,"failure":null}}
+EOF
+"#
+            );
+            Ok(WorkerCommand {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), script],
+                env: Vec::new(),
+                cwd: None,
+            })
+        }
+    }
+
+    #[test]
+    fn check_batch_auto_calibrates_pct_horizon_for_pct_and_pct_sync_only_when_multi_seed() {
+        for (strategy, observed_steps, expected_horizon) in [
+            (StrategyKind::Pct, 25, 25),
+            (StrategyKind::PctSync, 3, 8),
+        ] {
+            let dir = tempdir().unwrap();
+            let store = RunStore::new(dir.path().join("runs"));
+            let adapter = CalibrationInspectAdapter { observed_steps };
+            let mut req = test_req(RunMode::Check, 0);
+            req.strategy = strategy;
+
+            let batch = execute_check_batch(&store, &adapter, &req, 3, Some(2), 3).unwrap();
+            assert_eq!(batch.records.len(), 3);
+
+            for rec in &batch.records {
+                let (_, run_dir) = store.resolve_run(&rec.run_id).unwrap();
+                let cfg: serde_json::Value = serde_json::from_str(
+                    &fs::read_to_string(run_dir.join("captured_config.json")).unwrap(),
+                )
+                .unwrap();
+                if rec.seed == 0 {
+                    assert!(cfg.get("pctHorizon").is_none(), "seed 0 should not have calibrated pctHorizon");
+                } else {
+                    assert_eq!(
+                        cfg["pctHorizon"], expected_horizon,
+                        "strategy {strategy} seed {} pctHorizon mismatch",
+                        rec.seed
+                    );
+                }
+            }
+        }
+
+        // Single-seed PCT must not calibrate pctHorizon.
+        {
+            let dir = tempdir().unwrap();
+            let store = RunStore::new(dir.path().join("runs"));
+            let adapter = CalibrationInspectAdapter { observed_steps: 25 };
+            let mut req = test_req(RunMode::Check, 0);
+            req.strategy = StrategyKind::Pct;
+            let batch = execute_check_batch(&store, &adapter, &req, 1, Some(1), 1).unwrap();
+            let (_, run_dir) = store.resolve_run(&batch.records[0].run_id).unwrap();
+            let cfg: serde_json::Value = serde_json::from_str(
+                &fs::read_to_string(run_dir.join("captured_config.json")).unwrap(),
+            )
+            .unwrap();
+            assert!(cfg.get("pctHorizon").is_none());
+        }
+
+        // StrategyKind::Random must not calibrate pctHorizon even with multiple seeds.
+        {
+            let dir = tempdir().unwrap();
+            let store = RunStore::new(dir.path().join("runs"));
+            let adapter = CalibrationInspectAdapter { observed_steps: 25 };
+            let mut req = test_req(RunMode::Check, 0);
+            req.strategy = StrategyKind::Random;
+            let batch = execute_check_batch(&store, &adapter, &req, 3, Some(2), 3).unwrap();
+            for rec in &batch.records {
+                let (_, run_dir) = store.resolve_run(&rec.run_id).unwrap();
+                let cfg: serde_json::Value = serde_json::from_str(
+                    &fs::read_to_string(run_dir.join("captured_config.json")).unwrap(),
+                )
+                .unwrap();
+                assert!(cfg.get("pctHorizon").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn conflict_strategy_extracts_multi_thread_conflict_sites_and_passes_with_pct_horizon() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = CalibrationInspectAdapter { observed_steps: 19 };
+        let mut req = test_req(RunMode::Check, 0);
+        req.strategy = StrategyKind::Conflict;
+
+        let batch = execute_check_batch(&store, &adapter, &req, 3, Some(2), 3).unwrap();
+        assert_eq!(batch.records.len(), 3);
+
+        let expected_sites = serde_json::json!(["L1", "shared.py:10", "shared_x"]);
+        for rec in &batch.records {
+            let (_, run_dir) = store.resolve_run(&rec.run_id).unwrap();
+            let cfg: serde_json::Value = serde_json::from_str(
+                &fs::read_to_string(run_dir.join("captured_config.json")).unwrap(),
+            )
+            .unwrap();
+            if rec.seed == 0 {
+                assert!(cfg.get("pctHorizon").is_none());
+                assert!(cfg.get("conflictSites").is_none());
+            } else {
+                assert_eq!(cfg["pctHorizon"], 19);
+                assert_eq!(cfg["conflictSites"], expected_sites);
+            }
+        }
     }
 }

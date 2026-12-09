@@ -8,7 +8,7 @@ import java.util.concurrent.locks.Condition;
  * Cooperative CountDownLatch subclass backed by RewindReentrantLock and Condition.
  */
 public class RewindCountDownLatch extends CountDownLatch {
-    private final RewindReentrantLock lock = new RewindReentrantLock();
+    private final RewindReentrantLock lock = new RewindReentrantLock(false, true);
     private final Condition cond = lock.newCondition();
     private long count;
 

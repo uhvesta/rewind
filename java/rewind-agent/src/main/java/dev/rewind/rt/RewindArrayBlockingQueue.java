@@ -27,7 +27,7 @@ public class RewindArrayBlockingQueue<E> extends ArrayBlockingQueue<E> {
     public RewindArrayBlockingQueue(int capacity, boolean fair) {
         super(capacity, fair);
         this.capacity = capacity;
-        this.lock = new RewindReentrantLock(fair);
+        this.lock = new RewindReentrantLock(fair, true);
         this.notEmpty = lock.newCondition();
         this.notFull = lock.newCondition();
         this.items = new ArrayDeque<>(Math.min(capacity, 64));

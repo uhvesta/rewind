@@ -15,7 +15,7 @@ import java.util.concurrent.locks.Condition;
  */
 public class RewindLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> {
     private final int capacity;
-    private final RewindReentrantLock lock = new RewindReentrantLock();
+    private final RewindReentrantLock lock = new RewindReentrantLock(false, true);
     private final Condition notEmpty = lock.newCondition();
     private final Condition notFull = lock.newCondition();
     private final Deque<E> items = new ArrayDeque<>();

@@ -15,7 +15,7 @@ public class RewindCyclicBarrier extends CyclicBarrier {
         boolean broken = false;
     }
 
-    private final RewindReentrantLock lock = new RewindReentrantLock();
+    private final RewindReentrantLock lock = new RewindReentrantLock(false, true);
     private final Condition trip = lock.newCondition();
     private final int parties;
     private final Runnable barrierCommand;

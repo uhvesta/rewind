@@ -63,7 +63,7 @@ public class RewindPhaser extends Phaser {
             }
         } else {
             this.root = this;
-            this.lock = new RewindReentrantLock();
+            this.lock = new RewindReentrantLock(false, true);
             this.phaseCond = this.lock.newCondition();
             if (parent != null) {
                 if (parent.isTerminated()) {

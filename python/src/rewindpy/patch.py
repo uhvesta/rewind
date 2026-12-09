@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import asyncio.base_events
+import asyncio.runners
 import base64
 import builtins
 import collections
@@ -763,6 +764,9 @@ class RewindQueue:
                         if remaining <= 0.0:
                             raise queue.Full
                         self.not_full.wait(remaining)
+            sched = get_active_scheduler()
+            if sched is not None:
+                sched.hb_queue_put(self)
             self._put(item)
             self.unfinished_tasks += 1
             self.not_empty.notify()
@@ -789,6 +793,9 @@ class RewindQueue:
                         raise queue.Empty
                     self.not_empty.wait(remaining)
             item = self._get()
+            sched = get_active_scheduler()
+            if sched is not None:
+                sched.hb_queue_get(self)
             self.not_full.notify()
             return item
 
@@ -833,6 +840,9 @@ class RewindSimpleQueue:
 
     def put(self, item: Any, block: bool = True, timeout: float | None = None) -> None:
         with self._not_empty:
+            sched = get_active_scheduler()
+            if sched is not None:
+                sched.hb_queue_put(self)
             self._queue.append(item)
             self._not_empty.notify()
 
@@ -856,7 +866,11 @@ class RewindSimpleQueue:
                     if remaining <= 0.0:
                         raise queue.Empty
                     self._not_empty.wait(remaining)
-            return self._queue.popleft()
+            item = self._queue.popleft()
+            sched = get_active_scheduler()
+            if sched is not None:
+                sched.hb_queue_get(self)
+            return item
 
     def get_nowait(self) -> Any:
         return self.get(block=False)
@@ -1045,11 +1059,28 @@ def _patched_Random_init(self: Any, x: Any = None) -> None:
     _orig.orig_Random_init(self, x)
 
 
+def _rewind_os_urandom(size: int) -> bytes:
+    if not isinstance(size, int) or isinstance(size, bool):
+        raise TypeError(f"an integer is required (got type {type(size).__name__})")
+    if size < 0:
+        raise ValueError("negative argument not allowed")
+    sched = get_active_scheduler()
+    if sched is not None and sched.seed_entropy and not sched._should_bypass_sync():
+        data = sched.next_entropy_bytes(size)
+        sched.emit_random_event("os.urandom", loc=_caller_loc(sched), detail=f"size={size}")
+        return data
+    return _orig.orig_os_urandom(size)
+
+
 def _rewind_uuid4() -> uuid.UUID:
     sched = get_active_scheduler()
     if sched is not None:
-        hi = sched.next_user_u64()
-        lo = sched.next_user_u64()
+        if sched.seed_entropy:
+            hi = sched.next_entropy_u64()
+            lo = sched.next_entropy_u64()
+        else:
+            hi = sched.next_user_u64()
+            lo = sched.next_user_u64()
         raw = hi.to_bytes(8, "big") + lo.to_bytes(8, "big")
         sched.emit_random_event("uuid.uuid4", loc=_caller_loc(sched))
         return uuid.UUID(bytes=raw, version=4)
@@ -1062,11 +1093,15 @@ def _rewind_secrets_token_bytes(nbytes: int | None = None) -> bytes:
         n = 32 if nbytes is None else nbytes
         if n < 0:
             raise ValueError("negative argument not allowed")
-        out = bytearray()
-        while len(out) < n:
-            out.extend(sched.next_user_u64().to_bytes(8, "little"))
+        if sched.seed_entropy:
+            out_bytes = sched.next_entropy_bytes(n)
+        else:
+            out = bytearray()
+            while len(out) < n:
+                out.extend(sched.next_user_u64().to_bytes(8, "little"))
+            out_bytes = bytes(out[:n])
         sched.emit_random_event("secrets.token_bytes", loc=_caller_loc(sched))
-        return bytes(out[:n])
+        return out_bytes
     return _orig.orig_secrets_token_bytes(nbytes)
 
 
@@ -1090,6 +1125,8 @@ def _rewind_secrets_randbelow(exclusive_upper_bound: int) -> int:
         if exclusive_upper_bound <= 0:
             raise ValueError("Upper bound must be positive.")
         sched.emit_random_event("secrets.randbelow", loc=_caller_loc(sched))
+        if sched.seed_entropy:
+            return sched.next_entropy_bound(exclusive_upper_bound)
         return sched.next_user_bound(exclusive_upper_bound)
     return _orig.orig_secrets_randbelow(exclusive_upper_bound)
 
@@ -1100,8 +1137,20 @@ def _rewind_secrets_choice(seq: Any) -> Any:
         if not seq:
             raise IndexError("Cannot choose from an empty sequence")
         sched.emit_random_event("secrets.choice", loc=_caller_loc(sched))
+        if sched.seed_entropy:
+            return seq[sched.next_entropy_bound(len(seq))]
         return seq[sched.next_user_bound(len(seq))]
     return _orig.orig_secrets_choice(seq)
+
+
+class RewindThreadPoolExecutor(_orig.orig_ThreadPoolExecutor):  # type: ignore[misc]
+    """Resource-leak-tracked wrapper for concurrent.futures.ThreadPoolExecutor."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        sched = get_active_scheduler()
+        if sched is not None and not sched._should_bypass_sync():
+            sched.register_thread_pool(self, loc=_caller_loc(sched))
 
 
 def _patched_Future_init(self: Any) -> None:
@@ -1140,6 +1189,13 @@ def _format_cmd(cmd_arg: Any) -> str:
     if isinstance(cmd_arg, bytes):
         return cmd_arg.decode("utf-8", errors="replace")
     return str(cmd_arg)
+
+
+def _patched_socket_init(self: Any, *args: Any, **kwargs: Any) -> None:
+    _orig.orig_socket_init(self, *args, **kwargs)
+    sched = get_active_scheduler()
+    if sched is not None and sched.check_resource_leaks and not sched._should_bypass_sync():
+        sched.register_socket(self, loc=_external_caller_loc(sched))
 
 
 def _patched_socket_bind(self: Any, address: Any) -> Any:
@@ -1696,11 +1752,59 @@ def _run_asyncio_handle(loop: Any, handle: Any) -> None:
         handle._run()
 
 
+def _is_task_suspended_at_await(task: Any) -> bool:
+    get_coro = getattr(task, "get_coro", None)
+    coro = get_coro() if callable(get_coro) else getattr(task, "_coro", None)
+    if coro is None:
+        return False
+    if hasattr(coro, "cr_suspended"):
+        return bool(coro.cr_suspended)
+    cr_frame = getattr(coro, "cr_frame", None)
+    return cr_frame is not None and cr_frame.f_lasti > 0
+
+
+def _patched_BaseEventLoop_run_until_complete(self: Any, future: Any) -> Any:
+    sched = get_active_scheduler()
+    set_main_task = False
+    prev_main_task = getattr(self, "_rewind_main_task", None)
+    if sched is not None and not sched._should_bypass_sync():
+        sched.register_asyncio_loop(self)
+        if prev_main_task is None or (hasattr(prev_main_task, "done") and prev_main_task.done()):
+            if asyncio.isfuture(future):
+                self._rewind_main_task = future
+            else:
+                future = asyncio.ensure_future(future, loop=self)
+                self._rewind_main_task = future
+            set_main_task = True
+    try:
+        return _orig.orig_BaseEventLoop_run_until_complete(self, future)
+    finally:
+        if set_main_task:
+            self._rewind_main_task = prev_main_task
+
+
+def _patched_asyncio_cancel_all_tasks(loop: Any) -> Any:
+    sched = get_active_scheduler()
+    if sched is not None and sched.cancel_chaos and not sched._should_bypass_sync():
+        sched.check_orphan_asyncio_tasks(loop, loc=_external_caller_loc(sched))
+    assert _orig.orig_asyncio_cancel_all_tasks is not None
+    return _orig.orig_asyncio_cancel_all_tasks(loop)
+
+
+def _patched_BaseEventLoop_close(self: Any) -> Any:
+    sched = get_active_scheduler()
+    if sched is not None and sched.cancel_chaos and not sched._should_bypass_sync():
+        sched.check_orphan_asyncio_tasks(self, loc=_external_caller_loc(sched))
+    return _orig.orig_BaseEventLoop_close(self)
+
+
 def _patched_BaseEventLoop_run_once(self: Any) -> None:
     sched = get_active_scheduler()
     if sched is None or sched._should_bypass_sync():
         _orig.orig_BaseEventLoop_run_once(self)
         return
+
+    sched.register_asyncio_loop(self)
 
     min_sched = getattr(asyncio.base_events, "_MIN_SCHEDULED_TIMER_HANDLES", 100)
     min_frac = getattr(asyncio.base_events, "_MIN_CANCELLED_TIMER_HANDLES_FRACTION", 0.5)
@@ -1752,6 +1856,24 @@ def _patched_BaseEventLoop_run_once(self: Any) -> None:
             h = self._ready.popleft()
             if not h._cancelled:
                 self._ready.append(h)
+
+    if sched.cancel_chaos and len(self._ready) > 0:
+        main_task = getattr(self, "_rewind_main_task", None)
+        try:
+            all_tasks = asyncio.all_tasks(self)
+        except Exception:
+            all_tasks = ()
+        candidates = [
+            t
+            for t in all_tasks
+            if t is not main_task
+            and not t.done()
+            and not (hasattr(t, "cancelling") and t.cancelling() > 0)
+            and _is_task_suspended_at_await(t)
+        ]
+        if candidates:
+            candidates.sort(key=lambda t: sched.get_asyncio_task_label(t))
+            sched.maybe_asyncio_cancel_chaos(self, candidates, loc=_external_caller_loc(sched))
 
     ready_len = len(self._ready)
     if ready_len == 0:
@@ -1814,6 +1936,8 @@ def install_patches(
     queue.time = _rewind_monotonic  # type: ignore[attr-defined]
 
     # concurrent.futures
+    concurrent.futures.ThreadPoolExecutor = RewindThreadPoolExecutor  # type: ignore[misc]
+    concurrent.futures.thread.ThreadPoolExecutor = RewindThreadPoolExecutor  # type: ignore[misc]
     concurrent.futures.thread.threading = threading  # type: ignore[attr-defined]
     concurrent.futures.thread.queue = queue  # type: ignore[attr-defined]
     concurrent.futures.thread._global_shutdown_lock = RewindLock()  # type: ignore[attr-defined]
@@ -1841,7 +1965,8 @@ def install_patches(
         if hasattr(_rewind_random_inst, name):
             setattr(random, name, getattr(_rewind_random_inst, name))
 
-    # uuid & secrets
+    # uuid, secrets, & os.urandom
+    os.urandom = _rewind_os_urandom
     uuid.uuid4 = _rewind_uuid4
     secrets.token_bytes = _rewind_secrets_token_bytes
     secrets.token_hex = _rewind_secrets_token_hex
@@ -1850,6 +1975,7 @@ def install_patches(
     secrets.choice = _rewind_secrets_choice
 
     # socket & subprocess
+    socket.socket.__init__ = _patched_socket_init  # type: ignore[method-assign]
     socket.socket.bind = _patched_socket_bind  # type: ignore[method-assign]
     socket.socket.connect = _patched_socket_connect  # type: ignore[method-assign]
     socket.socket.accept = _patched_socket_accept  # type: ignore[method-assign]
@@ -1882,6 +2008,10 @@ def install_patches(
 
     # asyncio
     asyncio.BaseEventLoop._run_once = _patched_BaseEventLoop_run_once  # type: ignore[method-assign]
+    asyncio.BaseEventLoop.run_until_complete = _patched_BaseEventLoop_run_until_complete  # type: ignore[method-assign]
+    asyncio.BaseEventLoop.close = _patched_BaseEventLoop_close  # type: ignore[method-assign]
+    if _orig.orig_asyncio_cancel_all_tasks is not None:
+        asyncio.runners._cancel_all_tasks = _patched_asyncio_cancel_all_tasks  # type: ignore[attr-defined]
 
 
 def uninstall_patches() -> None:
@@ -1910,6 +2040,8 @@ def uninstall_patches() -> None:
     queue.time = _orig.orig_queue_time  # type: ignore[attr-defined]
 
     # concurrent.futures
+    concurrent.futures.ThreadPoolExecutor = _orig.orig_ThreadPoolExecutor  # type: ignore[misc]
+    concurrent.futures.thread.ThreadPoolExecutor = _orig.orig_cf_ThreadPoolExecutor  # type: ignore[misc]
     concurrent.futures.thread.threading = _orig.orig_cf_thread_threading  # type: ignore[attr-defined]
     concurrent.futures.thread.queue = _orig.orig_cf_thread_queue  # type: ignore[attr-defined]
     concurrent.futures.thread._global_shutdown_lock = _orig.orig_cf_global_shutdown_lock  # type: ignore[attr-defined]
@@ -1936,7 +2068,8 @@ def uninstall_patches() -> None:
     for name, func in _orig.orig_random_funcs.items():
         setattr(random, name, func)
 
-    # uuid & secrets
+    # uuid, secrets, & os.urandom
+    os.urandom = _orig.orig_os_urandom
     uuid.uuid4 = _orig.orig_uuid4
     secrets.token_bytes = _orig.orig_secrets_token_bytes
     secrets.token_hex = _orig.orig_secrets_token_hex
@@ -1945,6 +2078,7 @@ def uninstall_patches() -> None:
     secrets.choice = _orig.orig_secrets_choice
 
     # socket & subprocess
+    socket.socket.__init__ = _orig.orig_socket_init  # type: ignore[method-assign]
     socket.socket.bind = _orig.orig_socket_bind  # type: ignore[method-assign]
     socket.socket.connect = _orig.orig_socket_connect  # type: ignore[method-assign]
     socket.socket.accept = _orig.orig_socket_accept  # type: ignore[method-assign]
@@ -1977,6 +2111,10 @@ def uninstall_patches() -> None:
 
     # asyncio
     asyncio.BaseEventLoop._run_once = _orig.orig_BaseEventLoop_run_once  # type: ignore[method-assign]
+    asyncio.BaseEventLoop.run_until_complete = _orig.orig_BaseEventLoop_run_until_complete  # type: ignore[method-assign]
+    asyncio.BaseEventLoop.close = _orig.orig_BaseEventLoop_close  # type: ignore[method-assign]
+    if _orig.orig_asyncio_cancel_all_tasks is not None:
+        asyncio.runners._cancel_all_tasks = _orig.orig_asyncio_cancel_all_tasks  # type: ignore[attr-defined]
 
 
 def is_patched() -> bool:

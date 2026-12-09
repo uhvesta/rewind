@@ -28,7 +28,7 @@ dependencies {
     testImplementation("org.junit.jupiter:junit-jupiter:5.11.3")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.testng:testng:7.10.2")
-    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+    testImplementation("org.junit.platform:junit-platform-launcher:1.11.3")
 }
 
 tasks.jar {
@@ -64,6 +64,7 @@ val junitJar by tasks.registering(Jar::class) {
     archiveClassifier.set("")
     from(sourceSets.main.get().output) {
         include("dev/rewind/junit/**")
+        include("dev/rewind/junit4/**")
         include("META-INF/services/org.junit.jupiter.api.extension.Extension")
     }
 }

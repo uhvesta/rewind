@@ -27,7 +27,7 @@ public class RewindSemaphore extends Semaphore {
         super(Math.max(0, permits), fair);
         this.fair = fair;
         this.permits = permits;
-        this.lock = new RewindReentrantLock(fair);
+        this.lock = new RewindReentrantLock(fair, true);
         this.cond = lock.newCondition();
     }
 

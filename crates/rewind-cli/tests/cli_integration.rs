@@ -1,4 +1,5 @@
-use rewind_core::events::serialize_events;
+use rewind_core::events::{compute_event_hash, serialize_events};
+use rewind_core::schedule::{DecisionKind, Schedule, ScheduleStep};
 use rewind_core::schema::{
     CanonicalEvent, EventKind, FailureInfo, RunRecord, RunStatus, RuntimeKind, StrategyKind,
     DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
@@ -31,6 +32,9 @@ fn help_displays_four_step_workflow_and_subcommands() {
     assert!(stdout.contains("jvm"));
     assert!(stdout.contains("py"));
     assert!(stdout.contains("bisect-order"));
+    assert!(stdout.contains("bisect-parallel"));
+    assert!(stdout.contains("minimize"));
+    assert!(stdout.contains("diff-runs"));
     assert!(stdout.contains("diff-artifacts"));
     assert!(stdout.contains("install-skills"));
     assert!(stdout.contains("uninstall-plugin"));
@@ -668,4 +672,510 @@ fi
     assert!(next[0].as_str().unwrap().starts_with("rewind where "));
     assert!(next[1].as_str().unwrap().starts_with("rewind replay "));
     assert!(next[2].as_str().unwrap().starts_with("rewind events "));
+}
+
+#[test]
+fn diff_runs_cli_auto_resolves_cross_store_and_emits_context_and_pointers() {
+    let proj = tempdir().unwrap();
+    let store_rt = RunStore::new(proj.path().join(".rewind-rt/runs"));
+    let store_gradle = RunStore::new(proj.path().join(".rewind/runs"));
+
+    let (id_a, dir_a) = store_rt.allocate_run_dir("abcd1111").unwrap();
+    let (id_b, dir_b) = store_gradle.allocate_run_dir("efgh2222").unwrap();
+
+    let events_a = vec![
+        CanonicalEvent {
+            step: 0,
+            t: 0,
+            tid: "main".to_string(),
+            kind: EventKind::RunStart,
+            op: "start".to_string(),
+            loc: String::new(),
+            res: String::new(),
+            detail: "seed=1".to_string(),
+        },
+        CanonicalEvent {
+            step: 1,
+            t: 50,
+            tid: "T1".to_string(),
+            kind: EventKind::SyncAcquire,
+            op: "lock".to_string(),
+            loc: "App.java:10".to_string(),
+            res: "lockA".to_string(),
+            detail: String::new(),
+        },
+        CanonicalEvent {
+            step: 2,
+            t: 100,
+            tid: "T1".to_string(),
+            kind: EventKind::MemRead,
+            op: "getfield".to_string(),
+            loc: "App.java:11".to_string(),
+            res: "Counter.n".to_string(),
+            detail: String::new(),
+        },
+        CanonicalEvent {
+            step: 3,
+            t: 200,
+            tid: "T1".to_string(),
+            kind: EventKind::Sleep,
+            op: "sleep".to_string(),
+            loc: "App.java:12".to_string(),
+            res: String::new(),
+            detail: "100ns".to_string(),
+        },
+    ];
+    let events_b = vec![
+        CanonicalEvent {
+            step: 0,
+            t: 0,
+            tid: "main".to_string(),
+            kind: EventKind::RunStart,
+            op: "start".to_string(),
+            loc: String::new(),
+            res: String::new(),
+            detail: "seed=2".to_string(),
+        },
+        CanonicalEvent {
+            step: 1,
+            t: 50,
+            tid: "T1".to_string(),
+            kind: EventKind::SyncAcquire,
+            op: "lock".to_string(),
+            loc: "App.java:10".to_string(),
+            res: "lockA".to_string(),
+            detail: String::new(),
+        },
+        CanonicalEvent {
+            step: 2,
+            t: 150,
+            tid: "T2".to_string(),
+            kind: EventKind::MemWrite,
+            op: "putfield".to_string(),
+            loc: "App.java:20".to_string(),
+            res: "Counter.n".to_string(),
+            detail: "val=9".to_string(),
+        },
+        CanonicalEvent {
+            step: 3,
+            t: 300,
+            tid: "T2".to_string(),
+            kind: EventKind::SyncBlock,
+            op: "wait".to_string(),
+            loc: "App.java:21".to_string(),
+            res: "lockOnlyB".to_string(),
+            detail: String::new(),
+        },
+    ];
+
+    let bytes_a = serialize_events(&events_a).unwrap();
+    let bytes_b = serialize_events(&events_b).unwrap();
+    fs::write(dir_a.join("events.jsonl"), &bytes_a).unwrap();
+    fs::write(dir_b.join("events.jsonl"), &bytes_b).unwrap();
+
+    let rec_a = RunRecord {
+        format_version: 1,
+        run_id: id_a.clone(),
+        runtime: RuntimeKind::Jvm,
+        runtime_version: "21".to_string(),
+        target: "com.example.AppTest#testRace".to_string(),
+        command: vec!["java".to_string()],
+        inputs_hash: "sha256:00".to_string(),
+        strategy: StrategyKind::Pct,
+        seed: 1,
+        depth: 3,
+        max_steps: 1000,
+        timeout_virtual_ns: 30_000_000_000,
+        parent_run_id: None,
+        fork_from_step: None,
+        status: RunStatus::Pass,
+        exit_code: 0,
+        steps: 3,
+        virtual_time_ns: 200,
+        event_count: events_a.len() as u64,
+        event_hash: compute_event_hash(&bytes_a),
+        failure: None,
+        started_at_utc: "2026-12-09T00:00:00Z".to_string(),
+        duration_ms: 5,
+        detect_external_io: false,
+        fail_on_external_io: false,
+        fault_inject: Vec::new(),
+        granularity: "full".to_string(),
+        virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+        timezone: DEFAULT_TIMEZONE.to_string(),
+        locale: DEFAULT_LOCALE.to_string(),
+        perturbations: Default::default(),
+    };
+    let mut rec_b = rec_a.clone();
+    rec_b.run_id = id_b.clone();
+    rec_b.seed = 2;
+    rec_b.status = RunStatus::Fail;
+    rec_b.exit_code = 1;
+    rec_b.virtual_time_ns = 300;
+    rec_b.event_count = events_b.len() as u64;
+    rec_b.event_hash = compute_event_hash(&bytes_b);
+    rec_b.failure = Some(FailureInfo {
+        kind: "assertion_error".to_string(),
+        message: "race failed".to_string(),
+        step: Some(3),
+        thread: Some("T2".to_string()),
+        location: None,
+        deadlock: None,
+        divergence: None,
+    });
+
+    store_rt.write_run_record(&dir_a, &rec_a).unwrap();
+    store_gradle.write_run_record(&dir_b, &rec_b).unwrap();
+
+    // Diverged text mode across `.rewind-rt/runs` and `.rewind/runs`
+    let text_out = Command::new(rewind_bin())
+        .args(["diff-runs", "abcd", "efgh", "--context", "1"])
+        .current_dir(proj.path())
+        .output()
+        .unwrap();
+    assert_eq!(text_out.status.code(), Some(0));
+    let txt = String::from_utf8_lossy(&text_out.stdout);
+    assert!(txt.contains("abcd1111"));
+    assert!(txt.contains("efgh2222"));
+    assert!(txt.contains("first divergence: step=2 index=2"));
+    assert!(txt.contains("> [   2]"));
+    assert!(txt.contains("only_blocked_in_b=[lockOnlyB]"));
+    assert!(txt.contains("field Counter.n"));
+    assert!(txt.contains("clock: a=200ns b=300ns delta=100ns"));
+    assert!(txt.contains("next: rewind where efgh2222 --step 2"));
+    assert!(txt.contains("next: rewind events efgh2222 --from 1 --to 3"));
+
+    // Diverged JSON mode
+    let json_out = Command::new(rewind_bin())
+        .args(["diff-runs", "abcd1111", "efgh2222", "--context", "1", "--json"])
+        .current_dir(proj.path())
+        .output()
+        .unwrap();
+    assert_eq!(json_out.status.code(), Some(0));
+    let parsed: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed["identical"], false);
+    assert_eq!(parsed["firstDivergence"]["step"], 2);
+    assert_eq!(parsed["contextRows"].as_array().unwrap().len(), 3);
+    assert!(parsed["storeDirA"].as_str().unwrap().ends_with(".rewind-rt/runs"));
+    assert!(parsed["storeDirB"].as_str().unwrap().ends_with(".rewind/runs"));
+    assert_eq!(parsed["next"][0], "rewind where efgh2222 --step 2");
+    assert_eq!(parsed["next"][1], "rewind events efgh2222 --from 1 --to 3");
+
+    // Identical self-diff JSON mode
+    let ident_out = Command::new(rewind_bin())
+        .args(["diff-runs", "abcd", "abcd", "--json"])
+        .current_dir(proj.path())
+        .output()
+        .unwrap();
+    assert_eq!(ident_out.status.code(), Some(0));
+    let ident: Value = serde_json::from_slice(&ident_out.stdout).unwrap();
+    assert_eq!(ident["identical"], true);
+    assert_eq!(ident["next"][0], "rewind where abcd1111");
+    assert_eq!(ident["next"][1], "rewind events abcd1111");
+}
+
+#[cfg(unix)]
+#[test]
+fn minimize_cli_reduces_switches_with_mock_python_and_emits_pointers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let proj = tempdir().unwrap();
+    let store_dir = proj.path().join(".rewind-rt/runs");
+    let store = RunStore::new(store_dir);
+    let (orig_id, orig_dir) = store.allocate_run_dir("deadface").unwrap();
+
+    // 6 steps, 4 switches: 1 -> 1 -> 2 -> 1 -> 2 -> 1
+    let orig_steps: Vec<ScheduleStep> = [1u32, 1, 2, 1, 2, 1]
+        .into_iter()
+        .map(|tid| ScheduleStep {
+            thread_id: tid,
+            kind: DecisionKind::Run,
+            clock_advance_ns: None,
+        })
+        .collect();
+    Schedule::new(5, orig_steps)
+        .write_to_file(&orig_dir.join("schedule.bin"))
+        .unwrap();
+
+    let events = vec![CanonicalEvent {
+        step: 0,
+        t: 0,
+        tid: "T0".to_string(),
+        kind: EventKind::RunStart,
+        op: "start".to_string(),
+        loc: String::new(),
+        res: String::new(),
+        detail: String::new(),
+    }];
+    let events_bytes = serialize_events(&events).unwrap();
+    fs::write(orig_dir.join("events.jsonl"), &events_bytes).unwrap();
+
+    let mock_py = proj.path().join("mock_python_min.sh");
+    fs::write(
+        &mock_py,
+        r#"#!/bin/sh
+if [ "$1" = "-c" ]; then
+  echo "3.12.0"
+  echo "1"
+  exit 0
+fi
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+parent_sched=$(sed -n 's/.*"parentSchedulePath": *"\([^"]*\)".*/\1/p' "$cfg")
+fork_step=$(sed -n 's/.*"forkFromStep": *\([0-9]*\).*/\1/p' "$cfg")
+
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+EOF
+
+if [ -z "$fork_step" ] || [ "$fork_step" -eq 0 ]; then
+  printf "RWND\001\000\000\000\000\000\000\000\000\000\000\000\001\000\001\000" > "$run_dir/schedule.bin"
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":2,"virtualTimeNs":0,"failure":null}
+EOF
+  exit 0
+fi
+
+dd if="$parent_sched" of="$run_dir/schedule.bin" bs=1 count=$((16 + 2 * fork_step)) 2>/dev/null
+bytes=$(od -An -tu1 -j 16 "$run_dir/schedule.bin" | tr -s ' \n' ' ')
+set -- $bytes
+prev=""
+found=0
+idx=0
+for b in "$@"; do
+  if [ $((idx % 2)) -eq 0 ]; then
+    if [ "$prev" = "1" ] && [ "$b" = "2" ]; then
+      found=1
+    fi
+    prev="$b"
+  fi
+  idx=$((idx + 1))
+done
+
+if [ "$found" -eq 1 ]; then
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":$fork_step,"virtualTimeNs":0,"failure":{"kind":"assertion_error","message":"switch 1->2 race","step":$fork_step,"thread":"T2","location":{"file":"race.py","line":4,"function":"test_bug"},"deadlock":null,"divergence":null}}
+EOF
+  exit 1
+else
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":$fork_step,"virtualTimeNs":0,"failure":null}
+EOF
+  exit 0
+fi
+"#,
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&mock_py).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&mock_py, perms).unwrap();
+
+    let rec = RunRecord {
+        format_version: 1,
+        run_id: orig_id.clone(),
+        runtime: RuntimeKind::Python,
+        runtime_version: "3.12.0".to_string(),
+        target: "race.py::test_bug".to_string(),
+        command: vec![mock_py.to_string_lossy().into_owned()],
+        inputs_hash: "sha256:00".to_string(),
+        strategy: StrategyKind::Pct,
+        seed: 5,
+        depth: 3,
+        max_steps: 1000,
+        timeout_virtual_ns: 30_000_000_000,
+        parent_run_id: None,
+        fork_from_step: None,
+        status: RunStatus::Fail,
+        exit_code: 1,
+        steps: 6,
+        virtual_time_ns: 0,
+        event_count: 1,
+        event_hash: compute_event_hash(&events_bytes),
+        failure: Some(FailureInfo {
+            kind: "assertion_error".to_string(),
+            message: "switch 1->2 race".to_string(),
+            step: Some(6),
+            thread: Some("T2".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        }),
+        started_at_utc: "2026-12-09T00:00:00Z".to_string(),
+        duration_ms: 5,
+        detect_external_io: false,
+        fail_on_external_io: false,
+        fault_inject: Vec::new(),
+        granularity: "full".to_string(),
+        virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+        timezone: DEFAULT_TIMEZONE.to_string(),
+        locale: DEFAULT_LOCALE.to_string(),
+        perturbations: Default::default(),
+    };
+    store.write_run_record(&orig_dir, &rec).unwrap();
+
+    // Text mode
+    let text_out = Command::new(rewind_bin())
+        .args(["minimize", "dead", "--max-runs", "50", "--python"])
+        .arg(&mock_py)
+        .current_dir(proj.path())
+        .output()
+        .unwrap();
+    assert_eq!(text_out.status.code(), Some(0));
+    let txt = String::from_utf8_lossy(&text_out.stdout);
+    assert!(txt.contains("minimize deadface -> "));
+    assert!(txt.contains(": 4 -> 1 switches (status=minimized,"));
+    assert!(txt.contains("T1 -> T2"));
+    assert!(txt.contains("next: rewind where "));
+    assert!(txt.contains("next: rewind diff-runs deadface "));
+
+    // JSON mode
+    let json_out = Command::new(rewind_bin())
+        .args(["minimize", "deadface", "--max-runs", "50", "--json", "--python"])
+        .arg(&mock_py)
+        .current_dir(proj.path())
+        .output()
+        .unwrap();
+    assert_eq!(json_out.status.code(), Some(0));
+    let parsed: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed["status"], "minimized");
+    assert_eq!(parsed["originalRunId"], "deadface");
+    assert_eq!(parsed["originalSwitches"], 4);
+    assert_eq!(parsed["minimizedSwitches"], 1);
+    assert!(parsed["minimizedSteps"].as_u64().unwrap() < parsed["originalSteps"].as_u64().unwrap());
+    assert_eq!(parsed["minimalSwitchPoints"].as_array().unwrap().len(), 1);
+    assert!(parsed["storeDir"].as_str().unwrap().ends_with(".rewind-rt/runs"));
+    let next = parsed["next"].as_array().unwrap();
+    assert_eq!(next.len(), 2);
+    assert!(next[0].as_str().unwrap().starts_with("rewind where "));
+    assert!(next[1].as_str().unwrap().starts_with("rewind diff-runs deadface "));
+}
+
+#[test]
+fn bisect_parallel_cli_help_and_mock_python_collision_end_to_end() {
+    let help_out = Command::new(rewind_bin())
+        .args(["bisect-parallel", "--help"])
+        .output()
+        .expect("run rewind bisect-parallel --help");
+    assert!(help_out.status.success());
+    let help_txt = String::from_utf8_lossy(&help_out.stdout);
+    for flag in ["--jobs", "--max-runs", "--strategy", "--json", "--store"] {
+        assert!(help_txt.contains(flag), "missing {flag} in help:\n{help_txt}");
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let proj = tempdir().unwrap();
+        let lock_dir = proj.path().join("shared.lock");
+        let mock_py = proj.path().join("mock_python_parallel.sh");
+        fs::write(
+            &mock_py,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "-c" ]; then
+  echo "3.12.0"
+  echo "1"
+  exit 0
+fi
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+target=$(sed -n 's/.*"target": *"\([^"]*\)".*/\1/p' "$cfg")
+lock_dir="{lock}"
+
+cat > "$run_dir/events.jsonl" <<EOF
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}}
+EOF
+
+if [ "$target" = "test_b" ] || [ "$target" = "test_e" ]; then
+  if mkdir "$lock_dir" 2>/dev/null; then
+    trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
+    sleep 0.25
+    cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}}
+EOF
+    exit 0
+  else
+    cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{{"kind":"io_collision","message":"$target collided on shared.lock","step":0,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}
+EOF
+    exit 1
+  fi
+else
+  cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}}
+EOF
+  exit 0
+fi
+"#,
+                lock = lock_dir.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&mock_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_py, perms).unwrap();
+
+        let json_out = Command::new(rewind_bin())
+            .args([
+                "bisect-parallel",
+                "--runtime",
+                "python",
+                "--python",
+            ])
+            .arg(&mock_py)
+            .args([
+                "--jobs",
+                "2",
+                "--max-runs",
+                "50",
+                "--json",
+                "--",
+                "test_a",
+                "test_b",
+                "test_c",
+                "test_d",
+                "test_e",
+                "test_f",
+            ])
+            .current_dir(proj.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            json_out.status.code(),
+            Some(1),
+            "stderr={}",
+            String::from_utf8_lossy(&json_out.stderr)
+        );
+        let parsed: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+        assert_eq!(parsed["status"], "found_pair");
+        assert_eq!(parsed["collidingPair"], json!(["test_b", "test_e"]));
+        assert_eq!(parsed["minimalSet"], json!(["test_b", "test_e"]));
+        let failing_ids: Vec<String> = parsed["failingRunIds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert!(!failing_ids.is_empty());
+        let next = parsed["next"].as_array().unwrap();
+        assert!(next[0].as_str().unwrap().starts_with("rewind where "));
+        assert!(next[1].as_str().unwrap().starts_with("rewind replay "));
+        assert!(next[2]
+            .as_str()
+            .unwrap()
+            .contains("rewind check --runtime python"));
+
+        let store = RunStore::new(proj.path().join(".rewind-rt/runs"));
+        let stored: Vec<String> = store
+            .list_runs(None, None, 100)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.run_id)
+            .collect();
+        assert_eq!(stored.len(), failing_ids.len());
+        for fid in &failing_ids {
+            assert!(stored.contains(fid));
+        }
+    }
 }

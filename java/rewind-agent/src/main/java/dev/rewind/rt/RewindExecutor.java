@@ -45,18 +45,20 @@ public final class RewindExecutor extends AbstractExecutorService {
     private final ThreadFactory threadFactory;
     private final boolean virtualThreads;
     private final RewindScheduledThreadPoolExecutor owner;
-    private final RewindReentrantLock lock = new RewindReentrantLock();
+    private final RewindReentrantLock lock = new RewindReentrantLock(false, true);
     private final Condition notEmpty = lock.newCondition();
     private final Condition terminatedCond = lock.newCondition();
     private final PriorityQueue<QueueEntry> queue = new PriorityQueue<>();
     private final List<Thread> workers = new ArrayList<>();
     private long nextSeq = 0L;
-    private boolean shutdown = false;
+    private volatile boolean shutdown = false;
     private boolean shutdownNow = false;
     private boolean terminatedInvoked = false;
     private int activeWorkers = 0;
     private volatile boolean removeOnCancel = false;
     private volatile boolean sessionRegistered = false;
+    private volatile boolean internalPool = false;
+    private final String createdLoc;
 
     public RewindExecutor(int poolSize, ThreadFactory threadFactory) {
         this(poolSize, threadFactory, false, null);
@@ -75,7 +77,12 @@ public final class RewindExecutor extends AbstractExecutorService {
         this.threadFactory = threadFactory;
         this.virtualThreads = virtualThreads;
         this.owner = owner;
+        this.createdLoc = RewindScheduler.isCheckResourceLeaksActive() ? RewindHooks.captureUserCallerLoc() : "";
         registerIfActive();
+    }
+
+    void markInternalPool() {
+        this.internalPool = true;
     }
 
     void setMaxPoolSize(int maxPoolSize) {
@@ -121,6 +128,25 @@ public final class RewindExecutor extends AbstractExecutorService {
             try {
                 exec.shutdownNow();
             } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    public static void collectUnclosedForLeakCheck(List<String> out) {
+        if (out == null) {
+            return;
+        }
+        synchronized (SESSION_EXECUTORS) {
+            Iterator<WeakReference<RewindExecutor>> it = SESSION_EXECUTORS.iterator();
+            while (it.hasNext()) {
+                RewindExecutor exec = it.next().get();
+                if (exec == null) {
+                    it.remove();
+                    continue;
+                }
+                if (!exec.internalPool && !exec.shutdown) {
+                    out.add(exec.createdLoc != null ? exec.createdLoc : "");
+                }
             }
         }
     }
@@ -274,24 +300,29 @@ public final class RewindExecutor extends AbstractExecutorService {
                     }
                 }
                 if (task != null) {
-                    if (owner != null) {
-                        Throwable thrown = null;
-                        owner.invokeBeforeExecute(Thread.currentThread(), task);
-                        try {
-                            task.run();
-                        } catch (RewindAbortError err) {
-                            thrown = err;
-                            throw err;
-                        } catch (Throwable t) {
-                            thrown = t;
-                            throw t;
-                        } finally {
-                            if (!(thrown instanceof RewindAbortError)) {
-                                owner.invokeAfterExecute(task, thrown);
+                    RewindHooks.onWorkerTaskBegin();
+                    try {
+                        if (owner != null) {
+                            Throwable thrown = null;
+                            owner.invokeBeforeExecute(Thread.currentThread(), task);
+                            try {
+                                task.run();
+                            } catch (RewindAbortError err) {
+                                thrown = err;
+                                throw err;
+                            } catch (Throwable t) {
+                                thrown = t;
+                                throw t;
+                            } finally {
+                                if (!(thrown instanceof RewindAbortError)) {
+                                    owner.invokeAfterExecute(task, thrown);
+                                }
                             }
+                        } else {
+                            task.run();
                         }
-                    } else {
-                        task.run();
+                    } finally {
+                        RewindHooks.onWorkerTaskEnd();
                     }
                 }
             }
@@ -880,7 +911,7 @@ public final class RewindExecutor extends AbstractExecutorService {
         private volatile long deadlineNs;
         private final long periodNs;
         private final boolean periodic;
-        private final RewindReentrantLock lock = new RewindReentrantLock();
+        private final RewindReentrantLock lock = new RewindReentrantLock(false, true);
         private final Condition doneCond = lock.newCondition();
         private boolean done = false;
         private volatile boolean cancelled = false;

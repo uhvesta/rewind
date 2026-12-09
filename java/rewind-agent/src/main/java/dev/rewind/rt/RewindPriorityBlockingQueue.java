@@ -20,7 +20,7 @@ import java.util.function.Predicate;
  * Condition, and PriorityQueue so waits yield deterministically under RewindScheduler.
  */
 public class RewindPriorityBlockingQueue<E> extends PriorityBlockingQueue<E> {
-    private final RewindReentrantLock lock = new RewindReentrantLock();
+    private final RewindReentrantLock lock = new RewindReentrantLock(false, true);
     private final Condition notEmpty = lock.newCondition();
     private final Comparator<? super E> comparator;
     private final PriorityQueue<E> q;

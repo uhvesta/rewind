@@ -17,7 +17,7 @@ import java.util.concurrent.locks.Condition;
  * so timed waits advance cooperatively under RewindScheduler without OS-level parking.
  */
 public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> {
-    private final RewindReentrantLock lock = new RewindReentrantLock();
+    private final RewindReentrantLock lock = new RewindReentrantLock(false, true);
     private final PriorityQueue<E> q = new PriorityQueue<>();
     private final Condition available = lock.newCondition();
     private Thread leader = null;

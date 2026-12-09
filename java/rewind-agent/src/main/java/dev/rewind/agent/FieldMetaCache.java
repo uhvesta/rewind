@@ -89,6 +89,14 @@ public final class FieldMetaCache {
         return isSubclassOf(loader, internalName, "java/util/concurrent/ForkJoinTask");
     }
 
+    public boolean isThreadLocalClass(ClassLoader loader, String internalName) {
+        return isSubclassOf(loader, internalName, "java/lang/ThreadLocal");
+    }
+
+    public boolean isSecureRandomClass(ClassLoader loader, String internalName) {
+        return isSubclassOf(loader, internalName, "java/security/SecureRandom");
+    }
+
     private boolean isSubclassOf(ClassLoader loader, String internalName, String target1) {
         return isSubclassOf(loader, internalName, target1, null);
     }

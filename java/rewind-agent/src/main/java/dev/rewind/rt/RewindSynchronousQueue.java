@@ -35,7 +35,7 @@ public class RewindSynchronousQueue<E> extends SynchronousQueue<E> {
 
     public RewindSynchronousQueue(boolean fair) {
         super(fair);
-        this.lock = new RewindReentrantLock(fair);
+        this.lock = new RewindReentrantLock(fair, true);
         this.cond = lock.newCondition();
     }
 

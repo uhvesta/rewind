@@ -1,11 +1,14 @@
 mod bisect_diff;
+mod bisect_parallel;
 mod commands;
+mod diff_minimize;
 mod pointers;
 mod skills;
 
 use bisect_diff::{
     handle_bisect_order, handle_diff_artifacts, BisectOrderArgs, DiffArtifactsArgs,
 };
+use bisect_parallel::{handle_bisect_parallel, BisectParallelArgs};
 use clap::{Parser, Subcommand};
 use commands::{
     handle_check_build, handle_check_unified, handle_diagnose, handle_events_unified,
@@ -14,6 +17,7 @@ use commands::{
     JvmNamespaceArgs, PyNamespaceArgs, UnifiedCheckArgs, UnifiedForkArgs, UnifiedForkSweepArgs,
     UnifiedReplayArgs, WhereArgs,
 };
+use diff_minimize::{handle_diff_runs, handle_minimize, DiffRunsArgs, MinimizeArgs};
 use rewind_cli_common::cli::{EventsArgs, LsArgs};
 use skills::{
     handle_install_gradle, handle_install_skills, handle_uninstall_skills, InstallGradleArgs,
@@ -32,9 +36,12 @@ Explicit Runtime Namespaces:
   rewind jvm <check|replay|fork|fork-sweep|where|events|ls> ...
   rewind py  <check|replay|fork|fork-sweep|where|events|ls> ...
 
-Gradle, Order Bisection & Artifact Diffs:
+Gradle, Bisection, Minimization & Diffs:
   rewind check-build -- <tasks...>            Detect flaky Gradle task-order dependencies
   rewind bisect-order -- <tests...>           Delta-debug test-order pollution into minimal pair
+  rewind bisect-parallel -- <tests...>        Delta-debug parallel test collisions into minimal pair
+  rewind minimize <run_id>                    Delta-debug failing schedule into minimal switches
+  rewind diff-runs <runA> <runB>              Pinpoint first canonical divergence between two runs
   rewind diff-artifacts <pathA> <pathB>       Diff ZIP/JAR/WHL archives, files, or directories
   rewind install-gradle                       Extract Gradle plugin JARs & init scripts to ~/.rewind
   rewind install-skills [--target all|...]    Interactive terminal-only plugin & skill installer
@@ -61,7 +68,7 @@ Examples:
   rewind diagnose --dir examples/jvm-gradle-project --json")]
     Diagnose(DiagnoseArgs),
 
-    /// Search deterministic schedules (`pct`/`random`/`wakeup`/`pct-sync`) and localize decidingStep.
+    /// Search deterministic schedules (`pct`/`random`/`wakeup`/`pct-sync`/`conflict`) and localize decidingStep.
     #[command(after_help = "\
 Examples:
   rewind check --seeds 50 -- tests/test_counter.py::test_counter_buggy
@@ -115,6 +122,27 @@ Examples:
   rewind bisect-order -- test_a test_b test_c
   rewind bisect-order --runtime jvm --junit --victim com.example.T#victim -- com.example.T#p1 com.example.T#victim")]
     BisectOrder(BisectOrderArgs),
+
+    /// Delta-debug parallel test collisions into a minimal colliding pair.
+    #[command(after_help = "\
+Examples:
+  rewind bisect-parallel --jobs 2 -- test_a test_b test_c
+  rewind bisect-parallel --runtime jvm --junit --jobs 4 -- com.example.A#t1 com.example.B#t2")]
+    BisectParallel(BisectParallelArgs),
+
+    /// Delta-debug a failing schedule into a minimal set of context switches.
+    #[command(after_help = "\
+Examples:
+  rewind minimize a1b2c3d4
+  rewind minimize a1b2c3d4 --max-runs 100 --json")]
+    Minimize(MinimizeArgs),
+
+    /// Diff two recorded runs side-by-side to pinpoint first canonical divergence.
+    #[command(after_help = "\
+Examples:
+  rewind diff-runs a1b2c3d4 e5f67890
+  rewind diff-runs a1b2c3d4 e5f67890 --context 10 --json")]
+    DiffRuns(DiffRunsArgs),
 
     /// Compare two build artifacts (ZIP/JAR/WHL archives, files, or directories) deterministically.
     #[command(after_help = "\
@@ -184,6 +212,9 @@ fn dispatch(cli: RewindUnifiedCli) -> anyhow::Result<i32> {
         RewindCommand::ForkSweep(args) => handle_fork_sweep_unified(&args),
         RewindCommand::CheckBuild(args) => handle_check_build(&args),
         RewindCommand::BisectOrder(args) => handle_bisect_order(&args),
+        RewindCommand::BisectParallel(args) => handle_bisect_parallel(&args),
+        RewindCommand::Minimize(args) => handle_minimize(&args),
+        RewindCommand::DiffRuns(args) => handle_diff_runs(&args),
         RewindCommand::DiffArtifacts(args) => handle_diff_artifacts(&args),
         RewindCommand::Ls(args) => handle_ls_unified(&args),
         RewindCommand::Jvm(args) => handle_jvm_namespace(&args),
@@ -342,5 +373,84 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(p9.command, RewindCommand::ForkSweep(_)));
+
+        let p10 = RewindUnifiedCli::try_parse_from([
+            "rewind",
+            "diff-runs",
+            "abcd1111",
+            "efgh2222",
+            "--context",
+            "3",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(p10.command, RewindCommand::DiffRuns(_)));
+
+        let p11 = RewindUnifiedCli::try_parse_from([
+            "rewind",
+            "minimize",
+            "abcd1111",
+            "--max-runs",
+            "40",
+            "--runtime",
+            "python",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(p11.command, RewindCommand::Minimize(_)));
+
+        let p12 = RewindUnifiedCli::try_parse_from([
+            "rewind",
+            "bisect-parallel",
+            "--jobs",
+            "4",
+            "--max-runs",
+            "80",
+            "--strategy",
+            "conflict",
+            "--clock-chaos",
+            "--clock-epoch",
+            "leap_day",
+            "--listdir-shuffle",
+            "--hermetic-fs",
+            "--fail-on-unhermetic-fs",
+            "--scrub-env",
+            "--gc-chaos",
+            "--test-order-seed",
+            "7",
+            "--check-state-leak",
+            "--detect-subprocess",
+            "--detect-lock-cycles",
+            "--detect-races",
+            "--check-resource-leaks",
+            "--cancel-chaos",
+            "--seed-entropy",
+            "--json",
+            "--",
+            "test_a",
+            "test_b",
+        ])
+        .unwrap();
+        assert!(matches!(p12.command, RewindCommand::BisectParallel(_)));
+
+        let p13 = RewindUnifiedCli::try_parse_from([
+            "rewind",
+            "check",
+            "--strategy",
+            "conflict",
+            "--clock-epoch",
+            "y2038",
+            "--detect-races",
+            "--detect-lock-cycles",
+            "--check-state-leak",
+            "--detect-subprocess",
+            "--check-resource-leaks",
+            "--cancel-chaos",
+            "--seed-entropy",
+            "--",
+            "tests/test_race.py::test_x",
+        ])
+        .unwrap();
+        assert!(matches!(p13.command, RewindCommand::Check(_)));
     }
 }

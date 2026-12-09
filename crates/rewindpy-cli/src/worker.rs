@@ -125,6 +125,8 @@ mod tests {
             timezone: "UTC".to_string(),
             locale: "ROOT".to_string(),
             perturbations: PerturbationConfig::default(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
         };
         let cmd = worker
             .build_command(&req, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))

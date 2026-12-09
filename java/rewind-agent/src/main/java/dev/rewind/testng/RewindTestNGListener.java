@@ -4,7 +4,6 @@ import dev.rewind.rt.RewindScheduler;
 import dev.rewind.rt.RewindScheduler.Mode;
 import dev.rewind.rt.RewindScheduler.SessionConfig;
 import dev.rewind.rt.RewindScheduler.SessionResult;
-import dev.rewind.rt.RewindScheduler.Strategy;
 import dev.rewind.rt.SplitMix64;
 import dev.rewind.rt.StateSnapshot;
 import org.testng.IHookCallBack;
@@ -645,17 +644,9 @@ public final class RewindTestNGListener implements IInvokedMethodListener, IMeth
 
     private static SessionConfig buildSessionConfig(ITestNGMethod testMethod, ITestResult testResult, long seed) {
         SessionConfig cfg = new SessionConfig();
+        RewindScheduler.applySystemProperties(cfg);
         cfg.mode = Mode.RUN;
-
-        String strat = System.getProperty("rewind.strategy", System.getenv().getOrDefault("REWIND_STRATEGY", "pct"));
-        cfg.strategy = Strategy.parse(strat);
         cfg.seed = seed;
-        cfg.depth = Integer.parseInt(
-                System.getProperty("rewind.depth", System.getenv().getOrDefault("REWIND_DEPTH", "3")).trim());
-        cfg.maxSteps = Long.parseLong(System.getProperty("rewind.maxSteps", "100000").trim());
-        cfg.timeoutVirtualNs = Long.parseLong(System.getProperty("rewind.timeoutVirtualMs", "30000").trim()) * 1_000_000L;
-        cfg.unmanagedBlockMs = Long.parseLong(System.getProperty("rewind.unmanagedBlockMs",
-                System.getenv().getOrDefault("REWIND_UNMANAGED_BLOCK_MS", "2000")).trim());
 
         String granularity = System.getProperty("rewind.granularity");
         if (granularity != null && !granularity.isBlank()) {
@@ -664,41 +655,6 @@ public final class RewindTestNGListener implements IInvokedMethodListener, IMeth
         String recordEvents = System.getProperty("rewind.recordEvents");
         if (recordEvents != null && !recordEvents.isBlank()) {
             System.setProperty("rewind.recordEvents", recordEvents.trim());
-        }
-
-        cfg.clockChaos = Boolean.parseBoolean(System.getProperty("rewind.clockChaos", "false"));
-        String clockPreset = System.getProperty("rewind.clockEpochPreset");
-        if (clockPreset != null && !clockPreset.isBlank()) {
-            cfg.clockEpochPreset = clockPreset.trim();
-        }
-        cfg.listdirShuffle = Boolean.parseBoolean(System.getProperty("rewind.listdirShuffle", "false"));
-        cfg.hermeticFs = Boolean.parseBoolean(System.getProperty("rewind.hermeticFs", "false"));
-        cfg.failOnUnhermeticFs = Boolean.parseBoolean(System.getProperty("rewind.failOnUnhermeticFs", "false"));
-        cfg.gcChaos = Boolean.parseBoolean(System.getProperty("rewind.gcChaos", "false"));
-        cfg.checkStateLeak = Boolean.parseBoolean(System.getProperty("rewind.checkStateLeak", "false"));
-        cfg.detectSubprocess = Boolean.parseBoolean(System.getProperty("rewind.detectSubprocess", "false"));
-        cfg.detectExternalIo = Boolean.parseBoolean(System.getProperty("rewind.detectExternalIo", "false"));
-        cfg.failOnExternalIo = Boolean.parseBoolean(System.getProperty("rewind.failOnExternalIo", "false"));
-
-        String faultInjectProp = System.getProperty("rewind.faultInject");
-        if (faultInjectProp != null && !faultInjectProp.isBlank()) {
-            List<String> faults = new ArrayList<>();
-            for (String f : faultInjectProp.split(",")) {
-                String trimmed = f.trim();
-                if (!trimmed.isEmpty()) {
-                    faults.add(trimmed);
-                }
-            }
-            cfg.faultInject = faults;
-        }
-
-        String testOrderSeedProp = System.getProperty("rewind.testOrderSeed");
-        if (testOrderSeedProp != null && !testOrderSeedProp.isBlank()) {
-            cfg.testOrderSeed = Long.parseUnsignedLong(testOrderSeedProp.trim());
-        }
-        String projectRootProp = System.getProperty("rewind.projectRoot");
-        if (projectRootProp != null && !projectRootProp.isBlank()) {
-            cfg.projectRoot = Path.of(projectRootProp.trim());
         }
 
         String storeDir = System.getProperty("rewind.storeDir", System.getenv("REWIND_STORE_DIR"));

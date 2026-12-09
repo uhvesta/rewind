@@ -41,6 +41,13 @@ def check(
     test_order_seed: int | None = None,
     check_state_leak: bool = False,
     detect_subprocess: bool = False,
+    detect_lock_cycles: bool = False,
+    detect_races: bool = False,
+    check_resource_leaks: bool = False,
+    cancel_chaos: bool = False,
+    seed_entropy: bool = False,
+    pct_horizon: int | None = None,
+    conflict_sites: list[str] | tuple[str, ...] | None = None,
 ) -> Callable[[F], F]: ...
 
 
@@ -66,6 +73,13 @@ def check(
     test_order_seed: int | None = None,
     check_state_leak: bool = False,
     detect_subprocess: bool = False,
+    detect_lock_cycles: bool = False,
+    detect_races: bool = False,
+    check_resource_leaks: bool = False,
+    cancel_chaos: bool = False,
+    seed_entropy: bool = False,
+    pct_horizon: int | None = None,
+    conflict_sites: list[str] | tuple[str, ...] | None = None,
 ) -> Any:
     """Decorator/marker configuring deterministic rewind exploration for a test function."""
     norm_strategy = str(strategy or "pct").strip().lower() or "pct"
@@ -73,6 +87,8 @@ def check(
         raise ValueError(
             f"Unsupported strategy {norm_strategy!r}; expected one of {', '.join(VALID_STRATEGIES)}"
         )
+    if pct_horizon is not None and int(pct_horizon) < 1:
+        raise ValueError("pct_horizon must be >= 1")
     cfg = {
         "seeds": seeds,
         "seed": seed,
@@ -93,6 +109,13 @@ def check(
         "test_order_seed": test_order_seed,
         "check_state_leak": check_state_leak,
         "detect_subprocess": detect_subprocess,
+        "detect_lock_cycles": detect_lock_cycles,
+        "detect_races": detect_races,
+        "check_resource_leaks": check_resource_leaks,
+        "cancel_chaos": cancel_chaos,
+        "seed_entropy": seed_entropy,
+        "pct_horizon": int(pct_horizon) if pct_horizon is not None else None,
+        "conflict_sites": list(conflict_sites) if conflict_sites else [],
     }
 
     def decorator(fn: F) -> F:

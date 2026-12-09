@@ -35,7 +35,7 @@ public class RewindReentrantReadWriteLock extends ReentrantReadWriteLock {
 
     public RewindReentrantReadWriteLock(boolean fair) {
         super(fair);
-        this.lock = new RewindReentrantLock(fair);
+        this.lock = new RewindReentrantLock(fair, true);
         this.readCond = this.lock.newCondition();
         this.writeCond = this.lock.newCondition();
         this.readerLock = new RewindReadLock(this);

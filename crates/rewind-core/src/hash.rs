@@ -113,6 +113,24 @@ pub fn feed_perturbations(hasher: &mut Sha256, perturbations: &PerturbationConfi
     hasher.update(b"\0");
     hasher.update([u8::from(perturbations.detect_subprocess)]);
     hasher.update(b"\0");
+    if perturbations.detect_lock_cycles
+        || perturbations.detect_races
+        || perturbations.check_resource_leaks
+        || perturbations.cancel_chaos
+        || perturbations.seed_entropy
+    {
+        hasher.update(b"perturbations-v2\0");
+        hasher.update([u8::from(perturbations.detect_lock_cycles)]);
+        hasher.update(b"\0");
+        hasher.update([u8::from(perturbations.detect_races)]);
+        hasher.update(b"\0");
+        hasher.update([u8::from(perturbations.check_resource_leaks)]);
+        hasher.update(b"\0");
+        hasher.update([u8::from(perturbations.cancel_chaos)]);
+        hasher.update(b"\0");
+        hasher.update([u8::from(perturbations.seed_entropy)]);
+        hasher.update(b"\0");
+    }
 }
 
 fn is_excluded_py_dir(entry: &DirEntry) -> bool {
@@ -656,6 +674,41 @@ mod tests {
                 "detect_subprocess",
                 PerturbationConfig {
                     detect_subprocess: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "detect_lock_cycles",
+                PerturbationConfig {
+                    detect_lock_cycles: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "detect_races",
+                PerturbationConfig {
+                    detect_races: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "check_resource_leaks",
+                PerturbationConfig {
+                    check_resource_leaks: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "cancel_chaos",
+                PerturbationConfig {
+                    cancel_chaos: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "seed_entropy",
+                PerturbationConfig {
+                    seed_entropy: true,
                     ..Default::default()
                 },
             ),

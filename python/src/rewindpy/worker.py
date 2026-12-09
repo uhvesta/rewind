@@ -270,6 +270,13 @@ def main(argv: list[str] | None = None) -> int:
         test_order_seed=cfg.test_order_seed,
         check_state_leak=cfg.check_state_leak,
         detect_subprocess=cfg.detect_subprocess,
+        detect_lock_cycles=cfg.detect_lock_cycles,
+        detect_races=cfg.detect_races,
+        check_resource_leaks=cfg.check_resource_leaks,
+        cancel_chaos=cfg.cancel_chaos,
+        seed_entropy=cfg.seed_entropy,
+        pct_horizon=cfg.pct_horizon,
+        conflict_sites=cfg.conflict_sites,
     )
     had_order_env = "REWIND_TEST_ORDER_SEED" in os.environ
     prev_order_env = os.environ.get("REWIND_TEST_ORDER_SEED")

@@ -25,7 +25,7 @@ import java.util.concurrent.locks.Condition;
 public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
     private static final List<WeakReference<RewindThreadPoolExecutor>> SESSION_EXECUTORS = new ArrayList<>();
 
-    private final RewindReentrantLock lock = new RewindReentrantLock();
+    private final RewindReentrantLock lock = new RewindReentrantLock(false, true);
     private final Condition taskAvailable = lock.newCondition();
     private final Condition terminatedCond = lock.newCondition();
     private final BlockingQueue<Runnable> workQueue;
@@ -39,8 +39,9 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
     private volatile ThreadFactory threadFactory;
     private volatile RejectedExecutionHandler rejectedHandler;
     private volatile boolean sessionRegistered = false;
+    private final String createdLoc;
 
-    private boolean shutdown = false;
+    private volatile boolean shutdown = false;
     private boolean shutdownNow = false;
     private int activeCount = 0;
     private int idleWorkers = 0;
@@ -94,6 +95,7 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
         this.workQueue = workQueue;
         this.threadFactory = threadFactory;
         this.rejectedHandler = handler;
+        this.createdLoc = RewindScheduler.isCheckResourceLeaksActive() ? RewindHooks.captureUserCallerLoc() : "";
         registerIfActive();
     }
 
@@ -136,6 +138,25 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
             try {
                 exec.shutdownNow();
             } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    public static void collectUnclosedForLeakCheck(List<String> out) {
+        if (out == null) {
+            return;
+        }
+        synchronized (SESSION_EXECUTORS) {
+            Iterator<WeakReference<RewindThreadPoolExecutor>> it = SESSION_EXECUTORS.iterator();
+            while (it.hasNext()) {
+                RewindThreadPoolExecutor exec = it.next().get();
+                if (exec == null) {
+                    it.remove();
+                    continue;
+                }
+                if (!exec.shutdown) {
+                    out.add(exec.createdLoc != null ? exec.createdLoc : "");
+                }
             }
         }
     }
@@ -293,19 +314,24 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
 
                 Throwable thrown = null;
                 try {
-                    beforeExecute(Thread.currentThread(), task);
+                    RewindHooks.onWorkerTaskBegin();
                     try {
-                        task.run();
-                    } catch (RewindAbortError err) {
-                        thrown = err;
-                        throw err;
-                    } catch (Throwable t) {
-                        thrown = t;
-                        throw t;
-                    } finally {
-                        if (!(thrown instanceof RewindAbortError)) {
-                            afterExecute(task, thrown);
+                        beforeExecute(Thread.currentThread(), task);
+                        try {
+                            task.run();
+                        } catch (RewindAbortError err) {
+                            thrown = err;
+                            throw err;
+                        } catch (Throwable t) {
+                            thrown = t;
+                            throw t;
+                        } finally {
+                            if (!(thrown instanceof RewindAbortError)) {
+                                afterExecute(task, thrown);
+                            }
                         }
+                    } finally {
+                        RewindHooks.onWorkerTaskEnd();
                     }
                 } finally {
                     task = null;

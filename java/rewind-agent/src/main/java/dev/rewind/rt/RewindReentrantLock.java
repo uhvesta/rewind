@@ -12,14 +12,24 @@ import java.util.concurrent.locks.ReentrantLock;
  */
 public class RewindReentrantLock extends ReentrantLock {
     private final boolean fair;
+    private final boolean internal;
 
     public RewindReentrantLock() {
-        this(false);
+        this(false, false);
     }
 
     public RewindReentrantLock(boolean fair) {
+        this(fair, false);
+    }
+
+    RewindReentrantLock(boolean fair, boolean internal) {
         super(fair);
         this.fair = fair;
+        this.internal = internal;
+    }
+
+    boolean isInternal() {
+        return internal;
     }
 
     @Override

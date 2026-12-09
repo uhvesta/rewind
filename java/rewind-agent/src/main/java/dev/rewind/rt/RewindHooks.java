@@ -11,6 +11,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -35,6 +36,7 @@ import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.FileAttribute;
+import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -50,6 +52,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
@@ -58,6 +61,7 @@ import java.util.Objects;
 import java.util.Random;
 import java.util.Set;
 import java.util.TimeZone;
+import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -147,6 +151,8 @@ public final class RewindHooks {
     private static final Runnable NOOP_RUNNABLE = () -> {};
     private static final RewindForkJoinPool FORK_JOIN_COMMON_POOL = new RewindForkJoinPool(true);
     private static final ThreadLocal<RewindExecutor> CURRENT_FJ_EXECUTOR = new ThreadLocal<>();
+    private static final ThreadLocal<IdentityHashMap<ThreadLocal<?>, String>> WORKER_TASK_TLS = new ThreadLocal<>();
+    private static final StackWalker USER_CALLER_WALKER = StackWalker.getInstance();
 
     private static boolean isMockitoMock(Object obj) {
         if (obj == null) {
@@ -343,10 +349,25 @@ public final class RewindHooks {
     }
 
     public static void onFieldAccess(String owner, String name, boolean isWrite, String sourceFile, int line) {
+        onFieldAccess(owner, owner, name, isWrite, false, sourceFile, line);
+    }
+
+    public static void onFieldAccess(
+            Object target,
+            String owner,
+            String name,
+            boolean isWrite,
+            boolean isVolatile,
+            String sourceFile,
+            int line
+    ) {
         if (!RewindScheduler.isActive()) return;
         RewindScheduler sched = RewindScheduler.current();
-        if (sched == null || sched.liveThreadCount <= 1) return;
-        sched.onFieldAccess(owner, name, isWrite, normalizeLoc(owner, sourceFile, line));
+        if (sched == null
+                || (sched.liveThreadCount <= 1 && !(sched.isDetectRacesEnabled() && sched.hasSpawnedMultipleThreads()))) {
+            return;
+        }
+        sched.onFieldAccess(target, owner, name, isWrite, isVolatile, normalizeLoc(owner, sourceFile, line));
     }
 
     public static void onAtomicAccess(String owner, String methodName, String sourceFile, int line) {
@@ -1174,6 +1195,77 @@ public final class RewindHooks {
             return identityHashCode(obj);
         }
         return realHash;
+    }
+
+    public static int objectsHash(Object... values) {
+        return arraysHashCode(values);
+    }
+
+    public static int arraysHashCode(Object[] a) {
+        if (a == null) {
+            return 0;
+        }
+        int result = 1;
+        for (Object element : a) {
+            result = 31 * result + objectHashCode(element);
+        }
+        return result;
+    }
+
+    public static UUID uuidRandomUUID() {
+        if (RewindScheduler.isSeedEntropyActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                long msb = (sched.nextEntropyLong() & 0xFFFFFFFFFFFF0FFFL) | 0x0000000000004000L;
+                long lsb = (sched.nextEntropyLong() & 0x3FFFFFFFFFFFFFFFL) | 0x8000000000000000L;
+                return new UUID(msb, lsb);
+            }
+        }
+        return UUID.randomUUID();
+    }
+
+    public static void secureRandomNextBytes(SecureRandom sr, byte[] bytes) {
+        if (RewindScheduler.isSeedEntropyActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.nextEntropyBytes(bytes);
+                return;
+            }
+        }
+        sr.nextBytes(bytes);
+    }
+
+    public static int secureRandomNextInt(SecureRandom sr) {
+        if (RewindScheduler.isSeedEntropyActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                return sched.nextEntropyInt();
+            }
+        }
+        return sr.nextInt();
+    }
+
+    public static int secureRandomNextInt(SecureRandom sr, int bound) {
+        if (bound <= 0) {
+            throw new IllegalArgumentException("bound must be positive");
+        }
+        if (RewindScheduler.isSeedEntropyActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                return sched.nextEntropyIntBound(bound);
+            }
+        }
+        return sr.nextInt(bound);
+    }
+
+    public static long secureRandomNextLong(SecureRandom sr) {
+        if (RewindScheduler.isSeedEntropyActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                return sched.nextEntropyLong();
+            }
+        }
+        return sr.nextLong();
     }
 
     public static Object classForMonitor(String internalName) {
@@ -3013,5 +3105,182 @@ public final class RewindHooks {
         auditFs("fs.delete", source, sourceFile, line);
         auditFs("fs.write", target, sourceFile, line);
         return Files.move(source, target, options);
+    }
+
+    public static Object methodInvoke(Method method, Object target, Object[] args)
+            throws IllegalAccessException, IllegalArgumentException, InvocationTargetException {
+        if (RewindScheduler.isActive() && method != null && method.getDeclaringClass() == Executors.class) {
+            Class<?>[] params = method.getParameterTypes();
+            String name = method.getName();
+            if (isInterceptedExecutorsFactory(name, params)) {
+                int actualLen = args == null ? 0 : args.length;
+                if (actualLen != params.length) {
+                    throw new IllegalArgumentException("wrong number of arguments");
+                }
+                return invokeExecutorsFactory(name, params, args);
+            }
+        }
+        return method.invoke(target, args);
+    }
+
+    private static boolean isInterceptedExecutorsFactory(String name, Class<?>[] params) {
+        switch (name) {
+            case "newCachedThreadPool":
+            case "newSingleThreadExecutor":
+            case "newSingleThreadScheduledExecutor":
+                return params.length == 0 || (params.length == 1 && params[0] == ThreadFactory.class);
+            case "newFixedThreadPool":
+            case "newScheduledThreadPool":
+                return (params.length == 1 && params[0] == int.class)
+                        || (params.length == 2 && params[0] == int.class && params[1] == ThreadFactory.class);
+            case "newVirtualThreadPerTaskExecutor":
+            case "defaultThreadFactory":
+            case "privilegedThreadFactory":
+                return params.length == 0;
+            case "newThreadPerTaskExecutor":
+                return params.length == 1 && params[0] == ThreadFactory.class;
+            default:
+                return false;
+        }
+    }
+
+    private static int unboxIntArg(Object arg) {
+        if (arg instanceof Integer) return (Integer) arg;
+        if (arg instanceof Short) return (Short) arg;
+        if (arg instanceof Byte) return (Byte) arg;
+        if (arg instanceof Character) return (Character) arg;
+        throw new IllegalArgumentException("argument type mismatch");
+    }
+
+    private static ThreadFactory checkThreadFactoryArg(Object arg) {
+        if (arg != null && !(arg instanceof ThreadFactory)) {
+            throw new IllegalArgumentException("argument type mismatch");
+        }
+        return (ThreadFactory) arg;
+    }
+
+    private static Object invokeExecutorsFactory(String name, Class<?>[] params, Object[] args)
+            throws InvocationTargetException {
+        int nThreads = 0;
+        ThreadFactory tf = null;
+        if (params.length == 1) {
+            if (params[0] == int.class) {
+                nThreads = unboxIntArg(args[0]);
+            } else {
+                tf = checkThreadFactoryArg(args[0]);
+            }
+        } else if (params.length == 2) {
+            nThreads = unboxIntArg(args[0]);
+            tf = checkThreadFactoryArg(args[1]);
+        }
+        try {
+            switch (name) {
+                case "newCachedThreadPool":
+                    return params.length == 0 ? newCachedThreadPool() : newCachedThreadPool(tf);
+                case "newFixedThreadPool":
+                    return params.length == 1 ? newFixedThreadPool(nThreads) : newFixedThreadPool(nThreads, tf);
+                case "newSingleThreadExecutor":
+                    return params.length == 0 ? newSingleThreadExecutor() : newSingleThreadExecutor(tf);
+                case "newScheduledThreadPool":
+                    return params.length == 1 ? newScheduledThreadPool(nThreads) : newScheduledThreadPool(nThreads, tf);
+                case "newSingleThreadScheduledExecutor":
+                    return params.length == 0 ? newSingleThreadScheduledExecutor() : newSingleThreadScheduledExecutor(tf);
+                case "newVirtualThreadPerTaskExecutor":
+                    return newVirtualThreadPerTaskExecutor();
+                case "newThreadPerTaskExecutor":
+                    return newThreadPerTaskExecutor(tf);
+                case "defaultThreadFactory":
+                    return defaultThreadFactory();
+                case "privilegedThreadFactory":
+                    return privilegedThreadFactory();
+                default:
+                    throw new AssertionError("unreachable: " + name);
+            }
+        } catch (RewindAbortError err) {
+            throw err;
+        } catch (Throwable t) {
+            throw new InvocationTargetException(t);
+        }
+    }
+
+    static String captureUserCallerLoc() {
+        return USER_CALLER_WALKER.walk(frames -> frames
+                .filter(f -> {
+                    String cls = f.getClassName();
+                    return (!cls.startsWith("dev.rewind.rt.") || cls.endsWith("Test") || cls.contains("Test$"))
+                            && !cls.startsWith("java.")
+                            && !cls.startsWith("jdk.")
+                            && !cls.startsWith("sun.");
+                })
+                .findFirst()
+                .map(f -> {
+                    String file = f.getFileName();
+                    int line = f.getLineNumber();
+                    if (file != null && !file.isEmpty()) {
+                        return line > 0 ? file + ":" + line : file;
+                    }
+                    return f.getClassName() + (line > 0 ? ":" + line : "");
+                })
+                .orElse(""));
+    }
+
+    public static void onServerSocketCreated(ServerSocket sock) {
+        if (sock == null || !RewindScheduler.isCheckResourceLeaksActive()) {
+            return;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null) {
+            sched.registerServerSocketForLeakCheck(sock, captureUserCallerLoc());
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void threadLocalSet(ThreadLocal<?> tl, Object value, String sourceFile, int line) {
+        ((ThreadLocal<Object>) tl).set(value);
+        if (RewindScheduler.isCheckResourceLeaksActive()) {
+            IdentityHashMap<ThreadLocal<?>, String> map = WORKER_TASK_TLS.get();
+            if (map != null && tl != WORKER_TASK_TLS) {
+                map.put(tl, fileLoc(sourceFile, line));
+            }
+        }
+    }
+
+    public static void threadLocalRemove(ThreadLocal<?> tl) {
+        tl.remove();
+        if (RewindScheduler.isCheckResourceLeaksActive()) {
+            IdentityHashMap<ThreadLocal<?>, String> map = WORKER_TASK_TLS.get();
+            if (map != null) {
+                map.remove(tl);
+            }
+        }
+    }
+
+    public static void onWorkerTaskBegin() {
+        if (RewindScheduler.isCheckResourceLeaksActive()) {
+            WORKER_TASK_TLS.set(new IdentityHashMap<>());
+        }
+    }
+
+    public static void onWorkerTaskEnd() {
+        if (!RewindScheduler.isCheckResourceLeaksActive()) {
+            WORKER_TASK_TLS.remove();
+            return;
+        }
+        try {
+            IdentityHashMap<ThreadLocal<?>, String> map = WORKER_TASK_TLS.get();
+            if (map != null && !map.isEmpty()) {
+                RewindScheduler sched = RewindScheduler.current();
+                if (sched != null) {
+                    for (Map.Entry<ThreadLocal<?>, String> e : map.entrySet()) {
+                        ThreadLocal<?> tl = e.getKey();
+                        String loc = e.getValue();
+                        String tlDesc = tl != null ? tl.getClass().getName() : "ThreadLocal";
+                        sched.recordWorkerThreadLocalLeak(loc, tlDesc);
+                    }
+                }
+            }
+        } finally {
+            WORKER_TASK_TLS.remove();
+        }
     }
 }

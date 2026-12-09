@@ -4,28 +4,34 @@ import dev.rewind.rt.RewindScheduler;
 import dev.rewind.rt.RewindScheduler.Mode;
 import dev.rewind.rt.RewindScheduler.SessionConfig;
 import dev.rewind.rt.RewindScheduler.SessionResult;
-import dev.rewind.rt.RewindScheduler.Strategy;
 import org.junit.jupiter.api.extension.AfterEachCallback;
 import org.junit.jupiter.api.extension.BeforeEachCallback;
 import org.junit.jupiter.api.extension.ExtensionContext;
+import org.junit.jupiter.api.extension.InvocationInterceptor;
 import org.junit.jupiter.api.extension.LifecycleMethodExecutionExceptionHandler;
+import org.junit.jupiter.api.extension.ReflectiveInvocationContext;
 import org.junit.jupiter.api.extension.TestExecutionExceptionHandler;
+import org.opentest4j.TestAbortedException;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.nio.file.Path;
 
 /**
  * JUnit 5 auto-discovered Extension (via META-INF/services) that wraps each test
- * in a deterministic RewindScheduler session when -Drewind.active=true is set.
+ * in one or more deterministic RewindScheduler sessions when -Drewind.active=true is set.
  */
 public final class RewindExtension implements
         BeforeEachCallback,
         AfterEachCallback,
         TestExecutionExceptionHandler,
-        LifecycleMethodExecutionExceptionHandler {
+        LifecycleMethodExecutionExceptionHandler,
+        InvocationInterceptor {
 
     private static final ExtensionContext.Namespace NS = ExtensionContext.Namespace.create(RewindExtension.class);
     private static final String KEY_SCHEDULER = "scheduler";
     private static final String KEY_FAILURE = "failure";
+    private static final String KEY_MULTI_SEED = "multiSeed";
 
     private static boolean isRewindEnabled() {
         if (Boolean.parseBoolean(System.getProperty("rewind.active", "false"))) {
@@ -35,41 +41,34 @@ public final class RewindExtension implements
         return "true".equalsIgnoreCase(env) || "1".equals(env);
     }
 
-    @Override
-    public void beforeEach(ExtensionContext context) throws Exception {
-        if (!isRewindEnabled()) {
-            return;
+    private static long parseSeedsCount() {
+        String raw = System.getProperty("rewind.seeds",
+                System.getenv().getOrDefault("REWIND_SEEDS", "1")).trim();
+        if (raw.isEmpty()) {
+            return 1L;
         }
-        SessionConfig cfg = new SessionConfig();
-        cfg.mode = Mode.RUN;
-        String strat = System.getProperty("rewind.strategy", System.getenv().getOrDefault("REWIND_STRATEGY", "pct"));
-        cfg.strategy = Strategy.parse(strat);
-        cfg.seed = Long.parseUnsignedLong(System.getProperty("rewind.seed", System.getenv().getOrDefault("REWIND_SEED", "0")));
-        cfg.depth = Integer.parseInt(System.getProperty("rewind.depth", System.getenv().getOrDefault("REWIND_DEPTH", "3")));
-        cfg.maxSteps = Long.parseLong(System.getProperty("rewind.maxSteps", "100000"));
-        cfg.timeoutVirtualNs = Long.parseLong(System.getProperty("rewind.timeoutVirtualMs", "30000")) * 1_000_000L;
-        cfg.unmanagedBlockMs = Long.parseLong(System.getProperty("rewind.unmanagedBlockMs",
-                System.getenv().getOrDefault("REWIND_UNMANAGED_BLOCK_MS", "2000")));
+        try {
+            long parsed = Long.parseLong(raw);
+            return parsed > 1L ? parsed : 1L;
+        } catch (NumberFormatException ignored) {
+            return 1L;
+        }
+    }
 
-        cfg.clockChaos = Boolean.parseBoolean(System.getProperty("rewind.clockChaos", "false"));
-        String clockPreset = System.getProperty("rewind.clockEpochPreset");
-        if (clockPreset != null && !clockPreset.isBlank()) {
-            cfg.clockEpochPreset = clockPreset.trim();
+    private static long parseBaseSeed() {
+        String raw = System.getProperty("rewind.seed",
+                System.getenv().getOrDefault("REWIND_SEED", "0")).trim();
+        if (raw.isEmpty()) {
+            return 0L;
         }
-        cfg.listdirShuffle = Boolean.parseBoolean(System.getProperty("rewind.listdirShuffle", "false"));
-        cfg.hermeticFs = Boolean.parseBoolean(System.getProperty("rewind.hermeticFs", "false"));
-        cfg.failOnUnhermeticFs = Boolean.parseBoolean(System.getProperty("rewind.failOnUnhermeticFs", "false"));
-        cfg.gcChaos = Boolean.parseBoolean(System.getProperty("rewind.gcChaos", "false"));
-        cfg.checkStateLeak = Boolean.parseBoolean(System.getProperty("rewind.checkStateLeak", "false"));
-        cfg.detectSubprocess = Boolean.parseBoolean(System.getProperty("rewind.detectSubprocess", "false"));
-        String testOrderSeedProp = System.getProperty("rewind.testOrderSeed");
-        if (testOrderSeedProp != null && !testOrderSeedProp.isBlank()) {
-            cfg.testOrderSeed = Long.parseUnsignedLong(testOrderSeedProp.trim());
-        }
-        String projectRootProp = System.getProperty("rewind.projectRoot");
-        if (projectRootProp != null && !projectRootProp.isBlank()) {
-            cfg.projectRoot = Path.of(projectRootProp.trim());
-        }
+        return Long.parseUnsignedLong(raw);
+    }
+
+    private static SessionConfig buildSessionConfig(ExtensionContext context, long seed) {
+        SessionConfig cfg = new SessionConfig();
+        RewindScheduler.applySystemProperties(cfg);
+        cfg.mode = Mode.RUN;
+        cfg.seed = seed;
 
         String storeDir = System.getProperty("rewind.storeDir", System.getenv("REWIND_STORE_DIR"));
         if (storeDir != null && !storeDir.isBlank()) {
@@ -78,10 +77,104 @@ public final class RewindExtension implements
             cfg.runDir = Path.of(storeDir).resolve(testSlug).toAbsolutePath();
             cfg.runId = testSlug;
         }
+        return cfg;
+    }
 
-        RewindScheduler sched = RewindScheduler.startSession(cfg);
+    @Override
+    public void beforeEach(ExtensionContext context) throws Exception {
+        if (!isRewindEnabled() || RewindScheduler.current() != null) {
+            return;
+        }
         ExtensionContext.Store store = context.getStore(NS);
+        long seeds = parseSeedsCount();
+        if (seeds > 1L) {
+            store.put(KEY_MULTI_SEED, Boolean.TRUE);
+            return;
+        }
+        SessionConfig cfg = buildSessionConfig(context, parseBaseSeed());
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
         store.put(KEY_SCHEDULER, sched);
+    }
+
+    @Override
+    public void interceptTestMethod(
+            Invocation<Void> invocation,
+            ReflectiveInvocationContext<Method> invocationContext,
+            ExtensionContext extensionContext
+    ) throws Throwable {
+        interceptWithMultiSeed(invocation, invocationContext, extensionContext);
+    }
+
+    @Override
+    public void interceptTestTemplateMethod(
+            Invocation<Void> invocation,
+            ReflectiveInvocationContext<Method> invocationContext,
+            ExtensionContext extensionContext
+    ) throws Throwable {
+        interceptWithMultiSeed(invocation, invocationContext, extensionContext);
+    }
+
+    private void interceptWithMultiSeed(
+            Invocation<Void> invocation,
+            ReflectiveInvocationContext<Method> invocationContext,
+            ExtensionContext context
+    ) throws Throwable {
+        long seeds = parseSeedsCount();
+        ExtensionContext.Store store = context.getStore(NS);
+        if (!isRewindEnabled()
+                || seeds <= 1L
+                || store.get(KEY_SCHEDULER) != null
+                || RewindScheduler.current() != null) {
+            invocation.proceed();
+            return;
+        }
+
+        long baseSeed = parseBaseSeed();
+        String testId = context.getRequiredTestClass().getName() + "#" + context.getRequiredTestMethod().getName();
+        long executedSeeds = 0L;
+        for (long i = 0L; i < seeds; i++) {
+            long curSeed = baseSeed + i;
+            executedSeeds = i + 1L;
+            SessionConfig cfg = buildSessionConfig(context, curSeed);
+            RewindScheduler sched = RewindScheduler.startSession(cfg);
+            Throwable iterFailure = null;
+            boolean aborted = false;
+            SessionResult result;
+            try {
+                if (i == 0L || invocationContext == null || invocationContext.getExecutable() == null) {
+                    invocation.proceed();
+                } else {
+                    invokeReflectively(invocationContext);
+                }
+            } catch (Throwable t) {
+                if (t instanceof TestAbortedException) {
+                    aborted = true;
+                    throw t;
+                }
+                iterFailure = t;
+            } finally {
+                result = sched.endSession(aborted ? null : iterFailure);
+            }
+
+            if (iterFailure != null || !"pass".equals(result.status)) {
+                printMultiSeedFailure(testId, curSeed, result);
+                throw iterFailure != null ? iterFailure : buildSessionFailureThrowable(result, curSeed);
+            }
+        }
+        System.out.println("[rewind] " + testId + " status=pass seeds=" + executedSeeds + "/" + seeds);
+    }
+
+    private static void invokeReflectively(ReflectiveInvocationContext<Method> invocationContext) throws Throwable {
+        Method exec = invocationContext.getExecutable();
+        exec.setAccessible(true);
+        Object target = invocationContext.getTarget().orElse(null);
+        Object[] args = invocationContext.getArguments().toArray();
+        try {
+            exec.invoke(target, args);
+        } catch (InvocationTargetException ite) {
+            Throwable cause = ite.getCause();
+            throw cause != null ? cause : ite;
+        }
     }
 
     @Override
@@ -114,19 +207,53 @@ public final class RewindExtension implements
         ExtensionContext.Store store = context.getStore(NS);
         RewindScheduler sched = store.remove(KEY_SCHEDULER, RewindScheduler.class);
         Throwable failure = store.remove(KEY_FAILURE, Throwable.class);
+        store.remove(KEY_MULTI_SEED);
         if (sched == null) {
             return;
         }
-        SessionResult result = sched.endSession(failure);
+        boolean assumptionAborted = failure instanceof TestAbortedException;
+        SessionResult result = sched.endSession(assumptionAborted ? null : failure);
         String testId = context.getRequiredTestClass().getName() + "#" + context.getRequiredTestMethod().getName();
+        printSummary(testId, result);
+        if (failure == null && !"pass".equals(result.status)) {
+            throw buildSessionFailureThrowable(result, sched.getConfig().seed);
+        }
+    }
+
+    private static AssertionError buildSessionFailureThrowable(SessionResult result, Long failingSeed) {
+        String seedSuffix = failingSeed != null ? (" (seed=" + Long.toUnsignedString(failingSeed) + ")") : "";
+        if (result.failure != null) {
+            String detail = result.failure.message != null && !result.failure.message.isBlank()
+                    ? result.failure.message
+                    : result.status;
+            return new AssertionError("[rewind:" + result.failure.kind + "]" + seedSuffix + " " + detail);
+        }
+        return new AssertionError("[rewind] Session failed with status=" + result.status + seedSuffix);
+    }
+
+    private static void printSummary(String testId, SessionResult result) {
         StringBuilder msg = new StringBuilder();
         msg.append("[rewind] ").append(testId)
                 .append(" status=").append(result.status)
                 .append(" steps=").append(result.steps);
+        appendRunDirLinks(msg, result);
+        System.out.println(msg);
+    }
+
+    private static void printMultiSeedFailure(String testId, long seed, SessionResult result) {
+        StringBuilder msg = new StringBuilder();
+        msg.append("[rewind] FAIL ").append(testId)
+                .append(" seed=").append(Long.toUnsignedString(seed))
+                .append(" status=").append(result.status)
+                .append(" steps=").append(result.steps);
+        appendRunDirLinks(msg, result);
+        System.out.println(msg);
+    }
+
+    private static void appendRunDirLinks(StringBuilder msg, SessionResult result) {
         if (result.runDir != null) {
             msg.append(" events=file://").append(result.runDir.resolve("events.jsonl").toAbsolutePath())
                     .append(" schedule=file://").append(result.runDir.resolve("schedule.bin").toAbsolutePath());
         }
-        System.out.println(msg);
     }
 }

@@ -1,0 +1,1168 @@
+use crate::runner::{execute_single_run, RunMode, RunRequest, WorkerAdapter};
+use crate::schedule::{Schedule, ScheduleStep};
+use crate::schema::{
+    RunRecord, RunStatus, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+};
+use crate::store::RunStore;
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextSwitchPoint {
+    pub step: u64,
+    pub from_tid: String,
+    pub to_tid: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleBlock {
+    pub thread_id: u32,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MinimizeConfig {
+    pub max_runs: usize,
+    pub target_kind: String,
+    pub preempt_on: String,
+    pub unmanaged_block_ms: u64,
+    pub debug: bool,
+}
+
+impl Default for MinimizeConfig {
+    fn default() -> Self {
+        Self {
+            max_runs: 50,
+            target_kind: String::new(),
+            preempt_on: String::new(),
+            unmanaged_block_ms: 2000,
+            debug: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MinimizeReport {
+    pub status: String,
+    pub original_run_id: String,
+    pub minimized_run_id: String,
+    pub original_switches: usize,
+    pub minimized_switches: usize,
+    pub original_steps: u64,
+    pub minimized_steps: u64,
+    pub runs_executed: usize,
+    pub cache_hits: usize,
+    pub truncated_by_budget: bool,
+    pub original_switch_points: Vec<ContextSwitchPoint>,
+    pub minimal_switch_points: Vec<ContextSwitchPoint>,
+}
+
+/// Count adjacent steps where `thread_id` changes.
+pub fn count_context_switches(steps: &[ScheduleStep]) -> usize {
+    if steps.len() <= 1 {
+        return 0;
+    }
+    steps
+        .windows(2)
+        .filter(|w| w[0].thread_id != w[1].thread_id)
+        .count()
+}
+
+/// Extract 1-based context switch points from a schedule.
+pub fn extract_switch_points(steps: &[ScheduleStep]) -> Vec<ContextSwitchPoint> {
+    let mut points = Vec::new();
+    for i in 1..steps.len() {
+        if steps[i].thread_id != steps[i - 1].thread_id {
+            points.push(ContextSwitchPoint {
+                step: (i + 1) as u64,
+                from_tid: format!("T{}", steps[i - 1].thread_id),
+                to_tid: format!("T{}", steps[i].thread_id),
+            });
+        }
+    }
+    points
+}
+
+/// Partition steps into maximal contiguous blocks sharing the same `thread_id`.
+pub fn partition_thread_blocks(steps: &[ScheduleStep]) -> Vec<ScheduleBlock> {
+    if steps.is_empty() {
+        return Vec::new();
+    }
+    let mut blocks = Vec::new();
+    let mut start = 0usize;
+    let mut current_tid = steps[0].thread_id;
+    for (i, step) in steps.iter().enumerate().skip(1) {
+        if step.thread_id != current_tid {
+            blocks.push(ScheduleBlock {
+                thread_id: current_tid,
+                start,
+                end: i,
+            });
+            start = i;
+            current_tid = step.thread_id;
+        }
+    }
+    blocks.push(ScheduleBlock {
+        thread_id: current_tid,
+        start,
+        end: steps.len(),
+    });
+    blocks
+}
+
+fn is_reproduced_failure(orig_status: RunStatus, cand: &RunRecord) -> bool {
+    match orig_status {
+        RunStatus::Divergence => cand.status == RunStatus::Divergence,
+        RunStatus::Error => !cand.status.is_pass() && cand.status != RunStatus::Divergence,
+        _ => {
+            !cand.status.is_pass()
+                && cand.status != RunStatus::Divergence
+                && cand.status != RunStatus::Error
+        }
+    }
+}
+
+struct ScratchDir {
+    path: PathBuf,
+}
+
+impl ScratchDir {
+    fn new() -> Result<Self> {
+        let pid = std::process::id();
+        loop {
+            let seq = SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("rewind-minimize-{pid}-{seq}"));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("failed to create scratch directory {}", path.display())
+                    });
+                }
+            }
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn encode_steps_key(steps: &[ScheduleStep]) -> Result<Vec<u8>> {
+    Schedule::new(0, steps.to_vec()).encode()
+}
+
+struct MinimizeEvaluator<'a> {
+    store: &'a RunStore,
+    adapter: &'a dyn WorkerAdapter,
+    orig_record: &'a RunRecord,
+    orig_sched_seed: u64,
+    cfg: &'a MinimizeConfig,
+    granularity: String,
+    virtual_cpus: u32,
+    timezone: String,
+    locale: String,
+    unmanaged_block_ms: u64,
+    cache: HashMap<(Vec<u8>, u64), bool>,
+    runs_executed: usize,
+    cache_hits: usize,
+    truncated_by_budget: bool,
+    created_run_ids: Vec<String>,
+}
+
+impl<'a> MinimizeEvaluator<'a> {
+    fn new(
+        store: &'a RunStore,
+        adapter: &'a dyn WorkerAdapter,
+        orig_record: &'a RunRecord,
+        orig_sched_seed: u64,
+        cfg: &'a MinimizeConfig,
+    ) -> Self {
+        let granularity = if !orig_record.granularity.is_empty() {
+            orig_record.granularity.clone()
+        } else {
+            "full".to_string()
+        };
+        let virtual_cpus = if orig_record.virtual_cpus == 0 {
+            DEFAULT_VIRTUAL_CPUS
+        } else {
+            orig_record.virtual_cpus
+        };
+        let timezone = if orig_record.timezone.is_empty() {
+            DEFAULT_TIMEZONE.to_string()
+        } else {
+            orig_record.timezone.clone()
+        };
+        let locale = if orig_record.locale.is_empty() {
+            DEFAULT_LOCALE.to_string()
+        } else {
+            orig_record.locale.clone()
+        };
+        let unmanaged_block_ms = if cfg.unmanaged_block_ms == 0 {
+            2000
+        } else {
+            cfg.unmanaged_block_ms
+        };
+
+        Self {
+            store,
+            adapter,
+            orig_record,
+            orig_sched_seed,
+            cfg,
+            granularity,
+            virtual_cpus,
+            timezone,
+            locale,
+            unmanaged_block_ms,
+            cache: HashMap::new(),
+            runs_executed: 0,
+            cache_hits: 0,
+            truncated_by_budget: false,
+            created_run_ids: Vec::new(),
+        }
+    }
+
+    fn build_fork_request(
+        &self,
+        parent_run_id: String,
+        parent_dir: PathBuf,
+        from_step: u64,
+        seed: u64,
+    ) -> RunRequest {
+        RunRequest {
+            runtime: self.orig_record.runtime,
+            target: self.orig_record.target.clone(),
+            mode: RunMode::Fork {
+                parent_run_id,
+                parent_dir,
+                from_step,
+            },
+            strategy: StrategyKind::Pct,
+            seed,
+            depth: 1,
+            max_steps: self.orig_record.max_steps,
+            timeout_virtual_ns: self.orig_record.timeout_virtual_ns,
+            debug: self.cfg.debug,
+            inputs_hash: self.orig_record.inputs_hash.clone(),
+            runtime_version: self.orig_record.runtime_version.clone(),
+            unmanaged_block_ms: self.unmanaged_block_ms,
+            target_kind: self.cfg.target_kind.clone(),
+            preempt_on: self.cfg.preempt_on.clone(),
+            detect_external_io: self.orig_record.detect_external_io,
+            fail_on_external_io: self.orig_record.fail_on_external_io,
+            fault_inject: self.orig_record.fault_inject.clone(),
+            granularity: self.granularity.clone(),
+            virtual_cpus: self.virtual_cpus,
+            timezone: self.timezone.clone(),
+            locale: self.locale.clone(),
+            perturbations: self.orig_record.perturbations.clone(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_candidate(
+        &mut self,
+        key: (Vec<u8>, u64),
+        req: RunRequest,
+        best_record: &mut RunRecord,
+        best_dir: &mut PathBuf,
+        best_sched: &mut Schedule,
+        best_switches: &mut usize,
+    ) -> Result<Option<bool>> {
+        if let Some(&cached) = self.cache.get(&key) {
+            self.cache_hits += 1;
+            return Ok(Some(cached));
+        }
+        if self.runs_executed >= self.cfg.max_runs {
+            self.truncated_by_budget = true;
+            return Ok(None);
+        }
+
+        let cand_record = execute_single_run(self.store, self.adapter, &req)?;
+        self.runs_executed += 1;
+        self.created_run_ids.push(cand_record.run_id.clone());
+
+        let reproduced = is_reproduced_failure(self.orig_record.status, &cand_record);
+        self.cache.insert(key, reproduced);
+
+        if reproduced {
+            if let Ok((_, cand_dir)) = self.store.resolve_run(&cand_record.run_id) {
+                if let Ok(cand_sched) = Schedule::read_from_file(&cand_dir.join("schedule.bin")) {
+                    let cand_switches = count_context_switches(&cand_sched.steps);
+                    if cand_switches < *best_switches
+                        || (cand_switches == *best_switches
+                            && cand_sched.steps.len() < best_sched.steps.len())
+                    {
+                        *best_record = cand_record;
+                        *best_dir = cand_dir;
+                        *best_sched = cand_sched;
+                        *best_switches = cand_switches;
+                    }
+                }
+            }
+        }
+
+        Ok(Some(reproduced))
+    }
+
+    /// Evaluate Mode (a): direct `RunMode::Fork` from `parent_dir` at `from_step`.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_fork(
+        &mut self,
+        parent_run_id: &str,
+        parent_dir: &Path,
+        parent_steps: &[ScheduleStep],
+        from_step: u64,
+        cand_seed: u64,
+        best_record: &mut RunRecord,
+        best_dir: &mut PathBuf,
+        best_sched: &mut Schedule,
+        best_switches: &mut usize,
+    ) -> Result<Option<bool>> {
+        let prefix_len = (from_step as usize).min(parent_steps.len());
+        let key = (encode_steps_key(&parent_steps[..prefix_len])?, cand_seed);
+        let req = self.build_fork_request(
+            parent_run_id.to_string(),
+            parent_dir.to_path_buf(),
+            from_step,
+            cand_seed,
+        );
+        self.run_candidate(key, req, best_record, best_dir, best_sched, best_switches)
+    }
+
+    /// Evaluate Mode (b): reduced `schedule.bin` in an isolated scratch dir (without `events.jsonl`).
+    fn eval_reduced(
+        &mut self,
+        cand_steps: &[ScheduleStep],
+        best_record: &mut RunRecord,
+        best_dir: &mut PathBuf,
+        best_sched: &mut Schedule,
+        best_switches: &mut usize,
+    ) -> Result<Option<bool>> {
+        let cand_seed = self.orig_record.seed;
+        let key = (encode_steps_key(cand_steps)?, cand_seed);
+        if let Some(&cached) = self.cache.get(&key) {
+            self.cache_hits += 1;
+            return Ok(Some(cached));
+        }
+        if self.runs_executed >= self.cfg.max_runs {
+            self.truncated_by_budget = true;
+            return Ok(None);
+        }
+
+        let scratch = ScratchDir::new()?;
+        let reduced_sched = Schedule::new(self.orig_sched_seed, cand_steps.to_vec());
+        reduced_sched.write_to_file(&scratch.path().join("schedule.bin"))?;
+
+        let req = self.build_fork_request(
+            self.orig_record.run_id.clone(),
+            scratch.path().to_path_buf(),
+            cand_steps.len() as u64,
+            cand_seed,
+        );
+        self.run_candidate(key, req, best_record, best_dir, best_sched, best_switches)
+    }
+
+    fn cleanup(&self, keep_run_id: &str) {
+        for run_id in &self.created_run_ids {
+            if run_id != keep_run_id {
+                let _ = self.store.delete_run(run_id);
+            }
+        }
+    }
+}
+
+/// Minimize the number of context switches needed to reproduce a failing run.
+pub fn minimize_run(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    orig_record: &RunRecord,
+    orig_dir: &Path,
+    cfg: &MinimizeConfig,
+) -> Result<MinimizeReport> {
+    if orig_record.status.is_pass() {
+        bail!(
+            "run '{}' has status 'pass'; minimize requires a failing run",
+            orig_record.run_id
+        );
+    }
+    if cfg.max_runs == 0 {
+        bail!("minimize requires max_runs >= 1");
+    }
+
+    let orig_sched = Schedule::read_from_file(&orig_dir.join("schedule.bin"))?;
+    let orig_switches = count_context_switches(&orig_sched.steps);
+    let orig_switch_points = extract_switch_points(&orig_sched.steps);
+    let orig_steps = orig_sched.steps.len() as u64;
+
+    if orig_switches == 0 {
+        return Ok(MinimizeReport {
+            status: "already_minimal".to_string(),
+            original_run_id: orig_record.run_id.clone(),
+            minimized_run_id: orig_record.run_id.clone(),
+            original_switches: 0,
+            minimized_switches: 0,
+            original_steps: orig_steps,
+            minimized_steps: orig_steps,
+            runs_executed: 0,
+            cache_hits: 0,
+            truncated_by_budget: false,
+            original_switch_points: orig_switch_points.clone(),
+            minimal_switch_points: orig_switch_points,
+        });
+    }
+
+    let mut best_record = orig_record.clone();
+    let mut best_dir = orig_dir.to_path_buf();
+    let mut best_sched = orig_sched.clone();
+    let mut best_switches = orig_switches;
+
+    let mut eval = MinimizeEvaluator::new(store, adapter, orig_record, orig_sched.seed, cfg);
+
+    let result = run_minimization_phases(
+        &mut eval,
+        orig_record,
+        &mut best_record,
+        &mut best_dir,
+        &mut best_sched,
+        &mut best_switches,
+    );
+
+    eval.cleanup(&best_record.run_id);
+    result?;
+
+    let status = if best_switches == 0 && best_record.run_id == orig_record.run_id {
+        "already_minimal"
+    } else if best_switches < orig_switches {
+        "minimized"
+    } else if eval.truncated_by_budget {
+        "budget_exhausted"
+    } else {
+        "unchanged"
+    };
+
+    Ok(MinimizeReport {
+        status: status.to_string(),
+        original_run_id: orig_record.run_id.clone(),
+        minimized_run_id: best_record.run_id.clone(),
+        original_switches: orig_switches,
+        minimized_switches: best_switches,
+        original_steps: orig_steps,
+        minimized_steps: best_sched.steps.len() as u64,
+        runs_executed: eval.runs_executed,
+        cache_hits: eval.cache_hits,
+        truncated_by_budget: eval.truncated_by_budget,
+        original_switch_points: orig_switch_points,
+        minimal_switch_points: extract_switch_points(&best_sched.steps),
+    })
+}
+
+fn run_minimization_phases(
+    eval: &mut MinimizeEvaluator<'_>,
+    orig_record: &RunRecord,
+    best_record: &mut RunRecord,
+    best_dir: &mut PathBuf,
+    best_sched: &mut Schedule,
+    best_switches: &mut usize,
+) -> Result<()> {
+    // Phase 1.1: Try `from_step = 0, depth = 1` with deduplicated seeds `[orig_seed, 0, 1]`.
+    let mut seed_candidates = Vec::with_capacity(3);
+    for s in [orig_record.seed, 0, 1] {
+        if !seed_candidates.contains(&s) {
+            seed_candidates.push(s);
+        }
+    }
+    for cand_seed in seed_candidates {
+        if *best_switches == 0 || eval.truncated_by_budget {
+            break;
+        }
+        let parent_id = best_record.run_id.clone();
+        let parent_dir = best_dir.clone();
+        let parent_steps = best_sched.steps.clone();
+        if eval
+            .eval_fork(
+                &parent_id,
+                &parent_dir,
+                &parent_steps,
+                0,
+                cand_seed,
+                best_record,
+                best_dir,
+                best_sched,
+                best_switches,
+            )?
+            .is_none()
+        {
+            break;
+        }
+    }
+
+    // Phase 1.2: Binary search over prefix block end indices.
+    if *best_switches > 0 && !eval.truncated_by_budget {
+        let blocks = partition_thread_blocks(&best_sched.steps);
+        if blocks.len() >= 2 {
+            let search_run_id = best_record.run_id.clone();
+            let search_dir = best_dir.clone();
+            let search_steps = best_sched.steps.clone();
+
+            let mut lo = 0usize;
+            let mut hi = blocks.len() - 1;
+            while lo < hi && *best_switches > 0 && !eval.truncated_by_budget {
+                let mid = lo + (hi - lo) / 2;
+                let from_step = blocks[mid].end as u64;
+                let use_best = (from_step as usize) <= best_sched.steps.len();
+                let (parent_id, parent_dir, parent_steps) = if use_best {
+                    (
+                        best_record.run_id.clone(),
+                        best_dir.clone(),
+                        best_sched.steps.clone(),
+                    )
+                } else {
+                    (
+                        search_run_id.clone(),
+                        search_dir.clone(),
+                        search_steps.clone(),
+                    )
+                };
+                match eval.eval_fork(
+                    &parent_id,
+                    &parent_dir,
+                    &parent_steps,
+                    from_step,
+                    orig_record.seed,
+                    best_record,
+                    best_dir,
+                    best_sched,
+                    best_switches,
+                )? {
+                    Some(true) => hi = mid,
+                    Some(false) => lo = mid + 1,
+                    None => break,
+                }
+            }
+        }
+    }
+
+    // Phase 2: `ddmin` / greedy switch-block elimination.
+    while *best_switches > 0 && !eval.truncated_by_budget {
+        let cur_steps = best_sched.steps.clone();
+        let cur_switches = *best_switches;
+        let blocks = partition_thread_blocks(&cur_steps);
+        let m = blocks.len();
+        if m <= 1 {
+            break;
+        }
+
+        let mut improved = false;
+        let mut n = 2usize;
+        loop {
+            if eval.truncated_by_budget {
+                break;
+            }
+            let n_eff = n.min(m);
+
+            // Try omitting each chunk `blocks[start..end]`.
+            for i in 0..n_eff {
+                let start = (i * m) / n_eff;
+                let end = ((i + 1) * m) / n_eff;
+                let mut cand_steps = Vec::with_capacity(cur_steps.len());
+                for (bi, b) in blocks.iter().enumerate() {
+                    if bi < start || bi >= end {
+                        cand_steps.extend_from_slice(&cur_steps[b.start..b.end]);
+                    }
+                }
+                if cand_steps.is_empty() {
+                    continue;
+                }
+                if eval
+                    .eval_reduced(
+                        &cand_steps,
+                        best_record,
+                        best_dir,
+                        best_sched,
+                        best_switches,
+                    )?
+                    .is_none()
+                {
+                    break;
+                }
+                if *best_switches < cur_switches {
+                    improved = true;
+                    break;
+                }
+            }
+            if improved || eval.truncated_by_budget {
+                break;
+            }
+
+            // If `n_eff > 2`, also try keeping just each chunk `blocks[start..end]`.
+            if n_eff > 2 {
+                for i in 0..n_eff {
+                    let start = (i * m) / n_eff;
+                    let end = ((i + 1) * m) / n_eff;
+                    let mut cand_steps = Vec::new();
+                    for b in &blocks[start..end] {
+                        cand_steps.extend_from_slice(&cur_steps[b.start..b.end]);
+                    }
+                    if cand_steps.is_empty() {
+                        continue;
+                    }
+                    if eval
+                        .eval_reduced(
+                            &cand_steps,
+                            best_record,
+                            best_dir,
+                            best_sched,
+                            best_switches,
+                        )?
+                        .is_none()
+                    {
+                        break;
+                    }
+                    if *best_switches < cur_switches {
+                        improved = true;
+                        break;
+                    }
+                }
+                if improved || eval.truncated_by_budget {
+                    break;
+                }
+            }
+
+            if n_eff >= m {
+                break;
+            }
+            n = n.saturating_mul(2);
+        }
+
+        if !improved {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::serialize_events;
+    use crate::runner::WorkerCommand;
+    use crate::schedule::DecisionKind;
+    use crate::schema::{
+        CanonicalEvent, EventKind, FailureInfo, PerturbationConfig, RuntimeKind, WorkerConfig,
+        WorkerResult,
+    };
+    use tempfile::tempdir;
+
+    fn step(thread_id: u32, kind: DecisionKind) -> ScheduleStep {
+        ScheduleStep {
+            thread_id,
+            kind,
+            clock_advance_ns: None,
+        }
+    }
+
+    fn build_events_for_steps(steps: &[ScheduleStep]) -> Vec<CanonicalEvent> {
+        let mut events = Vec::with_capacity(steps.len() + 2);
+        events.push(CanonicalEvent {
+            step: 0,
+            t: 0,
+            tid: "T0".to_string(),
+            kind: EventKind::RunStart,
+            op: "start".to_string(),
+            loc: String::new(),
+            res: String::new(),
+            detail: String::new(),
+        });
+        for (idx, s) in steps.iter().enumerate() {
+            events.push(CanonicalEvent {
+                step: (idx + 1) as u64,
+                t: 0,
+                tid: format!("T{}", s.thread_id),
+                kind: EventKind::Step,
+                op: s.kind.as_str().to_string(),
+                loc: format!("test.py:{}", idx + 1),
+                res: String::new(),
+                detail: String::new(),
+            });
+        }
+        events
+    }
+
+    fn seed_initial_run(
+        store: &RunStore,
+        run_id: &str,
+        seed: u64,
+        status: RunStatus,
+        steps: &[ScheduleStep],
+    ) -> (RunRecord, PathBuf) {
+        let (allocated_id, dir) = store.allocate_run_dir(run_id).unwrap();
+        let sched = Schedule::new(seed, steps.to_vec());
+        sched.write_to_file(&dir.join("schedule.bin")).unwrap();
+
+        let events = build_events_for_steps(steps);
+        let event_bytes = serialize_events(&events).unwrap();
+        let event_hash = crate::events::compute_event_hash(&event_bytes);
+        fs::write(dir.join("events.jsonl"), &event_bytes).unwrap();
+
+        let record = RunRecord {
+            format_version: 1,
+            run_id: allocated_id,
+            runtime: RuntimeKind::Python,
+            runtime_version: "3.12.0".to_string(),
+            target: "tests/test_race.py::test_bug".to_string(),
+            command: vec!["mock".to_string()],
+            inputs_hash: "sha256:00".to_string(),
+            strategy: StrategyKind::Pct,
+            seed,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 30_000_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status,
+            exit_code: if status.is_pass() { 0 } else { 1 },
+            steps: steps.len() as u64,
+            virtual_time_ns: 0,
+            event_count: events.len() as u64,
+            event_hash,
+            failure: if status.is_pass() {
+                None
+            } else {
+                Some(FailureInfo {
+                    kind: "assertion".to_string(),
+                    message: "boom".to_string(),
+                    step: Some(steps.len() as u64),
+                    thread: Some("T0".to_string()),
+                    location: None,
+                    deadlock: None,
+                    divergence: None,
+                })
+            },
+            started_at_utc: "2026-12-09T00:00:00Z".to_string(),
+            duration_ms: 5,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
+        };
+        store.write_run_record(&dir, &record).unwrap();
+        (record, dir)
+    }
+
+    fn write_mock_outputs(
+        run_dir: &Path,
+        seed: u64,
+        steps: &[ScheduleStep],
+        status: RunStatus,
+    ) -> Result<()> {
+        let sched = Schedule::new(seed, steps.to_vec());
+        sched.write_to_file(&run_dir.join("schedule.bin"))?;
+
+        let events = build_events_for_steps(steps);
+        let event_bytes = serialize_events(&events)?;
+        fs::write(run_dir.join("events.jsonl"), event_bytes)?;
+
+        let result = WorkerResult {
+            status,
+            exit_code: if status.is_pass() { 0 } else { 1 },
+            steps: steps.len() as u64,
+            virtual_time_ns: 0,
+            event_count: Some(events.len() as u64),
+            event_hash: None,
+            failure: if status.is_pass() {
+                None
+            } else {
+                Some(FailureInfo {
+                    kind: if status == RunStatus::Divergence {
+                        "divergence".to_string()
+                    } else {
+                        "assertion".to_string()
+                    },
+                    message: "mock failure".to_string(),
+                    step: Some(steps.len() as u64),
+                    thread: Some("T0".to_string()),
+                    location: None,
+                    deadlock: None,
+                    divergence: None,
+                })
+            },
+        };
+        fs::write(
+            run_dir.join(".worker_result.json"),
+            serde_json::to_string(&result)?,
+        )?;
+        Ok(())
+    }
+
+    struct MockWorker<F>
+    where
+        F: Fn(&WorkerConfig, Vec<ScheduleStep>) -> (Vec<ScheduleStep>, RunStatus) + Send + Sync,
+    {
+        sim: F,
+    }
+
+    impl<F> WorkerAdapter for MockWorker<F>
+    where
+        F: Fn(&WorkerConfig, Vec<ScheduleStep>) -> (Vec<ScheduleStep>, RunStatus) + Send + Sync,
+    {
+        fn build_command(
+            &self,
+            _req: &RunRequest,
+            run_dir: &Path,
+            config_path: &Path,
+        ) -> Result<WorkerCommand> {
+            let cfg_text = fs::read_to_string(config_path)?;
+            let wcfg: WorkerConfig = serde_json::from_str(&cfg_text)?;
+            let parent_prefix = if let (Some(parent_path), Some(from_step)) =
+                (&wcfg.parent_schedule_path, wcfg.fork_from_step)
+            {
+                let parent_sched = Schedule::read_from_file(Path::new(parent_path))?;
+                let take_len = (from_step as usize).min(parent_sched.steps.len());
+                parent_sched.steps[..take_len].to_vec()
+            } else {
+                Vec::new()
+            };
+
+            let (out_steps, out_status) = (self.sim)(&wcfg, parent_prefix);
+            write_mock_outputs(run_dir, wcfg.seed, &out_steps, out_status)?;
+
+            Ok(WorkerCommand {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "true".to_string()],
+                env: Vec::new(),
+                cwd: None,
+            })
+        }
+    }
+
+    #[test]
+    fn schedule_analysis_helpers_work() {
+        assert_eq!(count_context_switches(&[]), 0);
+        assert_eq!(extract_switch_points(&[]), Vec::new());
+        assert_eq!(partition_thread_blocks(&[]), Vec::new());
+
+        let steps = vec![
+            step(0, DecisionKind::Run),
+            step(0, DecisionKind::Run),
+            step(1, DecisionKind::Run),
+            step(2, DecisionKind::Unblock),
+            step(2, DecisionKind::Run),
+        ];
+        assert_eq!(count_context_switches(&steps), 2);
+        assert_eq!(
+            extract_switch_points(&steps),
+            vec![
+                ContextSwitchPoint {
+                    step: 3,
+                    from_tid: "T0".to_string(),
+                    to_tid: "T1".to_string(),
+                },
+                ContextSwitchPoint {
+                    step: 4,
+                    from_tid: "T1".to_string(),
+                    to_tid: "T2".to_string(),
+                },
+            ]
+        );
+        assert_eq!(
+            partition_thread_blocks(&steps),
+            vec![
+                ScheduleBlock {
+                    thread_id: 0,
+                    start: 0,
+                    end: 2,
+                },
+                ScheduleBlock {
+                    thread_id: 1,
+                    start: 2,
+                    end: 3,
+                },
+                ScheduleBlock {
+                    thread_id: 2,
+                    start: 3,
+                    end: 5,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn phase1_prefix_and_greedy_shrinks_6_to_1_and_cleans_store() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+
+        // 7 blocks (6 switches): T0, T1, T0, T1, T0, T1, T0
+        let orig_steps = vec![
+            step(0, DecisionKind::Run),
+            step(0, DecisionKind::Run),
+            step(1, DecisionKind::Run),
+            step(1, DecisionKind::Run),
+            step(0, DecisionKind::Run),
+            step(0, DecisionKind::Run),
+            step(1, DecisionKind::Run),
+            step(1, DecisionKind::Run),
+            step(0, DecisionKind::Run),
+            step(0, DecisionKind::Run),
+            step(1, DecisionKind::Run),
+            step(1, DecisionKind::Run),
+            step(0, DecisionKind::Run),
+            step(0, DecisionKind::Run),
+        ];
+        let (orig_rec, orig_dir) =
+            seed_initial_run(&store, "orig6sw1", 42, RunStatus::Fail, &orig_steps);
+
+        // Bug reproduces as long as the prefix contains at least one T0->T1 switch;
+        // greedy continuation (depth=1) finishes the current thread without extra switches.
+        let adapter = MockWorker {
+            sim: |_wcfg, mut prefix| {
+                if prefix.is_empty() {
+                    return (
+                        vec![step(0, DecisionKind::Run), step(0, DecisionKind::Run)],
+                        RunStatus::Pass,
+                    );
+                }
+                let has_t0_then_t1 = count_context_switches(&prefix) >= 1
+                    && prefix.first().map(|s| s.thread_id) == Some(0);
+                let tail_tid = prefix.last().unwrap().thread_id;
+                prefix.push(step(tail_tid, DecisionKind::ThreadExit));
+                let status = if has_t0_then_t1 {
+                    RunStatus::Fail
+                } else {
+                    RunStatus::Pass
+                };
+                (prefix, status)
+            },
+        };
+
+        let report =
+            minimize_run(&store, &adapter, &orig_rec, &orig_dir, &MinimizeConfig::default())
+                .unwrap();
+
+        assert_eq!(report.status, "minimized");
+        assert_eq!(report.original_run_id, "orig6sw1");
+        assert_ne!(report.minimized_run_id, "orig6sw1");
+        assert_eq!(report.original_switches, 6);
+        assert_eq!(report.minimized_switches, 1);
+        assert!(!report.truncated_by_budget);
+        assert!(report.runs_executed > 0);
+        assert_eq!(report.minimal_switch_points.len(), 1);
+        assert_eq!(report.minimal_switch_points[0].from_tid, "T0");
+        assert_eq!(report.minimal_switch_points[0].to_tid, "T1");
+
+        // Store cleanup: only original + minimized remain!
+        let remaining = store.list_runs(None, None, 0).unwrap();
+        let mut remaining_ids: Vec<String> = remaining.into_iter().map(|r| r.run_id).collect();
+        remaining_ids.sort();
+        let mut expected_ids = vec![orig_rec.run_id.clone(), report.minimized_run_id.clone()];
+        expected_ids.sort();
+        assert_eq!(remaining_ids, expected_ids);
+    }
+
+    #[test]
+    fn phase2_eliminates_middle_detour_and_ignores_divergence() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+
+        // T0(init) -> T1(detour via Unblock) -> T0 -> T1(bug via Run) -> T0  (4 switches)
+        let orig_steps = vec![
+            ScheduleStep {
+                thread_id: 0,
+                kind: DecisionKind::ClockJump,
+                clock_advance_ns: Some(1_000),
+            },
+            step(0, DecisionKind::Run),
+            step(1, DecisionKind::Unblock), // middle detour
+            step(0, DecisionKind::Run),
+            step(1, DecisionKind::Run), // bug
+            step(1, DecisionKind::Run), // bug
+            step(0, DecisionKind::Run),
+        ];
+        let (orig_rec, orig_dir) =
+            seed_initial_run(&store, "orig4sw2", 7, RunStatus::Fail, &orig_steps);
+
+        let saw_divergence = AtomicBool::new(false);
+
+        // Failure requires:
+        // - starts with T0(ClockJump) (otherwise returns Divergence, which must be ignored!)
+        // - contains T1(Run) followed later by T0(Run) (the T1(Unblock) detour is unnecessary)
+        let adapter = MockWorker {
+            sim: |_wcfg, prefix| {
+                if prefix.is_empty() {
+                    return (
+                        vec![step(0, DecisionKind::Run), step(0, DecisionKind::Run)],
+                        RunStatus::Pass,
+                    );
+                }
+                if prefix[0].thread_id != 0 || prefix[0].kind != DecisionKind::ClockJump {
+                    saw_divergence.store(true, Ordering::Relaxed);
+                    return (prefix, RunStatus::Divergence);
+                }
+                let bug_idx = prefix
+                    .iter()
+                    .position(|s| s.thread_id == 1 && s.kind == DecisionKind::Run);
+                let has_trailing_t0 = bug_idx.is_some_and(|idx| {
+                    prefix[idx + 1..]
+                        .iter()
+                        .any(|s| s.thread_id == 0 && s.kind == DecisionKind::Run)
+                });
+                let status = if has_trailing_t0 {
+                    RunStatus::Fail
+                } else {
+                    RunStatus::Pass
+                };
+                (prefix, status)
+            },
+        };
+
+        let report =
+            minimize_run(&store, &adapter, &orig_rec, &orig_dir, &MinimizeConfig::default())
+                .unwrap();
+
+        assert!(saw_divergence.load(Ordering::Relaxed));
+        assert_eq!(report.status, "minimized");
+        assert_eq!(report.original_switches, 4);
+        assert_eq!(report.minimized_switches, 2);
+        assert_eq!(report.minimal_switch_points.len(), 2);
+        assert_eq!(
+            report.minimal_switch_points,
+            vec![
+                ContextSwitchPoint {
+                    step: 4,
+                    from_tid: "T0".to_string(),
+                    to_tid: "T1".to_string(),
+                },
+                ContextSwitchPoint {
+                    step: 6,
+                    from_tid: "T1".to_string(),
+                    to_tid: "T0".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn already_minimal_passing_rejection_unchanged_and_budget_exhausted() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+
+        let single_thread_steps = vec![step(0, DecisionKind::Run), step(0, DecisionKind::Run)];
+        let (min_rec, min_dir) = seed_initial_run(
+            &store,
+            "min0sw01",
+            1,
+            RunStatus::Fail,
+            &single_thread_steps,
+        );
+
+        let never_called = MockWorker {
+            sim: |_wcfg, prefix| (prefix, RunStatus::Pass),
+        };
+        let min_report = minimize_run(
+            &store,
+            &never_called,
+            &min_rec,
+            &min_dir,
+            &MinimizeConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(min_report.status, "already_minimal");
+        assert_eq!(min_report.runs_executed, 0);
+        assert_eq!(min_report.minimized_run_id, min_rec.run_id);
+        assert_eq!(min_report.original_switches, 0);
+        assert_eq!(min_report.minimized_switches, 0);
+
+        // Passing run and max_runs == 0 are rejected.
+        let (pass_rec, pass_dir) = seed_initial_run(
+            &store,
+            "pass0001",
+            1,
+            RunStatus::Pass,
+            &single_thread_steps,
+        );
+        let err = minimize_run(
+            &store,
+            &never_called,
+            &pass_rec,
+            &pass_dir,
+            &MinimizeConfig::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("status 'pass'"));
+
+        let zero_budget_err = minimize_run(
+            &store,
+            &never_called,
+            &min_rec,
+            &min_dir,
+            &MinimizeConfig {
+                max_runs: 0,
+                ..MinimizeConfig::default()
+            },
+        )
+        .unwrap_err();
+        assert!(zero_budget_err.to_string().contains("max_runs >= 1"));
+
+        // Budget exhausted returns "budget_exhausted" and truncated_by_budget = true.
+        let multi_steps = vec![
+            step(0, DecisionKind::Run),
+            step(1, DecisionKind::Run),
+            step(0, DecisionKind::Run),
+            step(1, DecisionKind::Run),
+        ];
+        let (fail_rec, fail_dir) =
+            seed_initial_run(&store, "fail3sw1", 5, RunStatus::Fail, &multi_steps);
+        let budget_cfg = MinimizeConfig {
+            max_runs: 2,
+            ..MinimizeConfig::default()
+        };
+        let budget_report =
+            minimize_run(&store, &never_called, &fail_rec, &fail_dir, &budget_cfg).unwrap();
+        assert_eq!(budget_report.status, "budget_exhausted");
+        assert!(budget_report.truncated_by_budget);
+        assert_eq!(budget_report.runs_executed, 2);
+        assert_eq!(budget_report.minimized_run_id, fail_rec.run_id);
+
+        // Sufficient budget with no smaller reproducing candidate returns "unchanged".
+        let unchanged_report = minimize_run(
+            &store,
+            &never_called,
+            &fail_rec,
+            &fail_dir,
+            &MinimizeConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(unchanged_report.status, "unchanged");
+        assert!(!unchanged_report.truncated_by_budget);
+        assert_eq!(unchanged_report.minimized_run_id, fail_rec.run_id);
+        assert_eq!(unchanged_report.minimized_switches, 3);
+    }
+}

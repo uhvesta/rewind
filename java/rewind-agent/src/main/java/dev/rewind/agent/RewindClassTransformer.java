@@ -104,6 +104,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             "dev/rewind/rt/",
             "dev/rewind/agent/",
             "dev/rewind/junit/",
+            "dev/rewind/junit4/",
             "dev/rewind/testng/",
             "dev/rewind/shaded/",
             "dev/rewind/gradle/",
@@ -233,6 +234,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         return internalName.startsWith("dev/rewind/rt/")
                 || internalName.startsWith("dev/rewind/agent/")
                 || internalName.startsWith("dev/rewind/junit/")
+                || internalName.startsWith("dev/rewind/junit4/")
                 || internalName.startsWith("dev/rewind/shaded/")
                 || internalName.startsWith("dev/rewind/gradle/");
     }
@@ -709,21 +711,40 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         : !fieldMetaCache.shouldSkipField(loader, owner, name);
                 if (instrumentField) {
                     boolean isWrite = (opcode == Opcodes.PUTFIELD || opcode == Opcodes.PUTSTATIC);
-                    super.visitLdcInsn(owner);
-                    super.visitLdcInsn(name);
-                    super.visitInsn(isWrite ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
-                    super.visitLdcInsn(sourceFile);
-                    pushInt(currentLine);
-                    super.visitMethodInsn(
-                            Opcodes.INVOKESTATIC,
-                            HOOKS,
-                            "onFieldAccess",
-                            "(Ljava/lang/String;Ljava/lang/String;ZLjava/lang/String;I)V",
-                            false
-                    );
+                    boolean isVolatile = fieldMetaCache.isVolatileField(loader, owner, name);
+                    boolean isStaticField = (opcode == Opcodes.GETSTATIC || opcode == Opcodes.PUTSTATIC);
+                    if (isStaticField) {
+                        super.visitLdcInsn(owner);
+                        emitOnFieldAccess(owner, name, isWrite, isVolatile);
+                    } else if (opcode == Opcodes.GETFIELD) {
+                        super.visitInsn(Opcodes.DUP);
+                        emitOnFieldAccess(owner, name, false, isVolatile);
+                    } else if (opcode == Opcodes.PUTFIELD) {
+                        Type valType = Type.getType(descriptor);
+                        int tmpVal = newLocal(valType);
+                        storeLocal(tmpVal);
+                        super.visitInsn(Opcodes.DUP);
+                        emitOnFieldAccess(owner, name, true, isVolatile);
+                        loadLocal(tmpVal);
+                    }
                 }
             }
             super.visitFieldInsn(opcode, owner, name, descriptor);
+        }
+
+        private void emitOnFieldAccess(String owner, String name, boolean isWrite, boolean isVolatile) {
+            super.visitLdcInsn(owner);
+            super.visitLdcInsn(name);
+            super.visitInsn(isWrite ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
+            super.visitInsn(isVolatile ? Opcodes.ICONST_1 : Opcodes.ICONST_0);
+            pushFileLine();
+            super.visitMethodInsn(
+                    Opcodes.INVOKESTATIC,
+                    HOOKS,
+                    "onFieldAccess",
+                    "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;ZZLjava/lang/String;I)V",
+                    false
+            );
         }
 
         @Override
@@ -957,6 +978,19 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             return null;
         }
 
+        private static String secureRandomHook(String name, String descriptor) {
+            if ("nextBytes".equals(name) && "([B)V".equals(descriptor)) {
+                return "secureRandomNextBytes";
+            }
+            if ("nextInt".equals(name) && ("()I".equals(descriptor) || "(I)I".equals(descriptor))) {
+                return "secureRandomNextInt";
+            }
+            if ("nextLong".equals(name) && "()J".equals(descriptor)) {
+                return "secureRandomNextLong";
+            }
+            return null;
+        }
+
         private static String fileInstanceHook(String name, String descriptor) {
             if ("list".equals(name)
                     && ("()[Ljava/lang/String;".equals(descriptor)
@@ -1107,6 +1141,20 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 if ("java/lang/Math".equals(owner) && "random".equals(name) && "()D".equals(desc)) {
                     return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "mathRandom", "()D", false);
                 }
+                if ("java/util/UUID".equals(owner) && "randomUUID".equals(name) && "()Ljava/util/UUID;".equals(desc)) {
+                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "uuidRandomUUID", "()Ljava/util/UUID;", false);
+                }
+                if ("java/util/Objects".equals(owner)) {
+                    if ("hashCode".equals(name) && "(Ljava/lang/Object;)I".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "objectHashCode", desc, false);
+                    }
+                    if ("hash".equals(name) && "([Ljava/lang/Object;)I".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "objectsHash", desc, false);
+                    }
+                }
+                if ("java/util/Arrays".equals(owner) && "hashCode".equals(name) && "([Ljava/lang/Object;)I".equals(desc)) {
+                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "arraysHashCode", desc, false);
+                }
                 if ("java/util/concurrent/ForkJoinPool".equals(owner)
                         && "commonPool".equals(name)
                         && "()Ljava/util/concurrent/ForkJoinPool;".equals(desc)) {
@@ -1148,6 +1196,19 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
                 if ("hashCode".equals(name) && "()I".equals(desc)) {
                     return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "objectHashCode", "(Ljava/lang/Object;)I", false);
+                }
+                if ("java/lang/reflect/Method".equals(owner)
+                        && "invoke".equals(name)
+                        && "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;".equals(desc)) {
+                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "methodInvoke",
+                            "(Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;", false);
+                }
+                if (fieldMetaCache.isSecureRandomClass(loader, owner)) {
+                    String srHook = secureRandomHook(name, desc);
+                    if (srHook != null) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, srHook,
+                                "(Ljava/security/SecureRandom;" + desc.substring(1), false);
+                    }
                 }
                 if ("java/lang/Runtime".equals(owner) && "availableProcessors".equals(name) && "()I".equals(desc)) {
                     return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "availableProcessors", "(Ljava/lang/Runtime;)I", false);
@@ -1398,6 +1459,50 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
                 if (opcode == Opcodes.INVOKESPECIAL && "java/lang/Object".equals(owner)) {
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "identityHashCode", "(Ljava/lang/Object;)I", false);
+                    return;
+                }
+            }
+
+            // Reflective Method.invoke (also active in <clinit>)
+            if (opcode == Opcodes.INVOKEVIRTUAL
+                    && "java/lang/reflect/Method".equals(owner)
+                    && "invoke".equals(name)
+                    && "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;".equals(descriptor)) {
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "methodInvoke",
+                        "(Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;", false);
+                return;
+            }
+
+            // --seed-entropy (UUID.randomUUID & SecureRandom) (also active in <clinit>)
+            if (opcode == Opcodes.INVOKESTATIC && "java/util/UUID".equals(owner)
+                    && "randomUUID".equals(name) && "()Ljava/util/UUID;".equals(descriptor)) {
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "uuidRandomUUID", "()Ljava/util/UUID;", false);
+                return;
+            }
+            if (opcode == Opcodes.INVOKEVIRTUAL && fieldMetaCache.isSecureRandomClass(loader, owner)) {
+                String srHook = secureRandomHook(name, descriptor);
+                if (srHook != null) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, srHook,
+                            "(Ljava/security/SecureRandom;" + descriptor.substring(1), false);
+                    return;
+                }
+            }
+
+            // Deterministic Objects.hashCode / Objects.hash / Arrays.hashCode (also active in <clinit>)
+            if (opcode == Opcodes.INVOKESTATIC) {
+                if ("java/util/Objects".equals(owner)) {
+                    if ("hashCode".equals(name) && "(Ljava/lang/Object;)I".equals(descriptor)) {
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "objectHashCode", descriptor, false);
+                        return;
+                    }
+                    if ("hash".equals(name) && "([Ljava/lang/Object;)I".equals(descriptor)) {
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "objectsHash", descriptor, false);
+                        return;
+                    }
+                }
+                if ("java/util/Arrays".equals(owner)
+                        && "hashCode".equals(name) && "([Ljava/lang/Object;)I".equals(descriptor)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "arraysHashCode", descriptor, false);
                     return;
                 }
             }
@@ -1677,6 +1782,21 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 if ("unpark".equals(name) && "(Ljava/lang/Thread;)V".equals(descriptor)) {
                     pushFileLine();
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "unpark", "(Ljava/lang/Thread;Ljava/lang/String;I)V", false);
+                    return;
+                }
+            }
+
+            // ThreadLocal worker leak tracking
+            if (opcode == Opcodes.INVOKEVIRTUAL && fieldMetaCache.isThreadLocalClass(loader, owner)) {
+                if ("set".equals(name) && "(Ljava/lang/Object;)V".equals(descriptor)) {
+                    pushFileLine();
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "threadLocalSet",
+                            "(Ljava/lang/ThreadLocal;Ljava/lang/Object;Ljava/lang/String;I)V", false);
+                    return;
+                }
+                if ("remove".equals(name) && "()V".equals(descriptor)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "threadLocalRemove",
+                            "(Ljava/lang/ThreadLocal;)V", false);
                     return;
                 }
             }

@@ -37,6 +37,19 @@ def _parse_fault_inject(raw: Any) -> list[str]:
     return items
 
 
+def _parse_conflict_sites(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    items: list[str] = []
+    entries = [raw] if isinstance(raw, str) else list(raw)
+    for entry in entries:
+        for part in str(entry).split(","):
+            tok = part.strip()
+            if tok and tok not in items:
+                items.append(tok)
+    return items
+
+
 def pytest_addoption(parser: pytest.Parser) -> None:
     group = parser.getgroup("rewind", "Deterministic concurrency testing (rewindpy)")
     group.addoption(
@@ -61,7 +74,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--rewind-strategy",
         choices=VALID_STRATEGIES,
         default="pct",
-        help="Scheduling strategy: pct, pct-sync, wakeup, or random (default: pct)",
+        help="Scheduling strategy: pct, pct-sync, wakeup, random, or conflict (default: pct)",
     )
     group.addoption(
         "--rewind-depth",
@@ -159,6 +172,48 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=False,
         help="Isolate spawned subprocesses in process groups and fail if orphan descendants survive",
     )
+    group.addoption(
+        "--rewind-detect-lock-cycles",
+        action="store_true",
+        default=False,
+        help="Detect lock-order inversions and report lock-order cycles",
+    )
+    group.addoption(
+        "--rewind-detect-races",
+        action="store_true",
+        default=False,
+        help="Enable passive happens-before data-race detector",
+    )
+    group.addoption(
+        "--rewind-check-resource-leaks",
+        action="store_true",
+        default=False,
+        help="Detect leaked ThreadPoolExecutors, sockets, and file descriptors at session end",
+    )
+    group.addoption(
+        "--rewind-cancel-chaos",
+        action="store_true",
+        default=False,
+        help="Inject deterministic asyncio task cancellations at await points and report orphan tasks",
+    )
+    group.addoption(
+        "--rewind-seed-entropy",
+        action="store_true",
+        default=False,
+        help="Seed os.urandom, uuid4, and secrets deterministically from session entropy PRNG",
+    )
+    group.addoption(
+        "--rewind-pct-horizon",
+        type=int,
+        default=None,
+        help="PCT priority-inversion step horizon (>= 1)",
+    )
+    group.addoption(
+        "--rewind-conflict-site",
+        action="append",
+        default=None,
+        help="Conflict site location (file:line) for conflict scheduling strategy (repeatable or comma-separated)",
+    )
 
 
 _PATCH_TRIGGER_PREFIXES = (
@@ -172,6 +227,11 @@ _PATCH_TRIGGER_PREFIXES = (
     "--rewind-fail-on-unhermetic-fs",
     "--rewind-gc-chaos",
     "--rewind-detect-subprocess",
+    "--rewind-detect-lock-cycles",
+    "--rewind-detect-races",
+    "--rewind-check-resource-leaks",
+    "--rewind-cancel-chaos",
+    "--rewind-seed-entropy",
 )
 
 
@@ -194,6 +254,9 @@ def pytest_configure(config: pytest.Config) -> None:
             resolve_clock_epoch_preset(preset)
         except ValueError as exc:
             raise pytest.UsageError(str(exc)) from exc
+    horizon = config.getoption("--rewind-pct-horizon")
+    if horizon is not None and int(horizon) < 1:
+        raise pytest.UsageError(f"--rewind-pct-horizon must be >= 1, got {horizon}")
     if (
         config.getoption("--rewind")
         or config.getoption("--rewind-detect-external-io")
@@ -206,6 +269,11 @@ def pytest_configure(config: pytest.Config) -> None:
         or config.getoption("--rewind-fail-on-unhermetic-fs")
         or config.getoption("--rewind-gc-chaos")
         or config.getoption("--rewind-detect-subprocess")
+        or config.getoption("--rewind-detect-lock-cycles")
+        or config.getoption("--rewind-detect-races")
+        or config.getoption("--rewind-check-resource-leaks")
+        or config.getoption("--rewind-cancel-chaos")
+        or config.getoption("--rewind-seed-entropy")
     ):
         install_patches()
 
@@ -246,6 +314,13 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
     cli_test_order_seed = config.getoption("--rewind-test-order-seed")
     cli_check_state_leak = bool(config.getoption("--rewind-check-state-leak"))
     cli_detect_subprocess = bool(config.getoption("--rewind-detect-subprocess"))
+    cli_detect_lock_cycles = bool(config.getoption("--rewind-detect-lock-cycles"))
+    cli_detect_races = bool(config.getoption("--rewind-detect-races"))
+    cli_check_resource_leaks = bool(config.getoption("--rewind-check-resource-leaks"))
+    cli_cancel_chaos = bool(config.getoption("--rewind-cancel-chaos"))
+    cli_seed_entropy = bool(config.getoption("--rewind-seed-entropy"))
+    cli_pct_horizon = config.getoption("--rewind-pct-horizon")
+    cli_conflict_sites = _parse_conflict_sites(config.getoption("--rewind-conflict-site"))
     cli_enabled = bool(
         config.getoption("--rewind")
         or cli_detect
@@ -258,6 +333,11 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
         or cli_fail_unhermetic_fs
         or cli_gc_chaos
         or cli_detect_subprocess
+        or cli_detect_lock_cycles
+        or cli_detect_races
+        or cli_check_resource_leaks
+        or cli_cancel_chaos
+        or cli_seed_entropy
     )
     marker = item.get_closest_marker("rewind")
     dec_cfg = getattr(item.obj, "_rewind_config", None) if hasattr(item, "obj") else None
@@ -285,6 +365,13 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
         "test_order_seed": None,
         "check_state_leak": False,
         "detect_subprocess": False,
+        "detect_lock_cycles": False,
+        "detect_races": False,
+        "check_resource_leaks": False,
+        "cancel_chaos": False,
+        "seed_entropy": False,
+        "pct_horizon": None,
+        "conflict_sites": [],
     }
 
     opt_keys = (
@@ -307,6 +394,13 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
         "test_order_seed",
         "check_state_leak",
         "detect_subprocess",
+        "detect_lock_cycles",
+        "detect_races",
+        "check_resource_leaks",
+        "cancel_chaos",
+        "seed_entropy",
+        "pct_horizon",
+        "conflict_sites",
     )
 
     if isinstance(dec_cfg, dict):
@@ -346,6 +440,26 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
         opts["check_state_leak"] = True
     if cli_detect_subprocess:
         opts["detect_subprocess"] = True
+    if cli_detect_lock_cycles:
+        opts["detect_lock_cycles"] = True
+    if cli_detect_races:
+        opts["detect_races"] = True
+    if cli_check_resource_leaks:
+        opts["check_resource_leaks"] = True
+    if cli_cancel_chaos:
+        opts["cancel_chaos"] = True
+    if cli_seed_entropy:
+        opts["seed_entropy"] = True
+    if cli_pct_horizon is not None:
+        opts["pct_horizon"] = int(cli_pct_horizon)
+    if opts["pct_horizon"] is not None:
+        opts["pct_horizon"] = int(opts["pct_horizon"])
+        if opts["pct_horizon"] < 1:
+            raise pytest.UsageError(f"--rewind-pct-horizon must be >= 1, got {opts['pct_horizon']}")
+    if cli_conflict_sites:
+        opts["conflict_sites"] = cli_conflict_sites
+    else:
+        opts["conflict_sites"] = _parse_conflict_sites(opts["conflict_sites"])
 
     cli_seed = config.getoption("--rewind-seed")
     cli_seeds = config.getoption("--rewind-seeds")
@@ -492,6 +606,13 @@ def _run_single_seed(
         test_order_seed=opts["test_order_seed"],
         check_state_leak=bool(opts["check_state_leak"]),
         detect_subprocess=bool(opts["detect_subprocess"]),
+        detect_lock_cycles=bool(opts["detect_lock_cycles"]),
+        detect_races=bool(opts["detect_races"]),
+        check_resource_leaks=bool(opts["check_resource_leaks"]),
+        cancel_chaos=bool(opts["cancel_chaos"]),
+        seed_entropy=bool(opts["seed_entropy"]),
+        pct_horizon=opts["pct_horizon"],
+        conflict_sites=list(opts["conflict_sites"]),
         _state_leak_threads_only=True,
     )
     res = session.run(_wrapped_runtest)

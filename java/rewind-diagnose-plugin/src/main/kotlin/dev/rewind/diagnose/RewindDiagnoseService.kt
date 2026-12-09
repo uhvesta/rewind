@@ -14,6 +14,8 @@ import org.gradle.tooling.events.task.TaskOperationResult
 import org.gradle.tooling.events.task.TaskSkippedResult
 import org.gradle.tooling.events.task.TaskSuccessResult
 import java.io.File
+import java.util.TreeMap
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 
 /**
@@ -35,8 +37,15 @@ abstract class RewindDiagnoseService :
         val rewindSeed: Property<String>
         val auditCache: Property<Boolean>
         val auditTaskOverlap: Property<Boolean>
+        val auditConfigLeaks: Property<Boolean>
+        val explainCache: Property<Boolean>
         val hermeticityOutputFile: RegularFileProperty
+        val cacheFingerprintsFile: RegularFileProperty
+        val cacheFingerprintsPrevFile: RegularFileProperty
+        val cacheExplainOutputFile: RegularFileProperty
         val staticOverlapFindingsJson: ListProperty<String>
+        val staticConfigLeakFindingsJson: ListProperty<String>
+        val knownTestTaskPaths: ListProperty<String>
         val buildTasks: ListProperty<String>
         val osName: Property<String>
         val osArch: Property<String>
@@ -78,6 +87,23 @@ abstract class RewindDiagnoseService :
     val failedTasks: ConcurrentLinkedQueue<FailedTaskRecord> = ConcurrentLinkedQueue()
     val failedTests: ConcurrentLinkedQueue<FailedTestRecord> = ConcurrentLinkedQueue()
     val taskAuditRecords: ConcurrentLinkedQueue<TaskAuditRecord> = ConcurrentLinkedQueue()
+    private val taskFingerprints: ConcurrentHashMap<String, RewindCacheExplainAnalyzer.TaskFingerprintSnapshot> =
+        ConcurrentHashMap()
+    private val runtimeConfigLeakFindings: ConcurrentHashMap<String, RewindDiagnoseConfigLeakAnalyzer.ConfigLeakFinding> =
+        ConcurrentHashMap()
+    private val inspectedInputTaskPaths: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    internal fun recordTaskFingerprint(snapshot: RewindCacheExplainAnalyzer.TaskFingerprintSnapshot) {
+        taskFingerprints[snapshot.taskPath] = snapshot
+    }
+
+    internal fun hasTaskFingerprint(taskPath: String): Boolean = taskFingerprints.containsKey(taskPath)
+
+    internal fun recordConfigLeakFinding(finding: RewindDiagnoseConfigLeakAnalyzer.ConfigLeakFinding) {
+        runtimeConfigLeakFindings.putIfAbsent(finding.dedupKey(), finding)
+    }
+
+    internal fun markTaskInputsInspected(taskPath: String): Boolean = inspectedInputTaskPaths.add(taskPath)
 
     override fun onFinish(event: FinishEvent) {
         if (event is TaskFinishEvent) {
@@ -95,11 +121,37 @@ abstract class RewindDiagnoseService :
                     )
                 )
             }
-            val auditEnabled = parameters.auditCache.getOrElse(false) ||
-                parameters.auditTaskOverlap.getOrElse(false)
-            if (auditEnabled) {
+            val auditCache = parameters.auditCache.getOrElse(false)
+            val auditTaskOverlap = parameters.auditTaskOverlap.getOrElse(false)
+            val auditConfigLeaks = parameters.auditConfigLeaks.getOrElse(false)
+            val explainCache = parameters.explainCache.getOrElse(false)
+            if (auditCache || auditTaskOverlap || auditConfigLeaks || explainCache) {
                 recordTaskAudit(taskPath, result)
             }
+            if (auditConfigLeaks) {
+                recordConfigLeakFromEvent(taskPath, result)
+            }
+        }
+    }
+
+    private fun recordConfigLeakFromEvent(taskPath: String, result: TaskOperationResult) {
+        val simpleName = taskPath.substringAfterLast(':')
+        if (simpleName.startsWith("rewind")) return
+        val knownTests = parameters.knownTestTaskPaths.orNull.orEmpty()
+        if (taskPath in knownTests) return
+        val reasons = when (result) {
+            is TaskSuccessResult -> runCatching { result.executionReasons.orEmpty() }.getOrDefault(emptyList())
+            is TaskFailureResult -> runCatching { result.executionReasons.orEmpty() }.getOrDefault(emptyList())
+            else -> emptyList()
+        }
+        if (reasons.any { it.contains("upToDateWhen is false", ignoreCase = true) }) {
+            val projectPath = taskPath.substringBeforeLast(':', "").ifEmpty { ":" }
+            recordConfigLeakFinding(
+                RewindDiagnoseConfigLeakAnalyzer.createUpToDateDisabledFinding(
+                    projectPath = projectPath,
+                    taskPath = taskPath
+                )
+            )
         }
     }
 
@@ -192,9 +244,18 @@ abstract class RewindDiagnoseService :
 
         val auditCache = parameters.auditCache.getOrElse(false)
         val auditTaskOverlap = parameters.auditTaskOverlap.getOrElse(false)
+        val auditConfigLeaks = parameters.auditConfigLeaks.getOrElse(false)
+        val explainCache = parameters.explainCache.getOrElse(false)
         val skipHermeticity = parameters.skipHermeticityReport.getOrElse(false)
-        if ((auditCache || auditTaskOverlap) && !skipHermeticity) {
-            writeHermeticityReport(auditCache = auditCache, auditTaskOverlap = auditTaskOverlap)
+        if ((auditCache || auditTaskOverlap || auditConfigLeaks) && !skipHermeticity) {
+            writeHermeticityReport(
+                auditCache = auditCache,
+                auditTaskOverlap = auditTaskOverlap,
+                auditConfigLeaks = auditConfigLeaks
+            )
+        }
+        if (explainCache && !skipHermeticity) {
+            writeCacheExplainReports()
         }
     }
 
@@ -229,10 +290,19 @@ abstract class RewindDiagnoseService :
         System.err.println("[rewind-diagnose] Failure report: file://${out.absolutePath}")
     }
 
-    private fun writeHermeticityReport(auditCache: Boolean, auditTaskOverlap: Boolean) {
+    private fun writeHermeticityReport(
+        auditCache: Boolean,
+        auditTaskOverlap: Boolean,
+        auditConfigLeaks: Boolean
+    ) {
         val out = parameters.hermeticityOutputFile.asFile.orNull ?: return
         val overlapJsonList = if (auditTaskOverlap) {
             parameters.staticOverlapFindingsJson.orNull.orEmpty()
+        } else {
+            emptyList()
+        }
+        val configLeakJsonList = if (auditConfigLeaks) {
+            collectMergedConfigLeakJsonList()
         } else {
             emptyList()
         }
@@ -254,12 +324,106 @@ abstract class RewindDiagnoseService :
             buildTasks = parameters.buildTasks.orNull.orEmpty(),
             taskOverlapJsonObjects = overlapJsonList,
             auditRecords = auditList,
-            cacheMissTasks = cacheMissTasks
+            cacheMissTasks = cacheMissTasks,
+            configLeakJsonObjects = configLeakJsonList
         )
 
         out.parentFile?.mkdirs()
         out.writeText(json)
         System.err.println("[rewind-diagnose] Hermeticity report: file://${out.absolutePath}")
+    }
+
+    private fun collectMergedConfigLeakJsonList(): List<String> {
+        val byKey = TreeMap<String, String>()
+        for (rawJson in parameters.staticConfigLeakFindingsJson.orNull.orEmpty()) {
+            val key = extractConfigLeakDedupKey(rawJson) ?: rawJson
+            byKey.putIfAbsent(key, rawJson)
+        }
+        for ((key, finding) in runtimeConfigLeakFindings) {
+            byKey.putIfAbsent(key, finding.toJson())
+        }
+        return byKey.values.toList()
+    }
+
+    private fun extractConfigLeakDedupKey(rawJson: String): String? = runCatching {
+        val obj = RewindCacheExplainAnalyzer.parseJsonObject(rawJson)
+        val kind = obj["kind"] as? String ?: return@runCatching null
+        val projectPath = obj["projectPath"] as? String ?: ""
+        val taskPath = obj["taskPath"] as? String
+        val propertyKey = obj["propertyKey"] as? String
+        val dependency = obj["dependency"] as? String
+        when (kind) {
+            "dynamic_dependency_version" -> "$kind|$projectPath|$dependency"
+            "absolute_path_input_property" -> "$kind|$taskPath|$propertyKey"
+            "up_to_date_disabled", "missing_task_outputs" -> "$kind|$taskPath"
+            else -> "$kind|$projectPath|$taskPath|$propertyKey|$dependency"
+        }
+    }.getOrNull()
+
+    private fun writeCacheExplainReports() {
+        val fingerprintsFile = parameters.cacheFingerprintsFile.asFile.orNull ?: return
+        val prevFile = parameters.cacheFingerprintsPrevFile.asFile.orNull
+        val explainFile = parameters.cacheExplainOutputFile.asFile.orNull
+
+        val previousText = if (fingerprintsFile.isFile) {
+            runCatching { fingerprintsFile.readText() }.getOrNull()
+        } else {
+            null
+        }
+        val previousRecords = if (previousText != null) {
+            runCatching { RewindCacheExplainAnalyzer.parseFingerprintsJson(previousText) }
+                .getOrDefault(emptyMap())
+        } else {
+            emptyMap()
+        }
+        if (previousText != null && prevFile != null) {
+            prevFile.parentFile?.mkdirs()
+            prevFile.writeText(previousText)
+        }
+
+        val auditList = taskAuditRecords.toList()
+        val auditByPath = auditList.associateBy { it.taskPath }
+        val currentRecords = taskFingerprints.values
+            .filter { it.hasActions && it.taskPath.substringAfterLast(':') != "rewindExplainCache" }
+            .sortedBy { it.taskPath }
+            .map { snapshot ->
+                val audit = auditByPath[snapshot.taskPath]
+                RewindCacheExplainAnalyzer.TaskFingerprintRecord(
+                    taskPath = snapshot.taskPath,
+                    hasActions = snapshot.hasActions,
+                    outcome = audit?.outcome ?: "UNKNOWN",
+                    executionReasons = audit?.executionReasons ?: emptyList(),
+                    inputFiles = snapshot.inputFiles,
+                    inputProperties = snapshot.inputProperties,
+                    absolutePathLeaks = snapshot.absolutePathLeaks
+                )
+            }
+
+        val mergedRecords = RewindCacheExplainAnalyzer.mergeFingerprints(previousRecords, currentRecords)
+        val gradleVersion = parameters.gradleVersion.orNull?.takeIf { it.isNotBlank() }
+        val javaVersion = parameters.javaVersion.orNull?.takeIf { it.isNotBlank() }
+
+        fingerprintsFile.parentFile?.mkdirs()
+        fingerprintsFile.writeText(
+            RewindCacheExplainAnalyzer.formatFingerprintsJson(
+                gradleVersion = gradleVersion,
+                javaVersion = javaVersion,
+                records = mergedRecords
+            )
+        )
+
+        if (previousText != null && explainFile != null) {
+            val cacheMisses = RewindCacheExplainAnalyzer.diffAgainstPrevious(previousRecords, currentRecords)
+            val explainJson = RewindCacheExplainAnalyzer.formatCacheExplainJson(
+                gradleVersion = gradleVersion,
+                javaVersion = javaVersion,
+                currentRecords = currentRecords,
+                cacheMisses = cacheMisses
+            )
+            explainFile.parentFile?.mkdirs()
+            explainFile.writeText(explainJson)
+            System.err.println("[rewind-diagnose] Cache explain report: file://${explainFile.absolutePath}")
+        }
     }
 
     private fun resolveJunitXmlPath(className: String?, junitXmlDir: File?): String? {
@@ -339,7 +503,8 @@ abstract class RewindDiagnoseService :
             buildTasks: List<String>,
             taskOverlapJsonObjects: List<String>,
             auditRecords: List<TaskAuditRecord>,
-            cacheMissTasks: List<TaskAuditRecord>
+            cacheMissTasks: List<TaskAuditRecord>,
+            configLeakJsonObjects: List<String> = emptyList()
         ): String {
             val executedCount = auditRecords.count { it.outcome == "EXECUTED" }
             val upToDateCount = auditRecords.count { it.outcome == "UP-TO-DATE" }
@@ -349,7 +514,8 @@ abstract class RewindDiagnoseService :
 
             val taskOverlapsCount = taskOverlapJsonObjects.size
             val cacheMissDiagnosticsCount = cacheMissTasks.size
-            val totalFindings = taskOverlapsCount + cacheMissDiagnosticsCount
+            val configLeaksCount = configLeakJsonObjects.size
+            val totalFindings = taskOverlapsCount + cacheMissDiagnosticsCount + configLeaksCount
             val status = when {
                 failedCount > 0 -> "failed"
                 totalFindings == 0 -> "clean"
@@ -374,11 +540,15 @@ abstract class RewindDiagnoseService :
             sb.append("    \"undeclaredOutputs\": 0,\n")
             sb.append("    \"cachePoisoningRisks\": 0,\n")
             sb.append("    \"cacheMissDiagnostics\": ").append(cacheMissDiagnosticsCount).append(",\n")
+            sb.append("    \"configLeaks\": ").append(configLeaksCount).append(",\n")
             sb.append("    \"nonReproducibleArtifacts\": 0,\n")
             sb.append("    \"orderDependentFailures\": 0\n")
             sb.append("  },\n")
             sb.append("  \"taskOverlaps\": ")
             appendRawJsonObjectsArray(sb, taskOverlapJsonObjects)
+            sb.append(",\n")
+            sb.append("  \"configLeaks\": ")
+            appendRawJsonObjectsArray(sb, configLeakJsonObjects)
             sb.append(",\n")
             sb.append("  \"undeclaredOutputs\": [],\n")
             sb.append("  \"cachePoisoningRisks\": [],\n")
