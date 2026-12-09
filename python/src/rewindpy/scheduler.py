@@ -949,6 +949,61 @@ class RewindScheduler:
                 loc=caller.loc,
             )
 
+    def pick_asyncio_ready_index(self, ready_len: int, loc: str = "") -> int:
+        """Deterministically choose and record the next asyncio ready-queue index."""
+        if ready_len <= 1 or self._should_bypass_sync():
+            return 0
+        with self._sched_lock:
+            caller = self._require_caller_locked()
+            if loc:
+                caller.loc = loc
+            if self._abort_requested or self._finished:
+                raise RewindAbortError()
+
+            if self.current_step >= self.max_steps:
+                self._abort_max_steps_locked(caller, caller.loc)
+
+            self.current_step += 1
+            step = self.current_step
+
+            if not self._pct_initialized and self.strategy == "pct":
+                self._init_pct_locked(base_step=0)
+
+            if self._in_prefix:
+                idx = step - 1
+                if idx >= len(self._parent_decisions):
+                    self._abort_divergence_locked(step, "end_of_schedule", f"asyncio_ready_len={ready_len}")
+                rec = self._parent_decisions[idx]
+                if rec.decision_kind != DECISION_YIELD:
+                    self._abort_divergence_locked(step, f"kind={rec.decision_kind}", f"kind={DECISION_YIELD}")
+                chosen_idx = rec.thread_id
+                if chosen_idx < 0 or chosen_idx >= ready_len:
+                    self._abort_divergence_locked(
+                        step,
+                        f"asyncio_idx<{ready_len}",
+                        f"idx={chosen_idx}",
+                    )
+            else:
+                chosen_idx = self._sched_rng.next_bound(ready_len)
+
+            self.schedule_writer.write_decision(chosen_idx, DECISION_YIELD, None)
+            self.event_writer.emit(
+                step=step,
+                t=self.virtual_time_ns,
+                tid=caller.name,
+                kind="STEP",
+                op="asyncio.ready",
+                loc=caller.loc,
+                res=f"idx={chosen_idx}/{ready_len}",
+                detail="",
+            )
+
+            if self._in_prefix and self.mode == "fork" and self.fork_from_step is not None and step >= self.fork_from_step:
+                self._perform_fork_handoff_locked(self.fork_from_step)
+
+            self._last_step_wall_ns = _orig.orig_monotonic_ns()
+            return chosen_idx
+
     def sleep(self, seconds: float, loc: str = "") -> None:
         with self._sched_lock:
             caller = self._require_caller_locked()
@@ -2124,28 +2179,7 @@ class RewindScheduler:
             raise RewindAbortError()
 
         if self.current_step >= self.max_steps:
-            self.event_writer.emit(
-                step=self.current_step,
-                t=self.virtual_time_ns,
-                tid=caller.name,
-                kind="TIMEOUT",
-                op="max_steps",
-                loc=loc,
-                res="",
-                detail=f"max_steps={self.max_steps}",
-            )
-            self.result_status = "timeout"
-            self.failure_info = FailureInfo(
-                kind="timeout",
-                message=f"Exceeded maxSteps ({self.max_steps})",
-                step=self.current_step,
-                thread=caller.name,
-            )
-            self._abort_requested = True
-            self._active_tid = None
-            for t in self._threads.values():
-                t.cond.notify_all()
-            raise RewindAbortError()
+            self._abort_max_steps_locked(caller, loc)
 
         self.current_step += 1
         step = self.current_step
@@ -2292,6 +2326,30 @@ class RewindScheduler:
         if self._abort_requested:
             raise RewindAbortError()
         self._last_step_wall_ns = _orig.orig_monotonic_ns()
+
+    def _abort_max_steps_locked(self, caller: ManagedThread, loc: str) -> None:
+        self.event_writer.emit(
+            step=self.current_step,
+            t=self.virtual_time_ns,
+            tid=caller.name,
+            kind="TIMEOUT",
+            op="max_steps",
+            loc=loc,
+            res="",
+            detail=f"max_steps={self.max_steps}",
+        )
+        self.result_status = "timeout"
+        self.failure_info = FailureInfo(
+            kind="timeout",
+            message=f"Exceeded maxSteps ({self.max_steps})",
+            step=self.current_step,
+            thread=caller.name,
+        )
+        self._abort_requested = True
+        self._active_tid = None
+        for t in self._threads.values():
+            t.cond.notify_all()
+        raise RewindAbortError()
 
     def _wake_expired_timers_locked(self) -> None:
         for t in self._threads.values():

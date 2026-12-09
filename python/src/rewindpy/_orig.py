@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio as _asyncio
+import asyncio.base_events as _asyncio_base_events
 import concurrent.futures
+import asyncio as _asyncio
+import asyncio.base_events as _asyncio_base_events
 import concurrent.futures.thread
 import os as _os
 import queue as _queue
@@ -141,6 +145,9 @@ orig_secrets_token_hex = _secrets.token_hex
 orig_secrets_token_urlsafe = _secrets.token_urlsafe
 orig_secrets_randbelow = _secrets.randbelow
 orig_secrets_choice = _secrets.choice
+
+# Original asyncio BaseEventLoop._run_once
+orig_BaseEventLoop_run_once = _asyncio.BaseEventLoop._run_once
 
 # Original socket / subprocess / os / select / selectors
 orig_select_select = _select.select

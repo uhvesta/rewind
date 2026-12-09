@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import asyncio.base_events
 import base64
 import collections
 import concurrent.futures
@@ -1335,6 +1337,105 @@ def _patched_select_select(
     )
 
 
+def _run_asyncio_handle(loop: Any, handle: Any) -> None:
+    if loop._debug:
+        try:
+            loop._current_handle = handle
+            t0 = loop.time()
+            handle._run()
+            dt = loop.time() - t0
+            if dt >= loop.slow_callback_duration:
+                asyncio.base_events.logger.warning(
+                    "Executing %s took %.3f seconds",
+                    asyncio.base_events._format_handle(handle),
+                    dt,
+                )
+        finally:
+            loop._current_handle = None
+    else:
+        handle._run()
+
+
+def _patched_BaseEventLoop_run_once(self: Any) -> None:
+    sched = get_active_scheduler()
+    if sched is None or sched._should_bypass_sync():
+        _orig.orig_BaseEventLoop_run_once(self)
+        return
+
+    min_sched = getattr(asyncio.base_events, "_MIN_SCHEDULED_TIMER_HANDLES", 100)
+    min_frac = getattr(asyncio.base_events, "_MIN_CANCELLED_TIMER_HANDLES_FRACTION", 0.5)
+    max_sel_timeout = getattr(asyncio.base_events, "MAXIMUM_SELECT_TIMEOUT", 86400)
+
+    sched_count = len(self._scheduled)
+    if sched_count > min_sched and self._timer_cancelled_count / sched_count > min_frac:
+        new_scheduled = []
+        for handle in self._scheduled:
+            if handle._cancelled:
+                handle._scheduled = False
+            else:
+                new_scheduled.append(handle)
+        heapq.heapify(new_scheduled)
+        self._scheduled = new_scheduled
+        self._timer_cancelled_count = 0
+    else:
+        while self._scheduled and self._scheduled[0]._cancelled:
+            self._timer_cancelled_count -= 1
+            handle = heapq.heappop(self._scheduled)
+            handle._scheduled = False
+
+    timeout: float | None = None
+    if self._ready or self._stopping:
+        timeout = 0
+    elif self._scheduled:
+        timeout = self._scheduled[0]._when - self.time()
+        if timeout > max_sel_timeout:
+            timeout = max_sel_timeout
+        elif timeout < 0:
+            timeout = 0
+
+    event_list = self._selector.select(timeout)
+    self._process_events(event_list)
+    event_list = None
+
+    end_time = self.time() + self._clock_resolution
+    while self._scheduled:
+        handle = self._scheduled[0]
+        if handle._when >= end_time:
+            break
+        handle = heapq.heappop(self._scheduled)
+        handle._scheduled = False
+        self._ready.append(handle)
+
+    ready_count = len(self._ready)
+    if ready_count > 1:
+        for _ in range(ready_count):
+            h = self._ready.popleft()
+            if not h._cancelled:
+                self._ready.append(h)
+
+    ready_len = len(self._ready)
+    if ready_len == 0:
+        return
+    if ready_len == 1:
+        handle = self._ready.popleft()
+        if not handle._cancelled:
+            _run_asyncio_handle(self, handle)
+        handle = None
+        return
+
+    loc = _external_caller_loc(sched)
+    idx = sched.pick_asyncio_ready_index(ready_len, loc=loc)
+    if idx == 0:
+        handle = self._ready.popleft()
+    else:
+        self._ready.rotate(-idx)
+        handle = self._ready.popleft()
+        self._ready.rotate(idx)
+    if not handle._cancelled:
+        _run_asyncio_handle(self, handle)
+    handle = None
+
+
 # ----------------------------------------------------------------------
 # Install / Uninstall
 # ----------------------------------------------------------------------
@@ -1421,6 +1522,9 @@ def install_patches(
     for sel_cls, orig_select in _orig.orig_selector_selects.items():
         sel_cls.select = _make_patched_selector_select(orig_select)
 
+    # asyncio
+    asyncio.BaseEventLoop._run_once = _patched_BaseEventLoop_run_once  # type: ignore[method-assign]
+
 
 def uninstall_patches() -> None:
     """Restore original stdlib primitives previously patched by install_patches()."""
@@ -1494,6 +1598,9 @@ def uninstall_patches() -> None:
     select.select = _orig.orig_select_select
     for sel_cls, orig_select in _orig.orig_selector_selects.items():
         sel_cls.select = orig_select
+
+    # asyncio
+    asyncio.BaseEventLoop._run_once = _orig.orig_BaseEventLoop_run_once  # type: ignore[method-assign]
 
 
 def is_patched() -> bool:
