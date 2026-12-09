@@ -74,22 +74,24 @@ class ManagedThread:
 class _TrackedLock:
     """Non-reentrant OS lock wrapper tracking the owning OS thread ident."""
 
-    __slots__ = ("_lock", "owner_tid")
+    __slots__ = ("_lock", "_acquire", "_release", "owner_tid")
 
     def __init__(self) -> None:
         self._lock = _orig.orig_Lock()
+        self._acquire = self._lock.acquire
+        self._release = self._lock.release
         self.owner_tid: int | None = None
 
     def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
         tid = _orig.orig_get_ident()
-        acquired = self._lock.acquire(blocking, timeout) if timeout != -1 else self._lock.acquire(blocking)
+        acquired = self._acquire(blocking, timeout) if timeout != -1 else self._acquire(blocking)
         if acquired:
             self.owner_tid = tid
         return acquired
 
     def release(self) -> None:
         self.owner_tid = None
-        self._lock.release()
+        self._release()
 
     def locked(self) -> bool:
         return self._lock.locked()
@@ -223,7 +225,7 @@ class RewindScheduler:
         self.virtual_time_ns: int = 0
         self._clock_read_offset_ns: int = 0
         self._consecutive_time_polls: int = 0
-        self.base_wall_epoch_ns: int = 1_700_000_000_000_000_000
+        self.base_wall_epoch_ns: int = 1_770_000_000_000_000_000
         self._active_tid: int | None = 0
         self._abort_requested: bool = False
         self._finished: bool = False
@@ -300,6 +302,23 @@ class RewindScheduler:
     @property
     def _sched_lock_owner_tid(self) -> int | None:
         return self._sched_lock.owner_tid
+
+    @property
+    def finished(self) -> bool:
+        return self._finished
+
+    @property
+    def active(self) -> bool:
+        return get_active_scheduler() is self and not self._finished
+
+    def _should_bypass_sync(self) -> bool:
+        ident = _orig.orig_get_ident()
+        return (
+            self._sched_lock_owner_tid == ident
+            or ident == self.watchdog_ident
+            or not self.active
+            or self.finished
+        )
 
     def start(self) -> None:
         _set_active_scheduler(self)
@@ -683,7 +702,14 @@ class RewindScheduler:
                     return
                 self._last_step_wall_ns = _orig.orig_monotonic_ns()
 
-            thread_obj._rewind_run_body()
+            trace_fn = threading.gettrace() if hasattr(threading, "gettrace") else getattr(threading, "_trace_hook", None)
+            if trace_fn is not None:
+                sys.settrace(trace_fn)
+            try:
+                thread_obj._rewind_run_body()
+            finally:
+                if trace_fn is not None:
+                    sys.settrace(None)
         except RewindAbortError:
             pass
         except BaseException as exc:
@@ -1170,6 +1196,8 @@ class RewindScheduler:
         timeout: float = -1,
         loc: str = "",
     ) -> bool:
+        if self._should_bypass_sync():
+            return True
         with self._sched_lock:
             caller = self._require_caller_locked()
             st = self._get_lock_state(lock_obj, is_reentrant)
@@ -1291,6 +1319,8 @@ class RewindScheduler:
             return True
 
     def lock_release(self, lock_obj: Any, *, is_reentrant: bool, loc: str = "") -> None:
+        if self._should_bypass_sync():
+            return
         with self._sched_lock:
             caller = self._require_caller_locked()
             st = self._get_lock_state(lock_obj, is_reentrant)
@@ -1340,11 +1370,22 @@ class RewindScheduler:
             )
 
     def lock_locked(self, lock_obj: Any, is_reentrant: bool) -> bool:
+        if self._should_bypass_sync():
+            if self._sched_lock_owner_tid == _orig.orig_get_ident():
+                st = self._lock_states.get(id(lock_obj))
+                return st is not None and st.owner is not None
+            return False
         with self._sched_lock:
             st = self._get_lock_state(lock_obj, is_reentrant)
             return st.owner is not None
 
     def rlock_is_owned(self, lock_obj: Any) -> bool:
+        if self._should_bypass_sync():
+            if self._sched_lock_owner_tid == _orig.orig_get_ident():
+                caller = self.get_managed_thread()
+                st = self._lock_states.get(id(lock_obj))
+                return caller is not None and st is not None and st.owner == caller.tid
+            return False
         with self._sched_lock:
             caller = self.get_managed_thread()
             if caller is None:
@@ -1353,6 +1394,13 @@ class RewindScheduler:
             return st.owner == caller.tid
 
     def rlock_recursion_count(self, lock_obj: Any) -> int:
+        if self._should_bypass_sync():
+            if self._sched_lock_owner_tid == _orig.orig_get_ident():
+                caller = self.get_managed_thread()
+                st = self._lock_states.get(id(lock_obj))
+                if caller is not None and st is not None and st.owner == caller.tid:
+                    return st.count
+            return 0
         with self._sched_lock:
             caller = self.get_managed_thread()
             if caller is None:
@@ -1363,6 +1411,8 @@ class RewindScheduler:
             return st.count
 
     def rlock_release_save(self, lock_obj: Any, loc: str = "") -> tuple[int, int]:
+        if self._should_bypass_sync():
+            return (0, 0)
         with self._sched_lock:
             caller = self._require_caller_locked()
             st = self._get_lock_state(lock_obj, True)
@@ -1395,6 +1445,8 @@ class RewindScheduler:
             return (saved_count, saved_owner)
 
     def rlock_acquire_restore(self, lock_obj: Any, state: tuple[int, int], loc: str = "") -> None:
+        if self._should_bypass_sync():
+            return
         saved_count, _ = state
         self.lock_acquire(lock_obj, is_reentrant=True, blocking=True, timeout=-1, loc=loc)
         with self._sched_lock:
@@ -1406,6 +1458,8 @@ class RewindScheduler:
     # ------------------------------------------------------------------
 
     def cond_wait(self, cond_obj: Any, lock_obj: Any, timeout: float | None = None, loc: str = "") -> bool:
+        if self._should_bypass_sync():
+            return False
         with self._sched_lock:
             caller = self._require_caller_locked()
             cst = self._get_cond_state(cond_obj)
@@ -1502,6 +1556,8 @@ class RewindScheduler:
         return notified
 
     def cond_notify(self, cond_obj: Any, n: int = 1, loc: str = "") -> None:
+        if self._should_bypass_sync():
+            return
         with self._sched_lock:
             caller = self._require_caller_locked()
             cst = self._get_cond_state(cond_obj)
@@ -1535,8 +1591,9 @@ class RewindScheduler:
                 )
 
     def event_is_set(self, event_obj: Any, loc: str = "") -> bool:
-        if self._sched_lock.owner_tid == _orig.orig_get_ident():
-            return self._get_event_state(event_obj).flag
+        if self._should_bypass_sync():
+            est = self._event_states.get(id(event_obj))
+            return est.flag if est is not None else False
         with self._sched_lock:
             est = self._get_event_state(event_obj)
             if self.live_thread_count > 1 and not self._abort_requested and not self._finished:
@@ -1553,6 +1610,8 @@ class RewindScheduler:
             return est.flag
 
     def event_set(self, event_obj: Any, loc: str = "") -> None:
+        if self._should_bypass_sync():
+            return
         with self._sched_lock:
             caller = self._require_caller_locked()
             est = self._get_event_state(event_obj)
@@ -1585,10 +1644,15 @@ class RewindScheduler:
             )
 
     def event_clear(self, event_obj: Any) -> None:
+        if self._should_bypass_sync():
+            return
         with self._sched_lock:
             self._get_event_state(event_obj).flag = False
 
     def event_wait(self, event_obj: Any, timeout: float | None = None, loc: str = "") -> bool:
+        if self._should_bypass_sync():
+            est = self._event_states.get(id(event_obj))
+            return est.flag if est is not None else False
         with self._sched_lock:
             caller = self._require_caller_locked()
             est = self._get_event_state(event_obj)
@@ -1640,6 +1704,8 @@ class RewindScheduler:
         timeout: float | None = None,
         loc: str = "",
     ) -> bool:
+        if self._should_bypass_sync():
+            return True
         with self._sched_lock:
             caller = self._require_caller_locked()
             sst = self._get_sem_state(sem_obj, initial_value, bounded)
@@ -1718,6 +1784,8 @@ class RewindScheduler:
     def sem_release(self, sem_obj: Any, *, initial_value: int, bounded: bool, n: int = 1, loc: str = "") -> None:
         if n < 1:
             raise ValueError("can't release less than 1")
+        if self._should_bypass_sync():
+            return
         with self._sched_lock:
             caller = self._require_caller_locked()
             sst = self._get_sem_state(sem_obj, initial_value, bounded)
@@ -1777,6 +1845,8 @@ class RewindScheduler:
         call_timeout: float | None = None,
         loc: str = "",
     ) -> int:
+        if self._should_bypass_sync():
+            return 0
         import threading as _t
         with self._sched_lock:
             caller = self._require_caller_locked()
@@ -1909,6 +1979,8 @@ class RewindScheduler:
             return idx
 
     def barrier_reset(self, barrier_obj: Any, parties: int, action: Callable[[], Any] | None, timeout: float | None) -> None:
+        if self._should_bypass_sync():
+            return
         with self._sched_lock:
             caller = self._require_caller_locked()
             bst = self._get_barrier_state(barrier_obj, parties, action, timeout)
@@ -1938,6 +2010,8 @@ class RewindScheduler:
                 )
 
     def barrier_abort(self, barrier_obj: Any, parties: int, action: Callable[[], Any] | None, timeout: float | None) -> None:
+        if self._should_bypass_sync():
+            return
         with self._sched_lock:
             caller = self._require_caller_locked()
             bst = self._get_barrier_state(barrier_obj, parties, action, timeout)

@@ -235,6 +235,8 @@ class RewindTimer(RewindThread):
 class RewindLock:
     """Cooperative replacement for threading.Lock."""
 
+    __module__ = "_thread"
+
     def __init__(self) -> None:
         self._fallback: Any = None
 
@@ -280,6 +282,8 @@ class RewindLock:
 
 class RewindRLock:
     """Cooperative replacement for threading.RLock."""
+
+    __module__ = "_thread"
 
     def __init__(self) -> None:
         self._fallback: Any = None
@@ -373,6 +377,8 @@ class RewindCondition:
     def wait(self, timeout: float | None = None) -> bool:
         sched = get_active_scheduler()
         if sched is not None:
+            if sched._should_bypass_sync():
+                return False
             if not self._is_owned():
                 raise RuntimeError("cannot wait on un-acquired lock")
             return sched.cond_wait(self, self._lock, timeout=timeout, loc=_caller_loc(sched))
@@ -425,6 +431,8 @@ class RewindCondition:
     def notify(self, n: int = 1) -> None:
         sched = get_active_scheduler()
         if sched is not None:
+            if sched._should_bypass_sync():
+                return
             if not self._is_owned():
                 raise RuntimeError("cannot notify on un-acquired lock")
             sched.cond_notify(self, n=n, loc=_caller_loc(sched))
@@ -440,6 +448,8 @@ class RewindCondition:
     def notify_all(self) -> None:
         sched = get_active_scheduler()
         if sched is not None:
+            if sched._should_bypass_sync():
+                return
             if not self._is_owned():
                 raise RuntimeError("cannot notify on un-acquired lock")
             sched.cond_notify(self, n=1_000_000_000, loc=_caller_loc(sched))
@@ -1067,17 +1077,54 @@ def _patched_socket_connect(self: Any, address: Any) -> Any:
     return _orig.orig_socket_connect(self, address)
 
 
+def _patched_socket_accept(self: Any) -> Any:
+    sched = get_active_scheduler()
+    if sched is None or sched.live_thread_count <= 1:
+        return _orig.orig_socket_accept(self)
+    orig_timeout = self.gettimeout()
+    if orig_timeout is not None and orig_timeout <= 0:
+        return _orig.orig_socket_accept(self)
+
+    deadline_ns: int | None = None
+    if orig_timeout is not None:
+        deadline_ns = sched.virtual_time_ns + max(1, math.ceil(orig_timeout * 1_000_000_000))
+
+    loc = _caller_loc(sched)
+    try:
+        self.settimeout(0.001)
+        while True:
+            try:
+                return _orig.orig_socket_accept(self)
+            except (TimeoutError, socket.timeout):
+                if sched.live_thread_count <= 1:
+                    if deadline_ns is not None:
+                        rem = (deadline_ns - sched.virtual_time_ns) / 1_000_000_000.0
+                        if rem <= 0:
+                            raise TimeoutError("timed out")
+                        self.settimeout(rem)
+                    else:
+                        self.settimeout(None)
+                    return _orig.orig_socket_accept(self)
+                if deadline_ns is not None and sched.virtual_time_ns >= deadline_ns:
+                    raise TimeoutError("timed out")
+                sched.selector_yield(loc=loc, step_ns=1_000_000)
+    finally:
+        try:
+            self.settimeout(orig_timeout)
+        except OSError:
+            pass
+
+
 def _patched_create_connection(
     address: tuple[str, int],
     timeout: Any = _orig.orig_socket_global_default_timeout,
     source_address: tuple[str, int] | None = None,
-    *,
-    all_errors: bool = False,
+    **kwargs: Any,
 ) -> Any:
     sched = get_active_scheduler()
     if sched is None or not sched.external_io_enabled:
         return _orig.orig_create_connection(
-            address, timeout=timeout, source_address=source_address, all_errors=all_errors
+            address, timeout=timeout, source_address=source_address, **kwargs
         )
     host, port = _extract_host_port(address)
     sched.on_external_net_connect(host=host, port=port, loc=_external_caller_loc(sched))
@@ -1085,7 +1132,7 @@ def _patched_create_connection(
     _IN_CREATE_CONNECTION.add(ident)
     try:
         return _orig.orig_create_connection(
-            address, timeout=timeout, source_address=source_address, all_errors=all_errors
+            address, timeout=timeout, source_address=source_address, **kwargs
         )
     finally:
         _IN_CREATE_CONNECTION.discard(ident)
@@ -1259,6 +1306,7 @@ def install_patches(
 
     # socket & subprocess
     socket.socket.connect = _patched_socket_connect  # type: ignore[method-assign]
+    socket.socket.accept = _patched_socket_accept  # type: ignore[method-assign]
     socket.create_connection = _patched_create_connection  # type: ignore[assignment]
     subprocess.Popen = _RewindPopen  # type: ignore[misc]
 
@@ -1268,6 +1316,77 @@ def install_patches(
         os.process_cpu_count = _rewind_process_cpu_count
     for sel_cls, orig_select in _orig.orig_selector_selects.items():
         sel_cls.select = _make_patched_selector_select(orig_select)
+
+
+def uninstall_patches() -> None:
+    """Restore original stdlib primitives previously patched by install_patches()."""
+    global _PATCHED
+    if not _PATCHED:
+        return
+    _PATCHED = False
+
+    # threading
+    threading.Thread = _orig.orig_Thread  # type: ignore[misc]
+    threading.Timer = _orig.orig_Timer  # type: ignore[misc]
+    threading.Lock = _orig.orig_Lock  # type: ignore[misc]
+    threading.RLock = _orig.orig_RLock  # type: ignore[misc]
+    threading.Condition = _orig.orig_Condition  # type: ignore[misc]
+    threading.Semaphore = _orig.orig_Semaphore  # type: ignore[misc]
+    threading.BoundedSemaphore = _orig.orig_BoundedSemaphore  # type: ignore[misc]
+    threading.Event = _orig.orig_stdlib_Event  # type: ignore[misc]
+    threading.Barrier = _orig.orig_Barrier  # type: ignore[misc]
+
+    # queue
+    queue.Queue = _orig.orig_Queue  # type: ignore[misc]
+    queue.LifoQueue = _orig.orig_LifoQueue  # type: ignore[misc]
+    queue.PriorityQueue = _orig.orig_PriorityQueue  # type: ignore[misc]
+    queue.SimpleQueue = _orig.orig_SimpleQueue  # type: ignore[misc]
+    queue.time = _orig.orig_queue_time  # type: ignore[attr-defined]
+
+    # concurrent.futures
+    concurrent.futures.thread.threading = _orig.orig_cf_thread_threading  # type: ignore[attr-defined]
+    concurrent.futures.thread.queue = _orig.orig_cf_thread_queue  # type: ignore[attr-defined]
+    concurrent.futures.thread._global_shutdown_lock = _orig.orig_cf_global_shutdown_lock  # type: ignore[attr-defined]
+    concurrent.futures._base.threading = _orig.orig_cf_base_threading  # type: ignore[attr-defined]
+    concurrent.futures._base.Future.__init__ = _orig.orig_Future_init  # type: ignore[method-assign]
+    concurrent.futures._base.Future.__hash__ = _orig.orig_Future_hash  # type: ignore[method-assign]
+    concurrent.futures._base._AcquireFutures.__init__ = _orig.orig_AcquireFutures_init  # type: ignore[method-assign]
+
+    # time
+    time.sleep = _orig.orig_sleep
+    time.monotonic = _orig.orig_monotonic
+    time.monotonic_ns = _orig.orig_monotonic_ns
+    time.perf_counter = _orig.orig_perf_counter
+    time.perf_counter_ns = _orig.orig_perf_counter_ns
+    time.time = _orig.orig_time
+    time.time_ns = _orig.orig_time_ns
+
+    # random
+    random.Random.__init__ = _orig.orig_Random_init  # type: ignore[method-assign]
+    random._inst = _orig.orig_random_inst  # type: ignore[attr-defined]
+    for name, func in _orig.orig_random_funcs.items():
+        setattr(random, name, func)
+
+    # uuid & secrets
+    uuid.uuid4 = _orig.orig_uuid4
+    secrets.token_bytes = _orig.orig_secrets_token_bytes
+    secrets.token_hex = _orig.orig_secrets_token_hex
+    secrets.token_urlsafe = _orig.orig_secrets_token_urlsafe
+    secrets.randbelow = _orig.orig_secrets_randbelow
+    secrets.choice = _orig.orig_secrets_choice
+
+    # socket & subprocess
+    socket.socket.connect = _orig.orig_socket_connect  # type: ignore[method-assign]
+    socket.socket.accept = _orig.orig_socket_accept  # type: ignore[method-assign]
+    socket.create_connection = _orig.orig_create_connection  # type: ignore[assignment]
+    subprocess.Popen = _orig.orig_Popen  # type: ignore[misc]
+
+    # os CPU count & selectors
+    os.cpu_count = _orig.orig_cpu_count
+    if _orig.orig_process_cpu_count is not None:
+        os.process_cpu_count = _orig.orig_process_cpu_count
+    for sel_cls, orig_select in _orig.orig_selector_selects.items():
+        sel_cls.select = orig_select
 
 
 def is_patched() -> bool:

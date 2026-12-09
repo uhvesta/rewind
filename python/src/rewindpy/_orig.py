@@ -25,6 +25,7 @@ orig_Condition = _threading.Condition
 orig_Semaphore = _threading.Semaphore
 orig_BoundedSemaphore = _threading.BoundedSemaphore
 orig_Barrier = _threading.Barrier
+orig_stdlib_Event = _threading.Event
 orig_current_thread = _threading.current_thread
 orig_get_ident = _raw_thread.get_ident
 orig_get_native_id = _threading.get_native_id
@@ -91,6 +92,9 @@ orig_queue_time = getattr(_queue, "time", _time.monotonic)
 # Original concurrent.futures
 orig_ThreadPoolExecutor = concurrent.futures.ThreadPoolExecutor
 orig_cf_ThreadPoolExecutor = concurrent.futures.thread.ThreadPoolExecutor
+orig_cf_thread_threading = concurrent.futures.thread.threading
+orig_cf_thread_queue = concurrent.futures.thread.queue
+orig_cf_base_threading = concurrent.futures._base.threading
 orig_cf_global_shutdown_lock = concurrent.futures.thread._global_shutdown_lock
 orig_Future_init = concurrent.futures._base.Future.__init__
 orig_Future_hash = concurrent.futures._base.Future.__hash__
@@ -139,6 +143,7 @@ orig_secrets_choice = _secrets.choice
 
 # Original socket / subprocess / os / selectors
 orig_socket_connect = _socket.socket.connect
+orig_socket_accept = _socket.socket.accept
 orig_create_connection = _socket.create_connection
 orig_socket_global_default_timeout = _socket._GLOBAL_DEFAULT_TIMEOUT  # type: ignore[attr-defined]
 orig_Popen = _subprocess.Popen

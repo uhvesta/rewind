@@ -1,10 +1,11 @@
-"""PEP 669 sys.monitoring preemption and unmanaged-thread detection."""
+"""PEP 669 sys.monitoring and sys.settrace preemption and unmanaged-thread detection."""
 
 from __future__ import annotations
 
 import os
 import sys
 import sysconfig
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,7 @@ _STDLIB_DIRS = tuple(
 
 
 class RewindMonitor:
-    """Installs PEP 669 LINE or INSTRUCTION hooks with DISABLE fast-path for framework/stdlib code."""
+    """Installs PEP 669 LINE/INSTRUCTION hooks (3.12+) or sys.settrace fallback (3.10-3.11)."""
 
     def __init__(
         self,
@@ -34,12 +35,15 @@ class RewindMonitor:
         granularity: str = "full",
         include_paths: list[str | Path] | None = None,
         project_root: str | Path | None = None,
+        force_settrace: bool = False,
     ) -> None:
         self.scheduler = scheduler
         self.preempt_on = preempt_on
         self.granularity = str(granularity or "full").strip().lower()
         self.project_root = os.path.abspath(os.fspath(project_root)) if project_root else None
         self.include_paths = tuple(os.path.abspath(os.fspath(p)) for p in (include_paths or ()))
+        self._force_settrace = bool(force_settrace)
+        self._use_settrace = False
         self._tool_id: int | None = None
         self._event_flag: int = 0
         self._ignored_file_cache: dict[str, bool] = {}
@@ -110,6 +114,29 @@ class RewindMonitor:
                 return line
         return int(getattr(code, "co_firstlineno", 0) or 0)
 
+    def _handle_step_event(
+        self,
+        *,
+        filename: str,
+        line_number: int,
+        func_name: str,
+        op: str,
+        ident: int,
+    ) -> None:
+        self._in_callback.add(ident)
+        try:
+            if not self.scheduler.is_managed_os_thread(ident):
+                self.scheduler.report_unmanaged_thread(ident, filename, line_number, func_name)
+                raise RewindAbortError()
+
+            if self.scheduler.live_thread_count <= 1:
+                return
+
+            loc = self._format_loc(filename, line_number)
+            self.scheduler.yield_point(op=op, loc=loc, kind="STEP")
+        finally:
+            self._in_callback.discard(ident)
+
     def _on_line(self, code: Any, line_number: int) -> Any:
         filename = code.co_filename
         if self._is_ignored_file(filename):
@@ -125,20 +152,14 @@ class RewindMonitor:
         if self.scheduler._sched_lock_owner_tid == ident:
             return None
 
-        self._in_callback.add(ident)
-        try:
-            if not self.scheduler.is_managed_os_thread(ident):
-                self.scheduler.report_unmanaged_thread(ident, filename, line_number, code.co_name)
-                raise RewindAbortError()
-
-            if self.scheduler.live_thread_count <= 1:
-                return None
-
-            loc = self._format_loc(filename, line_number)
-            self.scheduler.yield_point(op="line", loc=loc, kind="STEP")
-            return None
-        finally:
-            self._in_callback.discard(ident)
+        self._handle_step_event(
+            filename=filename,
+            line_number=line_number,
+            func_name=code.co_name,
+            op="line",
+            ident=ident,
+        )
+        return None
 
     def _on_instruction(self, code: Any, instruction_offset: int) -> Any:
         filename = code.co_filename
@@ -155,25 +176,53 @@ class RewindMonitor:
         if self.scheduler._sched_lock_owner_tid == ident:
             return None
 
-        self._in_callback.add(ident)
-        try:
-            line_number = self._offset_to_line(code, instruction_offset)
-            if not self.scheduler.is_managed_os_thread(ident):
-                self.scheduler.report_unmanaged_thread(ident, filename, line_number, code.co_name)
-                raise RewindAbortError()
+        line_number = self._offset_to_line(code, instruction_offset)
+        self._handle_step_event(
+            filename=filename,
+            line_number=line_number,
+            func_name=code.co_name,
+            op="instr",
+            ident=ident,
+        )
+        return None
 
-            if self.scheduler.live_thread_count <= 1:
-                return None
-
-            loc = self._format_loc(filename, line_number)
-            self.scheduler.yield_point(op="instr", loc=loc, kind="STEP")
+    def _trace_dispatch(self, frame: Any, event: str, arg: Any) -> Any:
+        if not self._use_settrace or event != "call":
             return None
-        finally:
-            self._in_callback.discard(ident)
+        filename = frame.f_code.co_filename
+        if self._is_ignored_file(filename):
+            return None
+        ident = _orig.orig_get_ident()
+        if ident == self.scheduler.watchdog_ident:
+            return None
+        return self._trace_local
 
-    def start(self) -> None:
-        if self.granularity == "sync":
-            return
+    def _trace_local(self, frame: Any, event: str, arg: Any) -> Any:
+        if not self._use_settrace:
+            return None
+        if event != "line":
+            return self._trace_local
+        code = frame.f_code
+        filename = code.co_filename
+        if self._is_ignored_file(filename):
+            return None
+        ident = _orig.orig_get_ident()
+        if ident in self._in_callback:
+            return self._trace_local
+        if ident == self.scheduler.watchdog_ident:
+            return None
+        if self.scheduler._sched_lock_owner_tid == ident:
+            return self._trace_local
+        self._handle_step_event(
+            filename=filename,
+            line_number=frame.f_lineno,
+            func_name=code.co_name,
+            op="line",
+            ident=ident,
+        )
+        return self._trace_local
+
+    def _start_monitoring(self) -> None:
         m = sys.monitoring
         chosen_id: int | None = None
         for candidate in (4, 5, 3, 2, 1, 0):
@@ -197,7 +246,27 @@ class RewindMonitor:
         m.set_events(chosen_id, self._event_flag)
         m.restart_events()
 
+    def _start_settrace(self) -> None:
+        self._use_settrace = True
+        threading.settrace(self._trace_dispatch)
+        sys.settrace(self._trace_dispatch)
+
+    def start(self) -> None:
+        if self.granularity == "sync":
+            return
+        if not self._force_settrace and hasattr(sys, "monitoring"):
+            self._start_monitoring()
+        else:
+            self._start_settrace()
+
     def stop(self) -> None:
+        if self._use_settrace:
+            self._use_settrace = False
+            try:
+                sys.settrace(None)
+            finally:
+                threading.settrace(None)
+
         if self._tool_id is None:
             return
         m = sys.monitoring

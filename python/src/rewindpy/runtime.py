@@ -19,10 +19,10 @@ class RewindUnsupportedPythonError(RuntimeError):
 
 
 def ensure_supported_python() -> None:
-    """Verify CPython >= 3.12 with GIL enabled; refuse free-threaded builds cleanly."""
-    if sys.version_info < (3, 12):
+    """Verify CPython >= 3.10 with GIL enabled; refuse free-threaded builds cleanly."""
+    if sys.version_info < (3, 10):
         raise RewindUnsupportedPythonError(
-            f"rewindpy requires CPython >= 3.12, got {sys.version_info.major}.{sys.version_info.minor}"
+            f"rewindpy requires CPython >= 3.10, got {sys.version_info[0]}.{sys.version_info[1]}"
         )
     py_gil_disabled = sysconfig.get_config_var("Py_GIL_DISABLED")
     is_gil_enabled = getattr(sys, "_is_gil_enabled", lambda: True)()

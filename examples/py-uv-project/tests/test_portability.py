@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import datetime
 import gc
 import json
 import os
@@ -15,13 +16,16 @@ import sys
 import threading
 import time
 import unittest
+import weakref
 from pathlib import Path
 
 import pytest
 
-from rewindpy._orig import orig_cpu_count, orig_monotonic, orig_sleep
+from rewindpy._orig import orig_cpu_count, orig_get_ident, orig_monotonic, orig_sleep, orig_socket_accept
+from rewindpy.monitor import RewindMonitor
+from rewindpy.patch import install_patches, uninstall_patches
 from rewindpy.protocol import WorkerConfig, read_worker_config
-from rewindpy.runtime import RewindSession
+from rewindpy.runtime import RewindSession, RewindUnsupportedPythonError, ensure_supported_python
 from rewindpy.scheduler import get_active_scheduler
 from rewindpy.worker import _build_target_callable
 
@@ -849,3 +853,278 @@ def test_time_polling_progress_and_reset(tmp_path: Path) -> None:
     assert r1.virtual_time_ns == r2.virtual_time_ns
     assert r1.event_hash == r2.event_hash
     assert len(observed) == 2 and observed[0] == observed[1]
+
+
+def test_settrace_fallback_monitor_backend_and_python310_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if get_active_scheduler() is not None:
+        pytest.skip("Already inside active RewindSession")
+
+    # Python 3.10 is accepted; 3.9 is refused.
+    monkeypatch.setattr(sys, "version_info", (3, 10, 0, "final", 0))
+    ensure_supported_python()
+    monkeypatch.setattr(sys, "version_info", (3, 9, 0, "final", 0))
+    with pytest.raises(RewindUnsupportedPythonError, match="3.10"):
+        ensure_supported_python()
+    monkeypatch.undo()
+
+    project_root = Path(__file__).resolve().parent.parent
+    run_dir = tmp_path / "settrace-monitor"
+
+    def exercise_settrace() -> None:
+        sched = get_active_scheduler()
+        assert sched is not None
+
+        # granularity="sync" skips tracing even with force_settrace=True
+        sync_mon = RewindMonitor(
+            sched,
+            granularity="sync",
+            include_paths=[Path(__file__).resolve().parent],
+            project_root=project_root,
+            force_settrace=True,
+        )
+        sync_mon.start()
+        assert sys.gettrace() is None
+        assert threading.gettrace() is None
+        sync_mon.stop()
+
+        mon = RewindMonitor(
+            sched,
+            granularity="full",
+            include_paths=[Path(__file__).resolve().parent],
+            project_root=project_root,
+            force_settrace=True,
+        )
+        mon.start()
+        assert sys.gettrace() is not None
+        assert threading.gettrace() is not None
+        try:
+            shared: list[int] = []
+
+            def worker(val: int) -> None:
+                a = val + 1
+                b = a * 2
+                shared.append(b)
+
+            t1 = threading.Thread(target=worker, args=(1,))
+            t2 = threading.Thread(target=worker, args=(2,))
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+            assert sorted(shared) == [4, 6]
+        finally:
+            mon.stop()
+            assert sys.gettrace() is None
+            assert threading.gettrace() is None
+
+    res = RewindSession(
+        run_dir=run_dir,
+        mode="run",
+        strategy="pct",
+        seed=3,
+        granularity="sync",
+        include_paths=[Path(__file__).resolve().parent],
+        project_root=project_root,
+        unmanaged_block_ms=1000,
+    ).run(exercise_settrace)
+    assert res.status == "pass", f"settrace monitor backend failed: {res.failure}"
+
+    events = [
+        json.loads(line)
+        for line in (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert any(ev["kind"] == "STEP" and ev["op"] == "line" for ev in events)
+
+
+def test_weakref_finalize_reentrant_sched_lock_and_post_run_no_deadlock_or_abort(tmp_path: Path) -> None:
+    if get_active_scheduler() is not None:
+        pytest.skip("Already inside active RewindSession")
+
+    project_root = Path(__file__).resolve().parent.parent
+    reentrant_runs = [0]
+    post_run_ok = [False]
+    lock = threading.Lock()
+    rlock = threading.RLock()
+    cond = threading.Condition(rlock)
+    ev = threading.Event()
+
+    class _TrackedObj:
+        pass
+
+    def _finalizer_cb() -> None:
+        reentrant_runs[0] += 1
+        with lock:
+            pass
+        with rlock:
+            with rlock:
+                cond.notify()
+        ev.set()
+        ev.clear()
+        _ = ev.wait(timeout=0.001)
+
+    sess_ref: list[RewindSession] = []
+
+    def workload() -> None:
+        sched = get_active_scheduler()
+        assert sched is not None
+
+        def on_gc(phase: str, _info: dict[str, object]) -> None:
+            if phase == "start" and sched._sched_lock_owner_tid == orig_get_ident():
+                _finalizer_cb()
+
+        old_thresh = gc.get_threshold()
+        gc.callbacks.append(on_gc)
+        try:
+            gc.set_threshold(1, 1, 1)
+            obj = _TrackedObj()
+            weakref.finalize(obj, _finalizer_cb)
+            del obj
+
+            def worker() -> None:
+                for _ in range(15):
+                    with lock:
+                        _ = {"payload": list(range(10))}
+
+            t = threading.Thread(target=worker)
+            t.start()
+            with lock:
+                _ = {"main": list(range(10))}
+            t.join()
+            gc.collect()
+        finally:
+            gc.set_threshold(*old_thresh)
+            if on_gc in gc.callbacks:
+                gc.callbacks.remove(on_gc)
+
+    sess = RewindSession(
+        run_dir=tmp_path / "weakref-finalize",
+        mode="run",
+        seed=0,
+        include_paths=[Path(__file__).resolve().parent],
+        project_root=project_root,
+        unmanaged_block_ms=1000,
+    )
+    sess_ref.append(sess)
+    res = sess.run(workload)
+    assert res.status == "pass", f"weakref.finalize re-entrancy failed: {res.failure}"
+    assert reentrant_runs[0] > 0
+
+    # Post-run calls on finished scheduler must no-op cleanly without RewindAbortError
+    sched = sess.scheduler
+    assert sched is not None
+    assert sched.finished is True
+    assert sched.active is False
+    assert sched.lock_acquire(lock, is_reentrant=False) is True
+    sched.lock_release(lock, is_reentrant=False)
+    assert sched.lock_acquire(rlock, is_reentrant=True) is True
+    sched.lock_release(rlock, is_reentrant=True)
+    assert sched.cond_wait(cond, rlock, timeout=0.01) is False
+    sched.cond_notify(cond)
+    sched.event_set(ev)
+    sched.event_clear(ev)
+    assert sched.event_wait(ev, timeout=0.01) is False
+    post_run_ok[0] = True
+    assert post_run_ok[0]
+
+
+def test_lock_and_rlock_module_is_underscore_thread() -> None:
+    install_patches()
+    assert threading.Lock().__class__.__module__ == "_thread"
+    assert threading.RLock().__class__.__module__ == "_thread"
+
+
+def test_virtual_wall_epoch_is_2025_or_later(tmp_path: Path) -> None:
+    if get_active_scheduler() is not None:
+        pytest.skip("Already inside active RewindSession")
+
+    project_root = Path(__file__).resolve().parent.parent
+    observed_year: list[int] = []
+    observed_time: list[float] = []
+
+    def check_date() -> None:
+        observed_year.append(datetime.date.today().year)
+        observed_time.append(time.time())
+
+    res = RewindSession(
+        run_dir=tmp_path / "wall-epoch",
+        mode="run",
+        seed=1,
+        include_paths=[Path(__file__).resolve().parent],
+        project_root=project_root,
+    ).run(check_date)
+    assert res.status == "pass", f"wall epoch check failed: {res.failure}"
+    assert observed_year and observed_year[0] >= 2025
+    assert observed_time and observed_time[0] >= 1_770_000_000.0
+
+
+def test_cooperative_socket_accept_and_uninstall_patches(tmp_path: Path) -> None:
+    if get_active_scheduler() is not None:
+        pytest.skip("Already inside active RewindSession")
+
+    project_root = Path(__file__).resolve().parent.parent
+
+    def exercise_accept() -> None:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        srv.settimeout(2.0)
+        port = int(srv.getsockname()[1])
+        received: list[bytes] = []
+        try:
+            def client() -> None:
+                time.sleep(0.01)
+                with socket.create_connection(("127.0.0.1", port), timeout=2.0) as cli:
+                    cli.sendall(b"hello-accept")
+
+            t = threading.Thread(target=client)
+            t.start()
+            conn, _ = srv.accept()
+            assert srv.gettimeout() == pytest.approx(2.0)
+            try:
+                received.append(conn.recv(32))
+            finally:
+                conn.close()
+            t.join(timeout=2.0)
+            assert not t.is_alive()
+            assert received == [b"hello-accept"]
+
+            # Virtual timeout on accept() with another live thread raises TimeoutError
+            done = threading.Event()
+
+            def idle_waiter() -> None:
+                done.wait(timeout=1.0)
+
+            idle = threading.Thread(target=idle_waiter)
+            idle.start()
+            try:
+                srv.settimeout(0.005)
+                with pytest.raises(TimeoutError):
+                    srv.accept()
+                assert srv.gettimeout() == pytest.approx(0.005)
+            finally:
+                done.set()
+                idle.join(timeout=2.0)
+        finally:
+            srv.close()
+
+    res = RewindSession(
+        run_dir=tmp_path / "socket-accept",
+        mode="run",
+        strategy="pct",
+        seed=2,
+        include_paths=[Path(__file__).resolve().parent],
+        project_root=project_root,
+        unmanaged_block_ms=1000,
+    ).run(exercise_accept)
+    assert res.status == "pass", f"Cooperative socket.accept failed: {res.failure}"
+
+    install_patches()
+    assert socket.socket.accept is not orig_socket_accept
+    uninstall_patches()
+    try:
+        assert socket.socket.accept is orig_socket_accept
+    finally:
+        install_patches()
