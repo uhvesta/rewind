@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug)]
 pub struct PythonWorker {
     pub python_exe: PathBuf,
+    pub venv_dir: Option<PathBuf>,
     pub project_root: PathBuf,
     pub pythonpath_entries: Vec<PathBuf>,
 }
@@ -57,6 +58,26 @@ impl WorkerAdapter for PythonWorker {
         if !pythonpath.is_empty() {
             env_vars.push(("PYTHONPATH".to_string(), pythonpath));
         }
+        if let Some(ref venv) = self.venv_dir {
+            env_vars.push((
+                "VIRTUAL_ENV".to_string(),
+                venv.to_string_lossy().into_owned(),
+            ));
+            let bin_dir = if venv.join("bin").is_dir() {
+                venv.join("bin")
+            } else {
+                venv.join("Scripts")
+            };
+            if bin_dir.is_dir() {
+                let mut paths = vec![bin_dir];
+                if let Some(existing) = env::var_os("PATH") {
+                    paths.extend(env::split_paths(&existing));
+                }
+                if let Ok(joined) = env::join_paths(paths) {
+                    env_vars.push(("PATH".to_string(), joined.to_string_lossy().into_owned()));
+                }
+            }
+        }
 
         Ok(WorkerCommand {
             program: self.python_exe.to_string_lossy().into_owned(),
@@ -77,6 +98,7 @@ mod tests {
     fn python_worker_sets_pythonhashseed_and_module_invocation() {
         let worker = PythonWorker {
             python_exe: PathBuf::from("/tmp/.venv/bin/python"),
+            venv_dir: Some(PathBuf::from("/tmp/.venv")),
             project_root: PathBuf::from("/tmp/proj"),
             pythonpath_entries: vec![PathBuf::from("/tmp/proj"), PathBuf::from("/tmp/repo/python/src")],
         };

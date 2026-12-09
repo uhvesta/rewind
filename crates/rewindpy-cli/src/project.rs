@@ -31,6 +31,7 @@ impl PreemptOn {
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct RewindPyToolConfig {
     pub python: Option<String>,
+    pub venv: Option<String>,
     pub runner: Option<String>,
     pub preempt_on: Option<String>,
     pub target: Option<String>,
@@ -51,6 +52,7 @@ pub struct DiscoveredPyProject {
     pub project_root: PathBuf,
     pub tool_config: RewindPyToolConfig,
     pub python_exe: PathBuf,
+    pub venv_dir: Option<PathBuf>,
     pub python_version: String,
     pub pythonpath_entries: Vec<PathBuf>,
 }
@@ -124,13 +126,60 @@ pub fn find_repo_python_src(project_root: &Path) -> Option<PathBuf> {
     None
 }
 
+fn resolve_venv_python(venv_path: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
+    if !venv_path.exists() {
+        bail!(
+            "virtualenv path does not exist: {}",
+            venv_path.display()
+        );
+    }
+    if venv_path.is_file() {
+        let inferred_venv = venv_path
+            .parent()
+            .and_then(|bin_dir| {
+                let name = bin_dir.file_name().and_then(|s| s.to_str())?;
+                if name == "bin" || name.eq_ignore_ascii_case("scripts") {
+                    bin_dir.parent().map(Path::to_path_buf)
+                } else {
+                    None
+                }
+            });
+        return Ok((venv_path.to_path_buf(), inferred_venv));
+    }
+    if venv_path.is_dir() {
+        for rel in ["bin/python", "bin/python3", "Scripts/python.exe"] {
+            let cand = venv_path.join(rel);
+            if cand.is_file() {
+                return Ok((cand, Some(venv_path.to_path_buf())));
+            }
+        }
+        bail!(
+            "could not find python executable inside virtualenv {} (checked bin/python, bin/python3, Scripts/python.exe)",
+            venv_path.display()
+        );
+    }
+    bail!(
+        "virtualenv path is neither a directory nor a file: {}",
+        venv_path.display()
+    )
+}
+
 pub fn discover_python_executable(
     cli_python: Option<&Path>,
+    cli_venv: Option<&Path>,
     project_root: &Path,
     tool_cfg: &RewindPyToolConfig,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Option<PathBuf>)> {
     if let Some(p) = cli_python {
-        return Ok(p.to_path_buf());
+        return Ok((p.to_path_buf(), cli_venv.map(Path::to_path_buf)));
+    }
+    if let Some(venv) = cli_venv {
+        return resolve_venv_python(venv);
+    }
+    if let Ok(env_venv) = env::var("REWIND_VENV") {
+        if !env_venv.trim().is_empty() {
+            return resolve_venv_python(Path::new(&env_venv));
+        }
     }
     if let Some(ref cfg_py) = tool_cfg.python {
         let p = PathBuf::from(cfg_py);
@@ -140,28 +189,42 @@ pub fn discover_python_executable(
             p
         };
         if resolved.exists() {
-            return Ok(resolved);
+            return Ok((resolved, None));
+        }
+    }
+    if let Some(ref cfg_venv) = tool_cfg.venv {
+        let p = PathBuf::from(cfg_venv);
+        let resolved = if p.is_relative() {
+            project_root.join(p)
+        } else {
+            p
+        };
+        if resolved.exists() {
+            return resolve_venv_python(&resolved);
         }
     }
     for rel in [".venv/bin/python", ".venv/bin/python3", ".venv/Scripts/python.exe"] {
         let cand = project_root.join(rel);
         if cand.is_file() {
-            return Ok(cand);
+            return Ok((cand, Some(project_root.join(".venv"))));
         }
     }
     if let Ok(venv) = env::var("VIRTUAL_ENV") {
-        let cand = PathBuf::from(venv).join("bin").join("python");
-        if cand.is_file() {
-            return Ok(cand);
+        let venv_path = PathBuf::from(venv);
+        for rel in ["bin/python", "bin/python3", "Scripts/python.exe"] {
+            let cand = venv_path.join(rel);
+            if cand.is_file() {
+                return Ok((cand, Some(venv_path)));
+            }
         }
     }
     for name in ["python3", "python"] {
         if let Some(found) = find_on_path(name) {
-            return Ok(found);
+            return Ok((found, None));
         }
     }
     bail!(
-        "could not locate a Python interpreter (checked --python, .venv/bin/python, VIRTUAL_ENV, PATH)"
+        "could not locate a Python interpreter (checked --python, --venv, REWIND_VENV, pyproject.toml, .venv, VIRTUAL_ENV, PATH)"
     )
 }
 
@@ -201,6 +264,7 @@ pub fn query_python_version_and_rewindpy(python_exe: &Path) -> Result<(String, b
 
 pub fn discover_project(
     cli_python: Option<&Path>,
+    cli_venv: Option<&Path>,
     target_hint: Option<&str>,
 ) -> Result<DiscoveredPyProject> {
     let cwd = env::current_dir().context("failed to determine current working directory")?;
@@ -212,7 +276,8 @@ pub fn discover_project(
         RewindPyToolConfig::default()
     };
 
-    let python_exe = discover_python_executable(cli_python, &project_root, &tool_config)?;
+    let (python_exe, venv_dir) =
+        discover_python_executable(cli_python, cli_venv, &project_root, &tool_config)?;
     let (python_version, has_rewindpy) = query_python_version_and_rewindpy(&python_exe)?;
 
     let mut pythonpath_entries = vec![project_root.clone()];
@@ -226,6 +291,7 @@ pub fn discover_project(
         project_root,
         tool_config,
         python_exe,
+        venv_dir,
         python_version,
         pythonpath_entries,
     })
@@ -267,5 +333,48 @@ pub fn classify_target_kind(
         "pytest".to_string()
     } else {
         "script".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn explicit_venv_dir_resolves_bin_python_and_sets_venv_dir() {
+        let dir = env::temp_dir().join(format!("rewindpy-venv-test-{}", std::process::id()));
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let py = bin.join("python");
+        fs::write(&py, "#!/bin/sh\n").unwrap();
+
+        let (exe, venv_dir) = discover_python_executable(
+            None,
+            Some(&dir),
+            &dir,
+            &RewindPyToolConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(exe, py);
+        assert_eq!(venv_dir.as_deref(), Some(dir.as_path()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_explicit_venv_returns_clear_error() {
+        let missing = env::temp_dir().join("rewindpy-nonexistent-venv-999999");
+        let err = discover_python_executable(
+            None,
+            Some(&missing),
+            Path::new("."),
+            &RewindPyToolConfig::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("virtualenv path does not exist"),
+            "unexpected error: {err}"
+        );
     }
 }

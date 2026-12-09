@@ -212,6 +212,7 @@ pub fn infer_check_runtime(
         return RuntimeKind::Jvm;
     }
     if python.python.is_some()
+        || python.venv.is_some()
         || !matches!(python.runner, rewindpy_cli::project::RunnerMode::Auto)
         || !matches!(python.preempt_on, rewindpy_cli::project::PreemptOn::Line)
     {

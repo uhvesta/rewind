@@ -16,8 +16,13 @@ use worker::PythonWorker;
 
 #[derive(Clone, Debug, Args)]
 pub struct PythonCliExtra {
+    /// Explicit path to a Python interpreter executable.
     #[arg(long, global = true, value_name = "PATH")]
     pub python: Option<PathBuf>,
+
+    /// Explicit path to a Python virtualenv directory (e.g. `.venv` or `/path/to/venv`).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub venv: Option<PathBuf>,
 
     #[arg(long, global = true, value_enum, default_value_t = RunnerMode::Auto)]
     pub runner: RunnerMode,
@@ -30,6 +35,7 @@ impl Default for PythonCliExtra {
     fn default() -> Self {
         Self {
             python: None,
+            venv: None,
             runner: RunnerMode::Auto,
             preempt_on: PreemptOn::Line,
         }
@@ -51,7 +57,11 @@ impl CliBackend for PythonBackend {
         timeout_virtual_ns: u64,
     ) -> Result<ResolvedRunContext> {
         let hint = args.target.first().map(|s| s.as_str());
-        let proj = discover_project(self.extra.python.as_deref(), hint)?;
+        let proj = discover_project(
+            self.extra.python.as_deref(),
+            self.extra.venv.as_deref(),
+            hint,
+        )?;
 
         let target = if args.target.is_empty() {
             proj.tool_config
@@ -88,6 +98,7 @@ impl CliBackend for PythonBackend {
 
         let adapter = PythonWorker {
             python_exe: proj.python_exe,
+            venv_dir: proj.venv_dir,
             project_root: proj.project_root,
             pythonpath_entries: proj.pythonpath_entries,
         };
@@ -110,7 +121,11 @@ impl CliBackend for PythonBackend {
         &self,
         record: &RunRecord,
     ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
-        let proj = discover_project(self.extra.python.as_deref(), Some(&record.target))?;
+        let proj = discover_project(
+            self.extra.python.as_deref(),
+            self.extra.venv.as_deref(),
+            Some(&record.target),
+        )?;
         let target_kind = classify_target_kind(
             self.extra.runner,
             &proj.tool_config,
@@ -119,7 +134,7 @@ impl CliBackend for PythonBackend {
         );
         let preempt_on = self.extra.preempt_on.as_str().to_string();
 
-        let python_exe = if self.extra.python.is_none() {
+        let python_exe = if self.extra.python.is_none() && self.extra.venv.is_none() {
             if let Some(cmd_py) = record.command.first() {
                 let p = PathBuf::from(cmd_py);
                 if p.is_file() {
@@ -136,6 +151,7 @@ impl CliBackend for PythonBackend {
 
         let adapter = PythonWorker {
             python_exe,
+            venv_dir: proj.venv_dir,
             project_root: proj.project_root,
             pythonpath_entries: proj.pythonpath_entries,
         };
