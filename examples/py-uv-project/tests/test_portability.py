@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import concurrent.futures
+import gc
 import json
 import os
+import queue
 import selectors
 import shutil
 import socket
@@ -459,3 +461,391 @@ async def test_async_fn() -> None:
     )
     async_fn, _ = _build_target_callable(async_cfg, tmp_path)
     assert async_fn.__name__ == "run_pytest_node"
+
+
+def test_gc_callback_reentrant_sched_lock_no_deadlock(tmp_path: Path) -> None:
+    if get_active_scheduler() is not None:
+        pytest.skip("Already inside active RewindSession")
+
+    project_root = Path(__file__).resolve().parent.parent
+    gc_reads: list[tuple[int, int]] = []
+    ev = threading.Event()
+
+    def on_gc(phase: str, info: dict[str, object]) -> None:
+        if phase == "start":
+            gc_reads.append((time.monotonic_ns(), time.time_ns()))
+            _ = ev.is_set()
+
+    def workload() -> None:
+        def worker() -> None:
+            for i in range(30):
+                _ = {"k": i, "items": list(range(10))}
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join()
+
+    old_thresholds = gc.get_threshold()
+    gc.callbacks.append(on_gc)
+    try:
+        gc.set_threshold(1, 1, 1)
+        res = RewindSession(
+            run_dir=tmp_path / "gc-reentrant",
+            mode="run",
+            seed=0,
+            include_paths=[Path(__file__).resolve().parent],
+            project_root=project_root,
+            unmanaged_block_ms=1000,
+        ).run(workload)
+    finally:
+        gc.set_threshold(*old_thresholds)
+        if on_gc in gc.callbacks:
+            gc.callbacks.remove(on_gc)
+
+    assert res.status == "pass", f"GC callback re-entrancy failed: {res.failure}"
+    assert len(gc_reads) > 0
+
+
+def test_pct_anti_starvation_and_selector_yield_demotion(tmp_path: Path) -> None:
+    if get_active_scheduler() is not None:
+        pytest.skip("Already inside active RewindSession")
+
+    project_root = Path(__file__).resolve().parent.parent
+
+    # 1. Spin loop under PCT must yield to T0 after consecutive_steps >= 64
+    for seed in range(6):
+        def spin_case() -> None:
+            stop = threading.Event()
+            spins = 0
+
+            def spinner() -> None:
+                nonlocal spins
+                while not stop.is_set():
+                    spins += 1
+
+            t = threading.Thread(target=spinner)
+            t.start()
+            for _ in range(5):
+                _ = spins
+            stop.set()
+            t.join()
+            assert stop.is_set()
+
+        res = RewindSession(
+            run_dir=tmp_path / f"pct-antistarve-{seed}",
+            mode="run",
+            strategy="pct",
+            seed=seed,
+            depth=2,
+            max_steps=4000,
+            include_paths=[Path(__file__).resolve().parent],
+            project_root=project_root,
+            unmanaged_block_ms=1000,
+        ).run(spin_case)
+        assert res.status == "pass", f"PCT spin starvation at seed={seed}: {res.failure}"
+
+    # 2. selector.select(None) with other_runnable=True demotes PCT priority so T0 runs
+    for seed in range(6):
+        def selector_case() -> None:
+            s_read, s_write = socket.socketpair()
+            try:
+                s_read.setblocking(False)
+                received: list[bytes] = []
+
+                def poller() -> None:
+                    with selectors.DefaultSelector() as sel:
+                        sel.register(s_read, selectors.EVENT_READ)
+                        ready = sel.select(None)
+                        assert len(ready) == 1
+                        received.append(s_read.recv(16))
+
+                t = threading.Thread(target=poller)
+                t.start()
+                for _ in range(5):
+                    pass
+                s_write.sendall(b"ok")
+                t.join()
+                assert received == [b"ok"]
+            finally:
+                s_read.close()
+                s_write.close()
+
+        res = RewindSession(
+            run_dir=tmp_path / f"pct-selector-demote-{seed}",
+            mode="run",
+            strategy="pct",
+            seed=seed,
+            depth=2,
+            max_steps=4000,
+            granularity="sync",
+            include_paths=[Path(__file__).resolve().parent],
+            project_root=project_root,
+            unmanaged_block_ms=1000,
+        ).run(selector_case)
+        assert res.status == "pass", f"selector_yield demotion failed at seed={seed}: {res.failure}"
+
+
+def test_event_is_set_yields_under_sync_granularity(tmp_path: Path) -> None:
+    if get_active_scheduler() is not None:
+        pytest.skip("Already inside active RewindSession")
+
+    project_root = Path(__file__).resolve().parent.parent
+
+    def sync_event_poll() -> None:
+        started = threading.Event()
+        stop = threading.Event()
+        polls = 0
+
+        def worker() -> None:
+            nonlocal polls
+            started.set()
+            while not stop.is_set():
+                polls += 1
+
+        t = threading.Thread(target=worker)
+        t.start()
+        while not started.is_set():
+            pass
+        stop.set()
+        t.join()
+        assert polls >= 0
+
+    run_dir = tmp_path / "sync-event-is-set"
+    res = RewindSession(
+        run_dir=run_dir,
+        mode="run",
+        strategy="pct",
+        seed=1,
+        depth=2,
+        max_steps=4000,
+        granularity="sync",
+        include_paths=[Path(__file__).resolve().parent],
+        project_root=project_root,
+        unmanaged_block_ms=1000,
+    ).run(sync_event_poll)
+    assert res.status == "pass", f"event.is_set under sync granularity failed: {res.failure}"
+
+    events = [
+        json.loads(line)
+        for line in (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert any(ev["op"] == "event.is_set" for ev in events)
+
+
+def test_custom_threading_excepthook_honored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if get_active_scheduler() is not None:
+        pytest.skip("Already inside active RewindSession")
+
+    project_root = Path(__file__).resolve().parent.parent
+
+    # Default hook still fails the run
+    monkeypatch.setattr(threading, "excepthook", threading.__excepthook__)
+
+    def default_fail_case() -> None:
+        def boom() -> None:
+            raise RuntimeError("unhandled child boom")
+
+        t = threading.Thread(target=boom)
+        t.start()
+        t.join()
+
+    default_res = RewindSession(
+        run_dir=tmp_path / "excepthook-default",
+        mode="run",
+        seed=0,
+        include_paths=[Path(__file__).resolve().parent],
+        project_root=project_root,
+    ).run(default_fail_case)
+    assert default_res.status == "fail"
+    assert default_res.failure is not None
+    assert "unhandled child boom" in default_res.failure.message
+
+    # Custom hook receives ExceptHookArgs and does not fail the run
+    captured: list[threading.ExceptHookArgs] = []
+
+    def custom_hook(args: threading.ExceptHookArgs) -> None:
+        captured.append(args)
+
+    monkeypatch.setattr(threading, "excepthook", custom_hook)
+    spawned: list[threading.Thread] = []
+
+    def custom_hook_case() -> None:
+        def boom() -> None:
+            raise ValueError("handled by custom excepthook")
+
+        t = threading.Thread(target=boom, name="custom-hook-worker")
+        spawned.append(t)
+        t.start()
+        t.join()
+
+    custom_res = RewindSession(
+        run_dir=tmp_path / "excepthook-custom",
+        mode="run",
+        seed=0,
+        include_paths=[Path(__file__).resolve().parent],
+        project_root=project_root,
+    ).run(custom_hook_case)
+    assert custom_res.status == "pass", f"Custom excepthook unexpectedly failed: {custom_res.failure}"
+    assert len(captured) == 1
+    assert captured[0].exc_type is ValueError
+    assert isinstance(captured[0].exc_value, ValueError)
+    assert captured[0].thread is spawned[0]
+
+
+def test_rewind_queue_uses_queue_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if get_active_scheduler() is not None:
+        pytest.skip("Already inside active RewindSession")
+
+    project_root = Path(__file__).resolve().parent.parent
+    fake_now = [100.0]
+    calls = [0]
+
+    def fake_queue_time() -> float:
+        calls[0] += 1
+        fake_now[0] += 0.6
+        return fake_now[0]
+
+    def exercise_queue_time() -> None:
+        monkeypatch.setattr(queue, "time", fake_queue_time)
+        q: queue.Queue[int] = queue.Queue(maxsize=1)
+        with pytest.raises(queue.Empty):
+            q.get(timeout=1.0)
+        q.put(1)
+        with pytest.raises(queue.Full):
+            q.put(2, timeout=1.0)
+
+    res = RewindSession(
+        run_dir=tmp_path / "queue-time",
+        mode="run",
+        seed=0,
+        include_paths=[Path(__file__).resolve().parent],
+        project_root=project_root,
+    ).run(exercise_queue_time)
+    assert res.status == "pass", f"RewindQueue queue.time() test failed: {res.failure}"
+    assert calls[0] >= 4
+
+
+def test_worker_accepts_exit_code_5_and_pytest_flags(tmp_path: Path) -> None:
+    skipped_file = tmp_path / "test_skipped_module.py"
+    skipped_file.write_text(
+        """
+import pytest
+pytest.skip("platform skip", allow_module_level=True)
+
+def test_unreachable() -> None:
+    assert False
+""".lstrip(),
+        encoding="utf-8",
+    )
+    skip_cfg = WorkerConfig(
+        run_id="skip-5",
+        run_dir=tmp_path / "skip-run",
+        mode="run",
+        strategy="pct",
+        seed=0,
+        depth=3,
+        max_steps=10_000,
+        timeout_virtual_ns=10_000_000_000,
+        fork_from_step=None,
+        parent_schedule_path=None,
+        parent_events_path=None,
+        target=str(skipped_file),
+        target_kind="pytest",
+        preempt_on="line",
+        debug=False,
+        unmanaged_block_ms=2000,
+        project_root=tmp_path,
+    )
+    skip_fn, _ = _build_target_callable(skip_cfg, tmp_path)
+    skip_fn()  # exit code 5 (NO_TESTS_COLLECTED) must not raise
+
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    sample_file = tests_dir / "test_recipes.py"
+    sample_file.write_text(
+        """
+def test_recipe_ok() -> None:
+    assert 2 + 2 == 4
+""".lstrip(),
+        encoding="utf-8",
+    )
+    flags_cfg = WorkerConfig(
+        run_id="flags-1",
+        run_dir=tmp_path / "flags-run",
+        mode="run",
+        strategy="pct",
+        seed=0,
+        depth=3,
+        max_steps=10_000,
+        timeout_virtual_ns=10_000_000_000,
+        fork_from_step=None,
+        parent_schedule_path=None,
+        parent_events_path=None,
+        target='-o addopts="" tests/test_recipes.py',
+        target_kind="auto",
+        preempt_on="line",
+        debug=False,
+        unmanaged_block_ms=2000,
+        project_root=tmp_path,
+    )
+    flags_fn, includes = _build_target_callable(flags_cfg, tmp_path)
+    assert flags_fn.__name__ == "run_pytest_args"
+    assert tests_dir.resolve() in includes
+    flags_fn()
+
+
+def test_time_polling_progress_and_reset(tmp_path: Path) -> None:
+    if get_active_scheduler() is not None:
+        pytest.skip("Already inside active RewindSession")
+
+    project_root = Path(__file__).resolve().parent.parent
+    observed: list[tuple[int, int]] = []
+
+    def poll_and_reset() -> None:
+        # 40 polls -> sleep resets counter -> 40 more polls should not trigger 64-poll bump
+        for _ in range(40):
+            _ = time.time()
+        t_before_sleep = time.time_ns()
+        time.sleep(0.001)
+        t_after_sleep = time.time_ns()
+        assert t_after_sleep >= t_before_sleep + 1_000_000
+
+        for _ in range(39):
+            _ = time.time()
+        t_after_40 = time.time_ns()
+        # 42nd..63rd reads don't advance; 64th advances by 1ms
+        for _ in range(21):
+            _ = time.time_ns()
+        assert time.time_ns() == t_after_40  # 63rd total poll since sleep
+        t_64 = time.time_ns()
+        assert t_64 - t_after_40 == 1_000_000
+
+        # Stampede-style polling loop terminates deterministically
+        start = time.time()
+        iters = 0
+        while (time.time() - start) < 0.05:
+            iters += 1
+        assert 3000 <= iters <= 3250
+        observed.append((t_64, iters))
+
+    r1 = RewindSession(
+        run_dir=tmp_path / "time-poll-1",
+        mode="run",
+        seed=9,
+        include_paths=[Path(__file__).resolve().parent],
+        project_root=project_root,
+    ).run(poll_and_reset)
+    r2 = RewindSession(
+        run_dir=tmp_path / "time-poll-2",
+        mode="run",
+        seed=9,
+        include_paths=[Path(__file__).resolve().parent],
+        project_root=project_root,
+    ).run(poll_and_reset)
+
+    assert r1.status == "pass", f"time polling progress failed: {r1.failure}"
+    assert r2.status == "pass"
+    assert r1.virtual_time_ns == r2.virtual_time_ns
+    assert r1.event_hash == r2.event_hash
+    assert len(observed) == 2 and observed[0] == observed[1]

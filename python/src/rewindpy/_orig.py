@@ -86,6 +86,7 @@ orig_Queue = _queue.Queue
 orig_LifoQueue = _queue.LifoQueue
 orig_PriorityQueue = _queue.PriorityQueue
 orig_SimpleQueue = _queue.SimpleQueue
+orig_queue_time = getattr(_queue, "time", _time.monotonic)
 
 # Original concurrent.futures
 orig_ThreadPoolExecutor = concurrent.futures.ThreadPoolExecutor

@@ -522,7 +522,7 @@ class RewindEvent:
     def is_set(self) -> bool:
         sched = get_active_scheduler()
         if sched is not None:
-            return sched.event_is_set(self)
+            return sched.event_is_set(self, loc=_caller_loc(sched))
         return self._get_fallback().is_set()
 
     isSet = is_set
@@ -699,9 +699,9 @@ class RewindQueue:
                 elif timeout < 0:
                     raise ValueError("'timeout' must be a non-negative number")
                 else:
-                    endtime = time.monotonic() + timeout
+                    endtime = queue.time() + timeout
                     while self._qsize() >= self.maxsize:
-                        remaining = endtime - time.monotonic()
+                        remaining = endtime - queue.time()
                         if remaining <= 0.0:
                             raise queue.Full
                         self.not_full.wait(remaining)
@@ -722,11 +722,11 @@ class RewindQueue:
             elif timeout < 0:
                 raise ValueError("'timeout' must be a non-negative number")
             else:
-                endtime = time.monotonic() + timeout
+                endtime = queue.time() + timeout
                 while not self._qsize():
                     if self.is_shutdown:
                         raise getattr(queue, "ShutDown", queue.Empty)()
-                    remaining = endtime - time.monotonic()
+                    remaining = endtime - queue.time()
                     if remaining <= 0.0:
                         raise queue.Empty
                     self.not_empty.wait(remaining)
@@ -792,9 +792,9 @@ class RewindSimpleQueue:
             elif timeout < 0:
                 raise ValueError("'timeout' must be a non-negative number")
             else:
-                endtime = time.monotonic() + timeout
+                endtime = queue.time() + timeout
                 while not self._queue:
-                    remaining = endtime - time.monotonic()
+                    remaining = endtime - queue.time()
                     if remaining <= 0.0:
                         raise queue.Empty
                     self._not_empty.wait(remaining)
@@ -856,14 +856,14 @@ def _rewind_perf_counter() -> float:
 def _rewind_time_ns() -> int:
     sched = get_active_scheduler()
     if sched is not None:
-        return sched.base_wall_epoch_ns + sched.virtual_time_ns
+        return sched.read_time_ns()
     return _orig.orig_time_ns()
 
 
 def _rewind_time() -> float:
     sched = get_active_scheduler()
     if sched is not None:
-        return (sched.base_wall_epoch_ns + sched.virtual_time_ns) / 1_000_000_000.0
+        return sched.read_time_ns() / 1_000_000_000.0
     return _orig.orig_time()
 
 
@@ -1222,6 +1222,7 @@ def install_patches(
     queue.LifoQueue = RewindLifoQueue  # type: ignore[misc]
     queue.PriorityQueue = RewindPriorityQueue  # type: ignore[misc]
     queue.SimpleQueue = RewindSimpleQueue  # type: ignore[misc]
+    queue.time = _rewind_monotonic  # type: ignore[attr-defined]
 
     # concurrent.futures
     concurrent.futures.thread.threading = threading  # type: ignore[attr-defined]

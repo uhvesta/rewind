@@ -122,6 +122,9 @@ class RewindMonitor:
         if ident == self.scheduler.watchdog_ident:
             return sys.monitoring.DISABLE
 
+        if self.scheduler._sched_lock_owner_tid == ident:
+            return None
+
         self._in_callback.add(ident)
         try:
             if not self.scheduler.is_managed_os_thread(ident):
@@ -148,6 +151,9 @@ class RewindMonitor:
 
         if ident == self.scheduler.watchdog_ident:
             return sys.monitoring.DISABLE
+
+        if self.scheduler._sched_lock_owner_tid == ident:
+            return None
 
         self._in_callback.add(ident)
         try:

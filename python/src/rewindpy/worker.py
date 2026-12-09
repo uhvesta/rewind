@@ -6,6 +6,7 @@ import importlib.util
 import inspect
 import os
 import runpy
+import shlex
 import sys
 import unittest
 from pathlib import Path
@@ -29,6 +30,57 @@ def _load_module_from_path(file_path: Path) -> Any:
 
 def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Callable[[], Any], list[Path]]:
     target = cfg.target
+    raw_path = Path(target)
+    resolved_target = raw_path.resolve() if raw_path.is_absolute() else (project_root / raw_path).resolve()
+    file_part = target.split("::", 1)[0]
+    raw_file_part = Path(file_part)
+    resolved_file_part = raw_file_part.resolve() if raw_file_part.is_absolute() else (project_root / raw_file_part).resolve()
+    target_exists = resolved_target.exists() or (
+        not target.lstrip().startswith("-") and "::" in target and resolved_file_part.exists()
+    )
+
+    if cfg.target_kind != "script" and not target_exists and (
+        target.lstrip().startswith("-") or any(ch.isspace() for ch in target)
+    ):
+        raw_args = shlex.split(target)
+        include_paths = [project_root]
+        pytest_args: list[str] = []
+        expect_opt_value = False
+        value_flags = {"-k", "-m", "-o", "-W", "--tb", "--maxfail", "-c"}
+        for arg in raw_args:
+            if expect_opt_value:
+                pytest_args.append(arg)
+                expect_opt_value = False
+                continue
+            if arg in value_flags:
+                pytest_args.append(arg)
+                expect_opt_value = True
+                continue
+            if arg.startswith("-"):
+                pytest_args.append(arg)
+                continue
+            arg_parts = arg.split("::")
+            cand = Path(arg_parts[0])
+            cand_resolved = cand.resolve() if cand.is_absolute() else (project_root / cand).resolve()
+            if arg_parts[0] and cand_resolved.exists():
+                parent = cand_resolved if cand_resolved.is_dir() else cand_resolved.parent
+                if parent not in include_paths:
+                    include_paths.append(parent)
+                if len(arg_parts) == 1:
+                    pytest_args.append(str(cand_resolved))
+                else:
+                    pytest_args.append(f"{cand_resolved}::{'::'.join(arg_parts[1:])}")
+            else:
+                pytest_args.append(arg)
+
+        def run_pytest_args() -> None:
+            import pytest
+            rc = pytest.main(["-q", "--no-header", "--no-summary", "-p", "no:cacheprovider", *pytest_args])
+            if rc not in (0, 5):
+                raise AssertionError(f"pytest exited with code {rc}")
+
+        return run_pytest_args, include_paths
+
     if "::" in target or cfg.target_kind == "pytest":
         parts = target.split("::")
         file_part = parts[0]
@@ -46,7 +98,7 @@ def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Calla
             def run_pytest_file() -> None:
                 import pytest
                 rc = pytest.main(["-q", "--no-header", "--no-summary", "-p", "no:cacheprovider", str(file_path)])
-                if rc != 0:
+                if rc not in (0, 5):
                     raise AssertionError(f"pytest exited with code {rc}")
             return run_pytest_file, include_paths
 
@@ -86,7 +138,7 @@ def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Calla
         def run_pytest_node() -> None:
             import pytest
             rc = pytest.main(["-q", "--no-header", "--no-summary", "-p", "no:cacheprovider", node_spec])
-            if rc != 0:
+            if rc not in (0, 5):
                 raise AssertionError(f"pytest exited with code {rc}")
         return run_pytest_node, include_paths
 

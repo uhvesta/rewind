@@ -68,6 +68,37 @@ class ManagedThread:
     join_waiters: list[int] = field(default_factory=list)
     started_emitted: bool = False
     os_done_event: Any = None
+    consecutive_steps: int = 0
+
+
+class _TrackedLock:
+    """Non-reentrant OS lock wrapper tracking the owning OS thread ident."""
+
+    __slots__ = ("_lock", "owner_tid")
+
+    def __init__(self) -> None:
+        self._lock = _orig.orig_Lock()
+        self.owner_tid: int | None = None
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        tid = _orig.orig_get_ident()
+        acquired = self._lock.acquire(blocking, timeout) if timeout != -1 else self._lock.acquire(blocking)
+        if acquired:
+            self.owner_tid = tid
+        return acquired
+
+    def release(self) -> None:
+        self.owner_tid = None
+        self._lock.release()
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, *args: Any) -> None:
+        self.release()
 
 
 @dataclass
@@ -180,7 +211,7 @@ class RewindScheduler:
         self._inject_proc_error: bool = "all" in self.fault_inject or "proc-error" in self.fault_inject
         self._spawned_procs: list[tuple[Any, str, str]] = []
 
-        self._sched_lock = _orig.orig_Lock()
+        self._sched_lock = _TrackedLock()
         self._threads: dict[int, ManagedThread] = {}
         self._os_to_managed: dict[int, ManagedThread] = {}
         self._worker_done_events: list[Any] = []
@@ -191,6 +222,7 @@ class RewindScheduler:
         self.current_step: int = 0
         self.virtual_time_ns: int = 0
         self._clock_read_offset_ns: int = 0
+        self._consecutive_time_polls: int = 0
         self.base_wall_epoch_ns: int = 1_700_000_000_000_000_000
         self._active_tid: int | None = 0
         self._abort_requested: bool = False
@@ -264,6 +296,10 @@ class RewindScheduler:
     # ------------------------------------------------------------------
     # Lifecycle & Watchdog
     # ------------------------------------------------------------------
+
+    @property
+    def _sched_lock_owner_tid(self) -> int | None:
+        return self._sched_lock.owner_tid
 
     def start(self) -> None:
         _set_active_scheduler(self)
@@ -651,9 +687,26 @@ class RewindScheduler:
         except RewindAbortError:
             pass
         except BaseException as exc:
-            with self._sched_lock:
-                if self._uncaught_thread_error is None:
-                    self._uncaught_thread_error = self._build_exception_failure(exc, tid_name=mt.name)
+            custom_hook = getattr(threading, "excepthook", None)
+            default_hook = getattr(threading, "__excepthook__", None)
+            if (
+                isinstance(exc, Exception)
+                and custom_hook is not None
+                and custom_hook is not default_hook
+            ):
+                try:
+                    args = threading.ExceptHookArgs((type(exc), exc, exc.__traceback__, thread_obj))
+                    custom_hook(args)
+                except RewindAbortError:
+                    pass
+                except BaseException as hook_exc:
+                    with self._sched_lock:
+                        if self._uncaught_thread_error is None:
+                            self._uncaught_thread_error = self._build_exception_failure(hook_exc, tid_name=mt.name)
+            else:
+                with self._sched_lock:
+                    if self._uncaught_thread_error is None:
+                        self._uncaught_thread_error = self._build_exception_failure(exc, tid_name=mt.name)
         finally:
             if active_map is not None:
                 if active_lock is not None:
@@ -771,9 +824,30 @@ class RewindScheduler:
             )
 
     def read_monotonic_ns(self) -> int:
+        if self._sched_lock.owner_tid == _orig.orig_get_ident():
+            return self.virtual_time_ns + self._clock_read_offset_ns
         with self._sched_lock:
             self._clock_read_offset_ns += 1_000
             return self.virtual_time_ns + self._clock_read_offset_ns
+
+    def read_time_ns(self) -> int:
+        if self._sched_lock.owner_tid == _orig.orig_get_ident():
+            return self.base_wall_epoch_ns + self.virtual_time_ns
+        with self._sched_lock:
+            self._consecutive_time_polls += 1
+            if self._consecutive_time_polls >= 64:
+                self._consecutive_time_polls = 0
+                self.virtual_time_ns += 1_000_000
+                if (
+                    not self._abort_requested
+                    and not self._finished
+                    and self.virtual_time_ns > self.timeout_virtual_ns
+                ):
+                    caller = self.get_managed_thread()
+                    if caller is not None:
+                        self._abort_virtual_timeout_locked(self.current_step, caller, caller.loc)
+                self._wake_expired_timers_locked()
+            return self.base_wall_epoch_ns + self.virtual_time_ns
 
     def selector_yield(self, loc: str = "", step_ns: int = 1_000_000) -> None:
         with self._sched_lock:
@@ -785,6 +859,8 @@ class RewindScheduler:
                 for t in self._threads.values()
             )
             if other_runnable or step_ns <= 0:
+                if other_runnable and not self._in_prefix:
+                    self._demote_pct_priority_locked(caller)
                 self._schedule_decision_locked(
                     caller=caller,
                     decision_kind=DECISION_YIELD,
@@ -793,6 +869,7 @@ class RewindScheduler:
                 )
                 return
 
+            self._consecutive_time_polls = 0
             caller.state = "sleeping"
             caller.wake_time_ns = self.virtual_time_ns + step_ns
             self.event_writer.emit(
@@ -833,6 +910,7 @@ class RewindScheduler:
         jitter_ns = self._clock_rng.next_bound(max(1, duration_ns // 4))
         wake_ns = self.virtual_time_ns + duration_ns + jitter_ns
 
+        self._consecutive_time_polls = 0
         caller.state = "sleeping"
         caller.wake_time_ns = wake_ns
         self.event_writer.emit(
@@ -1456,9 +1534,23 @@ class RewindScheduler:
                     res=cst.res_id,
                 )
 
-    def event_is_set(self, event_obj: Any) -> bool:
-        with self._sched_lock:
+    def event_is_set(self, event_obj: Any, loc: str = "") -> bool:
+        if self._sched_lock.owner_tid == _orig.orig_get_ident():
             return self._get_event_state(event_obj).flag
+        with self._sched_lock:
+            est = self._get_event_state(event_obj)
+            if self.live_thread_count > 1 and not self._abort_requested and not self._finished:
+                caller = self._require_caller_locked()
+                if loc:
+                    caller.loc = loc
+                self._schedule_decision_locked(
+                    caller=caller,
+                    decision_kind=DECISION_YIELD,
+                    op="event.is_set",
+                    loc=caller.loc,
+                    res=est.res_id,
+                )
+            return est.flag
 
     def event_set(self, event_obj: Any, loc: str = "") -> None:
         with self._sched_lock:
@@ -1952,6 +2044,10 @@ class RewindScheduler:
         if not self._pct_initialized and self.strategy == "pct":
             self._init_pct_locked(base_step=0)
 
+        if caller.state != "runnable":
+            caller.consecutive_steps = 0
+            self._consecutive_time_polls = 0
+
         runnable = [t for t in sorted(self._threads.values(), key=lambda x: x.tid) if t.state == "runnable"]
         actual_kind = decision_kind
         clock_delta_ns: int | None = None
@@ -1983,38 +2079,9 @@ class RewindScheduler:
                 actual_kind = DECISION_CLOCK_JUMP
 
                 if self.virtual_time_ns > self.timeout_virtual_ns:
-                    self.event_writer.emit(
-                        step=step,
-                        t=self.virtual_time_ns,
-                        tid=caller.name,
-                        kind="TIMEOUT",
-                        op="virtual_timeout",
-                        loc=loc,
-                        res="",
-                        detail=f"vtime_ns={self.virtual_time_ns} limit_ns={self.timeout_virtual_ns}",
-                    )
-                    self.result_status = "timeout"
-                    self.failure_info = FailureInfo(
-                        kind="timeout",
-                        message=f"Virtual timeout exceeded ({self.virtual_time_ns}ns > {self.timeout_virtual_ns}ns)",
-                        step=step,
-                        thread=caller.name,
-                    )
-                    self._abort_requested = True
-                    self._active_tid = None
-                    for t in self._threads.values():
-                        t.cond.notify_all()
-                    raise RewindAbortError()
+                    self._abort_virtual_timeout_locked(step, caller, loc)
 
-                for t in timed:
-                    if t.state == "sleeping" and t.wake_time_ns is not None and t.wake_time_ns <= self.virtual_time_ns:
-                        t.state = "runnable"
-                        t.wake_time_ns = None
-                    elif t.state == "blocked" and t.deadline_ns is not None and t.deadline_ns <= self.virtual_time_ns:
-                        t.state = "runnable"
-                        t.timed_out = True
-                        t.deadline_ns = None
-                        t.blocked_res = ""
+                self._wake_expired_timers_locked()
 
                 runnable = [t for t in sorted(self._threads.values(), key=lambda x: x.tid) if t.state == "runnable"]
 
@@ -2086,6 +2153,18 @@ class RewindScheduler:
         if self._in_prefix and self.mode == "fork" and self.fork_from_step is not None and step >= self.fork_from_step:
             self._perform_fork_handoff_locked(self.fork_from_step)
 
+        if actual_kind in (DECISION_CLOCK_JUMP, DECISION_UNBLOCK, DECISION_THREAD_EXIT):
+            self._consecutive_time_polls = 0
+
+        prev_active_tid = self._active_tid
+        if prev_active_tid is not None and prev_active_tid != chosen.tid:
+            prev_t = self._threads.get(prev_active_tid)
+            if prev_t is not None:
+                prev_t.consecutive_steps = 0
+        if chosen.tid == prev_active_tid:
+            chosen.consecutive_steps += 1
+        else:
+            chosen.consecutive_steps = 1
         self._active_tid = chosen.tid
         self._last_step_wall_ns = _orig.orig_monotonic_ns()
 
@@ -2102,6 +2181,56 @@ class RewindScheduler:
             raise RewindAbortError()
         self._last_step_wall_ns = _orig.orig_monotonic_ns()
 
+    def _wake_expired_timers_locked(self) -> None:
+        for t in self._threads.values():
+            if t.state == "sleeping" and t.wake_time_ns is not None and t.wake_time_ns <= self.virtual_time_ns:
+                t.state = "runnable"
+                t.wake_time_ns = None
+            elif t.state == "blocked" and t.deadline_ns is not None and t.deadline_ns <= self.virtual_time_ns:
+                t.state = "runnable"
+                t.timed_out = True
+                t.deadline_ns = None
+                t.blocked_res = ""
+
+    def _abort_virtual_timeout_locked(self, step: int, caller: ManagedThread, loc: str) -> None:
+        self.event_writer.emit(
+            step=step,
+            t=self.virtual_time_ns,
+            tid=caller.name,
+            kind="TIMEOUT",
+            op="virtual_timeout",
+            loc=loc,
+            res="",
+            detail=f"vtime_ns={self.virtual_time_ns} limit_ns={self.timeout_virtual_ns}",
+        )
+        self.result_status = "timeout"
+        self.failure_info = FailureInfo(
+            kind="timeout",
+            message=f"Virtual timeout exceeded ({self.virtual_time_ns}ns > {self.timeout_virtual_ns}ns)",
+            step=step,
+            thread=caller.name,
+        )
+        self._abort_requested = True
+        self._active_tid = None
+        for t in self._threads.values():
+            t.cond.notify_all()
+        raise RewindAbortError()
+
+    def _demote_pct_priority_locked(self, t: ManagedThread) -> None:
+        if self.strategy != "pct":
+            return
+        if not self._pct_initialized:
+            self._init_pct_locked(base_step=self.current_step)
+        min_band = min(
+            (other.prio[0] for other in self._threads.values() if other.state != "finished"),
+            default=0,
+        )
+        if self._pct_lowest_band >= min_band:
+            self._pct_lowest_band = min_band - 1
+        else:
+            self._pct_lowest_band -= 1
+        t.prio = (self._pct_lowest_band, 0)
+
     def _select_thread_locked(self, step: int, runnable: list[ManagedThread]) -> ManagedThread:
         if self.strategy == "random":
             if len(runnable) == 1:
@@ -2114,6 +2243,12 @@ class RewindScheduler:
             self._pct_lowest_band -= 1
             t_top.prio = (self._pct_lowest_band, 0)
             self._pct_cursor += 1
+
+        if self._active_tid is not None and len(runnable) > 1:
+            active_t = self._threads.get(self._active_tid)
+            if active_t is not None and active_t.state == "runnable" and active_t.consecutive_steps >= 64:
+                self._demote_pct_priority_locked(active_t)
+                active_t.consecutive_steps = 0
 
         return max(runnable, key=lambda t: (t.prio, -t.tid))
 
