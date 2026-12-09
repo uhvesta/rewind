@@ -390,7 +390,14 @@ def pytest_runtest_teardown(item: pytest.Item) -> Any:
         pass
     sched = get_active_scheduler()
     after = capture_state_snapshot(exclude_tz=(sched is not None))
-    diff_str = diff_state_snapshots(snap, after)
+    ignore_roots: list[str] = []
+    rootpath = getattr(item.config, "rootpath", None)
+    if rootpath is not None:
+        ignore_roots.append(str(rootpath))
+    item_path = getattr(item, "path", None)
+    if item_path is not None:
+        ignore_roots.append(str(item_path.parent))
+    diff_str = diff_state_snapshots(snap, after, ignore_sys_path_roots=tuple(ignore_roots))
     if diff_str:
         if sched is not None:
             sched.emit_state_leak(res=item.nodeid, detail=diff_str)

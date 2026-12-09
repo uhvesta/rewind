@@ -134,7 +134,7 @@ def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Calla
                 obj: Any = mod
                 if len(parts) == 2:
                     fn = getattr(obj, parts[1])
-                    if not inspect.iscoroutinefunction(fn):
+                    if not isinstance(fn, type) and not inspect.iscoroutinefunction(fn):
                         sig = inspect.signature(fn)
                         if len(sig.parameters) == 0:
                             return fn, include_paths

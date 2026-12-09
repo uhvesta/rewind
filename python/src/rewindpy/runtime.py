@@ -82,6 +82,7 @@ def diff_state_snapshots(
     after: StateLeakSnapshot,
     *,
     threads_only: bool = False,
+    ignore_sys_path_roots: tuple[str, ...] = (),
 ) -> str:
     """Return human-readable diff between two StateLeakSnapshots, or empty string if clean."""
     diffs: list[str] = []
@@ -100,7 +101,18 @@ def diff_state_snapshots(
         if after.cwd != before.cwd:
             diffs.append(f"cwd={before.cwd!r}->{after.cwd!r}")
         if after.sys_path != before.sys_path:
-            diffs.append(f"sys.path_changed({len(before.sys_path)}->{len(after.sys_path)})")
+            if ignore_sys_path_roots:
+                norm_roots = tuple(os.path.realpath(r) for r in ignore_sys_path_roots if r)
+                def _is_ignored(p: str) -> bool:
+                    rp = os.path.realpath(p)
+                    return any(rp == root or rp.startswith(root + os.sep) for root in norm_roots)
+                before_filtered = tuple(p for p in before.sys_path if not _is_ignored(p))
+                after_filtered = tuple(p for p in after.sys_path if not _is_ignored(p))
+            else:
+                before_filtered = before.sys_path
+                after_filtered = after.sys_path
+            if after_filtered != before_filtered:
+                diffs.append(f"sys.path_changed({len(before.sys_path)}->{len(after.sys_path)})")
         if after.locale_str != before.locale_str:
             diffs.append(f"locale={before.locale_str!r}->{after.locale_str!r}")
         if after.warnings_filters != before.warnings_filters:
@@ -300,10 +312,12 @@ class RewindSession:
                     threads_only=self._state_leak_threads_only,
                     exclude_tz=False,
                 )
+                ignore_roots = (str(self.project_root),) if self.project_root is not None else ()
                 leak_diff = diff_state_snapshots(
                     self._state_snapshot,
                     after_snap,
                     threads_only=self._state_leak_threads_only,
+                    ignore_sys_path_roots=ignore_roots,
                 )
                 self._state_snapshot = None
                 if leak_diff:
