@@ -14,6 +14,7 @@ import os
 import queue
 import random
 import secrets
+import select
 import selectors
 import socket
 import subprocess
@@ -1115,6 +1116,58 @@ def _patched_socket_accept(self: Any) -> Any:
             pass
 
 
+def _cooperative_socket_recv(self: Any, recv_fn: Callable[[], Any]) -> Any:
+    sched = get_active_scheduler()
+    if sched is None or sched.live_thread_count <= 1:
+        return recv_fn()
+    orig_timeout = self.gettimeout()
+    if orig_timeout is not None and orig_timeout <= 0:
+        return recv_fn()
+
+    deadline_ns: int | None = None
+    if orig_timeout is not None and math.isfinite(orig_timeout):
+        deadline_ns = sched.virtual_time_ns + max(1, math.ceil(orig_timeout * 1_000_000_000))
+
+    loc = _caller_loc(sched)
+    poll_timeout = min(0.001, orig_timeout) if orig_timeout is not None else 0.001
+    try:
+        self.settimeout(poll_timeout)
+        while True:
+            try:
+                return recv_fn()
+            except (TimeoutError, socket.timeout):
+                if sched.live_thread_count <= 1:
+                    if deadline_ns is not None:
+                        rem = (deadline_ns - sched.virtual_time_ns) / 1_000_000_000.0
+                        if rem <= 0:
+                            raise TimeoutError("timed out")
+                        self.settimeout(rem)
+                    else:
+                        self.settimeout(None)
+                    return recv_fn()
+                if deadline_ns is not None:
+                    remaining_ns = deadline_ns - sched.virtual_time_ns
+                    if remaining_ns <= 0:
+                        raise TimeoutError("timed out")
+                    step_ns = min(1_000_000, remaining_ns)
+                else:
+                    step_ns = 1_000_000
+                sched.selector_yield(loc=loc, step_ns=step_ns)
+    finally:
+        try:
+            self.settimeout(orig_timeout)
+        except OSError:
+            pass
+
+
+def _patched_socket_recv(self: Any, bufsize: int, flags: int = 0) -> bytes:
+    return _cooperative_socket_recv(self, lambda: _orig.orig_socket_recv(self, bufsize, flags))
+
+
+def _patched_socket_recv_into(self: Any, buffer: Any, nbytes: int = 0, flags: int = 0) -> int:
+    return _cooperative_socket_recv(self, lambda: _orig.orig_socket_recv_into(self, buffer, nbytes, flags))
+
+
 def _patched_create_connection(
     address: tuple[str, int],
     timeout: Any = _orig.orig_socket_global_default_timeout,
@@ -1198,40 +1251,88 @@ def restore_session_timezone(had_tz: bool, prev_tz: str | None) -> None:
         time.tzset()
 
 
+def _cooperative_select_poll(
+    sched: Any,
+    timeout: float | None,
+    poll_fn: Callable[[float | None], Any],
+    is_ready: Callable[[Any], bool],
+    empty_result: Any,
+) -> Any:
+    if timeout is not None and timeout <= 0:
+        return poll_fn(timeout)
+    if sched.live_thread_count <= 1:
+        ready = poll_fn(0)
+        if is_ready(ready):
+            return ready
+        if timeout is not None and timeout > 0 and math.isfinite(timeout):
+            sched.advance_virtual_time_ns(max(1, int(timeout * 1_000_000_000)))
+            return empty_result
+        return poll_fn(timeout)
+
+    deadline_ns: int | None = None
+    if timeout is not None and math.isfinite(timeout):
+        deadline_ns = sched.virtual_time_ns + max(1, math.ceil(timeout * 1_000_000_000))
+
+    loc = _caller_loc(sched)
+    while True:
+        ready = poll_fn(0)
+        if is_ready(ready):
+            return ready
+        if sched.live_thread_count <= 1:
+            if deadline_ns is None:
+                return poll_fn(None)
+            rem_ns = deadline_ns - sched.virtual_time_ns
+            if rem_ns <= 0:
+                return empty_result
+            sched.advance_virtual_time_ns(rem_ns)
+            return empty_result
+        if deadline_ns is not None:
+            remaining_ns = deadline_ns - sched.virtual_time_ns
+            if remaining_ns <= 0:
+                return empty_result
+            step_ns = min(1_000_000, remaining_ns)
+        else:
+            step_ns = 1_000_000
+        sched.selector_yield(loc=loc, step_ns=step_ns)
+
+
 def _make_patched_selector_select(orig_select: Any) -> Any:
     def _patched_select(self: Any, timeout: float | None = None) -> Any:
         sched = get_active_scheduler()
-        if sched is None or sched.live_thread_count <= 1:
+        if sched is None:
             return orig_select(self, timeout)
-        if timeout is not None and timeout <= 0:
-            return orig_select(self, timeout)
-
-        deadline_ns: int | None = None
-        if timeout is not None:
-            deadline_ns = sched.virtual_time_ns + max(1, math.ceil(timeout * 1_000_000_000))
-
-        loc = _caller_loc(sched)
-        while True:
-            events = orig_select(self, 0)
-            if events:
-                return events
-            if sched.live_thread_count <= 1:
-                if deadline_ns is None:
-                    return orig_select(self, None)
-                rem = (deadline_ns - sched.virtual_time_ns) / 1_000_000_000.0
-                if rem <= 0:
-                    return []
-                return orig_select(self, rem)
-            if deadline_ns is not None:
-                remaining_ns = deadline_ns - sched.virtual_time_ns
-                if remaining_ns <= 0:
-                    return []
-                step_ns = min(1_000_000, remaining_ns)
-            else:
-                step_ns = 1_000_000
-            sched.selector_yield(loc=loc, step_ns=step_ns)
+        return _cooperative_select_poll(
+            sched=sched,
+            timeout=timeout,
+            poll_fn=lambda t: orig_select(self, t),
+            is_ready=bool,
+            empty_result=[],
+        )
 
     return _patched_select
+
+
+def _patched_select_select(
+    rlist: Any,
+    wlist: Any,
+    xlist: Any,
+    timeout: float | None = None,
+) -> tuple[list[Any], list[Any], list[Any]]:
+    sched = get_active_scheduler()
+    if sched is None:
+        return _orig.orig_select_select(rlist, wlist, xlist, timeout)
+    if timeout is not None and timeout <= 0:
+        return _orig.orig_select_select(rlist, wlist, xlist, timeout)
+    rlist_seq = list(rlist)
+    wlist_seq = list(wlist)
+    xlist_seq = list(xlist)
+    return _cooperative_select_poll(
+        sched=sched,
+        timeout=timeout,
+        poll_fn=lambda t: _orig.orig_select_select(rlist_seq, wlist_seq, xlist_seq, t),
+        is_ready=lambda res: bool(res[0] or res[1] or res[2]),
+        empty_result=([], [], []),
+    )
 
 
 # ----------------------------------------------------------------------
@@ -1307,13 +1408,16 @@ def install_patches(
     # socket & subprocess
     socket.socket.connect = _patched_socket_connect  # type: ignore[method-assign]
     socket.socket.accept = _patched_socket_accept  # type: ignore[method-assign]
+    socket.socket.recv = _patched_socket_recv  # type: ignore[method-assign]
+    socket.socket.recv_into = _patched_socket_recv_into  # type: ignore[method-assign]
     socket.create_connection = _patched_create_connection  # type: ignore[assignment]
     subprocess.Popen = _RewindPopen  # type: ignore[misc]
 
-    # os CPU count & selectors
+    # os CPU count & select / selectors
     os.cpu_count = _rewind_cpu_count
     if _orig.orig_process_cpu_count is not None:
         os.process_cpu_count = _rewind_process_cpu_count
+    select.select = _patched_select_select
     for sel_cls, orig_select in _orig.orig_selector_selects.items():
         sel_cls.select = _make_patched_selector_select(orig_select)
 
@@ -1378,13 +1482,16 @@ def uninstall_patches() -> None:
     # socket & subprocess
     socket.socket.connect = _orig.orig_socket_connect  # type: ignore[method-assign]
     socket.socket.accept = _orig.orig_socket_accept  # type: ignore[method-assign]
+    socket.socket.recv = _orig.orig_socket_recv  # type: ignore[method-assign]
+    socket.socket.recv_into = _orig.orig_socket_recv_into  # type: ignore[method-assign]
     socket.create_connection = _orig.orig_create_connection  # type: ignore[assignment]
     subprocess.Popen = _orig.orig_Popen  # type: ignore[misc]
 
-    # os CPU count & selectors
+    # os CPU count & select / selectors
     os.cpu_count = _orig.orig_cpu_count
     if _orig.orig_process_cpu_count is not None:
         os.process_cpu_count = _orig.orig_process_cpu_count
+    select.select = _orig.orig_select_select
     for sel_cls, orig_select in _orig.orig_selector_selects.items():
         sel_cls.select = orig_select
 

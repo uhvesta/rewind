@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
 import datetime
 import gc
 import json
 import os
 import queue
+import select
 import selectors
 import shutil
 import socket
@@ -21,7 +23,16 @@ from pathlib import Path
 
 import pytest
 
-from rewindpy._orig import orig_cpu_count, orig_get_ident, orig_monotonic, orig_sleep, orig_socket_accept
+from rewindpy._orig import (
+    orig_cpu_count,
+    orig_get_ident,
+    orig_monotonic,
+    orig_select_select,
+    orig_sleep,
+    orig_socket_accept,
+    orig_socket_recv,
+    orig_socket_recv_into,
+)
 from rewindpy.monitor import RewindMonitor
 from rewindpy.patch import install_patches, uninstall_patches
 from rewindpy.protocol import WorkerConfig, read_worker_config
@@ -1128,3 +1139,302 @@ def test_cooperative_socket_accept_and_uninstall_patches(tmp_path: Path) -> None
         assert socket.socket.accept is orig_socket_accept
     finally:
         install_patches()
+
+
+def test_single_thread_asyncio_sleep_advances_virtual_time_no_unmanaged_block(tmp_path: Path) -> None:
+    if get_active_scheduler() is not None:
+        pytest.skip("Already inside active RewindSession")
+
+    project_root = Path(__file__).resolve().parent.parent
+    observed: list[float] = []
+
+    def workload() -> None:
+        async def main_coro() -> float:
+            t0 = time.monotonic()
+            await asyncio.sleep(0.05)
+            t1 = time.monotonic()
+            return t1 - t0
+
+        elapsed = asyncio.run(main_coro())
+        observed.append(elapsed)
+
+    wall_start = orig_monotonic()
+    res = RewindSession(
+        run_dir=tmp_path / "single-asyncio-sleep",
+        mode="run",
+        seed=1,
+        include_paths=[Path(__file__).resolve().parent],
+        project_root=project_root,
+        unmanaged_block_ms=200,
+    ).run(workload)
+    wall_elapsed = orig_monotonic() - wall_start
+
+    assert res.status == "pass", f"single-threaded asyncio.sleep failed: {res.failure}"
+    assert observed and observed[0] >= 0.049
+    assert res.virtual_time_ns >= 49_000_000
+    assert wall_elapsed < 1.0
+
+
+def test_multi_thread_selector_yield_advances_virtual_time_no_livelock(tmp_path: Path) -> None:
+    if get_active_scheduler() is not None:
+        pytest.skip("Already inside active RewindSession")
+
+    project_root = Path(__file__).resolve().parent.parent
+
+    def concurrent_asyncio_loops() -> None:
+        results: list[str] = []
+
+        def run_loop(label: str, delay: float) -> None:
+            async def body() -> None:
+                await asyncio.sleep(delay)
+                results.append(label)
+
+            asyncio.run(body())
+
+        t1 = threading.Thread(target=run_loop, args=("a", 0.015))
+        t2 = threading.Thread(target=run_loop, args=("b", 0.02))
+        t1.start()
+        t2.start()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+        assert sorted(results) == ["a", "b"]
+
+    res = RewindSession(
+        run_dir=tmp_path / "multi-selector-yield",
+        mode="run",
+        strategy="pct",
+        seed=3,
+        max_steps=5000,
+        include_paths=[Path(__file__).resolve().parent],
+        project_root=project_root,
+        unmanaged_block_ms=1000,
+    ).run(concurrent_asyncio_loops)
+    assert res.status == "pass", f"concurrent selector_yield livelocked: {res.failure}"
+    assert res.virtual_time_ns >= 15_000_000
+
+
+def test_watchdog_does_not_pin_local_frames_across_gc(tmp_path: Path) -> None:
+    if get_active_scheduler() is not None:
+        pytest.skip("Already inside active RewindSession")
+
+    project_root = Path(__file__).resolve().parent.parent
+
+    class _BuilderObj:
+        pass
+
+    def check_gc() -> None:
+        def make_and_drop() -> weakref.ref[_BuilderObj]:
+            obj = _BuilderObj()
+            return weakref.ref(obj)
+
+        ref = make_and_drop()
+        # Let the watchdog thread sample frames at least a couple of times before collecting.
+        orig_sleep(0.06)
+        gc.collect()
+        assert ref() is None
+
+    res = RewindSession(
+        run_dir=tmp_path / "watchdog-gc",
+        mode="run",
+        seed=0,
+        include_paths=[Path(__file__).resolve().parent],
+        project_root=project_root,
+        unmanaged_block_ms=500,
+    ).run(check_gc)
+    assert res.status == "pass", f"watchdog frame GC test failed: {res.failure}"
+
+
+def test_cooperative_select_and_socket_recv_and_recv_into(tmp_path: Path) -> None:
+    if get_active_scheduler() is not None:
+        pytest.skip("Already inside active RewindSession")
+
+    project_root = Path(__file__).resolve().parent.parent
+
+    def exercise_sockets() -> None:
+        # 1. Single-thread select.select with positive timeout advances virtual time without wall delay
+        s_idle, s_peer = socket.socketpair()
+        try:
+            t_before = time.monotonic_ns()
+            r, w, x = select.select([s_idle], [], [], 0.02)
+            t_after = time.monotonic_ns()
+            assert (r, w, x) == ([], [], [])
+            assert t_after - t_before >= 19_000_000
+        finally:
+            s_idle.close()
+            s_peer.close()
+
+        # 2. Multi-thread select.select, socket.recv, and socket.recv_into
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        srv.settimeout(2.0)
+        port = int(srv.getsockname()[1])
+        try:
+            def server() -> None:
+                conn, _ = srv.accept()
+                try:
+                    req = conn.recv(64)
+                    assert req == b"ping-1"
+                    time.sleep(0.005)
+                    conn.sendall(b"pong-1")
+                    buf = bytearray(16)
+                    n = conn.recv_into(buf, 6)
+                    assert bytes(buf[:n]) == b"ping-2"
+                    time.sleep(0.005)
+                    conn.sendall(b"pong-2")
+                finally:
+                    conn.close()
+
+            t = threading.Thread(target=server)
+            t.start()
+            with socket.create_connection(("127.0.0.1", port), timeout=2.0) as cli:
+                cli.sendall(b"ping-1")
+                r, _, _ = select.select([cli], [], [], 2.0)
+                assert r == [cli]
+                assert cli.recv(64) == b"pong-1"
+                cli.sendall(b"ping-2")
+                reply = bytearray(16)
+                n = cli.recv_into(reply, 6)
+                assert bytes(reply[:n]) == b"pong-2"
+            t.join(timeout=2.0)
+            assert not t.is_alive()
+
+            # 3. Virtual timeout on recv / recv_into with another live thread
+            done = threading.Event()
+            idle = threading.Thread(target=lambda: done.wait(timeout=1.0))
+            idle.start()
+            s_a, s_b = socket.socketpair()
+            try:
+                s_a.settimeout(0.005)
+                with pytest.raises(TimeoutError):
+                    s_a.recv(16)
+                assert s_a.gettimeout() == pytest.approx(0.005)
+                with pytest.raises(TimeoutError):
+                    s_a.recv_into(bytearray(8))
+                assert s_a.gettimeout() == pytest.approx(0.005)
+            finally:
+                done.set()
+                idle.join(timeout=2.0)
+                s_a.close()
+                s_b.close()
+        finally:
+            srv.close()
+
+    res = RewindSession(
+        run_dir=tmp_path / "coop-select-recv",
+        mode="run",
+        strategy="pct",
+        seed=4,
+        include_paths=[Path(__file__).resolve().parent],
+        project_root=project_root,
+        unmanaged_block_ms=1000,
+    ).run(exercise_sockets)
+    assert res.status == "pass", f"Cooperative select/recv failed: {res.failure}"
+
+    install_patches()
+    assert select.select is not orig_select_select
+    assert socket.socket.recv is not orig_socket_recv
+    assert socket.socket.recv_into is not orig_socket_recv_into
+    uninstall_patches()
+    try:
+        assert select.select is orig_select_select
+        assert socket.socket.recv is orig_socket_recv
+        assert socket.socket.recv_into is orig_socket_recv_into
+    finally:
+        install_patches()
+
+
+def test_worker_multi_token_basetemp_and_long_k_expression(tmp_path: Path) -> None:
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    sample = tests_dir / "test_serving.py"
+    sample.write_text(
+        """
+from pathlib import Path
+
+def test_alpha_ok(tmp_path: Path) -> None:
+    (tmp_path / "marker.txt").write_text("ok", encoding="utf-8")
+    assert (tmp_path / "marker.txt").exists()
+
+def test_beta_skip() -> None:
+    assert False
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    basetemp_dir = tmp_path / "wz-bt"
+    cfg_multi = WorkerConfig(
+        run_id="multi-1",
+        run_dir=tmp_path / "run-multi",
+        mode="run",
+        strategy="pct",
+        seed=0,
+        depth=3,
+        max_steps=10_000,
+        timeout_virtual_ns=10_000_000_000,
+        fork_from_step=None,
+        parent_schedule_path=None,
+        parent_events_path=None,
+        target=f"tests/test_serving.py --basetemp={basetemp_dir} -k test_alpha_ok",
+        target_kind="pytest",
+        preempt_on="line",
+        debug=False,
+        unmanaged_block_ms=2000,
+        project_root=tmp_path,
+    )
+    fn_multi, includes_multi = _build_target_callable(cfg_multi, tmp_path)
+    assert fn_multi.__name__ == "run_pytest_args"
+    assert tests_dir.resolve() in includes_multi
+    fn_multi()
+    assert list(basetemp_dir.rglob("marker.txt"))
+
+    # >255-byte -k expression must not trigger OSError: File name too long
+    padding = " or ".join(f"nonexistent_filter_symbol_{i:03d}" for i in range(15))
+    long_k = f"test_alpha_ok or {padding}"
+    assert len(long_k) > 255
+    cfg_long_k = WorkerConfig(
+        run_id="long-k-1",
+        run_dir=tmp_path / "run-long-k",
+        mode="run",
+        strategy="pct",
+        seed=0,
+        depth=3,
+        max_steps=10_000,
+        timeout_virtual_ns=10_000_000_000,
+        fork_from_step=None,
+        parent_schedule_path=None,
+        parent_events_path=None,
+        target=f'tests/test_serving.py -k "{long_k}"',
+        target_kind="auto",
+        preempt_on="line",
+        debug=False,
+        unmanaged_block_ms=2000,
+        project_root=tmp_path,
+    )
+    fn_long_k, includes_long_k = _build_target_callable(cfg_long_k, tmp_path)
+    assert fn_long_k.__name__ == "run_pytest_args"
+    assert tests_dir.resolve() in includes_long_k
+    fn_long_k()
+
+    cfg_leading_k = WorkerConfig(
+        run_id="long-k-2",
+        run_dir=tmp_path / "run-long-k-2",
+        mode="run",
+        strategy="pct",
+        seed=0,
+        depth=3,
+        max_steps=10_000,
+        timeout_virtual_ns=10_000_000_000,
+        fork_from_step=None,
+        parent_schedule_path=None,
+        parent_events_path=None,
+        target=f'-k "{long_k}" tests/test_serving.py',
+        target_kind="pytest",
+        preempt_on="line",
+        debug=False,
+        unmanaged_block_ms=2000,
+        project_root=tmp_path,
+    )
+    fn_leading_k, _ = _build_target_callable(cfg_leading_k, tmp_path)
+    assert fn_leading_k.__name__ == "run_pytest_args"
+    fn_leading_k()

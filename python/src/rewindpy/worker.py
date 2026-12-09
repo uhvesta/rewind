@@ -30,23 +30,42 @@ def _load_module_from_path(file_path: Path) -> Any:
 
 def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Callable[[], Any], list[Path]]:
     target = cfg.target
-    raw_path = Path(target)
-    resolved_target = raw_path.resolve() if raw_path.is_absolute() else (project_root / raw_path).resolve()
-    file_part = target.split("::", 1)[0]
-    raw_file_part = Path(file_part)
-    resolved_file_part = raw_file_part.resolve() if raw_file_part.is_absolute() else (project_root / raw_file_part).resolve()
-    target_exists = resolved_target.exists() or (
-        not target.lstrip().startswith("-") and "::" in target and resolved_file_part.exists()
+    is_single_target = (
+        len(target) < 255
+        and not any(ch.isspace() for ch in target)
+        and not target.startswith("-")
     )
+    target_exists = False
+    if is_single_target:
+        raw_path = Path(target)
+        resolved_target = raw_path.resolve() if raw_path.is_absolute() else (project_root / raw_path).resolve()
+        file_part = target.split("::", 1)[0]
+        raw_file_part = Path(file_part)
+        resolved_file_part = raw_file_part.resolve() if raw_file_part.is_absolute() else (project_root / raw_file_part).resolve()
+        try:
+            target_exists = resolved_target.exists() or (
+                "::" in target and resolved_file_part.exists()
+            )
+        except OSError:
+            target_exists = False
 
-    if cfg.target_kind != "script" and not target_exists and (
-        target.lstrip().startswith("-") or any(ch.isspace() for ch in target)
-    ):
+    if cfg.target_kind != "script" and not target_exists and not is_single_target:
         raw_args = shlex.split(target)
         include_paths = [project_root]
         pytest_args: list[str] = []
         expect_opt_value = False
-        value_flags = {"-k", "-m", "-o", "-W", "--tb", "--maxfail", "-c"}
+        value_flags = {
+            "-k",
+            "-m",
+            "-o",
+            "-W",
+            "--tb",
+            "--maxfail",
+            "-c",
+            "--basetemp",
+            "--rootdir",
+            "--deselect",
+        }
         for arg in raw_args:
             if expect_opt_value:
                 pytest_args.append(arg)
@@ -60,9 +79,16 @@ def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Calla
                 pytest_args.append(arg)
                 continue
             arg_parts = arg.split("::")
-            cand = Path(arg_parts[0])
-            cand_resolved = cand.resolve() if cand.is_absolute() else (project_root / cand).resolve()
-            if arg_parts[0] and cand_resolved.exists():
+            cand_resolved: Path | None = None
+            cand_exists = False
+            if arg_parts[0] and len(arg_parts[0]) < 255:
+                cand = Path(arg_parts[0])
+                cand_resolved = cand.resolve() if cand.is_absolute() else (project_root / cand).resolve()
+                try:
+                    cand_exists = cand_resolved.exists()
+                except OSError:
+                    cand_exists = False
+            if cand_resolved is not None and cand_exists:
                 parent = cand_resolved if cand_resolved.is_dir() else cand_resolved.parent
                 if parent not in include_paths:
                     include_paths.append(parent)

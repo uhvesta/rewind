@@ -8,6 +8,7 @@ import os as _os
 import queue as _queue
 import random as _random
 import secrets as _secrets
+import select as _select
 import selectors as _selectors
 import socket as _socket
 import subprocess as _subprocess
@@ -141,9 +142,12 @@ orig_secrets_token_urlsafe = _secrets.token_urlsafe
 orig_secrets_randbelow = _secrets.randbelow
 orig_secrets_choice = _secrets.choice
 
-# Original socket / subprocess / os / selectors
+# Original socket / subprocess / os / select / selectors
+orig_select_select = _select.select
 orig_socket_connect = _socket.socket.connect
 orig_socket_accept = _socket.socket.accept
+orig_socket_recv = _socket.socket.recv
+orig_socket_recv_into = _socket.socket.recv_into
 orig_create_connection = _socket.create_connection
 orig_socket_global_default_timeout = _socket._GLOBAL_DEFAULT_TIMEOUT  # type: ignore[attr-defined]
 orig_Popen = _subprocess.Popen
