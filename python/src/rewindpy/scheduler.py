@@ -4,8 +4,14 @@ from __future__ import annotations
 
 import _thread
 import ctypes
+import gc
 import math
+import os
+import signal
+import subprocess
 import sys
+import sysconfig
+import tempfile
 import threading
 import traceback
 from collections import deque
@@ -13,7 +19,15 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from . import _orig
-from .prng import CLOCK_SEED_MASK, SCHED_SEED_MASK, USER_SEED_MASK, SplitMix64
+from .prng import (
+    CLOCK_SEED_MASK,
+    FS_SEED_MASK,
+    GC_SEED_MASK,
+    SCHED_SEED_MASK,
+    USER_SEED_MASK,
+    WALL_CHAOS_SEED_MASK,
+    SplitMix64,
+)
 from .protocol import (
     DECISION_CLOCK_JUMP,
     DECISION_THREAD_EXIT,
@@ -36,7 +50,50 @@ class RewindAbortError(BaseException):
     """Internal control-flow abort raised when a run terminates early (deadlock/timeout/unmanaged/divergence)."""
 
 
-VALID_FAULT_INJECT = frozenset({"net-latency", "net-error", "proc-latency", "proc-error", "all"})
+VALID_FAULT_INJECT = frozenset(
+    {
+        "net-latency",
+        "net-error",
+        "proc-latency",
+        "proc-error",
+        "subprocess-slow",
+        "subprocess_slow",
+        "subprocess-fail",
+        "subprocess_fail",
+        "tcp-partial-read",
+        "tcp_partial_read",
+        "all",
+    }
+)
+
+DEFAULT_WALL_EPOCH_NS = 1_770_000_000_000_000_000
+CLOCK_EPOCH_PRESETS: dict[str, int] = {
+    "midnight": 1_781_567_999_500_000_000,
+    "leap_day": 1_709_251_199_500_000_000,
+    "leap-day": 1_709_251_199_500_000_000,
+    "y2038": 2_147_483_646_500_000_000,
+    "dst": 1_762_063_199_500_000_000,
+}
+
+
+def resolve_clock_epoch_preset(preset: str | None) -> int:
+    """Resolve optional clockEpochPreset string to base wall-clock epoch in nanoseconds."""
+    if preset is None:
+        return DEFAULT_WALL_EPOCH_NS
+    key = str(preset).strip().lower()
+    if not key:
+        return DEFAULT_WALL_EPOCH_NS
+    if key not in CLOCK_EPOCH_PRESETS:
+        raise ValueError(
+            f"Unknown clock_epoch_preset {preset!r}; expected one of {sorted(CLOCK_EPOCH_PRESETS)}"
+        )
+    return CLOCK_EPOCH_PRESETS[key]
+
+
+def _is_within_root(real_path: str, real_root: str) -> bool:
+    if real_root == "/":
+        return True
+    return real_path == real_root or real_path.startswith(real_root + os.sep)
 
 
 _active_scheduler: RewindScheduler | None = None
@@ -70,6 +127,7 @@ class ManagedThread:
     os_done_event: Any = None
     consecutive_steps: int = 0
     in_selector_yield: bool = False
+    daemon: bool = False
 
 
 class _TrackedLock:
@@ -176,6 +234,15 @@ class RewindScheduler:
         timezone: str = "UTC",
         locale: str = "ROOT",
         granularity: str = "full",
+        clock_chaos: bool = False,
+        clock_epoch_preset: str | None = None,
+        listdir_shuffle: bool = False,
+        hermetic_fs: bool = False,
+        fail_on_unhermetic_fs: bool = False,
+        gc_chaos: bool = False,
+        test_order_seed: int | None = None,
+        check_state_leak: bool = False,
+        detect_subprocess: bool = False,
     ) -> None:
         self.mode = "run" if mode == "check" else mode
         self.strategy = strategy
@@ -210,9 +277,65 @@ class RewindScheduler:
         )
         self._inject_net_latency: bool = "all" in self.fault_inject or "net-latency" in self.fault_inject
         self._inject_net_error: bool = "all" in self.fault_inject or "net-error" in self.fault_inject
-        self._inject_proc_latency: bool = "all" in self.fault_inject or "proc-latency" in self.fault_inject
-        self._inject_proc_error: bool = "all" in self.fault_inject or "proc-error" in self.fault_inject
+        self._inject_proc_latency: bool = (
+            "all" in self.fault_inject
+            or "proc-latency" in self.fault_inject
+            or "subprocess-slow" in self.fault_inject
+            or "subprocess_slow" in self.fault_inject
+        )
+        self._inject_proc_error: bool = (
+            "all" in self.fault_inject
+            or "proc-error" in self.fault_inject
+            or "subprocess-fail" in self.fault_inject
+            or "subprocess_fail" in self.fault_inject
+        )
+        self.inject_tcp_partial_read: bool = (
+            "all" in self.fault_inject
+            or "tcp-partial-read" in self.fault_inject
+            or "tcp_partial_read" in self.fault_inject
+        )
         self._spawned_procs: list[tuple[Any, str, str]] = []
+
+        self.clock_chaos: bool = bool(clock_chaos)
+        self.clock_epoch_preset: str | None = (
+            str(clock_epoch_preset).strip() if clock_epoch_preset and str(clock_epoch_preset).strip() else None
+        )
+        self.listdir_shuffle: bool = bool(listdir_shuffle)
+        self.hermetic_fs: bool = bool(hermetic_fs)
+        self.fail_on_unhermetic_fs: bool = bool(fail_on_unhermetic_fs)
+        self.hermetic_fs_active: bool = bool(self.hermetic_fs or self.fail_on_unhermetic_fs)
+        self.gc_chaos: bool = bool(gc_chaos)
+        self._gc_count: int = 0
+        self._gc_max_count: int = 16
+        self._in_gc_chaos: set[int] = set()
+        self.test_order_seed: int | None = int(test_order_seed) if test_order_seed is not None else None
+        self.check_state_leak: bool = bool(check_state_leak)
+        self.detect_subprocess: bool = bool(detect_subprocess)
+
+        rw_candidates: list[str] = [
+            tempfile.gettempdir(),
+            "/tmp",
+            "/private/tmp",
+            str(self.schedule_writer.path.parent),
+        ]
+        if self.project_root:
+            rw_candidates.append(self.project_root)
+        self._hermetic_rw_roots: tuple[str, ...] = tuple(
+            dict.fromkeys(os.path.realpath(p) for p in rw_candidates if p)
+        )
+        ro_candidates: list[str] = [
+            sys.prefix,
+            sys.base_prefix,
+            sys.exec_prefix,
+            sys.base_exec_prefix,
+        ]
+        for key in ("stdlib", "platstdlib"):
+            p = sysconfig.get_path(key)
+            if p:
+                ro_candidates.append(p)
+        self._hermetic_ro_roots: tuple[str, ...] = tuple(
+            dict.fromkeys(os.path.realpath(p) for p in ro_candidates if p)
+        )
 
         self._sched_lock = _TrackedLock()
         self._threads: dict[int, ManagedThread] = {}
@@ -226,7 +349,9 @@ class RewindScheduler:
         self.virtual_time_ns: int = 0
         self._clock_read_offset_ns: int = 0
         self._consecutive_time_polls: int = 0
-        self.base_wall_epoch_ns: int = 1_770_000_000_000_000_000
+        self.base_wall_epoch_ns: int = resolve_clock_epoch_preset(self.clock_epoch_preset)
+        self._wall_clock_skew_ns: int = 0
+        self._wall_clock_reads: int = 0
         self._active_tid: int | None = 0
         self._abort_requested: bool = False
         self._finished: bool = False
@@ -260,6 +385,9 @@ class RewindScheduler:
         self._sched_rng = SplitMix64(init_seed ^ SCHED_SEED_MASK)
         self._user_rng = SplitMix64(init_seed ^ USER_SEED_MASK)
         self._clock_rng = SplitMix64(init_seed ^ CLOCK_SEED_MASK)
+        self._wall_chaos_rng = SplitMix64(init_seed ^ WALL_CHAOS_SEED_MASK)
+        self._fs_rng = SplitMix64(init_seed ^ FS_SEED_MASK)
+        self._gc_rng = SplitMix64(init_seed ^ GC_SEED_MASK)
 
         # PCT state
         self._pct_initialized: bool = False
@@ -333,6 +461,17 @@ class RewindScheduler:
             res="",
             detail=f"seed={self._init_seed}",
         )
+        if self.test_order_seed is not None:
+            self.event_writer.emit(
+                step=0,
+                t=0,
+                tid="T0",
+                kind="RANDOM",
+                op="test.order_shuffle",
+                loc="",
+                res="",
+                detail=f"seed={self.test_order_seed}",
+            )
         self._last_step_wall_ns = _orig.orig_monotonic_ns()
         if self.unmanaged_block_ms > 0:
             self._watchdog_started = True
@@ -636,6 +775,7 @@ class RewindScheduler:
                 state="runnable",
                 loc=self._target_entry_loc(thread_obj, caller_loc),
                 os_done_event=done_event,
+                daemon=bool(getattr(thread_obj, "daemon", False)),
             )
             self._threads[tid] = mt
             thread_obj._managed = mt
@@ -666,6 +806,7 @@ class RewindScheduler:
                 loc=caller_loc or caller.loc,
                 res=mt.name,
             )
+        self.maybe_run_gc_chaos(loc=caller_loc)
         return mt
 
     def _target_entry_loc(self, thread_obj: Any, fallback: str) -> str:
@@ -805,6 +946,7 @@ class RewindScheduler:
                     self._active_tid = None
 
     def join_thread(self, mt: ManagedThread, timeout: float | None = None, loc: str = "") -> None:
+        did_yield = False
         with self._sched_lock:
             caller = self._require_caller_locked()
             if mt.state == "finished":
@@ -813,7 +955,7 @@ class RewindScheduler:
 
             while mt.state != "finished":
                 if deadline_ns is not None and self.virtual_time_ns >= deadline_ns:
-                    return
+                    break
                 caller.state = "blocked"
                 caller.blocked_res = f"join:{mt.name}"
                 caller.deadline_ns = deadline_ns
@@ -830,6 +972,7 @@ class RewindScheduler:
                     res=mt.name,
                     detail="",
                 )
+                did_yield = True
                 self._schedule_decision_locked(
                     caller=caller,
                     decision_kind=DECISION_YIELD,
@@ -839,7 +982,9 @@ class RewindScheduler:
                 )
                 if caller.timed_out:
                     caller.timed_out = False
-                    return
+                    break
+        if did_yield:
+            self.maybe_run_gc_chaos(loc=loc)
 
     # ------------------------------------------------------------------
     # Preemption & Virtual Clock
@@ -857,6 +1002,7 @@ class RewindScheduler:
                 loc=caller.loc,
                 res=res,
             )
+        self.maybe_run_gc_chaos(loc=loc)
 
     def read_monotonic_ns(self) -> int:
         if self._sched_lock.owner_tid == _orig.orig_get_ident():
@@ -865,9 +1011,9 @@ class RewindScheduler:
             self._clock_read_offset_ns += 1_000
             return self.virtual_time_ns + self._clock_read_offset_ns
 
-    def read_time_ns(self) -> int:
+    def read_time_ns(self, loc: str = "") -> int:
         if self._sched_lock.owner_tid == _orig.orig_get_ident():
-            return self.base_wall_epoch_ns + self.virtual_time_ns
+            return self.base_wall_epoch_ns + self.virtual_time_ns + self._wall_clock_skew_ns
         with self._sched_lock:
             self._consecutive_time_polls += 1
             if self._consecutive_time_polls >= 64:
@@ -882,7 +1028,31 @@ class RewindScheduler:
                     if caller is not None:
                         self._abort_virtual_timeout_locked(self.current_step, caller, caller.loc)
                 self._wake_expired_timers_locked()
-            return self.base_wall_epoch_ns + self.virtual_time_ns
+            if self.clock_chaos and not self._abort_requested and not self._finished:
+                read_idx = self._wall_clock_reads
+                self._wall_clock_reads += 1
+                if read_idx >= 1 and (read_idx == 1 or self._wall_chaos_rng.next_bound(100) < 40):
+                    mag_ms = 50 + self._wall_chaos_rng.next_bound(4951)
+                    mag_ns = mag_ms * 1_000_000
+                    if self._wall_chaos_rng.next_bound(100) < 60:
+                        delta_ns = -mag_ns
+                    else:
+                        delta_ns = mag_ns
+                    self._wall_clock_skew_ns += delta_ns
+                    caller = self.get_managed_thread()
+                    tid_name = caller.name if caller is not None else "T0"
+                    eff_loc = loc or (caller.loc if caller is not None else "")
+                    self.event_writer.emit(
+                        step=self.current_step,
+                        t=self.virtual_time_ns,
+                        tid=tid_name,
+                        kind="CLOCK_JUMP",
+                        op="wall.chaos",
+                        loc=eff_loc,
+                        res=f"delta_ns={delta_ns}",
+                        detail=f"skew_ns={self._wall_clock_skew_ns}",
+                    )
+            return self.base_wall_epoch_ns + self.virtual_time_ns + self._wall_clock_skew_ns
 
     def advance_virtual_time_ns(self, delta_ns: int) -> int:
         if delta_ns <= 0:
@@ -927,27 +1097,27 @@ class RewindScheduler:
                     op="selector.yield",
                     loc=caller.loc,
                 )
-                return
-
-            self._consecutive_time_polls = 0
-            caller.state = "sleeping"
-            caller.wake_time_ns = self.virtual_time_ns + step_ns
-            self.event_writer.emit(
-                step=self.current_step,
-                t=self.virtual_time_ns,
-                tid=caller.name,
-                kind="SLEEP",
-                op="selector.yield",
-                loc=caller.loc,
-                res=f"duration_ns={step_ns}",
-                detail="",
-            )
-            self._schedule_decision_locked(
-                caller=caller,
-                decision_kind=DECISION_YIELD,
-                op="selector.yield",
-                loc=caller.loc,
-            )
+            else:
+                self._consecutive_time_polls = 0
+                caller.state = "sleeping"
+                caller.wake_time_ns = self.virtual_time_ns + step_ns
+                self.event_writer.emit(
+                    step=self.current_step,
+                    t=self.virtual_time_ns,
+                    tid=caller.name,
+                    kind="SLEEP",
+                    op="selector.yield",
+                    loc=caller.loc,
+                    res=f"duration_ns={step_ns}",
+                    detail="",
+                )
+                self._schedule_decision_locked(
+                    caller=caller,
+                    decision_kind=DECISION_YIELD,
+                    op="selector.yield",
+                    loc=caller.loc,
+                )
+        self.maybe_run_gc_chaos(loc=loc)
 
     def pick_asyncio_ready_index(self, ready_len: int, loc: str = "") -> int:
         """Deterministically choose and record the next asyncio ready-queue index."""
@@ -1008,6 +1178,7 @@ class RewindScheduler:
         with self._sched_lock:
             caller = self._require_caller_locked()
             self._sleep_locked(caller, seconds, loc=loc)
+        self.maybe_run_gc_chaos(loc=loc)
 
     def _sleep_locked(self, caller: ManagedThread, seconds: float, loc: str = "") -> None:
         if loc:
@@ -1100,17 +1271,179 @@ class RewindScheduler:
                 if self._user_rng.next_bound(100) < 40:
                     raise OSError("rewind injected subprocess fault")
 
+    def on_external_net_bind(self, host: str, port: int, loc: str = "") -> None:
+        """Audit a hardcoded non-zero socket.bind() port and optionally fail."""
+        target = f"{host}:{port}"
+        with self._sched_lock:
+            caller = self._require_caller_locked()
+            eff_loc = loc or caller.loc
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=caller.name,
+                kind="EXTERNAL_IO",
+                op="socket.bind",
+                loc=eff_loc,
+                res="net",
+                detail=f"addr={target} hardcoded_port={port}",
+            )
+            if self.fail_on_external_io:
+                raise RuntimeError(f"rewind: unexpected hardcoded socket.bind on {target}")
+
+    def next_tcp_partial_read_cap(self, orig_n: int, loc: str = "") -> int:
+        """Deterministically choose a partial TCP read size cap in [1, orig_n - 1] and emit EXTERNAL_IO."""
+        with self._sched_lock:
+            if orig_n <= 1:
+                return orig_n
+            if self._user_rng.next_bound(2) == 0:
+                cap = 1
+            else:
+                cap = 1 + self._user_rng.next_bound(min(orig_n - 1, 8))
+            caller = self.get_managed_thread()
+            tid_name = caller.name if caller is not None else "T0"
+            eff_loc = loc or (caller.loc if caller is not None else "")
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=tid_name,
+                kind="EXTERNAL_IO",
+                op="socket.partial_read",
+                loc=eff_loc,
+                res="net",
+                detail=f"requested={orig_n} cap={cap}",
+            )
+            return cap
+
+    def shuffle_fs_entries(self, entries: list[Any], path_str: str, loc: str = "") -> list[Any]:
+        """Deterministically Fisher-Yates shuffle sorted directory entries and emit RANDOM."""
+        with self._sched_lock:
+            if len(entries) > 1:
+                for i in range(len(entries) - 1, 0, -1):
+                    j = self._fs_rng.next_bound(i + 1)
+                    entries[i], entries[j] = entries[j], entries[i]
+                caller = self.get_managed_thread()
+                tid_name = caller.name if caller is not None else "T0"
+                eff_loc = loc or (caller.loc if caller is not None else "")
+                self.event_writer.emit(
+                    step=self.current_step,
+                    t=self.virtual_time_ns,
+                    tid=tid_name,
+                    kind="RANDOM",
+                    op="fs.listdir_shuffle",
+                    loc=eff_loc,
+                    res=path_str,
+                    detail=f"count={len(entries)}",
+                )
+            return entries
+
+    def check_hermetic_fs(self, raw_path: Any, op: str, loc: str = "") -> None:
+        """Audit filesystem access against workspace/temp boundaries and optionally fail."""
+        path_str = os.fsdecode(os.fspath(raw_path))
+        real_path = os.path.realpath(path_str)
+        if real_path == "/dev" or real_path.startswith("/dev/"):
+            return
+        for root in self._hermetic_rw_roots:
+            if _is_within_root(real_path, root):
+                return
+        try:
+            cwd_real = os.path.realpath(os.getcwd())
+        except OSError:
+            cwd_real = ""
+        if cwd_real and _is_within_root(real_path, cwd_real):
+            return
+        if op == "fs.read":
+            for root in self._hermetic_ro_roots:
+                if _is_within_root(real_path, root):
+                    return
+        with self._sched_lock:
+            caller = self.get_managed_thread()
+            tid_name = caller.name if caller is not None else "T0"
+            eff_loc = loc or (caller.loc if caller is not None else "")
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=tid_name,
+                kind="EXTERNAL_IO",
+                op=op,
+                loc=eff_loc,
+                res="fs",
+                detail=f"path={real_path}",
+            )
+            if self.fail_on_unhermetic_fs:
+                raise RuntimeError(
+                    f"rewind: unhermetic filesystem {op} outside workspace/temp: {real_path}"
+                )
+
+    def maybe_run_gc_chaos(self, loc: str = "") -> None:
+        """Sparsely and deterministically trigger gc.collect() OUTSIDE _sched_lock."""
+        if not self.gc_chaos or self._abort_requested or self._finished:
+            return
+        ident = _orig.orig_get_ident()
+        if ident in self._in_gc_chaos or self._sched_lock.owner_tid == ident:
+            return
+        should_collect = False
+        with self._sched_lock:
+            if (
+                self.gc_chaos
+                and not self._abort_requested
+                and not self._finished
+                and self._gc_count < self._gc_max_count
+                and self._gc_rng.next_bound(32) == 0
+            ):
+                self._gc_count += 1
+                count = self._gc_count
+                caller = self.get_managed_thread()
+                tid_name = caller.name if caller is not None else "T0"
+                eff_loc = loc or (caller.loc if caller is not None else "")
+                self.event_writer.emit(
+                    step=self.current_step,
+                    t=self.virtual_time_ns,
+                    tid=tid_name,
+                    kind="STEP",
+                    op="gc.collect",
+                    loc=eff_loc,
+                    res="gc",
+                    detail=f"count={count}",
+                )
+                should_collect = True
+        if should_collect:
+            self._in_gc_chaos.add(ident)
+            try:
+                gc.collect()
+            finally:
+                self._in_gc_chaos.discard(ident)
+
+    def emit_state_leak(self, res: str, detail: str, loc: str = "") -> None:
+        """Emit a STEP event recording a detected state leak."""
+        with self._sched_lock:
+            caller = self.get_managed_thread()
+            tid_name = caller.name if caller is not None else "T0"
+            eff_loc = loc or (caller.loc if caller is not None else "")
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=tid_name,
+                kind="STEP",
+                op="state.leak",
+                loc=eff_loc,
+                res=res,
+                detail=detail,
+            )
+
     def register_spawned_process(self, proc: Any, cmd: str, loc: str = "") -> None:
         """Track a spawned Popen instance for leaked-process auditing at teardown."""
         with self._sched_lock:
             self._spawned_procs.append((proc, cmd, loc))
 
     def _cleanup_and_check_spawned_procs(self) -> None:
-        """Check for unawaited/running child processes at teardown, terminate cleanly, and record failure."""
-        if not self.detect_external_io or not self._spawned_procs:
+        """Check for unawaited/running child or orphan processes at teardown, terminate cleanly, and record failure."""
+        if (not self.detect_external_io and not self.detect_subprocess) or not self._spawned_procs:
             return
+        tracked = list(self._spawned_procs)
+        self._spawned_procs.clear()
+
         leaked: list[tuple[Any, str, str]] = []
-        for proc, cmd, spawn_loc in list(self._spawned_procs):
+        for proc, cmd, spawn_loc in tracked:
             try:
                 is_running = proc.poll() is None
             except Exception:
@@ -1126,9 +1459,17 @@ class RewindScheduler:
                         proc.wait(timeout=2.0)
                     except Exception:
                         pass
-        self._spawned_procs.clear()
-        if not leaked:
-            return
+
+        orphans: list[tuple[int, int, str, str, str]] = []
+        if self.detect_subprocess and os.name == "posix":
+            tracked_by_pid: dict[int, tuple[str, str]] = {}
+            for proc, cmd, spawn_loc in tracked:
+                pid = getattr(proc, "pid", None)
+                if isinstance(pid, int) and pid > 0:
+                    tracked_by_pid[pid] = (cmd, spawn_loc)
+            if tracked_by_pid:
+                orphans = self._find_and_kill_orphan_procs(tracked_by_pid)
+
         for _proc, cmd, spawn_loc in leaked:
             self.event_writer.emit(
                 step=self.current_step,
@@ -1140,23 +1481,125 @@ class RewindScheduler:
                 res="proc",
                 detail=f"cmd={cmd}",
             )
-        if self.result_status == "pass":
-            _, first_cmd, first_loc = leaked[0]
-            loc_info: LocationInfo | None = None
-            if first_loc and ":" in first_loc:
-                f, _, lno = first_loc.rpartition(":")
-                try:
-                    loc_info = LocationInfo(file=f, line=int(lno), function="")
-                except ValueError:
-                    loc_info = None
-            self.result_status = "fail"
-            self.failure_info = FailureInfo(
-                kind="external_io",
-                message=f"Leaked subprocess detected ({len(leaked)} unawaited): {first_cmd}",
+        for orphan_pid, parent_pid, orphan_cmd, parent_cmd, spawn_loc in orphans:
+            self.event_writer.emit(
                 step=self.current_step,
-                thread="T0",
-                location=loc_info,
+                t=self.virtual_time_ns,
+                tid="T0",
+                kind="EXTERNAL_IO",
+                op="subprocess.orphan",
+                loc=spawn_loc,
+                res="proc",
+                detail=f"pid={orphan_pid} parent_pid={parent_pid} cmd={orphan_cmd or parent_cmd}",
             )
+
+        if self.result_status == "pass":
+            if leaked:
+                _, first_cmd, first_loc = leaked[0]
+                self.result_status = "fail"
+                self.failure_info = FailureInfo(
+                    kind="external_io",
+                    message=f"Leaked subprocess detected ({len(leaked)} unawaited): {first_cmd}",
+                    step=self.current_step,
+                    thread="T0",
+                    location=self._parse_loc_info(first_loc),
+                )
+            elif orphans:
+                orphan_pid, parent_pid, orphan_cmd, parent_cmd, first_loc = orphans[0]
+                self.result_status = "fail"
+                self.failure_info = FailureInfo(
+                    kind="external_io",
+                    message=(
+                        f"Orphan subprocess detected ({len(orphans)} surviving): "
+                        f"pid={orphan_pid} parent_pid={parent_pid} cmd={orphan_cmd or parent_cmd}"
+                    ),
+                    step=self.current_step,
+                    thread="T0",
+                    location=self._parse_loc_info(first_loc),
+                )
+
+    def _parse_loc_info(self, loc: str) -> LocationInfo | None:
+        if loc and ":" in loc:
+            f, _, lno = loc.rpartition(":")
+            try:
+                return LocationInfo(file=f, line=int(lno), function="")
+            except ValueError:
+                return None
+        return None
+
+    def _find_and_kill_orphan_procs(
+        self, tracked_by_pid: dict[int, tuple[str, str]]
+    ) -> list[tuple[int, int, str, str, str]]:
+        """Scan POSIX process table for surviving children/process-group orphans and terminate them."""
+        orphans: list[tuple[int, int, str, str, str]] = []
+        my_pid = os.getpid()
+        my_pgid = os.getpgrp()
+        ps_proc = None
+        try:
+            ps_proc = _orig.orig_Popen(
+                ["ps", "-eo", "pid=,ppid=,pgid=,comm="],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            stdout, _ = ps_proc.communicate(timeout=2.0)
+        except Exception:
+            if ps_proc is not None:
+                try:
+                    ps_proc.kill()
+                    ps_proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+            return orphans
+
+        ps_pid = ps_proc.pid if ps_proc is not None else -1
+        for line in stdout.splitlines():
+            parts = line.strip().split(None, 3)
+            if len(parts) < 3:
+                continue
+            try:
+                pid = int(parts[0])
+                ppid = int(parts[1])
+                pgid = int(parts[2])
+            except ValueError:
+                continue
+            comm = parts[3].strip() if len(parts) > 3 else ""
+            if pid <= 1 or pid == my_pid or pid == ps_pid or pid in tracked_by_pid:
+                continue
+            matched_parent: int | None = None
+            if ppid in tracked_by_pid:
+                matched_parent = ppid
+            elif pgid in tracked_by_pid and pgid != my_pgid:
+                matched_parent = pgid
+            if matched_parent is None:
+                continue
+            parent_cmd, spawn_loc = tracked_by_pid[matched_parent]
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                continue
+            except Exception:
+                pass
+            # Brief poll then SIGKILL if still alive
+            still_alive = False
+            for _ in range(10):
+                try:
+                    os.kill(pid, 0)
+                    still_alive = True
+                except ProcessLookupError:
+                    still_alive = False
+                    break
+                except Exception:
+                    still_alive = False
+                    break
+                _orig.orig_sleep(0.02)
+            if still_alive:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except Exception:
+                    pass
+            orphans.append((pid, matched_parent, comm, parent_cmd, spawn_loc))
+        return orphans
 
     # ------------------------------------------------------------------
     # Random / User RNG
@@ -1287,6 +1730,25 @@ class RewindScheduler:
     ) -> bool:
         if self._should_bypass_sync():
             return True
+        acquired = self._lock_acquire_impl(
+            lock_obj,
+            is_reentrant=is_reentrant,
+            blocking=blocking,
+            timeout=timeout,
+            loc=loc,
+        )
+        self.maybe_run_gc_chaos(loc=loc)
+        return acquired
+
+    def _lock_acquire_impl(
+        self,
+        lock_obj: Any,
+        *,
+        is_reentrant: bool,
+        blocking: bool = True,
+        timeout: float = -1,
+        loc: str = "",
+    ) -> bool:
         with self._sched_lock:
             caller = self._require_caller_locked()
             st = self._get_lock_state(lock_obj, is_reentrant)
@@ -1410,6 +1872,7 @@ class RewindScheduler:
     def lock_release(self, lock_obj: Any, *, is_reentrant: bool, loc: str = "") -> None:
         if self._should_bypass_sync():
             return
+        did_yield = False
         with self._sched_lock:
             caller = self._require_caller_locked()
             st = self._get_lock_state(lock_obj, is_reentrant)
@@ -1450,6 +1913,7 @@ class RewindScheduler:
                 res=st.res_id,
                 detail=f"woke=T{woke_tid}" if woke_tid is not None else "",
             )
+            did_yield = True
             self._schedule_decision_locked(
                 caller=caller,
                 decision_kind=DECISION_UNBLOCK if woke_tid is not None else DECISION_YIELD,
@@ -1457,6 +1921,8 @@ class RewindScheduler:
                 loc=eff_loc,
                 res=st.res_id,
             )
+        if did_yield:
+            self.maybe_run_gc_chaos(loc=loc)
 
     def lock_locked(self, lock_obj: Any, is_reentrant: bool) -> bool:
         if self._should_bypass_sync():
@@ -1642,11 +2108,13 @@ class RewindScheduler:
                 lock_obj._acquire_restore(saved_state)
             else:
                 lock_obj.acquire()
+        self.maybe_run_gc_chaos(loc=loc)
         return notified
 
     def cond_notify(self, cond_obj: Any, n: int = 1, loc: str = "") -> None:
         if self._should_bypass_sync():
             return
+        did_yield = False
         with self._sched_lock:
             caller = self._require_caller_locked()
             cst = self._get_cond_state(cond_obj)
@@ -1671,6 +2139,7 @@ class RewindScheduler:
                 detail=f"woke={','.join(woke)}" if woke else "",
             )
             if woke:
+                did_yield = True
                 self._schedule_decision_locked(
                     caller=caller,
                     decision_kind=DECISION_UNBLOCK,
@@ -1678,17 +2147,21 @@ class RewindScheduler:
                     loc=loc or caller.loc,
                     res=cst.res_id,
                 )
+        if did_yield:
+            self.maybe_run_gc_chaos(loc=loc)
 
     def event_is_set(self, event_obj: Any, loc: str = "") -> bool:
         if self._should_bypass_sync():
             est = self._event_states.get(id(event_obj))
             return est.flag if est is not None else False
+        did_yield = False
         with self._sched_lock:
             est = self._get_event_state(event_obj)
             if self.live_thread_count > 1 and not self._abort_requested and not self._finished:
                 caller = self._require_caller_locked()
                 if loc:
                     caller.loc = loc
+                did_yield = True
                 self._schedule_decision_locked(
                     caller=caller,
                     decision_kind=DECISION_YIELD,
@@ -1696,7 +2169,10 @@ class RewindScheduler:
                     loc=caller.loc,
                     res=est.res_id,
                 )
-            return est.flag
+            flag = est.flag
+        if did_yield:
+            self.maybe_run_gc_chaos(loc=loc)
+        return flag
 
     def event_set(self, event_obj: Any, loc: str = "") -> None:
         if self._should_bypass_sync():
@@ -1731,6 +2207,7 @@ class RewindScheduler:
                 loc=loc or caller.loc,
                 res=est.res_id,
             )
+        self.maybe_run_gc_chaos(loc=loc)
 
     def event_clear(self, event_obj: Any) -> None:
         if self._should_bypass_sync():
@@ -1742,6 +2219,11 @@ class RewindScheduler:
         if self._should_bypass_sync():
             est = self._event_states.get(id(event_obj))
             return est.flag if est is not None else False
+        res = self._event_wait_impl(event_obj, timeout=timeout, loc=loc)
+        self.maybe_run_gc_chaos(loc=loc)
+        return res
+
+    def _event_wait_impl(self, event_obj: Any, timeout: float | None = None, loc: str = "") -> bool:
         with self._sched_lock:
             caller = self._require_caller_locked()
             est = self._get_event_state(event_obj)
@@ -1795,6 +2277,27 @@ class RewindScheduler:
     ) -> bool:
         if self._should_bypass_sync():
             return True
+        res = self._sem_acquire_impl(
+            sem_obj,
+            initial_value=initial_value,
+            bounded=bounded,
+            blocking=blocking,
+            timeout=timeout,
+            loc=loc,
+        )
+        self.maybe_run_gc_chaos(loc=loc)
+        return res
+
+    def _sem_acquire_impl(
+        self,
+        sem_obj: Any,
+        *,
+        initial_value: int,
+        bounded: bool,
+        blocking: bool = True,
+        timeout: float | None = None,
+        loc: str = "",
+    ) -> bool:
         with self._sched_lock:
             caller = self._require_caller_locked()
             sst = self._get_sem_state(sem_obj, initial_value, bounded)
@@ -1875,6 +2378,7 @@ class RewindScheduler:
             raise ValueError("can't release less than 1")
         if self._should_bypass_sync():
             return
+        did_yield = False
         with self._sched_lock:
             caller = self._require_caller_locked()
             sst = self._get_sem_state(sem_obj, initial_value, bounded)
@@ -1903,6 +2407,7 @@ class RewindScheduler:
                 detail=f"value={sst.value}",
             )
             if woke:
+                did_yield = True
                 self._schedule_decision_locked(
                     caller=caller,
                     decision_kind=DECISION_UNBLOCK,
@@ -1910,6 +2415,8 @@ class RewindScheduler:
                     loc=loc or caller.loc,
                     res=sst.res_id,
                 )
+        if did_yield:
+            self.maybe_run_gc_chaos(loc=loc)
 
     def _wake_barrier_waiters_locked(self, bst: BarrierState) -> bool:
         woke = False
@@ -2158,6 +2665,9 @@ class RewindScheduler:
         self._sched_rng = SplitMix64(self.seed ^ SCHED_SEED_MASK)
         self._user_rng = SplitMix64(self.seed ^ USER_SEED_MASK)
         self._clock_rng = SplitMix64(self.seed ^ CLOCK_SEED_MASK)
+        self._wall_chaos_rng = SplitMix64(self.seed ^ WALL_CHAOS_SEED_MASK)
+        self._fs_rng = SplitMix64(self.seed ^ FS_SEED_MASK)
+        self._gc_rng = SplitMix64(self.seed ^ GC_SEED_MASK)
         if self.strategy == "pct":
             for tid in sorted(self._threads.keys()):
                 t = self._threads[tid]

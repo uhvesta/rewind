@@ -130,6 +130,9 @@ class RewindMonitor:
                 raise RewindAbortError()
 
             if self.scheduler.live_thread_count <= 1:
+                if self.scheduler.gc_chaos:
+                    loc = self._format_loc(filename, line_number)
+                    self.scheduler.maybe_run_gc_chaos(loc=loc)
                 return
 
             loc = self._format_loc(filename, line_number)

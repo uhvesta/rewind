@@ -6,7 +6,7 @@ use anyhow::{bail, Result};
 use clap::Args;
 use rewind_cli_common::cli::CheckArgs;
 use rewind_cli_common::commands::{CliBackend, ResolvedRunContext};
-use rewind_core::hash::hash_jvm_inputs_with_host;
+use rewind_core::hash::hash_jvm_inputs_with_config;
 use rewind_core::runner::WorkerAdapter;
 use rewind_core::schema::{
     RunRecord, RuntimeKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
@@ -49,7 +49,8 @@ impl CliBackend for JvmBackend {
         let target = args.target.join(" ");
         let env_info = discover_jvm_env(self.extra.cp.as_deref(), self.extra.agent_jar.as_deref())?;
 
-        let inputs_hash = hash_jvm_inputs_with_host(
+        let perturbations = args.perturbations.to_config();
+        let inputs_hash = hash_jvm_inputs_with_config(
             &env_info.agent_jar,
             &env_info.classpath_entries,
             &env_info.java_version,
@@ -60,6 +61,7 @@ impl CliBackend for JvmBackend {
             DEFAULT_VIRTUAL_CPUS,
             DEFAULT_TIMEZONE,
             DEFAULT_LOCALE,
+            &perturbations,
         )?;
 
         let target_kind = if self.extra.junit {
@@ -87,6 +89,7 @@ impl CliBackend for JvmBackend {
             virtual_cpus: DEFAULT_VIRTUAL_CPUS,
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
+            perturbations,
             adapter: Box::new(adapter),
         })
     }

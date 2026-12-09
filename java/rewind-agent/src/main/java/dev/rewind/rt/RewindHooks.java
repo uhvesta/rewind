@@ -1,14 +1,40 @@
 package dev.rewind.rt;
 
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
+import java.io.File;
+import java.io.FileFilter;
+import java.io.FilenameFilter;
+import java.io.FilterInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ProtocolFamily;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.SocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.DatagramChannel;
+import java.nio.channels.FileChannel;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.nio.charset.Charset;
+import java.nio.file.CopyOption;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.OpenOption;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.FileAttribute;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -17,13 +43,18 @@ import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Random;
+import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -47,6 +78,8 @@ import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * Static hook methods called by ASM-instrumented user/test bytecode.
@@ -297,8 +330,12 @@ public final class RewindHooks {
     public static void onStep(String owner, String sourceFile, int line, String op) {
         if (!RewindScheduler.isActive()) return;
         RewindScheduler sched = RewindScheduler.current();
-        if (sched == null || sched.liveThreadCount <= 1) return;
-        sched.checkStep(normalizeLoc(owner, sourceFile, line), op);
+        if (sched == null) return;
+        if (sched.liveThreadCount > 1) {
+            sched.checkStep(normalizeLoc(owner, sourceFile, line), op);
+        } else if (sched.isGcChaosEnabled()) {
+            sched.maybeTriggerGcChaos(normalizeLoc(owner, sourceFile, line));
+        }
     }
 
     public static void onFieldAccess(String owner, String name, boolean isWrite, String sourceFile, int line) {
@@ -1854,10 +1891,184 @@ public final class RewindHooks {
         if (RewindScheduler.isExternalBoundaryActive()) {
             RewindScheduler sched = RewindScheduler.current();
             if (sched != null) {
-                sched.onNetworkIo("datagram.bind", fileLoc(sourceFile, line), String.valueOf(local));
+                if (local instanceof InetSocketAddress && ((InetSocketAddress) local).getPort() > 0) {
+                    sched.onHardcodedPortBind(fileLoc(sourceFile, line), local, ((InetSocketAddress) local).getPort());
+                } else {
+                    sched.onNetworkIo("datagram.bind", fileLoc(sourceFile, line), String.valueOf(local));
+                }
             }
         }
         return ch.bind(local);
+    }
+
+    public static DatagramChannel datagramChannelBind(DatagramChannel ch, SocketAddress local) throws IOException {
+        return datagramChannelBind(ch, local, "", 0);
+    }
+
+    private static void auditHardcodedBind(SocketAddress addr, String sourceFile, int line) throws IOException {
+        if (addr instanceof InetSocketAddress && ((InetSocketAddress) addr).getPort() > 0
+                && RewindScheduler.isExternalBoundaryActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.onHardcodedPortBind(fileLoc(sourceFile, line), addr, ((InetSocketAddress) addr).getPort());
+            }
+        }
+    }
+
+    public static int auditServerSocketCtorPort(int port, InetAddress bindAddr) throws IOException {
+        if (port > 0 && RewindScheduler.isExternalBoundaryActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.onHardcodedPortBind("", new InetSocketAddress(bindAddr, port), port);
+            }
+        }
+        return port;
+    }
+
+    public static void socketBind(Socket socket, SocketAddress bindpoint, String sourceFile, int line)
+            throws IOException {
+        auditHardcodedBind(bindpoint, sourceFile, line);
+        socket.bind(bindpoint);
+    }
+
+    public static void socketBind(Socket socket, SocketAddress bindpoint) throws IOException {
+        socketBind(socket, bindpoint, "", 0);
+    }
+
+    public static void serverSocketBind(ServerSocket server, SocketAddress endpoint, String sourceFile, int line)
+            throws IOException {
+        auditHardcodedBind(endpoint, sourceFile, line);
+        server.bind(endpoint);
+    }
+
+    public static void serverSocketBind(ServerSocket server, SocketAddress endpoint) throws IOException {
+        serverSocketBind(server, endpoint, "", 0);
+    }
+
+    public static void serverSocketBind(
+            ServerSocket server, SocketAddress endpoint, int backlog, String sourceFile, int line)
+            throws IOException {
+        auditHardcodedBind(endpoint, sourceFile, line);
+        server.bind(endpoint, backlog);
+    }
+
+    public static void serverSocketBind(ServerSocket server, SocketAddress endpoint, int backlog) throws IOException {
+        serverSocketBind(server, endpoint, backlog, "", 0);
+    }
+
+    public static ServerSocketChannel serverSocketChannelBind(
+            ServerSocketChannel channel, SocketAddress local, String sourceFile, int line) throws IOException {
+        auditHardcodedBind(local, sourceFile, line);
+        return channel.bind(local);
+    }
+
+    public static ServerSocketChannel serverSocketChannelBind(ServerSocketChannel channel, SocketAddress local)
+            throws IOException {
+        return serverSocketChannelBind(channel, local, "", 0);
+    }
+
+    public static ServerSocketChannel serverSocketChannelBind(
+            ServerSocketChannel channel, SocketAddress local, int backlog, String sourceFile, int line)
+            throws IOException {
+        auditHardcodedBind(local, sourceFile, line);
+        return channel.bind(local, backlog);
+    }
+
+    public static ServerSocketChannel serverSocketChannelBind(
+            ServerSocketChannel channel, SocketAddress local, int backlog) throws IOException {
+        return serverSocketChannelBind(channel, local, backlog, "", 0);
+    }
+
+    public static SocketChannel socketChannelBind(
+            SocketChannel channel, SocketAddress local, String sourceFile, int line) throws IOException {
+        auditHardcodedBind(local, sourceFile, line);
+        return channel.bind(local);
+    }
+
+    public static SocketChannel socketChannelBind(SocketChannel channel, SocketAddress local) throws IOException {
+        return socketChannelBind(channel, local, "", 0);
+    }
+
+    public static InputStream socketGetInputStream(Socket socket) throws IOException {
+        return socketGetInputStream(socket, "", 0);
+    }
+
+    public static InputStream socketGetInputStream(Socket socket, String sourceFile, int line) throws IOException {
+        InputStream raw = socket.getInputStream();
+        if (!RewindScheduler.isActive()) {
+            return raw;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null || !sched.isTcpPartialReadEnabled()) {
+            return raw;
+        }
+        return new RewindPartialReadInputStream(raw, fileLoc(sourceFile, line));
+    }
+
+    public static int socketChannelRead(SocketChannel channel, ByteBuffer dst) throws IOException {
+        return socketChannelRead(channel, dst, "", 0);
+    }
+
+    public static int socketChannelRead(SocketChannel channel, ByteBuffer dst, String sourceFile, int line)
+            throws IOException {
+        if (dst == null || !RewindScheduler.isActive()) {
+            return channel.read(dst);
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null || !sched.isTcpPartialReadEnabled()) {
+            return channel.read(dst);
+        }
+        int rem = dst.remaining();
+        if (rem <= 1) {
+            return channel.read(dst);
+        }
+        int cap = sched.choosePartialReadCap(rem, fileLoc(sourceFile, line));
+        if (cap >= rem) {
+            return channel.read(dst);
+        }
+        int oldLimit = dst.limit();
+        dst.limit(dst.position() + cap);
+        try {
+            return channel.read(dst);
+        } finally {
+            dst.limit(oldLimit);
+        }
+    }
+
+    private static final class RewindPartialReadInputStream extends FilterInputStream {
+        private final String openLoc;
+
+        RewindPartialReadInputStream(InputStream in, String openLoc) {
+            super(in);
+            this.openLoc = openLoc;
+        }
+
+        @Override
+        public int read(byte[] b) throws IOException {
+            if (b == null) {
+                throw new NullPointerException();
+            }
+            return read(b, 0, b.length);
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            if (b == null) {
+                throw new NullPointerException();
+            }
+            if (off < 0 || len < 0 || len > b.length - off) {
+                throw new IndexOutOfBoundsException();
+            }
+            if (len <= 1 || !RewindScheduler.isActive()) {
+                return in.read(b, off, len);
+            }
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched == null || !sched.isTcpPartialReadEnabled()) {
+                return in.read(b, off, len);
+            }
+            int cap = sched.choosePartialReadCap(len, openLoc);
+            return in.read(b, off, Math.min(len, cap));
+        }
     }
 
     public static DatagramChannel datagramChannelConnect(
@@ -2006,7 +2217,7 @@ public final class RewindHooks {
     }
 
     public static Process processBuilderStart(ProcessBuilder pb, String sourceFile, int line) throws java.io.IOException {
-        RewindScheduler sched = RewindScheduler.isExternalBoundaryActive() ? RewindScheduler.current() : null;
+        RewindScheduler sched = RewindScheduler.isSubprocessBoundaryActive() ? RewindScheduler.current() : null;
         String loc = fileLoc(sourceFile, line);
         String cmd = pb.command() != null ? String.join(" ", pb.command()) : "";
         if (sched != null) {
@@ -2021,7 +2232,7 @@ public final class RewindHooks {
 
     public static Process runtimeExec(Runtime runtime, String command, String sourceFile, int line)
             throws java.io.IOException {
-        RewindScheduler sched = RewindScheduler.isExternalBoundaryActive() ? RewindScheduler.current() : null;
+        RewindScheduler sched = RewindScheduler.isSubprocessBoundaryActive() ? RewindScheduler.current() : null;
         String loc = fileLoc(sourceFile, line);
         if (sched != null) {
             sched.onSubprocessBefore("subprocess.spawn", loc, command);
@@ -2035,7 +2246,7 @@ public final class RewindHooks {
 
     public static Process runtimeExec(Runtime runtime, String command, String[] envp, String sourceFile, int line)
             throws java.io.IOException {
-        RewindScheduler sched = RewindScheduler.isExternalBoundaryActive() ? RewindScheduler.current() : null;
+        RewindScheduler sched = RewindScheduler.isSubprocessBoundaryActive() ? RewindScheduler.current() : null;
         String loc = fileLoc(sourceFile, line);
         if (sched != null) {
             sched.onSubprocessBefore("subprocess.spawn", loc, command);
@@ -2049,7 +2260,7 @@ public final class RewindHooks {
 
     public static Process runtimeExec(Runtime runtime, String command, String[] envp, java.io.File dir, String sourceFile, int line)
             throws java.io.IOException {
-        RewindScheduler sched = RewindScheduler.isExternalBoundaryActive() ? RewindScheduler.current() : null;
+        RewindScheduler sched = RewindScheduler.isSubprocessBoundaryActive() ? RewindScheduler.current() : null;
         String loc = fileLoc(sourceFile, line);
         if (sched != null) {
             sched.onSubprocessBefore("subprocess.spawn", loc, command);
@@ -2063,7 +2274,7 @@ public final class RewindHooks {
 
     public static Process runtimeExec(Runtime runtime, String[] cmdarray, String sourceFile, int line)
             throws java.io.IOException {
-        RewindScheduler sched = RewindScheduler.isExternalBoundaryActive() ? RewindScheduler.current() : null;
+        RewindScheduler sched = RewindScheduler.isSubprocessBoundaryActive() ? RewindScheduler.current() : null;
         String loc = fileLoc(sourceFile, line);
         String cmd = cmdarray != null ? String.join(" ", cmdarray) : "";
         if (sched != null) {
@@ -2078,7 +2289,7 @@ public final class RewindHooks {
 
     public static Process runtimeExec(Runtime runtime, String[] cmdarray, String[] envp, String sourceFile, int line)
             throws java.io.IOException {
-        RewindScheduler sched = RewindScheduler.isExternalBoundaryActive() ? RewindScheduler.current() : null;
+        RewindScheduler sched = RewindScheduler.isSubprocessBoundaryActive() ? RewindScheduler.current() : null;
         String loc = fileLoc(sourceFile, line);
         String cmd = cmdarray != null ? String.join(" ", cmdarray) : "";
         if (sched != null) {
@@ -2093,7 +2304,7 @@ public final class RewindHooks {
 
     public static Process runtimeExec(Runtime runtime, String[] cmdarray, String[] envp, java.io.File dir, String sourceFile, int line)
             throws java.io.IOException {
-        RewindScheduler sched = RewindScheduler.isExternalBoundaryActive() ? RewindScheduler.current() : null;
+        RewindScheduler sched = RewindScheduler.isSubprocessBoundaryActive() ? RewindScheduler.current() : null;
         String loc = fileLoc(sourceFile, line);
         String cmd = cmdarray != null ? String.join(" ", cmdarray) : "";
         if (sched != null) {
@@ -2104,5 +2315,652 @@ public final class RewindHooks {
             sched.trackSubprocess(proc, loc, cmd);
         }
         return proc;
+    }
+
+    // ---- Listdir shuffle hooks ----
+
+    public static String[] fileList(File dir) {
+        return fileList(dir, "", 0);
+    }
+
+    public static String[] fileList(File dir, String sourceFile, int line) {
+        String[] entries = dir.list();
+        return maybeShuffleNames(entries, dir, sourceFile, line);
+    }
+
+    public static String[] fileList(File dir, FilenameFilter filter) {
+        return fileList(dir, filter, "", 0);
+    }
+
+    public static String[] fileList(File dir, FilenameFilter filter, String sourceFile, int line) {
+        String[] entries = dir.list(filter);
+        return maybeShuffleNames(entries, dir, sourceFile, line);
+    }
+
+    private static String[] maybeShuffleNames(String[] entries, File dir, String sourceFile, int line) {
+        if (entries == null || !RewindScheduler.isListdirShuffleActive()) {
+            return entries;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) {
+            return entries;
+        }
+        Arrays.sort(entries, String::compareTo);
+        if (entries.length > 1) {
+            sched.shuffleWithFsRng(Arrays.asList(entries), dir.getPath(), fileLoc(sourceFile, line));
+        }
+        return entries;
+    }
+
+    public static File[] fileListFiles(File dir) {
+        return fileListFiles(dir, "", 0);
+    }
+
+    public static File[] fileListFiles(File dir, String sourceFile, int line) {
+        File[] entries = dir.listFiles();
+        return maybeShuffleFiles(entries, dir, sourceFile, line);
+    }
+
+    public static File[] fileListFiles(File dir, FilenameFilter filter) {
+        return fileListFiles(dir, filter, "", 0);
+    }
+
+    public static File[] fileListFiles(File dir, FilenameFilter filter, String sourceFile, int line) {
+        File[] entries = dir.listFiles(filter);
+        return maybeShuffleFiles(entries, dir, sourceFile, line);
+    }
+
+    public static File[] fileListFiles(File dir, FileFilter filter) {
+        return fileListFiles(dir, filter, "", 0);
+    }
+
+    public static File[] fileListFiles(File dir, FileFilter filter, String sourceFile, int line) {
+        File[] entries = dir.listFiles(filter);
+        return maybeShuffleFiles(entries, dir, sourceFile, line);
+    }
+
+    private static File[] maybeShuffleFiles(File[] entries, File dir, String sourceFile, int line) {
+        if (entries == null || !RewindScheduler.isListdirShuffleActive()) {
+            return entries;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) {
+            return entries;
+        }
+        Arrays.sort(entries, Comparator.comparing(File::getName));
+        if (entries.length > 1) {
+            sched.shuffleWithFsRng(Arrays.asList(entries), dir.getPath(), fileLoc(sourceFile, line));
+        }
+        return entries;
+    }
+
+    public static Stream<Path> filesList(Path dir) throws IOException {
+        return filesList(dir, "", 0);
+    }
+
+    public static Stream<Path> filesList(Path dir, String sourceFile, int line) throws IOException {
+        if (!RewindScheduler.isListdirShuffleActive()) {
+            return Files.list(dir);
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) {
+            return Files.list(dir);
+        }
+        List<Path> list;
+        try (Stream<Path> s = Files.list(dir)) {
+            list = s.collect(Collectors.toCollection(ArrayList::new));
+        }
+        list.sort(Comparator.comparing(Path::toString));
+        if (list.size() > 1) {
+            sched.shuffleWithFsRng(list, dir.toString(), fileLoc(sourceFile, line));
+        }
+        return list.stream();
+    }
+
+    public static DirectoryStream<Path> filesNewDirectoryStream(Path dir) throws IOException {
+        return filesNewDirectoryStream(dir, "", 0);
+    }
+
+    public static DirectoryStream<Path> filesNewDirectoryStream(Path dir, String sourceFile, int line)
+            throws IOException {
+        if (!RewindScheduler.isListdirShuffleActive()) {
+            return Files.newDirectoryStream(dir);
+        }
+        try (DirectoryStream<Path> ds = Files.newDirectoryStream(dir)) {
+            return shuffleDirectoryStream(ds, dir, fileLoc(sourceFile, line));
+        }
+    }
+
+    public static DirectoryStream<Path> filesNewDirectoryStream(Path dir, String glob) throws IOException {
+        return filesNewDirectoryStream(dir, glob, "", 0);
+    }
+
+    public static DirectoryStream<Path> filesNewDirectoryStream(Path dir, String glob, String sourceFile, int line)
+            throws IOException {
+        if (!RewindScheduler.isListdirShuffleActive()) {
+            return Files.newDirectoryStream(dir, glob);
+        }
+        try (DirectoryStream<Path> ds = Files.newDirectoryStream(dir, glob)) {
+            return shuffleDirectoryStream(ds, dir, fileLoc(sourceFile, line));
+        }
+    }
+
+    public static DirectoryStream<Path> filesNewDirectoryStream(
+            Path dir, DirectoryStream.Filter<? super Path> filter) throws IOException {
+        return filesNewDirectoryStream(dir, filter, "", 0);
+    }
+
+    public static DirectoryStream<Path> filesNewDirectoryStream(
+            Path dir, DirectoryStream.Filter<? super Path> filter, String sourceFile, int line) throws IOException {
+        if (!RewindScheduler.isListdirShuffleActive()) {
+            return Files.newDirectoryStream(dir, filter);
+        }
+        try (DirectoryStream<Path> ds = Files.newDirectoryStream(dir, filter)) {
+            return shuffleDirectoryStream(ds, dir, fileLoc(sourceFile, line));
+        }
+    }
+
+    private static DirectoryStream<Path> shuffleDirectoryStream(
+            DirectoryStream<Path> ds, Path dir, String loc) {
+        List<Path> list = new ArrayList<>();
+        for (Path p : ds) {
+            list.add(p);
+        }
+        list.sort(Comparator.comparing(Path::toString));
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null && list.size() > 1) {
+            sched.shuffleWithFsRng(list, dir.toString(), loc);
+        }
+        List<Path> immutable = Collections.unmodifiableList(list);
+        return new DirectoryStream<>() {
+            private boolean iteratorReturned = false;
+            private boolean closed = false;
+
+            @Override
+            public Iterator<Path> iterator() {
+                if (closed) {
+                    throw new IllegalStateException("DirectoryStream is closed");
+                }
+                if (iteratorReturned) {
+                    throw new IllegalStateException("Iterator already obtained");
+                }
+                iteratorReturned = true;
+                return immutable.iterator();
+            }
+
+            @Override
+            public void close() {
+                closed = true;
+            }
+        };
+    }
+
+    // ---- Hermetic FS hooks ----
+
+    private static void auditFs(String op, Path path, String sourceFile, int line) {
+        if (path != null && RewindScheduler.isHermeticFsActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.auditFsAccess(op, path, fileLoc(sourceFile, line));
+            }
+        }
+    }
+
+    private static void auditFs(String op, File file, String sourceFile, int line) {
+        if (file != null && RewindScheduler.isHermeticFsActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                try {
+                    sched.auditFsAccess(op, file.toPath(), fileLoc(sourceFile, line));
+                } catch (InvalidPathException ignored) {
+                }
+            }
+        }
+    }
+
+    public static String auditFsReadPath(String name) {
+        if (name != null && RewindScheduler.isHermeticFsActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                try {
+                    sched.auditFsAccess("fs.read", Path.of(name), "");
+                } catch (InvalidPathException ignored) {
+                }
+            }
+        }
+        return name;
+    }
+
+    public static File auditFsReadFile(File file) {
+        auditFs("fs.read", file, "", 0);
+        return file;
+    }
+
+    public static String auditFsWritePath(String name) {
+        if (name != null && RewindScheduler.isHermeticFsActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                try {
+                    sched.auditFsAccess("fs.write", Path.of(name), "");
+                } catch (InvalidPathException ignored) {
+                }
+            }
+        }
+        return name;
+    }
+
+    public static File auditFsWriteFile(File file) {
+        auditFs("fs.write", file, "", 0);
+        return file;
+    }
+
+    public static String auditFsRandomAccess(String name, String mode) {
+        if (name != null && RewindScheduler.isHermeticFsActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                String op = (mode != null && mode.contains("w")) ? "fs.write" : "fs.read";
+                try {
+                    sched.auditFsAccess(op, Path.of(name), "");
+                } catch (InvalidPathException ignored) {
+                }
+            }
+        }
+        return name;
+    }
+
+    public static File auditFsRandomAccess(File file, String mode) {
+        String op = (mode != null && mode.contains("w")) ? "fs.write" : "fs.read";
+        auditFs(op, file, "", 0);
+        return file;
+    }
+
+    private static String openOptionsOp(OpenOption[] options) {
+        if (options != null) {
+            for (OpenOption opt : options) {
+                if (isWriteOption(opt)) {
+                    return "fs.write";
+                }
+            }
+        }
+        return "fs.read";
+    }
+
+    private static String openOptionsOp(Set<? extends OpenOption> options) {
+        if (options != null) {
+            for (OpenOption opt : options) {
+                if (isWriteOption(opt)) {
+                    return "fs.write";
+                }
+            }
+        }
+        return "fs.read";
+    }
+
+    private static boolean isWriteOption(OpenOption opt) {
+        return opt == StandardOpenOption.WRITE
+                || opt == StandardOpenOption.APPEND
+                || opt == StandardOpenOption.CREATE
+                || opt == StandardOpenOption.CREATE_NEW
+                || opt == StandardOpenOption.TRUNCATE_EXISTING
+                || opt == StandardOpenOption.DELETE_ON_CLOSE;
+    }
+
+    public static boolean fileCreateNewFile(File f) throws IOException {
+        return fileCreateNewFile(f, "", 0);
+    }
+
+    public static boolean fileCreateNewFile(File f, String sourceFile, int line) throws IOException {
+        auditFs("fs.write", f, sourceFile, line);
+        return f.createNewFile();
+    }
+
+    public static boolean fileMkdir(File f) {
+        return fileMkdir(f, "", 0);
+    }
+
+    public static boolean fileMkdir(File f, String sourceFile, int line) {
+        auditFs("fs.mkdir", f, sourceFile, line);
+        return f.mkdir();
+    }
+
+    public static boolean fileMkdirs(File f) {
+        return fileMkdirs(f, "", 0);
+    }
+
+    public static boolean fileMkdirs(File f, String sourceFile, int line) {
+        auditFs("fs.mkdir", f, sourceFile, line);
+        return f.mkdirs();
+    }
+
+    public static boolean fileDelete(File f) {
+        return fileDelete(f, "", 0);
+    }
+
+    public static boolean fileDelete(File f, String sourceFile, int line) {
+        auditFs("fs.delete", f, sourceFile, line);
+        return f.delete();
+    }
+
+    public static boolean fileRenameTo(File src, File dest) {
+        return fileRenameTo(src, dest, "", 0);
+    }
+
+    public static boolean fileRenameTo(File src, File dest, String sourceFile, int line) {
+        auditFs("fs.delete", src, sourceFile, line);
+        auditFs("fs.write", dest, sourceFile, line);
+        return src.renameTo(dest);
+    }
+
+    public static FileChannel fileChannelOpen(Path path, OpenOption[] options) throws IOException {
+        return fileChannelOpen(path, options, "", 0);
+    }
+
+    public static FileChannel fileChannelOpen(Path path, OpenOption[] options, String sourceFile, int line)
+            throws IOException {
+        auditFs(openOptionsOp(options), path, sourceFile, line);
+        return FileChannel.open(path, options);
+    }
+
+    public static FileChannel fileChannelOpen(
+            Path path, Set<? extends OpenOption> options, FileAttribute<?>[] attrs) throws IOException {
+        return fileChannelOpen(path, options, attrs, "", 0);
+    }
+
+    public static FileChannel fileChannelOpen(
+            Path path, Set<? extends OpenOption> options, FileAttribute<?>[] attrs, String sourceFile, int line)
+            throws IOException {
+        auditFs(openOptionsOp(options), path, sourceFile, line);
+        return FileChannel.open(path, options, attrs);
+    }
+
+    public static String filesReadString(Path path) throws IOException {
+        return filesReadString(path, "", 0);
+    }
+
+    public static String filesReadString(Path path, String sourceFile, int line) throws IOException {
+        auditFs("fs.read", path, sourceFile, line);
+        return Files.readString(path);
+    }
+
+    public static String filesReadString(Path path, Charset cs) throws IOException {
+        return filesReadString(path, cs, "", 0);
+    }
+
+    public static String filesReadString(Path path, Charset cs, String sourceFile, int line) throws IOException {
+        auditFs("fs.read", path, sourceFile, line);
+        return Files.readString(path, cs);
+    }
+
+    public static byte[] filesReadAllBytes(Path path) throws IOException {
+        return filesReadAllBytes(path, "", 0);
+    }
+
+    public static byte[] filesReadAllBytes(Path path, String sourceFile, int line) throws IOException {
+        auditFs("fs.read", path, sourceFile, line);
+        return Files.readAllBytes(path);
+    }
+
+    public static List<String> filesReadAllLines(Path path) throws IOException {
+        return filesReadAllLines(path, "", 0);
+    }
+
+    public static List<String> filesReadAllLines(Path path, String sourceFile, int line) throws IOException {
+        auditFs("fs.read", path, sourceFile, line);
+        return Files.readAllLines(path);
+    }
+
+    public static List<String> filesReadAllLines(Path path, Charset cs) throws IOException {
+        return filesReadAllLines(path, cs, "", 0);
+    }
+
+    public static List<String> filesReadAllLines(Path path, Charset cs, String sourceFile, int line)
+            throws IOException {
+        auditFs("fs.read", path, sourceFile, line);
+        return Files.readAllLines(path, cs);
+    }
+
+    public static Stream<String> filesLines(Path path) throws IOException {
+        return filesLines(path, "", 0);
+    }
+
+    public static Stream<String> filesLines(Path path, String sourceFile, int line) throws IOException {
+        auditFs("fs.read", path, sourceFile, line);
+        return Files.lines(path);
+    }
+
+    public static Stream<String> filesLines(Path path, Charset cs) throws IOException {
+        return filesLines(path, cs, "", 0);
+    }
+
+    public static Stream<String> filesLines(Path path, Charset cs, String sourceFile, int line) throws IOException {
+        auditFs("fs.read", path, sourceFile, line);
+        return Files.lines(path, cs);
+    }
+
+    public static BufferedReader filesNewBufferedReader(Path path) throws IOException {
+        return filesNewBufferedReader(path, "", 0);
+    }
+
+    public static BufferedReader filesNewBufferedReader(Path path, String sourceFile, int line) throws IOException {
+        auditFs("fs.read", path, sourceFile, line);
+        return Files.newBufferedReader(path);
+    }
+
+    public static BufferedReader filesNewBufferedReader(Path path, Charset cs) throws IOException {
+        return filesNewBufferedReader(path, cs, "", 0);
+    }
+
+    public static BufferedReader filesNewBufferedReader(Path path, Charset cs, String sourceFile, int line)
+            throws IOException {
+        auditFs("fs.read", path, sourceFile, line);
+        return Files.newBufferedReader(path, cs);
+    }
+
+    public static InputStream filesNewInputStream(Path path, OpenOption[] options) throws IOException {
+        return filesNewInputStream(path, options, "", 0);
+    }
+
+    public static InputStream filesNewInputStream(Path path, OpenOption[] options, String sourceFile, int line)
+            throws IOException {
+        auditFs("fs.read", path, sourceFile, line);
+        return Files.newInputStream(path, options);
+    }
+
+    public static SeekableByteChannel filesNewByteChannel(Path path, OpenOption[] options) throws IOException {
+        return filesNewByteChannel(path, options, "", 0);
+    }
+
+    public static SeekableByteChannel filesNewByteChannel(
+            Path path, OpenOption[] options, String sourceFile, int line) throws IOException {
+        auditFs(openOptionsOp(options), path, sourceFile, line);
+        return Files.newByteChannel(path, options);
+    }
+
+    public static SeekableByteChannel filesNewByteChannel(
+            Path path, Set<? extends OpenOption> options, FileAttribute<?>[] attrs) throws IOException {
+        return filesNewByteChannel(path, options, attrs, "", 0);
+    }
+
+    public static SeekableByteChannel filesNewByteChannel(
+            Path path, Set<? extends OpenOption> options, FileAttribute<?>[] attrs, String sourceFile, int line)
+            throws IOException {
+        auditFs(openOptionsOp(options), path, sourceFile, line);
+        return Files.newByteChannel(path, options, attrs);
+    }
+
+    public static Path filesWriteString(Path path, CharSequence csq, OpenOption[] options) throws IOException {
+        return filesWriteString(path, csq, options, "", 0);
+    }
+
+    public static Path filesWriteString(
+            Path path, CharSequence csq, OpenOption[] options, String sourceFile, int line) throws IOException {
+        auditFs("fs.write", path, sourceFile, line);
+        return Files.writeString(path, csq, options);
+    }
+
+    public static Path filesWriteString(Path path, CharSequence csq, Charset cs, OpenOption[] options)
+            throws IOException {
+        return filesWriteString(path, csq, cs, options, "", 0);
+    }
+
+    public static Path filesWriteString(
+            Path path, CharSequence csq, Charset cs, OpenOption[] options, String sourceFile, int line)
+            throws IOException {
+        auditFs("fs.write", path, sourceFile, line);
+        return Files.writeString(path, csq, cs, options);
+    }
+
+    public static Path filesWrite(Path path, byte[] bytes, OpenOption[] options) throws IOException {
+        return filesWrite(path, bytes, options, "", 0);
+    }
+
+    public static Path filesWrite(Path path, byte[] bytes, OpenOption[] options, String sourceFile, int line)
+            throws IOException {
+        auditFs("fs.write", path, sourceFile, line);
+        return Files.write(path, bytes, options);
+    }
+
+    public static Path filesWrite(
+            Path path, Iterable<? extends CharSequence> lines, OpenOption[] options) throws IOException {
+        return filesWrite(path, lines, options, "", 0);
+    }
+
+    public static Path filesWrite(
+            Path path, Iterable<? extends CharSequence> lines, OpenOption[] options, String sourceFile, int line)
+            throws IOException {
+        auditFs("fs.write", path, sourceFile, line);
+        return Files.write(path, lines, options);
+    }
+
+    public static Path filesWrite(
+            Path path, Iterable<? extends CharSequence> lines, Charset cs, OpenOption[] options) throws IOException {
+        return filesWrite(path, lines, cs, options, "", 0);
+    }
+
+    public static Path filesWrite(
+            Path path, Iterable<? extends CharSequence> lines, Charset cs, OpenOption[] options,
+            String sourceFile, int line) throws IOException {
+        auditFs("fs.write", path, sourceFile, line);
+        return Files.write(path, lines, cs, options);
+    }
+
+    public static BufferedWriter filesNewBufferedWriter(Path path, OpenOption[] options) throws IOException {
+        return filesNewBufferedWriter(path, options, "", 0);
+    }
+
+    public static BufferedWriter filesNewBufferedWriter(
+            Path path, OpenOption[] options, String sourceFile, int line) throws IOException {
+        auditFs("fs.write", path, sourceFile, line);
+        return Files.newBufferedWriter(path, options);
+    }
+
+    public static BufferedWriter filesNewBufferedWriter(
+            Path path, Charset cs, OpenOption[] options) throws IOException {
+        return filesNewBufferedWriter(path, cs, options, "", 0);
+    }
+
+    public static BufferedWriter filesNewBufferedWriter(
+            Path path, Charset cs, OpenOption[] options, String sourceFile, int line) throws IOException {
+        auditFs("fs.write", path, sourceFile, line);
+        return Files.newBufferedWriter(path, cs, options);
+    }
+
+    public static OutputStream filesNewOutputStream(Path path, OpenOption[] options) throws IOException {
+        return filesNewOutputStream(path, options, "", 0);
+    }
+
+    public static OutputStream filesNewOutputStream(
+            Path path, OpenOption[] options, String sourceFile, int line) throws IOException {
+        auditFs("fs.write", path, sourceFile, line);
+        return Files.newOutputStream(path, options);
+    }
+
+    public static Path filesCreateFile(Path path, FileAttribute<?>[] attrs) throws IOException {
+        return filesCreateFile(path, attrs, "", 0);
+    }
+
+    public static Path filesCreateFile(Path path, FileAttribute<?>[] attrs, String sourceFile, int line)
+            throws IOException {
+        auditFs("fs.write", path, sourceFile, line);
+        return Files.createFile(path, attrs);
+    }
+
+    public static Path filesCreateDirectory(Path path, FileAttribute<?>[] attrs) throws IOException {
+        return filesCreateDirectory(path, attrs, "", 0);
+    }
+
+    public static Path filesCreateDirectory(Path path, FileAttribute<?>[] attrs, String sourceFile, int line)
+            throws IOException {
+        auditFs("fs.mkdir", path, sourceFile, line);
+        return Files.createDirectory(path, attrs);
+    }
+
+    public static Path filesCreateDirectories(Path path, FileAttribute<?>[] attrs) throws IOException {
+        return filesCreateDirectories(path, attrs, "", 0);
+    }
+
+    public static Path filesCreateDirectories(Path path, FileAttribute<?>[] attrs, String sourceFile, int line)
+            throws IOException {
+        auditFs("fs.mkdir", path, sourceFile, line);
+        return Files.createDirectories(path, attrs);
+    }
+
+    public static void filesDelete(Path path) throws IOException {
+        filesDelete(path, "", 0);
+    }
+
+    public static void filesDelete(Path path, String sourceFile, int line) throws IOException {
+        auditFs("fs.delete", path, sourceFile, line);
+        Files.delete(path);
+    }
+
+    public static boolean filesDeleteIfExists(Path path) throws IOException {
+        return filesDeleteIfExists(path, "", 0);
+    }
+
+    public static boolean filesDeleteIfExists(Path path, String sourceFile, int line) throws IOException {
+        auditFs("fs.delete", path, sourceFile, line);
+        return Files.deleteIfExists(path);
+    }
+
+    public static Path filesCopy(Path source, Path target, CopyOption[] options) throws IOException {
+        return filesCopy(source, target, options, "", 0);
+    }
+
+    public static Path filesCopy(Path source, Path target, CopyOption[] options, String sourceFile, int line)
+            throws IOException {
+        auditFs("fs.read", source, sourceFile, line);
+        auditFs("fs.write", target, sourceFile, line);
+        return Files.copy(source, target, options);
+    }
+
+    public static long filesCopy(InputStream in, Path target, CopyOption[] options) throws IOException {
+        return filesCopy(in, target, options, "", 0);
+    }
+
+    public static long filesCopy(InputStream in, Path target, CopyOption[] options, String sourceFile, int line)
+            throws IOException {
+        auditFs("fs.write", target, sourceFile, line);
+        return Files.copy(in, target, options);
+    }
+
+    public static long filesCopy(Path source, OutputStream out) throws IOException {
+        return filesCopy(source, out, "", 0);
+    }
+
+    public static long filesCopy(Path source, OutputStream out, String sourceFile, int line) throws IOException {
+        auditFs("fs.read", source, sourceFile, line);
+        return Files.copy(source, out);
+    }
+
+    public static Path filesMove(Path source, Path target, CopyOption[] options) throws IOException {
+        return filesMove(source, target, options, "", 0);
+    }
+
+    public static Path filesMove(Path source, Path target, CopyOption[] options, String sourceFile, int line)
+            throws IOException {
+        auditFs("fs.delete", source, sourceFile, line);
+        auditFs("fs.write", target, sourceFile, line);
+        return Files.move(source, target, options);
     }
 }

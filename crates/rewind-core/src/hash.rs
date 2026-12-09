@@ -1,4 +1,6 @@
-use crate::schema::{RuntimeKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS};
+use crate::schema::{
+    PerturbationConfig, RuntimeKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+};
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -72,6 +74,47 @@ fn feed_common_header(
     hasher.update(b"\0");
 }
 
+/// Feed non-default perturbation settings into the inputs hash stream.
+/// Feeds nothing when `perturbations.is_default()` is true so legacy `inputsHash` is preserved.
+pub fn feed_perturbations(hasher: &mut Sha256, perturbations: &PerturbationConfig) {
+    if perturbations.is_default() {
+        return;
+    }
+    hasher.update(b"perturbations-v1\0");
+    hasher.update([u8::from(perturbations.clock_chaos)]);
+    hasher.update(b"\0");
+    match perturbations.clock_epoch {
+        Some(epoch) => {
+            hasher.update(b"1:");
+            hasher.update(epoch.as_str().as_bytes());
+        }
+        None => hasher.update(b"0"),
+    }
+    hasher.update(b"\0");
+    hasher.update([u8::from(perturbations.listdir_shuffle)]);
+    hasher.update(b"\0");
+    hasher.update([u8::from(perturbations.hermetic_fs)]);
+    hasher.update(b"\0");
+    hasher.update([u8::from(perturbations.fail_on_unhermetic_fs)]);
+    hasher.update(b"\0");
+    hasher.update([u8::from(perturbations.scrub_env)]);
+    hasher.update(b"\0");
+    hasher.update([u8::from(perturbations.gc_chaos)]);
+    hasher.update(b"\0");
+    match perturbations.test_order_seed {
+        Some(seed) => {
+            hasher.update(b"1:");
+            hasher.update(seed.to_le_bytes());
+        }
+        None => hasher.update(b"0"),
+    }
+    hasher.update(b"\0");
+    hasher.update([u8::from(perturbations.check_state_leak)]);
+    hasher.update(b"\0");
+    hasher.update([u8::from(perturbations.detect_subprocess)]);
+    hasher.update(b"\0");
+}
+
 fn is_excluded_py_dir(entry: &DirEntry) -> bool {
     if !entry.file_type().is_dir() {
         return false;
@@ -114,6 +157,33 @@ pub fn hash_python_inputs_with_host(
     virtual_cpus: u32,
     timezone: &str,
     locale: &str,
+) -> Result<String> {
+    hash_python_inputs_with_config(
+        project_root,
+        runtime_version,
+        target,
+        max_steps,
+        timeout_virtual_ns,
+        extra_args,
+        virtual_cpus,
+        timezone,
+        locale,
+        &PerturbationConfig::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hash_python_inputs_with_config(
+    project_root: &Path,
+    runtime_version: &str,
+    target: &str,
+    max_steps: u64,
+    timeout_virtual_ns: u64,
+    extra_args: &[String],
+    virtual_cpus: u32,
+    timezone: &str,
+    locale: &str,
+    perturbations: &PerturbationConfig,
 ) -> Result<String> {
     let mut files: Vec<(String, PathBuf)> = Vec::new();
 
@@ -168,6 +238,7 @@ pub fn hash_python_inputs_with_host(
         hasher.update(arg.as_bytes());
         hasher.update(b"\0");
     }
+    feed_perturbations(&mut hasher, perturbations);
     for (rel, digest) in hashed_files {
         hasher.update(b"file\0");
         hasher.update(rel.as_bytes());
@@ -213,6 +284,35 @@ pub fn hash_jvm_inputs_with_host(
     virtual_cpus: u32,
     timezone: &str,
     locale: &str,
+) -> Result<String> {
+    hash_jvm_inputs_with_config(
+        agent_jar,
+        classpath_entries,
+        runtime_version,
+        target,
+        max_steps,
+        timeout_virtual_ns,
+        jvm_args,
+        virtual_cpus,
+        timezone,
+        locale,
+        &PerturbationConfig::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hash_jvm_inputs_with_config(
+    agent_jar: &Path,
+    classpath_entries: &[PathBuf],
+    runtime_version: &str,
+    target: &str,
+    max_steps: u64,
+    timeout_virtual_ns: u64,
+    jvm_args: &[String],
+    virtual_cpus: u32,
+    timezone: &str,
+    locale: &str,
+    perturbations: &PerturbationConfig,
 ) -> Result<String> {
     let agent_digest = hash_file_sha256(agent_jar)
         .with_context(|| format!("failed to hash agent jar {}", agent_jar.display()))?;
@@ -275,6 +375,7 @@ pub fn hash_jvm_inputs_with_host(
         hasher.update(arg.as_bytes());
         hasher.update(b"\0");
     }
+    feed_perturbations(&mut hasher, perturbations);
     for (label, digest) in hashed_items {
         hasher.update(label.as_bytes());
         hasher.update(b"\0");
@@ -426,5 +527,180 @@ mod tests {
         )
         .unwrap();
         assert_ne!(h3, h_loc);
+    }
+
+    #[test]
+    fn perturbation_config_preserves_legacy_hash_when_default_and_changes_on_each_flag() {
+        use crate::schema::ClockEpoch;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(root.join("tests/test_a.py"), "def test_a(): assert True\n").unwrap();
+
+        let py_legacy =
+            hash_python_inputs(root, "3.12.0", "tests/test_a.py", 1000, 30_000, &[]).unwrap();
+        let py_default_cfg = hash_python_inputs_with_config(
+            root,
+            "3.12.0",
+            "tests/test_a.py",
+            1000,
+            30_000,
+            &[],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
+            &PerturbationConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(py_legacy, py_default_cfg);
+
+        let agent = root.join("rewind-agent.jar");
+        let classes = root.join("classes");
+        fs::create_dir_all(&classes).unwrap();
+        fs::write(&agent, b"jar-bytes").unwrap();
+        fs::write(classes.join("Counter.class"), b"class-v1").unwrap();
+
+        let jvm_legacy = hash_jvm_inputs(
+            &agent,
+            std::slice::from_ref(&classes),
+            "17.0.5",
+            "CounterTest#test",
+            1000,
+            30_000,
+            &[],
+        )
+        .unwrap();
+        let jvm_default_cfg = hash_jvm_inputs_with_config(
+            &agent,
+            std::slice::from_ref(&classes),
+            "17.0.5",
+            "CounterTest#test",
+            1000,
+            30_000,
+            &[],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
+            &PerturbationConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(jvm_legacy, jvm_default_cfg);
+
+        let variants: Vec<(&str, PerturbationConfig)> = vec![
+            (
+                "clock_chaos",
+                PerturbationConfig {
+                    clock_chaos: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "clock_epoch",
+                PerturbationConfig {
+                    clock_epoch: Some(ClockEpoch::Midnight),
+                    ..Default::default()
+                },
+            ),
+            (
+                "listdir_shuffle",
+                PerturbationConfig {
+                    listdir_shuffle: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "hermetic_fs",
+                PerturbationConfig {
+                    hermetic_fs: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "fail_on_unhermetic_fs",
+                PerturbationConfig {
+                    fail_on_unhermetic_fs: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "scrub_env",
+                PerturbationConfig {
+                    scrub_env: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "gc_chaos",
+                PerturbationConfig {
+                    gc_chaos: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "test_order_seed",
+                PerturbationConfig {
+                    test_order_seed: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "check_state_leak",
+                PerturbationConfig {
+                    check_state_leak: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "detect_subprocess",
+                PerturbationConfig {
+                    detect_subprocess: true,
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        let mut seen_py = std::collections::HashSet::from([py_default_cfg]);
+        let mut seen_jvm = std::collections::HashSet::from([jvm_default_cfg]);
+
+        for (label, cfg) in variants {
+            let hp = hash_python_inputs_with_config(
+                root,
+                "3.12.0",
+                "tests/test_a.py",
+                1000,
+                30_000,
+                &[],
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &cfg,
+            )
+            .unwrap();
+            assert!(
+                seen_py.insert(hp),
+                "python inputsHash collision or unchanged for {label}"
+            );
+
+            let hj = hash_jvm_inputs_with_config(
+                &agent,
+                std::slice::from_ref(&classes),
+                "17.0.5",
+                "CounterTest#test",
+                1000,
+                30_000,
+                &[],
+                DEFAULT_VIRTUAL_CPUS,
+                DEFAULT_TIMEZONE,
+                DEFAULT_LOCALE,
+                &cfg,
+            )
+            .unwrap();
+            assert!(
+                seen_jvm.insert(hj),
+                "jvm inputsHash collision or unchanged for {label}"
+            );
+        }
     }
 }

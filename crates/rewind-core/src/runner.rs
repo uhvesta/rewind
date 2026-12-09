@@ -2,10 +2,12 @@ use crate::events::{
     compute_event_hash, find_replay_divergence, find_schedule_divergence,
     read_and_validate_events,
 };
+use crate::prng::{SplitMix64, SCRUB_ENV_SALT};
 use crate::schedule::Schedule;
 use crate::schema::{
-    CanonicalEvent, DivergenceInfo, FailureInfo, RunRecord, RunStatus, RuntimeKind, StrategyKind,
-    WorkerConfig, WorkerResult, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+    CanonicalEvent, DivergenceInfo, FailureInfo, PerturbationConfig, RunRecord, RunStatus,
+    RuntimeKind, StrategyKind, WorkerConfig, WorkerResult, DEFAULT_LOCALE, DEFAULT_TIMEZONE,
+    DEFAULT_VIRTUAL_CPUS,
 };
 use crate::store::RunStore;
 use anyhow::{Context, Result};
@@ -53,6 +55,86 @@ pub struct RunRequest {
     pub virtual_cpus: u32,
     pub timezone: String,
     pub locale: String,
+    pub perturbations: PerturbationConfig,
+}
+
+/// Deterministic `(USER, TZ, LANG)` tuple derived from `seed` for `--scrub-env`.
+pub fn scrubbed_env_for_seed(seed: u64) -> (&'static str, &'static str, &'static str) {
+    const USERS: &[&str] = &[
+        "rewind_user",
+        "alice",
+        "bob",
+        "ci_runner",
+        "svc_test",
+        "nobody",
+    ];
+    const TZS: &[&str] = &[
+        "UTC",
+        "America/New_York",
+        "America/Los_Angeles",
+        "Europe/London",
+        "Europe/Berlin",
+        "Asia/Tokyo",
+        "Australia/Sydney",
+        "Pacific/Auckland",
+    ];
+    const LANGS: &[&str] = &[
+        "C",
+        "C.UTF-8",
+        "en_US.UTF-8",
+        "fr_FR.UTF-8",
+        "de_DE.UTF-8",
+        "ja_JP.UTF-8",
+    ];
+
+    let mut rng = SplitMix64::new(seed ^ SCRUB_ENV_SALT);
+    let user = USERS[rng.next_bound(USERS.len() as u64) as usize];
+    let tz = TZS[rng.next_bound(TZS.len() as u64) as usize];
+    let lang = LANGS[rng.next_bound(LANGS.len() as u64) as usize];
+    (user, tz, lang)
+}
+
+fn apply_worker_env(
+    cmd: &mut Command,
+    req: &RunRequest,
+    worker_cmd: &WorkerCommand,
+    config_path: &Path,
+) {
+    if req.perturbations.scrub_env {
+        cmd.env_clear();
+        for key in ["PATH", "JAVA_HOME", "VIRTUAL_ENV", "TMPDIR", "LD_LIBRARY_PATH"] {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+        #[cfg(windows)]
+        for key in ["SystemRoot", "COMSPEC", "PATHEXT"] {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+        let default_locale = req.locale.is_empty() || req.locale == DEFAULT_LOCALE;
+        for (k, v) in &worker_cmd.env {
+            if k == "LC_ALL" && v == "C" && default_locale {
+                continue;
+            }
+            cmd.env(k, v);
+        }
+        cmd.env("REWIND_CONFIG", config_path).env(
+            "REWIND_UNMANAGED_BLOCK_MS",
+            req.unmanaged_block_ms.to_string(),
+        );
+        let (user, tz, lang) = scrubbed_env_for_seed(req.seed);
+        cmd.env("USER", user).env("TZ", tz).env("LANG", lang);
+    } else {
+        cmd.env("REWIND_CONFIG", config_path).env(
+            "REWIND_UNMANAGED_BLOCK_MS",
+            req.unmanaged_block_ms.to_string(),
+        );
+        for (k, v) in &worker_cmd.env {
+            cmd.env(k, v);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -172,6 +254,17 @@ pub fn execute_single_run(
         virtual_cpus,
         timezone: timezone.clone(),
         locale: locale.clone(),
+        clock_chaos: req.perturbations.clock_chaos,
+        clock_epoch: req.perturbations.clock_epoch,
+        clock_epoch_preset: req.perturbations.clock_epoch,
+        listdir_shuffle: req.perturbations.listdir_shuffle,
+        hermetic_fs: req.perturbations.hermetic_fs,
+        fail_on_unhermetic_fs: req.perturbations.fail_on_unhermetic_fs,
+        scrub_env: req.perturbations.scrub_env,
+        gc_chaos: req.perturbations.gc_chaos,
+        test_order_seed: req.perturbations.test_order_seed,
+        check_state_leak: req.perturbations.check_state_leak,
+        detect_subprocess: req.perturbations.detect_subprocess,
     };
     fs::write(&config_path, serde_json::to_string_pretty(&worker_config)?)
         .with_context(|| format!("failed to write {}", config_path.display()))?;
@@ -190,17 +283,10 @@ pub fn execute_single_run(
     let mut cmd = Command::new(&worker_cmd.program);
     cmd.args(&worker_cmd.args)
         .stdout(Stdio::from(stdout_file))
-        .stderr(Stdio::from(stderr_file))
-        .env("REWIND_CONFIG", &config_path)
-        .env(
-            "REWIND_UNMANAGED_BLOCK_MS",
-            req.unmanaged_block_ms.to_string(),
-        );
+        .stderr(Stdio::from(stderr_file));
+    apply_worker_env(&mut cmd, req, &worker_cmd, &config_path);
     if let Some(cwd) = &worker_cmd.cwd {
         cmd.current_dir(cwd);
-    }
-    for (k, v) in &worker_cmd.env {
-        cmd.env(k, v);
     }
 
     let child_exit = cmd.status();
@@ -444,6 +530,7 @@ pub fn execute_single_run(
         virtual_cpus,
         timezone,
         locale,
+        perturbations: req.perturbations.clone(),
     };
 
     store.write_run_record(&abs_run_dir, &record)?;
@@ -734,6 +821,7 @@ fi
             virtual_cpus: DEFAULT_VIRTUAL_CPUS,
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
         }
     }
 
@@ -915,5 +1003,166 @@ exit 1
         assert_eq!(rec3.event_hash, compute_event_hash(b""));
         let msg3 = rec3.failure.as_ref().expect("failure info").message.as_str();
         assert!(msg3.contains("ImportError"), "unexpected msg3: {msg3}");
+    }
+
+    #[test]
+    fn scrubbed_env_for_seed_is_deterministic_and_varies_by_seed() {
+        let a1 = scrubbed_env_for_seed(42);
+        let a2 = scrubbed_env_for_seed(42);
+        assert_eq!(a1, a2);
+        assert!(!a1.0.is_empty() && !a1.1.is_empty() && !a1.2.is_empty());
+
+        let distinct: std::collections::HashSet<_> =
+            (0..20).map(scrubbed_env_for_seed).collect();
+        assert!(
+            distinct.len() > 1,
+            "expected scrubbed_env_for_seed to vary across seeds"
+        );
+    }
+
+    #[test]
+    fn scrub_env_strips_parent_vars_preserves_essentials_and_writes_worker_config() {
+        use crate::schema::ClockEpoch;
+
+        struct EnvRestore(Vec<(String, Option<std::ffi::OsString>)>);
+        impl EnvRestore {
+            fn set(vars: &[(&str, &str)]) -> Self {
+                let mut prev = Vec::with_capacity(vars.len());
+                for (k, v) in vars {
+                    prev.push(((*k).to_string(), std::env::var_os(k)));
+                    std::env::set_var(k, v);
+                }
+                Self(prev)
+            }
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                for (k, old) in self.0.drain(..).rev() {
+                    match old {
+                        Some(val) => std::env::set_var(&k, val),
+                        None => std::env::remove_var(&k),
+                    }
+                }
+            }
+        }
+
+        struct EnvInspectAdapter;
+        impl WorkerAdapter for EnvInspectAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cp "$cfg" "$run_dir/captured_config.json"
+cat > "$run_dir/captured_env.txt" <<EOF
+HOME=${HOME:-__UNSET__}
+CANARY=${REWIND_TEST_CANARY:-__UNSET__}
+PATH_SET=${PATH:+yes}
+JAVA_HOME=${JAVA_HOME:-__UNSET__}
+VIRTUAL_ENV=${VIRTUAL_ENV:-__UNSET__}
+REWIND_CONFIG=${REWIND_CONFIG:-__UNSET__}
+USER=${USER:-__UNSET__}
+TZ=${TZ:-__UNSET__}
+LANG=${LANG:-__UNSET__}
+LC_ALL=${LC_ALL:-__UNSET__}
+EOF
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":0,"virtualTimeNs":0,"failure":null}
+EOF
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: vec![
+                        ("TZ".to_string(), "UTC".to_string()),
+                        ("LC_ALL".to_string(), "C".to_string()),
+                    ],
+                    cwd: None,
+                })
+            }
+        }
+
+        let _guard = EnvRestore::set(&[
+            ("HOME", "/tmp/fake_home_for_scrub_test"),
+            ("REWIND_TEST_CANARY", "secret_leak"),
+            ("JAVA_HOME", "/tmp/fake_java_home"),
+            ("VIRTUAL_ENV", "/tmp/fake_venv"),
+        ]);
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let mut req = test_req(RunMode::Check, 13);
+        req.perturbations = PerturbationConfig {
+            clock_chaos: true,
+            clock_epoch: Some(ClockEpoch::Y2038),
+            listdir_shuffle: true,
+            hermetic_fs: true,
+            fail_on_unhermetic_fs: true,
+            scrub_env: true,
+            gc_chaos: true,
+            test_order_seed: Some(42),
+            check_state_leak: true,
+            detect_subprocess: true,
+        };
+
+        let rec = execute_single_run(&store, &EnvInspectAdapter, &req).unwrap();
+        assert_eq!(rec.status, RunStatus::Pass);
+        assert_eq!(rec.perturbations, req.perturbations);
+
+        let (_, run_dir) = store.resolve_run(&rec.run_id).unwrap();
+        let env_txt = fs::read_to_string(run_dir.join("captured_env.txt")).unwrap();
+        let (expected_user, expected_tz, expected_lang) = scrubbed_env_for_seed(13);
+
+        assert!(env_txt.contains("HOME=__UNSET__"), "env:\n{env_txt}");
+        assert!(env_txt.contains("CANARY=__UNSET__"), "env:\n{env_txt}");
+        assert!(env_txt.contains("PATH_SET=yes"), "env:\n{env_txt}");
+        assert!(
+            env_txt.contains("JAVA_HOME=/tmp/fake_java_home"),
+            "env:\n{env_txt}"
+        );
+        assert!(
+            env_txt.contains("VIRTUAL_ENV=/tmp/fake_venv"),
+            "env:\n{env_txt}"
+        );
+        assert!(
+            !env_txt.contains("REWIND_CONFIG=__UNSET__"),
+            "env:\n{env_txt}"
+        );
+        assert!(
+            env_txt.contains(&format!("USER={expected_user}")),
+            "env:\n{env_txt}"
+        );
+        assert!(
+            env_txt.contains(&format!("TZ={expected_tz}")),
+            "env:\n{env_txt}"
+        );
+        assert!(
+            env_txt.contains(&format!("LANG={expected_lang}")),
+            "env:\n{env_txt}"
+        );
+        assert!(env_txt.contains("LC_ALL=__UNSET__"), "env:\n{env_txt}");
+
+        let cfg: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(run_dir.join("captured_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cfg["clockChaos"], true);
+        assert_eq!(cfg["clockEpoch"], "y2038");
+        assert_eq!(cfg["clockEpochPreset"], "y2038");
+        assert_eq!(cfg["listdirShuffle"], true);
+        assert_eq!(cfg["hermeticFs"], true);
+        assert_eq!(cfg["failOnUnhermeticFs"], true);
+        assert_eq!(cfg["scrubEnv"], true);
+        assert_eq!(cfg["gcChaos"], true);
+        assert_eq!(cfg["testOrderSeed"], 42);
+        assert_eq!(cfg["checkStateLeak"], true);
+        assert_eq!(cfg["detectSubprocess"], true);
     }
 }

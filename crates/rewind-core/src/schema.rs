@@ -218,6 +218,87 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// Deterministic virtual-clock epoch preset for boundary/overflow testing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClockEpoch {
+    Midnight,
+    LeapDay,
+    Y2038,
+    Dst,
+}
+
+impl ClockEpoch {
+    /// Canonical snake_case string name for this clock epoch.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClockEpoch::Midnight => "midnight",
+            ClockEpoch::LeapDay => "leap_day",
+            ClockEpoch::Y2038 => "y2038",
+            ClockEpoch::Dst => "dst",
+        }
+    }
+
+    /// Parse a clock epoch name (case-insensitive; accepts `leap_day` and `leap-day`).
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "midnight" => Some(ClockEpoch::Midnight),
+            "leap_day" | "leap-day" => Some(ClockEpoch::LeapDay),
+            "y2038" => Some(ClockEpoch::Y2038),
+            "dst" => Some(ClockEpoch::Dst),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ClockEpoch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Opt-in deterministic environment and runtime perturbation flags.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PerturbationConfig {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clock_chaos: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "clockEpochPreset")]
+    pub clock_epoch: Option<ClockEpoch>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub listdir_shuffle: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hermetic_fs: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fail_on_unhermetic_fs: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scrub_env: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gc_chaos: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_order_seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub check_state_leak: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub detect_subprocess: bool,
+}
+
+impl PerturbationConfig {
+    /// Returns `true` iff every perturbation option is disabled/unset.
+    pub fn is_default(&self) -> bool {
+        !self.clock_chaos
+            && self.clock_epoch.is_none()
+            && !self.listdir_shuffle
+            && !self.hermetic_fs
+            && !self.fail_on_unhermetic_fs
+            && !self.scrub_env
+            && !self.gc_chaos
+            && self.test_order_seed.is_none()
+            && !self.check_state_leak
+            && !self.detect_subprocess
+    }
+}
+
 fn default_granularity() -> String {
     "full".to_string()
 }
@@ -282,6 +363,8 @@ pub struct RunRecord {
     pub timezone: String,
     #[serde(default = "default_locale")]
     pub locale: String,
+    #[serde(flatten, default)]
+    pub perturbations: PerturbationConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -317,6 +400,28 @@ pub struct WorkerConfig {
     pub timezone: String,
     #[serde(default = "default_locale")]
     pub locale: String,
+    #[serde(default)]
+    pub clock_chaos: bool,
+    #[serde(default)]
+    pub clock_epoch: Option<ClockEpoch>,
+    #[serde(default)]
+    pub clock_epoch_preset: Option<ClockEpoch>,
+    #[serde(default)]
+    pub listdir_shuffle: bool,
+    #[serde(default)]
+    pub hermetic_fs: bool,
+    #[serde(default)]
+    pub fail_on_unhermetic_fs: bool,
+    #[serde(default)]
+    pub scrub_env: bool,
+    #[serde(default)]
+    pub gc_chaos: bool,
+    #[serde(default)]
+    pub test_order_seed: Option<u64>,
+    #[serde(default)]
+    pub check_state_leak: bool,
+    #[serde(default)]
+    pub detect_subprocess: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -426,6 +531,92 @@ mod tests {
             roundtrip.fault_inject,
             vec!["net-error".to_string(), "proc-latency".to_string()]
         );
+
+        // Zero perturbation keys serialized when PerturbationConfig is default
+        for key in [
+            "clockChaos",
+            "clockEpoch",
+            "listdirShuffle",
+            "hermeticFs",
+            "failOnUnhermeticFs",
+            "scrubEnv",
+            "gcChaos",
+            "testOrderSeed",
+            "checkStateLeak",
+            "detectSubprocess",
+        ] {
+            assert!(
+                !reserialized.contains(key),
+                "unexpected default perturbation key {key} in {reserialized}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_record_perturbation_fields_roundtrip_exact_camel_case() {
+        let v1_json = r#"{
+            "formatVersion": 1,
+            "runId": "abcd1234",
+            "runtime": "python",
+            "runtimeVersion": "3.12.0",
+            "target": "tests/test_p.py::test_fn",
+            "command": ["python", "-m", "rewindpy.worker"],
+            "inputsHash": "sha256:00",
+            "strategy": "pct",
+            "seed": 0,
+            "depth": 3,
+            "maxSteps": 1000,
+            "timeoutVirtualNs": 30000000000,
+            "parentRunId": null,
+            "forkFromStep": null,
+            "status": "pass",
+            "exitCode": 0,
+            "steps": 5,
+            "virtualTimeNs": 0,
+            "eventCount": 6,
+            "eventHash": "sha256:11",
+            "failure": null,
+            "startedAtUtc": "2026-12-07T00:00:00Z",
+            "durationMs": 10
+        }"#;
+        let mut rec: RunRecord = serde_json::from_str(v1_json).unwrap();
+        assert!(rec.perturbations.is_default());
+
+        rec.perturbations = PerturbationConfig {
+            clock_chaos: true,
+            clock_epoch: Some(ClockEpoch::LeapDay),
+            listdir_shuffle: true,
+            hermetic_fs: true,
+            fail_on_unhermetic_fs: true,
+            scrub_env: true,
+            gc_chaos: true,
+            test_order_seed: Some(99),
+            check_state_leak: true,
+            detect_subprocess: true,
+        };
+        assert!(!rec.perturbations.is_default());
+
+        let val: serde_json::Value = serde_json::to_value(&rec).unwrap();
+        assert_eq!(val["clockChaos"], true);
+        assert_eq!(val["clockEpoch"], "leap_day");
+        assert_eq!(val["listdirShuffle"], true);
+        assert_eq!(val["hermeticFs"], true);
+        assert_eq!(val["failOnUnhermeticFs"], true);
+        assert_eq!(val["scrubEnv"], true);
+        assert_eq!(val["gcChaos"], true);
+        assert_eq!(val["testOrderSeed"], 99);
+        assert_eq!(val["checkStateLeak"], true);
+        assert_eq!(val["detectSubprocess"], true);
+
+        let decoded: RunRecord = serde_json::from_value(val).unwrap();
+        assert_eq!(decoded.perturbations, rec.perturbations);
+        assert_eq!(ClockEpoch::from_str_name("leap-day"), Some(ClockEpoch::LeapDay));
+        assert_eq!(ClockEpoch::from_str_name("leap_day"), Some(ClockEpoch::LeapDay));
+        assert_eq!(ClockEpoch::Y2038.to_string(), "y2038");
+
+        let preset_alias: PerturbationConfig =
+            serde_json::from_str(r#"{"clockEpochPreset":"midnight"}"#).unwrap();
+        assert_eq!(preset_alias.clock_epoch, Some(ClockEpoch::Midnight));
     }
 
     #[test]
@@ -449,7 +640,7 @@ mod tests {
             "unmanagedBlockMs": 2000
         }"#;
 
-        let cfg: WorkerConfig = serde_json::from_str(v1_cfg).unwrap();
+        let mut cfg: WorkerConfig = serde_json::from_str(v1_cfg).unwrap();
         assert!(!cfg.detect_external_io);
         assert!(!cfg.fail_on_external_io);
         assert!(cfg.fault_inject.is_empty());
@@ -457,5 +648,33 @@ mod tests {
         assert_eq!(cfg.virtual_cpus, 4);
         assert_eq!(cfg.timezone, "UTC");
         assert_eq!(cfg.locale, "ROOT");
+        assert!(!cfg.clock_chaos);
+        assert_eq!(cfg.clock_epoch, None);
+        assert_eq!(cfg.clock_epoch_preset, None);
+        assert!(!cfg.listdir_shuffle);
+        assert!(!cfg.hermetic_fs);
+        assert!(!cfg.fail_on_unhermetic_fs);
+        assert!(!cfg.scrub_env);
+        assert!(!cfg.gc_chaos);
+        assert_eq!(cfg.test_order_seed, None);
+        assert!(!cfg.check_state_leak);
+        assert!(!cfg.detect_subprocess);
+
+        cfg.clock_chaos = true;
+        cfg.clock_epoch = Some(ClockEpoch::Dst);
+        cfg.clock_epoch_preset = Some(ClockEpoch::Dst);
+        cfg.test_order_seed = Some(7);
+        let val: serde_json::Value = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(val["clockChaos"], true);
+        assert_eq!(val["clockEpoch"], "dst");
+        assert_eq!(val["clockEpochPreset"], "dst");
+        assert_eq!(val["listdirShuffle"], false);
+        assert_eq!(val["hermeticFs"], false);
+        assert_eq!(val["failOnUnhermeticFs"], false);
+        assert_eq!(val["scrubEnv"], false);
+        assert_eq!(val["gcChaos"], false);
+        assert_eq!(val["testOrderSeed"], 7);
+        assert_eq!(val["checkStateLeak"], false);
+        assert_eq!(val["detectSubprocess"], false);
     }
 }

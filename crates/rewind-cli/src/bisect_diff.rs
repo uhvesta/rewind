@@ -1,0 +1,682 @@
+use crate::commands::{infer_check_runtime, RuntimeChoice};
+use crate::pointers::{attach_next_json, print_next_pointers, shell_quote_arg, store_flag};
+use anyhow::{bail, Result};
+use clap::Args;
+use rewind_cli_common::cli::{
+    parse_duration_ns, CheckArgs, CliGranularity, CliStrategy, CommonPerturbationArgs,
+};
+use rewind_cli_common::commands::{
+    flush_ignoring_broken_pipe, write_line_ignoring_broken_pipe, CliBackend,
+};
+use rewind_core::artifact_diff::{diff_artifacts, ArtifactDiffKind, ArtifactDiffReport, EntryDiffKind};
+use rewind_core::bisect::{bisect_test_order, BisectConfig, BisectOutcome, BisectReport};
+use rewind_core::runner::{execute_single_run, RunMode, RunRequest};
+use rewind_core::schema::{RuntimeKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS};
+use rewind_core::store::{resolve_store_dir, RunStore};
+use rewindjvm_cli::{JvmBackend, JvmCliExtra};
+use rewindpy_cli::{PythonBackend, PythonCliExtra};
+use serde_json::{json, Value};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// CLI arguments for `rewind bisect-order`.
+#[derive(Clone, Debug, Args)]
+pub struct BisectOrderArgs {
+    /// Target runtime (`auto`, `jvm`, or `python`).
+    #[arg(long, value_enum, default_value_t = RuntimeChoice::Auto)]
+    pub runtime: RuntimeChoice,
+
+    /// Optional explicit victim test (skips binary search and minimizes prefix before `<TEST>`).
+    #[arg(long, value_name = "TEST")]
+    pub victim: Option<String>,
+
+    /// Deterministically shuffle `<TESTS>` with this seed before bisecting.
+    #[arg(long, value_name = "U64")]
+    pub test_order_seed: Option<u64>,
+
+    /// Maximum number of uncached test executions permitted during bisection.
+    #[arg(long, default_value_t = 100, value_name = "N")]
+    pub max_runs: usize,
+
+    /// Deterministic scheduler seed for each candidate execution.
+    #[arg(long, default_value_t = 0, env = "REWIND_SEED", value_name = "U64")]
+    pub seed: u64,
+
+    /// Concurrency scheduling strategy (`pct` or `random`).
+    #[arg(long, value_enum, default_value_t = CliStrategy::Pct, env = "REWIND_STRATEGY")]
+    pub strategy: CliStrategy,
+
+    /// PCT preemption depth budget.
+    #[arg(long, default_value_t = 3, env = "REWIND_DEPTH", value_name = "U32")]
+    pub depth: u32,
+
+    /// Maximum scheduler steps per candidate execution.
+    #[arg(long, default_value_t = 100_000, value_name = "U64")]
+    pub max_steps: u64,
+
+    /// Virtual timeout per candidate execution (e.g. `30s`, `500ms`).
+    #[arg(long, default_value = "30s", value_name = "DUR")]
+    pub timeout_virtual: String,
+
+    /// Scheduling preemption granularity (`full` or `sync`).
+    #[arg(long, value_enum, default_value_t = CliGranularity::Full, env = "REWIND_GRANULARITY")]
+    pub granularity: CliGranularity,
+
+    /// Enable verbose worker debug logging.
+    #[arg(long)]
+    pub debug: bool,
+
+    /// Override run store directory.
+    #[arg(long, value_name = "PATH")]
+    pub store: Option<PathBuf>,
+
+    /// Emit machine-readable JSON including `"next"` pointers.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Record external I/O events without failing.
+    #[arg(long)]
+    pub detect_external_io: bool,
+
+    /// Fail runs on unmanaged external I/O.
+    #[arg(long)]
+    pub fail_on_external_io: bool,
+
+    /// Comma-separated fault injection modes.
+    #[arg(long, value_delimiter = ',', value_name = "MODES")]
+    pub fault_inject: Vec<String>,
+
+    #[command(flatten)]
+    pub perturbations: CommonPerturbationArgs,
+
+    #[command(flatten)]
+    pub jvm: JvmCliExtra,
+
+    #[command(flatten)]
+    pub python: PythonCliExtra,
+
+    /// Ordered list of tests to delta-debug (at least 1 test).
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "TESTS")]
+    pub tests: Vec<String>,
+}
+
+/// CLI arguments for `rewind diff-artifacts`.
+#[derive(Clone, Debug, Args)]
+pub struct DiffArtifactsArgs {
+    /// First artifact path (ZIP/JAR/WHL archive, regular file, or directory).
+    #[arg(value_name = "PATH_A")]
+    pub path_a: PathBuf,
+
+    /// Second artifact path (ZIP/JAR/WHL archive, regular file, or directory).
+    #[arg(value_name = "PATH_B")]
+    pub path_b: PathBuf,
+
+    /// Maximum number of entry diffs to include in the report.
+    #[arg(long, default_value_t = 50, value_name = "N")]
+    pub max_entries: usize,
+
+    /// Emit machine-readable JSON including `"next"` pointers.
+    #[arg(long)]
+    pub json: bool,
+}
+
+fn unmanaged_block_ms_from_env() -> u64 {
+    std::env::var("REWIND_UNMANAGED_BLOCK_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(2000)
+}
+
+/// Result of executing `rewind bisect-order` against a backend.
+#[derive(Clone, Debug)]
+pub struct BisectOrderExecution {
+    pub report: BisectReport,
+    pub store_dir: PathBuf,
+}
+
+/// Execute test-order bisection using `backend` and `RunStore`, retaining only
+/// `minimal_failing_run_id` and cleaning up ephemeral intermediate/passing runs.
+pub fn execute_bisect_order_with_backend(
+    args: &BisectOrderArgs,
+    backend: &dyn CliBackend,
+) -> Result<BisectOrderExecution> {
+    if args.tests.is_empty() {
+        bail!("bisect-order requires at least one test in <TESTS>");
+    }
+    if args.max_runs == 0 {
+        bail!("bisect-order requires --max-runs >= 1");
+    }
+
+    let timeout_virtual_ns = parse_duration_ns(&args.timeout_virtual)?;
+    let store_dir = resolve_store_dir(args.store.as_deref());
+    let store = RunStore::new(store_dir.clone());
+    let fault_inject: Vec<String> = args
+        .fault_inject
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let bisect_cfg = BisectConfig {
+        victim: args.victim.clone(),
+        test_order_seed: args.test_order_seed,
+        max_runs: args.max_runs,
+    };
+
+    let mut created_run_ids: Vec<String> = Vec::new();
+    let report = bisect_test_order(&args.tests, &bisect_cfg, |seq| {
+        let check_args = CheckArgs {
+            seeds: 1,
+            seed: args.seed,
+            strategy: args.strategy,
+            depth: args.depth,
+            max_steps: args.max_steps,
+            timeout_virtual: args.timeout_virtual.clone(),
+            granularity: args.granularity,
+            keep_passing: 0,
+            jobs: Some(1),
+            debug: args.debug,
+            store: Some(store_dir.clone()),
+            json: false,
+            junit_xml: None,
+            no_analyze: true,
+            detect_external_io: args.detect_external_io,
+            fail_on_external_io: args.fail_on_external_io,
+            fault_inject: fault_inject.clone(),
+            // Keep test_order_seed=None for candidate runs so workers execute `seq` verbatim.
+            perturbations: args.perturbations.to_perturbation_args(None),
+            target: seq.to_vec(),
+        };
+
+        let ctx = backend.resolve_for_check(&check_args, timeout_virtual_ns)?;
+        let req = RunRequest {
+            runtime: ctx.runtime,
+            target: ctx.target,
+            mode: RunMode::Check,
+            strategy: args.strategy.into(),
+            seed: args.seed,
+            depth: args.depth,
+            max_steps: args.max_steps,
+            timeout_virtual_ns,
+            debug: args.debug,
+            inputs_hash: ctx.inputs_hash,
+            runtime_version: ctx.runtime_version,
+            unmanaged_block_ms: unmanaged_block_ms_from_env(),
+            target_kind: ctx.target_kind,
+            preempt_on: ctx.preempt_on,
+            detect_external_io: args.detect_external_io,
+            fail_on_external_io: args.fail_on_external_io,
+            fault_inject: fault_inject.clone(),
+            granularity: args.granularity.as_str().to_string(),
+            virtual_cpus: if ctx.virtual_cpus == 0 {
+                DEFAULT_VIRTUAL_CPUS
+            } else {
+                ctx.virtual_cpus
+            },
+            timezone: if ctx.timezone.is_empty() {
+                DEFAULT_TIMEZONE.to_string()
+            } else {
+                ctx.timezone
+            },
+            locale: if ctx.locale.is_empty() {
+                DEFAULT_LOCALE.to_string()
+            } else {
+                ctx.locale
+            },
+            perturbations: ctx.perturbations,
+        };
+
+        let rec = execute_single_run(&store, ctx.adapter.as_ref(), &req)?;
+        created_run_ids.push(rec.run_id.clone());
+
+        Ok(BisectOutcome {
+            passed: rec.status.is_pass(),
+            run_id: Some(rec.run_id),
+            failure_message: rec.failure.map(|f| f.message),
+        })
+    })?;
+
+    for run_id in &created_run_ids {
+        if report.minimal_failing_run_id.as_deref() != Some(run_id.as_str()) {
+            let _ = store.delete_run(run_id);
+        }
+    }
+
+    Ok(BisectOrderExecution { report, store_dir })
+}
+
+fn build_bisect_next_pointers(
+    report: &BisectReport,
+    runtime: RuntimeKind,
+    junit_mode: bool,
+    store: Option<&Path>,
+) -> Vec<String> {
+    let sflag = store_flag(store);
+    if let Some(ref run_id) = report.minimal_failing_run_id {
+        let mut next = vec![
+            format!("rewind where {run_id}{sflag}"),
+            format!("rewind replay {run_id}{sflag}"),
+        ];
+        if !report.minimal_order.is_empty() && report.status != "all_passed" {
+            let junit_flag = if runtime == RuntimeKind::Jvm && junit_mode {
+                " --junit"
+            } else {
+                ""
+            };
+            let quoted: Vec<String> = report
+                .minimal_order
+                .iter()
+                .map(|t| shell_quote_arg(t))
+                .collect();
+            next.push(format!(
+                "rewind check --runtime {runtime}{junit_flag}{sflag} -- {}",
+                quoted.join(" ")
+            ));
+        }
+        next
+    } else {
+        vec![format!("rewind ls{sflag}")]
+    }
+}
+
+fn write_bisect_output(
+    exec: &BisectOrderExecution,
+    runtime: RuntimeKind,
+    next: &[String],
+    json_mode: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    let r = &exec.report;
+    if json_mode {
+        let mut val = serde_json::to_value(r)?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("runtime".to_string(), Value::String(runtime.to_string()));
+            obj.insert(
+                "storeDir".to_string(),
+                Value::String(exec.store_dir.to_string_lossy().into_owned()),
+            );
+        }
+        let val = attach_next_json(val, next.to_vec());
+        write_line_ignoring_broken_pipe(
+            out,
+            format_args!("{}", serde_json::to_string_pretty(&val)?),
+        )?;
+    } else {
+        let mut keep = write_line_ignoring_broken_pipe(
+            out,
+            format_args!(
+                "bisect-order ({runtime}): status={} (runs={}, cache_hits={}, truncated={})",
+                r.status, r.runs_executed, r.cache_hits, r.truncated_by_budget
+            ),
+        )?;
+        if keep {
+            if let Some(ref v) = r.victim {
+                keep = write_line_ignoring_broken_pipe(out, format_args!("victim: {v}"))?;
+            }
+        }
+        if keep {
+            if let Some(ref p) = r.polluter {
+                keep = write_line_ignoring_broken_pipe(out, format_args!("polluter: {p}"))?;
+            } else if !r.polluters.is_empty() {
+                keep = write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!("polluters: {}", r.polluters.join(" ")),
+                )?;
+            }
+        }
+        if keep && !r.minimal_order.is_empty() {
+            keep = write_line_ignoring_broken_pipe(
+                out,
+                format_args!("minimal order: {}", r.minimal_order.join(" ")),
+            )?;
+        }
+        if keep {
+            if let Some(ref run_id) = r.minimal_failing_run_id {
+                keep = write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!("minimal failing run: {run_id}"),
+                )?;
+            }
+        }
+        if keep {
+            if let Some(ref msg) = r.failure_message {
+                keep = write_line_ignoring_broken_pipe(out, format_args!("failure: {msg}"))?;
+            }
+        }
+        if keep {
+            print_next_pointers(out, next)?;
+        }
+    }
+    flush_ignoring_broken_pipe(out)
+}
+
+/// CLI handler for `rewind bisect-order`.
+pub fn handle_bisect_order(args: &BisectOrderArgs) -> Result<i32> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let runtime = infer_check_runtime(
+        args.runtime,
+        &args.tests,
+        &args.jvm,
+        &args.python,
+        &cwd,
+    );
+
+    let exec = match runtime {
+        RuntimeKind::Jvm => {
+            let backend = JvmBackend {
+                extra: args.jvm.clone(),
+            };
+            execute_bisect_order_with_backend(args, &backend)?
+        }
+        RuntimeKind::Python => {
+            let backend = PythonBackend {
+                extra: args.python.clone(),
+            };
+            execute_bisect_order_with_backend(args, &backend)?
+        }
+    };
+
+    let next = build_bisect_next_pointers(
+        &exec.report,
+        runtime,
+        args.jvm.junit,
+        args.store.as_deref(),
+    );
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    write_bisect_output(&exec, runtime, &next, args.json, &mut out)?;
+
+    Ok(if exec.report.status == "all_passed" {
+        0
+    } else {
+        1
+    })
+}
+
+fn entry_diff_label(kind: EntryDiffKind) -> &'static str {
+    match kind {
+        EntryDiffKind::OnlyInA => "only_in_a",
+        EntryDiffKind::OnlyInB => "only_in_b",
+        EntryDiffKind::ContentChanged => "content_changed",
+        EntryDiffKind::TimestampChanged => "timestamp_changed",
+        EntryDiffKind::OrderChanged => "order_changed",
+        EntryDiffKind::MetadataChanged => "metadata_changed",
+    }
+}
+
+fn build_diff_next_pointers(report: &ArtifactDiffReport) -> Vec<String> {
+    match report.kind {
+        ArtifactDiffKind::Identical => vec!["rewind ls".to_string()],
+        ArtifactDiffKind::TimestampOnly
+        | ArtifactDiffKind::OrderOnly
+        | ArtifactDiffKind::MetadataOnly
+        | ArtifactDiffKind::ContentDiff => vec![
+            "rewind check-build --seeds 10".to_string(),
+            "rewind diagnose".to_string(),
+        ],
+    }
+}
+
+fn write_diff_output(
+    report: &ArtifactDiffReport,
+    next: &[String],
+    json_mode: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    if json_mode {
+        let val = attach_next_json(serde_json::to_value(report)?, next.to_vec());
+        write_line_ignoring_broken_pipe(
+            out,
+            format_args!("{}", serde_json::to_string_pretty(&val)?),
+        )?;
+    } else {
+        let mut keep = write_line_ignoring_broken_pipe(
+            out,
+            format_args!(
+                "diff-artifacts: kind={} type={} (entries={} vs {}, diffs={})",
+                report.kind,
+                report.artifact_type,
+                report.entries_a,
+                report.entries_b,
+                report.total_diffs
+            ),
+        )?;
+        if keep && report.kind != ArtifactDiffKind::Identical {
+            keep = write_line_ignoring_broken_pipe(
+                out,
+                format_args!(
+                    "counts: only_in_a={} only_in_b={} content_changed={} timestamp_changed={} order_changed={} metadata_changed={}",
+                    report.only_in_a,
+                    report.only_in_b,
+                    report.content_changed,
+                    report.timestamp_changed,
+                    report.order_changed,
+                    report.metadata_changed
+                ),
+            )?;
+        }
+        if keep {
+            keep = write_line_ignoring_broken_pipe(
+                out,
+                format_args!("summary: {}", report.summary),
+            )?;
+        }
+        if keep {
+            for d in &report.entry_diffs {
+                if !write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!("  [{}] {}: {}", entry_diff_label(d.kind), d.path, d.detail),
+                )? {
+                    keep = false;
+                    break;
+                }
+            }
+        }
+        if keep && report.truncated {
+            keep = write_line_ignoring_broken_pipe(
+                out,
+                format_args!(
+                    "  ... truncated ({} of {} diffs shown)",
+                    report.entry_diffs.len(),
+                    report.total_diffs
+                ),
+            )?;
+        }
+        if keep {
+            print_next_pointers(out, next)?;
+        }
+    }
+    flush_ignoring_broken_pipe(out)
+}
+
+/// CLI handler for `rewind diff-artifacts`.
+pub fn handle_diff_artifacts(args: &DiffArtifactsArgs) -> Result<i32> {
+    let report = diff_artifacts(&args.path_a, &args.path_b, args.max_entries)?;
+    let next = build_diff_next_pointers(&report);
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    write_diff_output(&report, &next, args.json, &mut out)?;
+
+    let exit_code = if report.kind == ArtifactDiffKind::Identical {
+        0
+    } else {
+        1
+    };
+    let _ = json!({}); // keep serde_json usage clean if needed
+    Ok(exit_code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rewind_cli_common::commands::ResolvedRunContext;
+    use rewind_core::events::{compute_event_hash, serialize_events};
+    use rewind_core::runner::{WorkerAdapter, WorkerCommand};
+    use rewind_core::schema::{
+        CanonicalEvent, EventKind, FailureInfo, RunRecord, RunStatus, WorkerResult,
+    };
+    use std::fs;
+    use tempfile::tempdir;
+
+    struct MockOrderPollutionBackend {
+        python_script: PathBuf,
+    }
+
+    impl WorkerAdapter for MockOrderPollutionBackend {
+        fn build_command(
+            &self,
+            req: &RunRequest,
+            run_dir: &Path,
+            _config_path: &Path,
+        ) -> Result<WorkerCommand> {
+            let tests: Vec<&str> = req.target.split_whitespace().collect();
+            let p_idx = tests.iter().position(|&t| t == "test_polluter");
+            let v_idx = tests.iter().position(|&t| t == "test_victim");
+            let passed = !matches!((p_idx, v_idx), (Some(p), Some(v)) if p < v);
+
+            let events = vec![CanonicalEvent {
+                step: 0,
+                t: 0,
+                tid: "T0".to_string(),
+                kind: EventKind::RunStart,
+                op: "start".to_string(),
+                loc: String::new(),
+                res: String::new(),
+                detail: req.target.clone(),
+            }];
+            let events_text = serialize_events(&events)?;
+            fs::write(run_dir.join("events.jsonl"), &events_text)?;
+            let hash = compute_event_hash(&events_text);
+            let result = WorkerResult {
+                status: if passed {
+                    RunStatus::Pass
+                } else {
+                    RunStatus::Fail
+                },
+                exit_code: if passed { 0 } else { 1 },
+                steps: 1,
+                virtual_time_ns: 0,
+                event_count: Some(1),
+                event_hash: Some(hash),
+                failure: (!passed).then(|| FailureInfo {
+                    kind: "assertion_error".to_string(),
+                    message: "polluted state detected in test_victim".to_string(),
+                    step: Some(0),
+                    thread: Some("T0".to_string()),
+                    location: None,
+                    deadlock: None,
+                    divergence: None,
+                }),
+            };
+            fs::write(
+                run_dir.join(".worker_result.json"),
+                serde_json::to_string(&result)?,
+            )?;
+
+            Ok(WorkerCommand {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "exit 0".to_string()],
+                env: Vec::new(),
+                cwd: Some(self.python_script.clone()),
+            })
+        }
+    }
+
+    impl CliBackend for MockOrderPollutionBackend {
+        fn tool_name(&self) -> &'static str {
+            "mock"
+        }
+
+        fn resolve_for_check(
+            &self,
+            args: &CheckArgs,
+            _timeout_virtual_ns: u64,
+        ) -> Result<ResolvedRunContext> {
+            let target = args.target.join(" ");
+            let mut perturbations = args.perturbations.to_config();
+            // Ensure candidate execution never re-shuffles the explicit candidate order.
+            assert_eq!(perturbations.test_order_seed, None);
+            perturbations.test_order_seed = None;
+            Ok(ResolvedRunContext {
+                runtime: RuntimeKind::Python,
+                runtime_version: "3.12.0".to_string(),
+                target: target.clone(),
+                target_kind: "pytest".to_string(),
+                preempt_on: "line".to_string(),
+                inputs_hash: format!("sha256:{}", target.len()),
+                virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                timezone: DEFAULT_TIMEZONE.to_string(),
+                locale: DEFAULT_LOCALE.to_string(),
+                perturbations,
+                adapter: Box::new(MockOrderPollutionBackend {
+                    python_script: self.python_script.clone(),
+                }),
+            })
+        }
+
+        fn resolve_for_existing(
+            &self,
+            _record: &RunRecord,
+        ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn bisect_order_driver_finds_pair_and_cleans_up_ephemeral_runs() {
+        let dir = tempdir().unwrap();
+        let store_path = dir.path().join("runs");
+        let work_dir = dir.path().join("proj");
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let args = BisectOrderArgs {
+            runtime: RuntimeChoice::Python,
+            victim: None,
+            test_order_seed: None,
+            max_runs: 50,
+            seed: 0,
+            strategy: CliStrategy::Pct,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual: "30s".to_string(),
+            granularity: CliGranularity::Full,
+            debug: false,
+            store: Some(store_path.clone()),
+            json: false,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            perturbations: CommonPerturbationArgs::default(),
+            jvm: JvmCliExtra::default(),
+            python: PythonCliExtra::default(),
+            tests: vec![
+                "test_a".to_string(),
+                "test_polluter".to_string(),
+                "test_b".to_string(),
+                "test_c".to_string(),
+                "test_victim".to_string(),
+                "test_d".to_string(),
+            ],
+        };
+
+        let backend = MockOrderPollutionBackend {
+            python_script: work_dir,
+        };
+        let exec = execute_bisect_order_with_backend(&args, &backend).unwrap();
+
+        assert_eq!(exec.report.status, "found_pair");
+        assert_eq!(exec.report.polluter.as_deref(), Some("test_polluter"));
+        assert_eq!(exec.report.victim.as_deref(), Some("test_victim"));
+        assert_eq!(
+            exec.report.minimal_order,
+            vec!["test_polluter".to_string(), "test_victim".to_string()]
+        );
+        let retained_id = exec.report.minimal_failing_run_id.clone().unwrap();
+
+        let store = RunStore::new(store_path);
+        let stored_runs = store.list_runs(None, None, 50).unwrap();
+        assert_eq!(stored_runs.len(), 1);
+        assert_eq!(stored_runs[0].run_id, retained_id);
+        assert_eq!(stored_runs[0].target, "test_polluter test_victim");
+    }
+}

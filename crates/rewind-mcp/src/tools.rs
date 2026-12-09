@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use rewind_core::gradle::{
     run_gradle_check_build, run_gradle_diagnose, GradleCheckBuildParams, GradleDiagnoseParams,
 };
-use rewind_core::schema::{CanonicalEvent, EventKind, RunRecord, RunStatus, RuntimeKind};
+use rewind_core::schema::{CanonicalEvent, ClockEpoch, EventKind, RunRecord, RunStatus, RuntimeKind};
 use rewind_core::store::{
     env_store_dir, list_runs_across_stores, resolve_store_for_run as core_resolve_store_for_run,
     RunStore,
@@ -99,6 +99,56 @@ pub fn tool_definitions() -> Value {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Opt-in deterministic fault-injection modes at external boundaries (e.g. `[\"net-latency\", \"net-error\", \"proc-latency\", \"proc-error\"]` or `[\"all\"]`)."
+                    },
+                    "clock_chaos": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Opt-in: inject deterministic virtual-clock chaos jumps."
+                    },
+                    "clock_epoch": {
+                        "type": "string",
+                        "enum": ["midnight", "leap_day", "y2038", "dst"],
+                        "description": "Opt-in: start virtual clock near an edge-case epoch (`midnight`, `leap_day`, `y2038`, `dst`)."
+                    },
+                    "listdir_shuffle": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Opt-in: deterministically shuffle directory listing order."
+                    },
+                    "hermetic_fs": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Opt-in: enable hermetic filesystem tracking/isolation."
+                    },
+                    "fail_on_unhermetic_fs": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Opt-in: fail runs that perform unhermetic filesystem writes outside isolated roots."
+                    },
+                    "scrub_env": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Opt-in: clear unrelated parent env vars and seed deterministic `USER`, `TZ`, `LANG`."
+                    },
+                    "gc_chaos": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Opt-in: trigger deterministic GC/finalization pressure at scheduling points."
+                    },
+                    "test_order_seed": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Opt-in: deterministically shuffle test execution order using this seed."
+                    },
+                    "check_state_leak": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Opt-in: check for cross-test mutable state leaks across repeated runs."
+                    },
+                    "detect_subprocess": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Opt-in: detect child subprocess spawning during test execution."
                     }
                 },
                 "required": ["target"],
@@ -454,6 +504,16 @@ struct CheckParams {
     detect_external_io: Option<bool>,
     fail_on_external_io: Option<bool>,
     fault_inject: Option<Vec<String>>,
+    clock_chaos: Option<bool>,
+    clock_epoch: Option<String>,
+    listdir_shuffle: Option<bool>,
+    hermetic_fs: Option<bool>,
+    fail_on_unhermetic_fs: Option<bool>,
+    scrub_env: Option<bool>,
+    gc_chaos: Option<bool>,
+    test_order_seed: Option<u64>,
+    check_state_leak: Option<bool>,
+    detect_subprocess: Option<bool>,
 }
 
 fn default_check_seeds() -> u64 {
@@ -706,6 +766,43 @@ fn build_check_args(runtime: RuntimeKind, p: CheckParams) -> Result<Vec<String>>
             args.push(cleaned.join(","));
         }
     }
+    if p.clock_chaos.unwrap_or(false) {
+        args.push("--clock-chaos".to_string());
+    }
+    if let Some(epoch) = p.clock_epoch {
+        let parsed = ClockEpoch::from_str_name(&epoch).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unsupported clock_epoch '{epoch}' (expected 'midnight', 'leap_day', 'y2038', or 'dst')"
+            )
+        })?;
+        args.push("--clock-epoch".to_string());
+        args.push(parsed.as_str().to_string());
+    }
+    if p.listdir_shuffle.unwrap_or(false) {
+        args.push("--listdir-shuffle".to_string());
+    }
+    if p.hermetic_fs.unwrap_or(false) {
+        args.push("--hermetic-fs".to_string());
+    }
+    if p.fail_on_unhermetic_fs.unwrap_or(false) {
+        args.push("--fail-on-unhermetic-fs".to_string());
+    }
+    if p.scrub_env.unwrap_or(false) {
+        args.push("--scrub-env".to_string());
+    }
+    if p.gc_chaos.unwrap_or(false) {
+        args.push("--gc-chaos".to_string());
+    }
+    if let Some(seed) = p.test_order_seed {
+        args.push("--test-order-seed".to_string());
+        args.push(seed.to_string());
+    }
+    if p.check_state_leak.unwrap_or(false) {
+        args.push("--check-state-leak".to_string());
+    }
+    if p.detect_subprocess.unwrap_or(false) {
+        args.push("--detect-subprocess".to_string());
+    }
 
     args.push("--".to_string());
     args.push(p.target);
@@ -953,7 +1050,8 @@ fn validate_strategy(s: &str) -> Result<()> {
 mod tests {
     use super::*;
     use rewind_core::schema::{
-        FailureInfo, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+        FailureInfo, PerturbationConfig, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE,
+        DEFAULT_VIRTUAL_CPUS,
     };
     use tempfile::tempdir;
 
@@ -997,6 +1095,7 @@ mod tests {
             virtual_cpus: DEFAULT_VIRTUAL_CPUS,
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
         }
     }
 
@@ -1123,6 +1222,76 @@ mod tests {
                 "net-error,proc-latency",
                 "--",
                 "tests/test_net.py::test_req",
+            ]
+        );
+    }
+
+    #[test]
+    fn check_tool_schema_and_params_support_all_perturbation_flags() {
+        let defs = tool_definitions();
+        let tools = defs.as_array().unwrap();
+        let check_tool = tools
+            .iter()
+            .find(|t| t["name"] == "rewind_check")
+            .expect("rewind_check tool");
+        let props = &check_tool["inputSchema"]["properties"];
+
+        for bool_prop in [
+            "clock_chaos",
+            "listdir_shuffle",
+            "hermetic_fs",
+            "fail_on_unhermetic_fs",
+            "scrub_env",
+            "gc_chaos",
+            "check_state_leak",
+            "detect_subprocess",
+        ] {
+            assert_eq!(props[bool_prop]["type"], "boolean", "prop {bool_prop}");
+        }
+        assert_eq!(props["clock_epoch"]["type"], "string");
+        assert_eq!(
+            props["clock_epoch"]["enum"],
+            json!(["midnight", "leap_day", "y2038", "dst"])
+        );
+        assert_eq!(props["test_order_seed"]["type"], "integer");
+
+        let params: CheckParams = parse_params(json!({
+            "target": "tests/test_p.py::test_fn",
+            "clock_chaos": true,
+            "clock_epoch": "leap_day",
+            "listdir_shuffle": true,
+            "hermetic_fs": true,
+            "fail_on_unhermetic_fs": true,
+            "scrub_env": true,
+            "gc_chaos": true,
+            "test_order_seed": 42,
+            "check_state_leak": true,
+            "detect_subprocess": true
+        }))
+        .unwrap_or_else(|_| unreachable!());
+
+        let args = build_check_args(RuntimeKind::Python, params).unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "check",
+                "--json",
+                "--seeds",
+                "50",
+                "--clock-chaos",
+                "--clock-epoch",
+                "leap_day",
+                "--listdir-shuffle",
+                "--hermetic-fs",
+                "--fail-on-unhermetic-fs",
+                "--scrub-env",
+                "--gc-chaos",
+                "--test-order-seed",
+                "42",
+                "--check-state-leak",
+                "--detect-subprocess",
+                "--",
+                "tests/test_p.py::test_fn",
             ]
         );
     }

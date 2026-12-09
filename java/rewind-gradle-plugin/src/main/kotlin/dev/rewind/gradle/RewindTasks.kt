@@ -349,6 +349,20 @@ abstract class RewindCheckBuildTask : DefaultTask() {
     @get:Optional
     abstract val maxWorkers: Property<Int>
 
+    @get:Input
+    @get:Optional
+    abstract val auditOutputs: Property<Boolean>
+
+    @get:Input
+    @get:Optional
+    abstract val outputFiles: Property<String>
+
+    @get:Internal
+    abstract val gradleHomeDir: DirectoryProperty
+
+    @get:Internal
+    abstract val hermeticityReportJson: RegularFileProperty
+
     @get:OutputFile
     abstract val reportJson: RegularFileProperty
 
@@ -369,6 +383,12 @@ abstract class RewindCheckBuildTask : DefaultTask() {
         val failingCount: Int
     )
 
+    internal data class OutputVariant(
+        val variantIndex: Int,
+        val seeds: MutableList<Long>,
+        val files: Map<String, String>
+    )
+
     @TaskAction
     fun runCheckBuild() {
         val tasks = parseBuildTasks(buildTasks.orNull)
@@ -384,13 +404,31 @@ abstract class RewindCheckBuildTask : DefaultTask() {
         val rootDir = projectRootDir.get().asFile
         val orderFile = taskOrderFile.get().asFile
         val reportFile = reportJson.get().asFile
-        val gradleCmd = RewindTaskSupport.resolveGradleCommand(rootDir)
+        val gradleCmd = RewindTaskSupport.resolveGradleCommand(rootDir, gradleHomeDir.orNull?.asFile)
+
+        val explicitPatterns = parseBuildTasks(outputFiles.orNull)
+        val shouldAuditOutputs = auditOutputs.getOrElse(false) || explicitPatterns.isNotEmpty()
+        val captureBaseDir = File(reportFile.parentFile.parentFile.parentFile, "tmp/rewind-check-build")
+        if (shouldAuditOutputs) {
+            captureBaseDir.deleteRecursively()
+            captureBaseDir.mkdirs()
+        }
 
         val runs = mutableListOf<SeedRun>()
         for (i in 0 until numSeeds) {
             val seed = startSeed + i
             if (orderFile.exists()) {
                 orderFile.delete()
+            }
+
+            val extraArgs = if (shouldAuditOutputs) {
+                val seedCaptureDir = File(captureBaseDir, "seed-$seed")
+                listOf(
+                    "--no-configuration-cache",
+                    "-Prewind.auditCaptureDir=${seedCaptureDir.absolutePath}"
+                )
+            } else {
+                emptyList()
             }
 
             val cmd = buildGradleCommand(
@@ -400,7 +438,8 @@ abstract class RewindCheckBuildTask : DefaultTask() {
                 pluginJar = pluginJarProp.orNull,
                 seed = seed,
                 noDaemon = noDaemon.getOrElse(false),
-                maxWorkers = maxWorkers.orNull
+                maxWorkers = maxWorkers.orNull,
+                extraArgs = extraArgs
             )
 
             val pb = ProcessBuilder(cmd)
@@ -422,7 +461,50 @@ abstract class RewindCheckBuildTask : DefaultTask() {
         val passingRuns = runs.filter { it.passed }
         val failingRuns = runs.filter { !it.passed }
         val flaky = passingRuns.isNotEmpty() && failingRuns.isNotEmpty()
-        val conflictingPairs = computeConflictingPairs(passingRuns, failingRuns)
+
+        val outputVariants = if (shouldAuditOutputs) {
+            collectOutputVariants(captureBaseDir, runs, explicitPatterns)
+        } else {
+            emptyList()
+        }
+
+        val artifactDiffs = mutableListOf<RewindArtifactAuditor.NonReproducibleArtifactReport>()
+        if (outputVariants.size > 1) {
+            val baseVariant = outputVariants.first()
+            val baseSeed = baseVariant.seeds.first()
+            val baseCaptureDir = File(captureBaseDir, "seed-$baseSeed")
+            val taskByPath = loadTaskByPathFromManifest(File(baseCaptureDir, "task-io-manifest.json"))
+            for (vIdx in 1 until outputVariants.size) {
+                val variant = outputVariants[vIdx]
+                val cmpSeed = variant.seeds.first()
+                val cmpCaptureDir = File(captureBaseDir, "seed-$cmpSeed")
+                val unionPaths = (baseVariant.files.keys + variant.files.keys).toSortedSet()
+                for (relPath in unionPaths) {
+                    val report = RewindArtifactAuditor.diffArtifacts(
+                        baselineFile = File(File(baseCaptureDir, "outputs"), relPath),
+                        comparedFile = File(File(cmpCaptureDir, "outputs"), relPath),
+                        artifactPath = relPath,
+                        taskPath = taskByPath[relPath],
+                        baselineLabel = "seed-$baseSeed",
+                        comparedLabel = "seed-$cmpSeed"
+                    )
+                    if (report != null) {
+                        artifactDiffs.add(report)
+                    }
+                }
+            }
+        }
+
+        val conflictingPairs = when {
+            failingRuns.isNotEmpty() -> computeConflictingPairs(passingRuns, failingRuns)
+            outputVariants.size > 1 -> {
+                val baselineSeeds = outputVariants.first().seeds.toSet()
+                val baseRuns = runs.filter { it.seed in baselineSeeds }
+                val diffRuns = runs.filter { it.seed !in baselineSeeds }
+                computeConflictingPairs(baseRuns, diffRuns)
+            }
+            else -> emptyList()
+        }
 
         reportFile.parentFile.mkdirs()
         reportFile.writeText(
@@ -431,18 +513,55 @@ abstract class RewindCheckBuildTask : DefaultTask() {
                 baseSeed = startSeed,
                 runs = runs,
                 flaky = flaky,
-                conflictingPairs = conflictingPairs
+                conflictingPairs = conflictingPairs,
+                outputVariants = outputVariants,
+                artifactDiffs = artifactDiffs
             )
         )
 
+        if (outputVariants.size > 1) {
+            val hermFile = hermeticityReportJson.orNull?.asFile
+                ?: File(reportFile.parentFile, "hermeticity-report.json")
+            hermFile.parentFile.mkdirs()
+            hermFile.writeText(
+                RewindHermeticityAuditor.buildHermeticityReportJson(
+                    mode = "check_build",
+                    buildTasks = tasks,
+                    seeds = numSeeds,
+                    baseSeed = startSeed,
+                    taskOverlaps = emptyList(),
+                    undeclaredOutputs = emptyList(),
+                    cachePoisoningRisks = emptyList(),
+                    cacheAudit = RewindHermeticityAuditor.emptyCacheAudit(),
+                    nonReproducibleArtifacts = artifactDiffs,
+                    orderDependentFailures = RewindHermeticityAuditor.OrderDependentSummary(
+                        passedSeeds = passingRuns.map { it.seed },
+                        failedSeeds = failingRuns.map { it.seed },
+                        flaky = flaky,
+                        conflictingTaskPairs = conflictingPairs,
+                        runs = runs.map {
+                            RewindHermeticityAuditor.OrderRunRecord(it.seed, it.passed, it.exitCode, it.errorSummary)
+                        }
+                    )
+                )
+            )
+            logger.lifecycle("[rewind] Hermeticity report: file://${hermFile.absolutePath}")
+        }
+
         logger.lifecycle(
             "[rewind] rewindCheckBuild summary: passed=${passingRuns.size}/$numSeeds, " +
-                "failed=${failingRuns.size}/$numSeeds, flaky=$flaky"
+                "failed=${failingRuns.size}/$numSeeds, flaky=$flaky, outputVariants=${outputVariants.size}"
         )
         for (pair in conflictingPairs) {
             logger.lifecycle(
                 "[rewind] Conflicting task pair: (${pair.earlierInPass}, ${pair.laterInPass}) " +
                     "[passed ${pair.passingCount}x in order, failed ${pair.failingCount}x when flipped]"
+            )
+        }
+        for (diff in artifactDiffs) {
+            logger.lifecycle(
+                "[rewind] Non-reproducible output '${diff.artifactPath}' " +
+                    "(${diff.baselineLabel} vs ${diff.comparedLabel}): ${diff.summaryKinds.joinToString(", ")}"
             )
         }
         logger.lifecycle("[rewind] Build flakiness report: file://${reportFile.absolutePath}")
@@ -453,6 +572,67 @@ abstract class RewindCheckBuildTask : DefaultTask() {
                     "Report: file://${reportFile.absolutePath}"
             )
         }
+        if (outputVariants.size > 1) {
+            throw GradleException(
+                "rewindCheckBuild detected ${outputVariants.size} distinct output variants across $numSeeds seeds " +
+                    "(${artifactDiffs.size} artifact diff(s)). Report: file://${reportFile.absolutePath}"
+            )
+        }
+    }
+
+    private fun collectOutputVariants(
+        captureBaseDir: File,
+        runs: List<SeedRun>,
+        explicitPatterns: List<String>
+    ): List<OutputVariant> {
+        val variantsBySignature = LinkedHashMap<Map<String, String>, OutputVariant>()
+        for (run in runs) {
+            val seedOutputsDir = File(File(captureBaseDir, "seed-${run.seed}"), "outputs")
+            val filesMap = LinkedHashMap<String, String>()
+            if (seedOutputsDir.isDirectory) {
+                val rootPath = seedOutputsDir.canonicalFile.toPath().normalize()
+                val collected = mutableListOf<Pair<String, File>>()
+                java.nio.file.Files.walk(rootPath).use { stream ->
+                    stream.filter { java.nio.file.Files.isRegularFile(it) }.forEach { p ->
+                        val rel = rootPath.relativize(p).toString().replace(File.separatorChar, '/')
+                        if (!RewindArtifactAuditor.isExcludedArtifactPath(rel, includeTestReports = false)) {
+                            if (explicitPatterns.isEmpty() || RewindArtifactAuditor.matchesAnyPattern(rel, explicitPatterns)) {
+                                collected.add(rel to p.toFile())
+                            }
+                        }
+                    }
+                }
+                for ((rel, file) in collected.sortedBy { it.first }) {
+                    filesMap[rel] = RewindArtifactAuditor.sha256(file)
+                }
+            }
+            val existing = variantsBySignature[filesMap]
+            if (existing != null) {
+                existing.seeds.add(run.seed)
+            } else {
+                variantsBySignature[filesMap] = OutputVariant(
+                    variantIndex = variantsBySignature.size,
+                    seeds = mutableListOf(run.seed),
+                    files = filesMap
+                )
+            }
+        }
+        return variantsBySignature.values.toList()
+    }
+
+    private fun loadTaskByPathFromManifest(manifestFile: File): Map<String, String> {
+        if (!manifestFile.isFile) return emptyMap()
+        return runCatching {
+            val root = RewindJson.asObject(RewindJson.parse(manifestFile.readText()))
+            val entries = RewindHermeticityAuditor.deserializeTaskManifest(RewindJson.asArray(root["tasks"]))
+            val map = LinkedHashMap<String, String>()
+            for (e in entries) {
+                for (path in e.outputFiles.keys) {
+                    map[path] = e.taskPath
+                }
+            }
+            map
+        }.getOrDefault(emptyMap())
     }
 
     private fun parseTaskOrder(orderFile: File): List<String> {
@@ -480,124 +660,53 @@ abstract class RewindCheckBuildTask : DefaultTask() {
             ?: lines.lastOrNull()
     }
 
-    private fun computeConflictingPairs(
-        passingRuns: List<SeedRun>,
-        failingRuns: List<SeedRun>
-    ): List<ConflictingTaskPair> {
-        if (passingRuns.isEmpty() || failingRuns.isEmpty()) return emptyList()
-
-        val passingTasks = passingRuns.flatMap { it.taskOrder }.toSortedSet()
-        val pairs = mutableListOf<ConflictingTaskPair>()
-        for (a in passingTasks) {
-            for (b in passingTasks) {
-                if (a == b) continue
-                val passAlwaysBefore = passingRuns.all { run ->
-                    val ia = run.pos[a]
-                    val ib = run.pos[b]
-                    ia != null && ib != null && ia < ib
-                }
-                if (!passAlwaysBefore) continue
-
-                val failFlippedCount = failingRuns.count { run ->
-                    val ib = run.pos[b]
-                    val ia = run.pos[a]
-                    ib != null && (ia == null || ib < ia)
-                }
-                if (failFlippedCount > 0) {
-                    pairs.add(
-                        ConflictingTaskPair(
-                            earlierInPass = a,
-                            laterInPass = b,
-                            passingCount = passingRuns.size,
-                            failingCount = failFlippedCount
-                        )
-                    )
-                }
-            }
-        }
-        return pairs.sortedWith(
-            compareByDescending<ConflictingTaskPair> { it.failingCount }
-                .thenBy { it.earlierInPass }
-                .thenBy { it.laterInPass }
-        )
-    }
-
-    private fun formatFlakinessJson(
+    internal fun formatFlakinessJson(
         buildTasks: List<String>,
         baseSeed: Long,
         runs: List<SeedRun>,
         flaky: Boolean,
-        conflictingPairs: List<ConflictingTaskPair>
+        conflictingPairs: List<ConflictingTaskPair>,
+        outputVariants: List<OutputVariant> = emptyList(),
+        artifactDiffs: List<RewindArtifactAuditor.NonReproducibleArtifactReport> = emptyList()
     ): String {
         val passedCount = runs.count { it.passed }
         val failedCount = runs.size - passedCount
-        val sb = StringBuilder()
-        sb.append("{\n")
-        sb.append("  \"build_tasks\": [${buildTasks.joinToString(", ") { jsonString(it) }}],\n")
-        sb.append("  \"base_seed\": $baseSeed,\n")
-        sb.append("  \"seeds_run\": ${runs.size},\n")
-        sb.append("  \"passed\": $passedCount,\n")
-        sb.append("  \"failed\": $failedCount,\n")
-        sb.append("  \"flaky\": $flaky,\n")
-        sb.append("  \"conflicting_task_pairs\": [")
-        if (conflictingPairs.isEmpty()) {
-            sb.append("],\n")
-        } else {
-            sb.append("\n")
-            conflictingPairs.forEachIndexed { idx, p ->
-                val comma = if (idx + 1 < conflictingPairs.size) "," else ""
-                sb.append("    {\n")
-                sb.append("      \"earlier_in_pass\": ${jsonString(p.earlierInPass)},\n")
-                sb.append("      \"later_in_pass\": ${jsonString(p.laterInPass)},\n")
-                sb.append("      \"passing_count\": ${p.passingCount},\n")
-                sb.append("      \"failing_count\": ${p.failingCount}\n")
-                sb.append("    }$comma\n")
+        val root = linkedMapOf<String, Any?>(
+            "build_tasks" to buildTasks,
+            "base_seed" to baseSeed,
+            "seeds_run" to runs.size,
+            "passed" to passedCount,
+            "failed" to failedCount,
+            "flaky" to flaky,
+            "conflicting_task_pairs" to conflictingPairs.map { p ->
+                linkedMapOf(
+                    "earlier_in_pass" to p.earlierInPass,
+                    "later_in_pass" to p.laterInPass,
+                    "passing_count" to p.passingCount,
+                    "failing_count" to p.failingCount
+                )
+            },
+            "output_variants" to outputVariants.map { v ->
+                linkedMapOf(
+                    "variant_index" to v.variantIndex,
+                    "seeds" to v.seeds,
+                    "files" to v.files
+                )
             }
-            sb.append("  ],\n")
+        )
+        if (artifactDiffs.isNotEmpty()) {
+            root["artifact_diffs"] = RewindHermeticityAuditor.serializeArtifactReports(artifactDiffs)
         }
-        sb.append("  \"output_variants\": [],\n")
-        sb.append("  \"runs\": [")
-        if (runs.isEmpty()) {
-            sb.append("]\n")
-        } else {
-            sb.append("\n")
-            runs.forEachIndexed { idx, r ->
-                val comma = if (idx + 1 < runs.size) "," else ""
-                sb.append("    {\n")
-                sb.append("      \"seed\": ${r.seed},\n")
-                sb.append("      \"passed\": ${r.passed},\n")
-                sb.append("      \"exit_code\": ${r.exitCode},\n")
-                sb.append("      \"task_order\": [${r.taskOrder.joinToString(", ") { jsonString(it) }}],\n")
-                sb.append("      \"error_summary\": ${r.errorSummary?.let { jsonString(it) } ?: "null"}\n")
-                sb.append("    }$comma\n")
-            }
-            sb.append("  ]\n")
+        root["runs"] = runs.map { r ->
+            linkedMapOf(
+                "seed" to r.seed,
+                "passed" to r.passed,
+                "exit_code" to r.exitCode,
+                "task_order" to r.taskOrder,
+                "error_summary" to r.errorSummary
+            )
         }
-        sb.append("}\n")
-        return sb.toString()
-    }
-
-    private fun jsonString(value: String): String {
-        val out = StringBuilder(value.length + 2)
-        out.append('"')
-        for (ch in value) {
-            when (ch) {
-                '\\' -> out.append("\\\\")
-                '"' -> out.append("\\\"")
-                '\n' -> out.append("\\n")
-                '\r' -> out.append("\\r")
-                '\t' -> out.append("\\t")
-                else -> {
-                    if (ch.code < 0x20) {
-                        out.append("\\u%04x".format(ch.code))
-                    } else {
-                        out.append(ch)
-                    }
-                }
-            }
-        }
-        out.append('"')
-        return out.toString()
+        return RewindJson.write(root)
     }
 
     internal companion object {
@@ -611,6 +720,48 @@ abstract class RewindCheckBuildTask : DefaultTask() {
                 .orEmpty()
         }
 
+        internal fun computeConflictingPairs(
+            passingRuns: List<SeedRun>,
+            failingRuns: List<SeedRun>
+        ): List<ConflictingTaskPair> {
+            if (passingRuns.isEmpty() || failingRuns.isEmpty()) return emptyList()
+
+            val passingTasks = passingRuns.flatMap { it.taskOrder }.toSortedSet()
+            val pairs = mutableListOf<ConflictingTaskPair>()
+            for (a in passingTasks) {
+                for (b in passingTasks) {
+                    if (a == b) continue
+                    val passAlwaysBefore = passingRuns.all { run ->
+                        val ia = run.pos[a]
+                        val ib = run.pos[b]
+                        ia != null && ib != null && ia < ib
+                    }
+                    if (!passAlwaysBefore) continue
+
+                    val failFlippedCount = failingRuns.count { run ->
+                        val ib = run.pos[b]
+                        val ia = run.pos[a]
+                        ib != null && (ia == null || ib < ia)
+                    }
+                    if (failFlippedCount > 0) {
+                        pairs.add(
+                            ConflictingTaskPair(
+                                earlierInPass = a,
+                                laterInPass = b,
+                                passingCount = passingRuns.size,
+                                failingCount = failFlippedCount
+                            )
+                        )
+                    }
+                }
+            }
+            return pairs.sortedWith(
+                compareByDescending<ConflictingTaskPair> { it.failingCount }
+                    .thenBy { it.earlierInPass }
+                    .thenBy { it.laterInPass }
+            )
+        }
+
         internal fun buildGradleCommand(
             gradleCmd: String,
             tasks: List<String>,
@@ -618,7 +769,8 @@ abstract class RewindCheckBuildTask : DefaultTask() {
             pluginJar: String?,
             seed: Long,
             noDaemon: Boolean,
-            maxWorkers: Int?
+            maxWorkers: Int?,
+            extraArgs: List<String> = emptyList()
         ): List<String> {
             val cmd = mutableListOf(gradleCmd)
             cmd.addAll(tasks)
@@ -643,7 +795,655 @@ abstract class RewindCheckBuildTask : DefaultTask() {
                     "--console=plain"
                 )
             )
+            cmd.addAll(extraArgs)
             return cmd
+        }
+    }
+}
+
+/**
+ * Full build hermeticity, cache-poisoning, and output reproducibility auditor (`rewindAuditBuild`).
+ */
+abstract class RewindAuditBuildTask : DefaultTask() {
+    @get:Input
+    @get:Optional
+    abstract val buildTasks: Property<String>
+
+    @get:Input
+    abstract val defaultAssembleAvailable: Property<Boolean>
+
+    @get:Input
+    abstract val seeds: Property<Int>
+
+    @get:Input
+    abstract val baseSeed: Property<Long>
+
+    @get:Input
+    @get:Optional
+    abstract val outputFiles: Property<String>
+
+    @get:Input
+    @get:Optional
+    abstract val compareDir: Property<String>
+
+    @get:Input
+    abstract val auditCache: Property<Boolean>
+
+    @get:Input
+    abstract val auditOutputs: Property<Boolean>
+
+    @get:Input
+    abstract val auditTaskOverlap: Property<Boolean>
+
+    @get:Input
+    abstract val auditIncludeTestReports: Property<Boolean>
+
+    @get:Input
+    abstract val failOnViolation: Property<Boolean>
+
+    @get:Input
+    @get:Optional
+    abstract val noDaemon: Property<Boolean>
+
+    @get:Input
+    @get:Optional
+    abstract val maxWorkers: Property<Int>
+
+    @get:Internal
+    abstract val initScripts: ListProperty<String>
+
+    @get:Internal
+    abstract val pluginJarProp: Property<String>
+
+    @get:Internal
+    abstract val gradleHomeDir: DirectoryProperty
+
+    @get:Internal
+    abstract val projectRootDir: DirectoryProperty
+
+    @get:Internal
+    abstract val taskOrderFile: RegularFileProperty
+
+    @get:OutputFile
+    abstract val reportJson: RegularFileProperty
+
+    @TaskAction
+    fun runAuditBuild() {
+        val parsedTasks = RewindCheckBuildTask.parseBuildTasks(buildTasks.orNull)
+        val tasks = when {
+            parsedTasks.isNotEmpty() -> parsedTasks
+            defaultAssembleAvailable.getOrElse(false) -> listOf("assemble")
+            else -> throw GradleException(
+                "rewindAuditBuild requires -Prewind.buildTasks=<task1,task2,...> (no 'assemble' task found)."
+            )
+        }
+
+        val numSeeds = seeds.get()
+        if (numSeeds <= 0) {
+            throw GradleException("rewind.seeds must be > 0, got $numSeeds")
+        }
+
+        val startSeed = baseSeed.get()
+        val rootDir = projectRootDir.get().asFile
+        val orderFile = taskOrderFile.get().asFile
+        val reportFile = reportJson.get().asFile
+        val gradleCmd = RewindTaskSupport.resolveGradleCommand(rootDir, gradleHomeDir.orNull?.asFile)
+
+        val workDir = File(reportFile.parentFile.parentFile.parentFile, "tmp/rewind-audit-build")
+        workDir.deleteRecursively()
+        workDir.mkdirs()
+
+        val includeTestReports = auditIncludeTestReports.getOrElse(false)
+        val doOverlap = auditTaskOverlap.getOrElse(true)
+        val doOutputs = auditOutputs.getOrElse(true)
+        val doCache = auditCache.getOrElse(true)
+
+        // Run 0: Serialized (--max-workers=1) full trace + task overlap + I/O manifest
+        val run0Dir = File(workDir, "run-0")
+        val run0Extra = mutableListOf(
+            "--no-configuration-cache",
+            "-Prewind.auditCaptureDir=${run0Dir.absolutePath}",
+            "-Prewind.auditTraceIo=${doOverlap || doOutputs}",
+            "-Prewind.auditTaskOverlap=$doOverlap"
+        )
+        if (includeTestReports) {
+            run0Extra.add("-Prewind.auditIncludeTestReports=true")
+        }
+        val run0 = executeSeedBuild(
+            gradleCmd = gradleCmd,
+            rootDir = rootDir,
+            orderFile = orderFile,
+            tasks = tasks,
+            seed = startSeed,
+            maxWorkersOverride = 1,
+            extraArgs = run0Extra
+        )
+        logger.lifecycle("[rewind] rewindAuditBuild run-0 (seed=$startSeed, max-workers=1) -> ${if (run0.passed) "PASS" else "FAIL"}")
+
+        // Cache / Up-to-date Pass (no --rerun-tasks)
+        val run0Manifest = readManifest(File(run0Dir, "task-io-manifest.json"))
+        val cacheAudit = if (doCache && run0.passed) {
+            val cachePassFile = File(workDir, "cache-pass.json")
+            val cacheCmd = buildBaseGradleCommand(
+                gradleCmd = gradleCmd,
+                tasks = tasks,
+                noDaemon = noDaemon.getOrElse(false),
+                maxWorkers = maxWorkers.orNull
+            ) + listOf(
+                "--no-build-cache",
+                "--no-configuration-cache",
+                "-Prewind.preserveCache=true",
+                "-Prewind.autoSeed=false",
+                "-Prewind.auditCacheCaptureFile=${cachePassFile.absolutePath}",
+                "--console=plain"
+            )
+            val proc = ProcessBuilder(cacheCmd).directory(rootDir).redirectErrorStream(true).start()
+            proc.inputStream.bufferedReader().readText()
+            proc.waitFor()
+            analyzeCachePass(cachePassFile, run0Manifest)
+        } else {
+            RewindHermeticityAuditor.emptyCacheAudit()
+        }
+
+        // Runs 1 .. numSeeds - 1 across shuffled task-order seeds
+        val runs = mutableListOf(run0)
+        val extraRunManifests = mutableListOf<Pair<Int, List<RewindHermeticityAuditor.TaskIoManifestEntry>>>()
+        for (i in 1 until numSeeds) {
+            val seed = startSeed + i
+            val runIDir = File(workDir, "run-$i")
+            val extra = mutableListOf(
+                "--no-configuration-cache",
+                "-Prewind.auditCaptureDir=${runIDir.absolutePath}"
+            )
+            if (includeTestReports) {
+                extra.add("-Prewind.auditIncludeTestReports=true")
+            }
+            val runI = executeSeedBuild(
+                gradleCmd = gradleCmd,
+                rootDir = rootDir,
+                orderFile = orderFile,
+                tasks = tasks,
+                seed = seed,
+                maxWorkersOverride = maxWorkers.orNull,
+                extraArgs = extra
+            )
+            runs.add(runI)
+            extraRunManifests.add(i to readManifest(File(runIDir, "task-io-manifest.json")))
+            logger.lifecycle("[rewind] rewindAuditBuild run-$i (seed=$seed) -> ${if (runI.passed) "PASS" else "FAIL"}")
+        }
+
+        val taskOverlaps = if (doOverlap) {
+            readOverlaps(File(run0Dir, "task-overlaps.json"))
+        } else {
+            emptyList()
+        }
+        val (undeclaredOutputs, tracerPoisonRisks) = readIoTrace(File(run0Dir, "io-trace.json"))
+
+        val cachePoisoningRisks = buildCachePoisoningRisks(
+            tracerPoisonRisks = tracerPoisonRisks,
+            taskOverlaps = taskOverlaps,
+            run0Manifest = run0Manifest,
+            extraRunManifests = extraRunManifests
+        )
+
+        val nonReproArtifacts = if (doOutputs) {
+            analyzeOutputDiffs(
+                workDir = workDir,
+                rootDir = rootDir,
+                numSeeds = numSeeds,
+                run0Manifest = run0Manifest,
+                explicitOutputPatterns = RewindCheckBuildTask.parseBuildTasks(outputFiles.orNull),
+                compareDirPath = compareDir.orNull,
+                includeTestReports = includeTestReports
+            )
+        } else {
+            emptyList()
+        }
+
+        val passingRuns = runs.filter { it.passed }
+        val failingRuns = runs.filter { !it.passed }
+        val flaky = passingRuns.isNotEmpty() && failingRuns.isNotEmpty()
+        val conflictingPairs = RewindCheckBuildTask.computeConflictingPairs(passingRuns, failingRuns)
+        val orderSummary = RewindHermeticityAuditor.OrderDependentSummary(
+            passedSeeds = passingRuns.map { it.seed },
+            failedSeeds = failingRuns.map { it.seed },
+            flaky = flaky,
+            conflictingTaskPairs = conflictingPairs,
+            runs = runs.map {
+                RewindHermeticityAuditor.OrderRunRecord(it.seed, it.passed, it.exitCode, it.errorSummary)
+            }
+        )
+
+        val reportText = RewindHermeticityAuditor.buildHermeticityReportJson(
+            mode = "audit_build",
+            buildTasks = tasks,
+            seeds = numSeeds,
+            baseSeed = startSeed,
+            taskOverlaps = taskOverlaps,
+            undeclaredOutputs = undeclaredOutputs,
+            cachePoisoningRisks = cachePoisoningRisks,
+            cacheAudit = cacheAudit,
+            nonReproducibleArtifacts = nonReproArtifacts,
+            orderDependentFailures = orderSummary
+        )
+        reportFile.parentFile.mkdirs()
+        reportFile.writeText(reportText)
+
+        val totalFindings = taskOverlaps.size +
+            undeclaredOutputs.size +
+            cachePoisoningRisks.size +
+            cacheAudit.notUpToDateOnRerun.size +
+            nonReproArtifacts.size +
+            (if (failingRuns.isNotEmpty()) maxOf(1, conflictingPairs.size) else 0)
+
+        logger.lifecycle(
+            "[rewind] rewindAuditBuild summary: totalFindings=$totalFindings, " +
+                "overlaps=${taskOverlaps.size}, undeclaredOutputs=${undeclaredOutputs.size}, " +
+                "cachePoisoningRisks=${cachePoisoningRisks.size}, notUpToDate=${cacheAudit.notUpToDateOnRerun.size}, " +
+                "nonReproducibleArtifacts=${nonReproArtifacts.size}, failedSeeds=${failingRuns.size}/$numSeeds"
+        )
+        logger.lifecycle("[rewind] Hermeticity report: file://${reportFile.absolutePath}")
+
+        if (failOnViolation.getOrElse(true) && (totalFindings > 0 || failingRuns.isNotEmpty())) {
+            throw GradleException(
+                "rewindAuditBuild detected $totalFindings hermeticity finding(s) " +
+                    "(overlaps=${taskOverlaps.size}, undeclared=${undeclaredOutputs.size}, " +
+                    "poisoning=${cachePoisoningRisks.size}, notUpToDate=${cacheAudit.notUpToDateOnRerun.size}, " +
+                    "nonRepro=${nonReproArtifacts.size}, failedSeeds=${failingRuns.size}). " +
+                    "Report: file://${reportFile.absolutePath}"
+            )
+        }
+    }
+
+    private fun buildBaseGradleCommand(
+        gradleCmd: String,
+        tasks: List<String>,
+        noDaemon: Boolean,
+        maxWorkers: Int?
+    ): MutableList<String> {
+        val cmd = mutableListOf(gradleCmd)
+        cmd.addAll(tasks)
+        for (scriptPath in initScripts.getOrElse(emptyList())) {
+            cmd.add("-I")
+            cmd.add(scriptPath)
+        }
+        pluginJarProp.orNull?.takeIf { it.isNotBlank() }?.let { pj ->
+            cmd.add("-Drewind.pluginJar=$pj")
+        }
+        if (noDaemon) {
+            cmd.add("--no-daemon")
+        }
+        if (maxWorkers != null && maxWorkers > 0) {
+            cmd.add("--max-workers=$maxWorkers")
+        }
+        return cmd
+    }
+
+    private fun executeSeedBuild(
+        gradleCmd: String,
+        rootDir: File,
+        orderFile: File,
+        tasks: List<String>,
+        seed: Long,
+        maxWorkersOverride: Int?,
+        extraArgs: List<String>
+    ): RewindCheckBuildTask.SeedRun {
+        if (orderFile.exists()) {
+            orderFile.delete()
+        }
+        val cmd = RewindCheckBuildTask.buildGradleCommand(
+            gradleCmd = gradleCmd,
+            tasks = tasks,
+            initScripts = initScripts.getOrElse(emptyList()),
+            pluginJar = pluginJarProp.orNull,
+            seed = seed,
+            noDaemon = noDaemon.getOrElse(false),
+            maxWorkers = maxWorkersOverride,
+            extraArgs = extraArgs
+        )
+        val proc = ProcessBuilder(cmd)
+            .directory(rootDir)
+            .redirectErrorStream(true)
+            .start()
+        val output = proc.inputStream.bufferedReader().readText()
+        val exitCode = proc.waitFor()
+        val passed = exitCode == 0
+        val taskOrder = if (orderFile.isFile) {
+            orderFile.readLines()
+                .asSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.startsWith("#") }
+                .map { it.substringBefore('\t').trim() }
+                .filter { it.isNotEmpty() }
+                .toList()
+        } else {
+            emptyList()
+        }
+        val errorSummary = if (passed) null else extractFailureLine(output)
+        return RewindCheckBuildTask.SeedRun(seed, passed, exitCode, taskOrder, errorSummary)
+    }
+
+    private fun extractFailureLine(output: String): String? {
+        val lines = output.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val idx = lines.indexOfFirst { it.startsWith("* What went wrong:") }
+        if (idx >= 0) {
+            val section = lines.drop(idx + 1)
+            return section.firstOrNull { it.startsWith("> ") }
+                ?: section.firstOrNull { it.startsWith("Execution failed") }
+                ?: section.firstOrNull()
+        }
+        return lines.firstOrNull { it.startsWith("> ") && !it.startsWith("> Task ") }
+            ?: lines.lastOrNull { it.contains("FAILED") || it.contains("Exception") }
+            ?: lines.lastOrNull()
+    }
+
+    private fun readManifest(file: File): List<RewindHermeticityAuditor.TaskIoManifestEntry> {
+        if (!file.isFile) return emptyList()
+        return runCatching {
+            val obj = RewindJson.asObject(RewindJson.parse(file.readText()))
+            RewindHermeticityAuditor.deserializeTaskManifest(RewindJson.asArray(obj["tasks"]))
+        }.getOrDefault(emptyList())
+    }
+
+    private fun readOverlaps(file: File): List<RewindHermeticityAuditor.TaskOverlapFinding> {
+        if (!file.isFile) return emptyList()
+        return runCatching {
+            val obj = RewindJson.asObject(RewindJson.parse(file.readText()))
+            RewindHermeticityAuditor.deserializeTaskOverlaps(RewindJson.asArray(obj["taskOverlaps"]))
+        }.getOrDefault(emptyList())
+    }
+
+    private fun readIoTrace(
+        file: File
+    ): Pair<List<RewindHermeticityAuditor.UndeclaredOutputFinding>, List<RewindHermeticityAuditor.CachePoisoningRisk>> {
+        if (!file.isFile) return emptyList<RewindHermeticityAuditor.UndeclaredOutputFinding>() to emptyList()
+        return runCatching {
+            val obj = RewindJson.asObject(RewindJson.parse(file.readText()))
+            val undeclared = RewindHermeticityAuditor.deserializeUndeclaredOutputs(
+                RewindJson.asArray(obj["undeclaredOutputs"])
+            )
+            val poison = RewindHermeticityAuditor.deserializeCachePoisoningRisks(
+                RewindJson.asArray(obj["cachePoisoningRisks"])
+            )
+            undeclared to poison
+        }.getOrDefault(emptyList<RewindHermeticityAuditor.UndeclaredOutputFinding>() to emptyList())
+    }
+
+    private fun analyzeCachePass(
+        cachePassFile: File,
+        run0Manifest: List<RewindHermeticityAuditor.TaskIoManifestEntry>
+    ): RewindHermeticityAuditor.CacheAuditSummary {
+        if (!cachePassFile.isFile) return RewindHermeticityAuditor.emptyCacheAudit()
+        val obj = runCatching { RewindJson.asObject(RewindJson.parse(cachePassFile.readText())) }
+            .getOrDefault(emptyMap())
+        val rawTasks = RewindJson.asArray(obj["tasks"])
+        val outcomes = rawTasks.mapNotNull { item ->
+            val m = item as? Map<*, *> ?: return@mapNotNull null
+            val path = RewindJson.asString(m["taskPath"]) ?: return@mapNotNull null
+            val outcome = RewindJson.asString(m["outcome"]) ?: "UNKNOWN"
+            val isInc = RewindJson.asBoolean(m["isIncremental"])
+            val reasons = RewindJson.asStringList(m["executionReasons"])
+            RewindHermeticityAuditor.CacheTaskOutcome(path, outcome, isInc, reasons)
+        }
+        val run0ByPath = run0Manifest.associateBy { it.taskPath }
+        val notUpToDate = outcomes.filter { o ->
+            if (o.outcome != "EXECUTED") return@filter false
+            val meta = run0ByPath[o.taskPath]
+            meta == null || (meta.hasActions && !meta.isTestTask)
+        }.map { o ->
+            val reasonText = if (o.executionReasons.isNotEmpty()) {
+                o.executionReasons.joinToString("; ")
+            } else {
+                "Task executed again on immediate rerun"
+            }
+            o.copy(
+                detail = "Task '${o.taskPath}' was EXECUTED on immediate rerun instead of UP-TO-DATE ($reasonText).",
+                remediation = "Remove `upToDateWhen { false }`, declare task outputs, or stabilize volatile @Input properties/files on '${o.taskPath}'."
+            )
+        }
+        return RewindHermeticityAuditor.CacheAuditSummary(
+            executed = true,
+            totalTasks = outcomes.size,
+            upToDateCount = outcomes.count { it.outcome == "UP-TO-DATE" },
+            fromCacheCount = outcomes.count { it.outcome == "FROM-CACHE" },
+            skippedCount = outcomes.count { it.outcome == "SKIPPED" },
+            executedCount = outcomes.count { it.outcome == "EXECUTED" },
+            notUpToDateOnRerun = notUpToDate
+        )
+    }
+
+    private fun buildCachePoisoningRisks(
+        tracerPoisonRisks: List<RewindHermeticityAuditor.CachePoisoningRisk>,
+        taskOverlaps: List<RewindHermeticityAuditor.TaskOverlapFinding>,
+        run0Manifest: List<RewindHermeticityAuditor.TaskIoManifestEntry>,
+        extraRunManifests: List<Pair<Int, List<RewindHermeticityAuditor.TaskIoManifestEntry>>>
+    ): List<RewindHermeticityAuditor.CachePoisoningRisk> {
+        val risks = mutableListOf<RewindHermeticityAuditor.CachePoisoningRisk>()
+        risks.addAll(tracerPoisonRisks)
+
+        for (ov in taskOverlaps) {
+            if (ov.kind == "write_write_overlap") {
+                risks.add(
+                    RewindHermeticityAuditor.CachePoisoningRisk(
+                        kind = "write_write_overlap",
+                        taskPath = ov.taskA,
+                        otherTaskPath = ov.taskB,
+                        detail = ov.detail,
+                        affectedPaths = listOf(ov.overlappingPath),
+                        remediation = ov.remediation
+                    )
+                )
+            }
+        }
+
+        val seenVolatile = HashSet<String>()
+        val seenNondet = HashSet<String>()
+
+        for ((runIdx, runIManifest) in extraRunManifests) {
+            val runIByTask = runIManifest.associateBy { it.taskPath }
+            for (t0 in run0Manifest) {
+                if (!t0.hasActions || !t0.didWork || t0.skipped) continue
+                val ti = runIByTask[t0.taskPath] ?: continue
+                if (!ti.didWork || ti.skipped) continue
+
+                val changedProps = diffKeys(t0.inputProperties, ti.inputProperties)
+                val changedInFiles = diffKeys(t0.inputFiles, ti.inputFiles)
+                if (changedProps.isNotEmpty() || changedInFiles.isNotEmpty()) {
+                    if (seenVolatile.add(t0.taskPath)) {
+                        val affected = (changedProps.map { "property:$it" } + changedInFiles).take(10)
+                        val sampleChange = changedProps.firstOrNull()?.let { k ->
+                            " [$k: '${t0.inputProperties[k]}' -> '${ti.inputProperties[k]}']"
+                        } ?: ""
+                        risks.add(
+                            RewindHermeticityAuditor.CachePoisoningRisk(
+                                kind = "volatile_input_property",
+                                taskPath = t0.taskPath,
+                                otherTaskPath = null,
+                                detail = "Task '${t0.taskPath}' inputs changed between run-0 and run-$runIdx " +
+                                    "(properties=${changedProps.joinToString().ifEmpty { "none" }}, " +
+                                    "files=${changedInFiles.joinToString().ifEmpty { "none" }})$sampleChange.",
+                                affectedPaths = affected,
+                                remediation = "Remove wall-clock timestamps, random values, or volatile environment data from @Input properties/files of '${t0.taskPath}'."
+                            )
+                        )
+                    }
+                } else if (t0.outputFiles != ti.outputFiles) {
+                    if (seenNondet.add(t0.taskPath)) {
+                        val changedOuts = diffKeys(t0.outputFiles, ti.outputFiles)
+                        risks.add(
+                            RewindHermeticityAuditor.CachePoisoningRisk(
+                                kind = "nondeterministic_output_with_identical_inputs",
+                                taskPath = t0.taskPath,
+                                otherTaskPath = null,
+                                detail = "Task '${t0.taskPath}' had identical inputs between run-0 and run-$runIdx " +
+                                    "yet produced different outputs (${changedOuts.joinToString(", ")}).",
+                                affectedPaths = changedOuts.take(10),
+                                remediation = "Eliminate non-deterministic timestamps, map/directory iteration order, or unseeded randomness inside '${t0.taskPath}'."
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        return risks
+    }
+
+    private fun diffKeys(a: Map<String, String>, b: Map<String, String>): List<String> {
+        val keys = (a.keys + b.keys).toSortedSet()
+        return keys.filter { a[it] != b[it] }
+    }
+
+    private fun analyzeOutputDiffs(
+        workDir: File,
+        rootDir: File,
+        numSeeds: Int,
+        run0Manifest: List<RewindHermeticityAuditor.TaskIoManifestEntry>,
+        explicitOutputPatterns: List<String>,
+        compareDirPath: String?,
+        includeTestReports: Boolean
+    ): List<RewindArtifactAuditor.NonReproducibleArtifactReport> {
+        val run0Outputs = File(File(workDir, "run-0"), "outputs")
+        val taskByPath = LinkedHashMap<String, String>()
+        for (e in run0Manifest) {
+            for (rel in e.outputFiles.keys) {
+                taskByPath[rel] = e.taskPath
+            }
+        }
+
+        val reports = mutableListOf<RewindArtifactAuditor.NonReproducibleArtifactReport>()
+        val seenSignatures = HashSet<String>()
+
+        fun collectFromPair(
+            baseDir: File,
+            cmpDir: File,
+            baseLabel: String,
+            cmpLabel: String
+        ) {
+            val diffs = RewindArtifactAuditor.diffDirectories(
+                baselineDir = baseDir,
+                comparedDir = cmpDir,
+                baselineLabel = baseLabel,
+                comparedLabel = cmpLabel,
+                includeTestReports = includeTestReports,
+                taskByPath = taskByPath
+            )
+            for (d in diffs) {
+                if (explicitOutputPatterns.isNotEmpty() &&
+                    !RewindArtifactAuditor.matchesAnyPattern(d.artifactPath, explicitOutputPatterns)
+                ) {
+                    continue
+                }
+                val sig = "${d.artifactPath}|${d.kind}|${d.baselineSha256}|${d.comparedSha256}"
+                if (seenSignatures.add(sig)) {
+                    reports.add(d)
+                }
+            }
+        }
+
+        for (i in 1 until numSeeds) {
+            val runIOutputs = File(File(workDir, "run-$i"), "outputs")
+            collectFromPair(run0Outputs, runIOutputs, "run-0", "run-$i")
+        }
+
+        if (!compareDirPath.isNullOrBlank()) {
+            val cmpDir = File(compareDirPath).let { if (it.isAbsolute) it else File(rootDir, compareDirPath) }
+            collectFromPair(cmpDir, run0Outputs, cmpDir.name, "run-0")
+        }
+
+        return reports
+    }
+}
+
+/**
+ * Compares two files or output directories using `RewindArtifactAuditor` and emits `hermeticity-report.json`.
+ */
+abstract class RewindDiffArtifactsTask : DefaultTask() {
+    @get:Input
+    @get:Optional
+    abstract val artifactA: Property<String>
+
+    @get:Input
+    @get:Optional
+    abstract val artifactB: Property<String>
+
+    @get:Input
+    abstract val includeTestReports: Property<Boolean>
+
+    @get:Input
+    abstract val failOnViolation: Property<Boolean>
+
+    @get:Internal
+    abstract val projectRootDir: DirectoryProperty
+
+    @get:OutputFile
+    abstract val reportJson: RegularFileProperty
+
+    @TaskAction
+    fun runDiffArtifacts() {
+        val rawA = artifactA.orNull?.takeIf { it.isNotBlank() }
+            ?: throw GradleException("rewindDiffArtifacts requires -Prewind.artifactA=<path>")
+        val rawB = artifactB.orNull?.takeIf { it.isNotBlank() }
+            ?: throw GradleException("rewindDiffArtifacts requires -Prewind.artifactB=<path>")
+
+        val rootDir = projectRootDir.get().asFile
+        val fileA = File(rawA).let { if (it.isAbsolute) it else File(rootDir, rawA) }
+        val fileB = File(rawB).let { if (it.isAbsolute) it else File(rootDir, rawB) }
+
+        if (!fileA.exists() && !fileB.exists()) {
+            throw GradleException(
+                "Neither artifactA ('${fileA.absolutePath}') nor artifactB ('${fileB.absolutePath}') exists."
+            )
+        }
+
+        val diffs = if (fileA.isDirectory && fileB.isDirectory) {
+            RewindArtifactAuditor.diffDirectories(
+                baselineDir = fileA,
+                comparedDir = fileB,
+                baselineLabel = fileA.name,
+                comparedLabel = fileB.name,
+                includeTestReports = includeTestReports.getOrElse(false)
+            )
+        } else {
+            listOfNotNull(
+                RewindArtifactAuditor.diffArtifacts(
+                    baselineFile = fileA,
+                    comparedFile = fileB,
+                    artifactPath = fileB.name,
+                    taskPath = null,
+                    baselineLabel = fileA.name,
+                    comparedLabel = fileB.name
+                )
+            )
+        }
+
+        val reportFile = reportJson.get().asFile
+        reportFile.parentFile.mkdirs()
+        reportFile.writeText(
+            RewindHermeticityAuditor.buildHermeticityReportJson(
+                mode = "compare_outputs",
+                buildTasks = emptyList(),
+                seeds = 1,
+                baseSeed = 0L,
+                taskOverlaps = emptyList(),
+                undeclaredOutputs = emptyList(),
+                cachePoisoningRisks = emptyList(),
+                cacheAudit = RewindHermeticityAuditor.emptyCacheAudit(),
+                nonReproducibleArtifacts = diffs,
+                orderDependentFailures = RewindHermeticityAuditor.emptyOrderSummary()
+            )
+        )
+
+        logger.lifecycle("[rewind] rewindDiffArtifacts compared '${fileA.path}' vs '${fileB.path}': ${diffs.size} diff(s)")
+        for (d in diffs) {
+            logger.lifecycle("[rewind]   ${d.artifactPath}: ${d.summaryKinds.joinToString(", ")}")
+        }
+        logger.lifecycle("[rewind] Hermeticity report: file://${reportFile.absolutePath}")
+
+        if (failOnViolation.getOrElse(true) && diffs.isNotEmpty()) {
+            throw GradleException(
+                "rewindDiffArtifacts found ${diffs.size} non-reproducible artifact diff(s). " +
+                    "Report: file://${reportFile.absolutePath}"
+            )
         }
     }
 }
@@ -735,12 +1535,19 @@ internal object RewindTaskSupport {
         }
     }
 
-    fun resolveGradleCommand(rootDir: File): String {
+    fun resolveGradleCommand(rootDir: File, gradleHomeDir: File? = null): String {
         val isWindows = System.getProperty("os.name").lowercase().contains("win")
         val wrapperName = if (isWindows) "gradlew.bat" else "gradlew"
         val wrapper = File(rootDir, wrapperName)
         if (wrapper.isFile && (isWindows || wrapper.canExecute())) {
             return wrapper.absolutePath
+        }
+        if (gradleHomeDir != null) {
+            val binName = if (isWindows) "bin/gradle.bat" else "bin/gradle"
+            val gradleBin = File(gradleHomeDir, binName)
+            if (gradleBin.isFile && (isWindows || gradleBin.canExecute())) {
+                return gradleBin.absolutePath
+            }
         }
         return if (isWindows) "gradle.bat" else "gradle"
     }

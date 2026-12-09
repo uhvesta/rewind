@@ -5,6 +5,8 @@ import dev.rewind.rt.RewindScheduler.Mode;
 import dev.rewind.rt.RewindScheduler.SessionConfig;
 import dev.rewind.rt.RewindScheduler.SessionResult;
 import dev.rewind.rt.RewindScheduler.Strategy;
+import dev.rewind.rt.SplitMix64;
+import dev.rewind.rt.StateSnapshot;
 
 import java.io.IOException;
 import java.lang.annotation.Annotation;
@@ -17,6 +19,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -127,20 +130,27 @@ public final class RewindRunner {
             return;
         }
 
-        if (isJUnitPlatformEngineAvailable() && JUnitPlatformInvoker.tryRun(clazz, methodName)) {
+        RewindScheduler sched = RewindScheduler.current();
+        Long testOrderSeed = sched != null ? sched.getConfig().testOrderSeed : null;
+        boolean checkStateLeak = sched != null && sched.getConfig().checkStateLeak;
+
+        if (isJUnitPlatformEngineAvailable()
+                && JUnitPlatformInvoker.tryRun(clazz, methodName, testOrderSeed, checkStateLeak)) {
             return;
         }
 
-        if (isJUnit4Available() && JUnit4Invoker.tryRun(clazz, methodName)) {
+        if (isJUnit4Available()
+                && JUnit4Invoker.tryRun(clazz, methodName, testOrderSeed, checkStateLeak)) {
             return;
         }
 
-        if (isTestNGAvailable() && TestNGInvoker.tryRun(clazz, methodName)) {
+        if (isTestNGAvailable()
+                && TestNGInvoker.tryRun(clazz, methodName, testOrderSeed, checkStateLeak)) {
             return;
         }
 
         if (methodName == null) {
-            if (!runJupiterFallbackClass(clazz)) {
+            if (!runJupiterFallbackClass(clazz, testOrderSeed, checkStateLeak)) {
                 if (junitMode) {
                     System.err.println("[rewind-runner] Skipping JUnit class with 0 tests: " + className);
                     return;
@@ -154,7 +164,7 @@ public final class RewindRunner {
         if (targetMethod == null) {
             throw new NoSuchMethodException("Method " + methodName + " not found on " + className);
         }
-        invokeLifecycleAndTest(clazz, targetMethod);
+        invokeLifecycleAndTest(clazz, targetMethod, checkStateLeak);
     }
 
     private static boolean isRunnerClassAvailable(String... classNames) {
@@ -192,17 +202,45 @@ public final class RewindRunner {
         );
     }
 
-    private static boolean runJupiterFallbackClass(Class<?> clazz) throws Throwable {
+    static boolean runJupiterFallbackClass(Class<?> clazz, Long testOrderSeed, boolean checkStateLeak)
+            throws Throwable {
+        SplitMix64 rng = null;
+        if (testOrderSeed != null) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.recordTestOrderShuffle(testOrderSeed);
+            }
+            rng = new SplitMix64(testOrderSeed ^ 0x524557494E44544FL);
+        }
+        return runJupiterFallbackClassInternal(clazz, rng, checkStateLeak);
+    }
+
+    private static boolean runJupiterFallbackClassInternal(Class<?> clazz, SplitMix64 rng, boolean checkStateLeak)
+            throws Throwable {
         boolean ranAny = false;
         List<Method> testMethods = findMethodsWithAnnotation(clazz, "org.junit.jupiter.api.Test");
+        if (rng != null && testMethods.size() > 1) {
+            for (int i = testMethods.size() - 1; i > 0; i--) {
+                int j = rng.nextIntBound(i + 1);
+                Collections.swap(testMethods, i, j);
+            }
+        }
         for (Method tm : testMethods) {
-            invokeLifecycleAndTest(clazz, tm);
+            invokeLifecycleAndTest(clazz, tm, checkStateLeak);
             ranAny = true;
         }
         Class<?>[] declaredClasses = clazz.getDeclaredClasses();
         Arrays.sort(declaredClasses, Comparator.comparing(Class::getName));
-        for (Class<?> inner : declaredClasses) {
-            if (hasAnnotation(inner, "org.junit.jupiter.api.Nested") && runJupiterFallbackClass(inner)) {
+        List<Class<?>> innerList = new ArrayList<>(Arrays.asList(declaredClasses));
+        if (rng != null && innerList.size() > 1) {
+            for (int i = innerList.size() - 1; i > 0; i--) {
+                int j = rng.nextIntBound(i + 1);
+                Collections.swap(innerList, i, j);
+            }
+        }
+        for (Class<?> inner : innerList) {
+            if (hasAnnotation(inner, "org.junit.jupiter.api.Nested")
+                    && runJupiterFallbackClassInternal(inner, rng, checkStateLeak)) {
                 ranAny = true;
             }
         }
@@ -222,7 +260,8 @@ public final class RewindRunner {
         return ctor.newInstance();
     }
 
-    private static void invokeLifecycleAndTest(Class<?> clazz, Method testMethod) throws Throwable {
+    private static void invokeLifecycleAndTest(Class<?> clazz, Method testMethod, boolean checkStateLeak)
+            throws Throwable {
         testMethod.setAccessible(true);
         boolean isStatic = Modifier.isStatic(testMethod.getModifiers());
         Object instance = isStatic ? null : instantiateTestClass(clazz);
@@ -230,6 +269,7 @@ public final class RewindRunner {
         List<Method> beforeEach = findLifecycleMethods(clazz, "org.junit.jupiter.api.BeforeEach");
         List<Method> afterEach = findLifecycleMethods(clazz, "org.junit.jupiter.api.AfterEach");
 
+        StateSnapshot before = checkStateLeak ? StateSnapshot.capture() : null;
         Throwable primaryFailure = null;
         try {
             for (Method bm : beforeEach) {
@@ -252,6 +292,19 @@ public final class RewindRunner {
                     } else {
                         primaryFailure.addSuppressed(unwrapped);
                     }
+                }
+            }
+        }
+        if (before != null) {
+            String diff = before.diff(StateSnapshot.capture());
+            if (diff != null) {
+                String testId = clazz.getName() + "#" + testMethod.getName();
+                RewindScheduler sched = RewindScheduler.current();
+                if (sched != null) {
+                    sched.recordStateLeak(testId, diff);
+                }
+                if (primaryFailure == null) {
+                    primaryFailure = new AssertionError("State leak detected after " + testId + ": " + diff);
                 }
             }
         }
@@ -393,7 +446,41 @@ public final class RewindRunner {
 
         String loc = strVal(m.get("locale"));
         if (loc != null && !loc.isBlank()) cfg.locale = loc.trim();
+
+        Boolean clockChaos = boolVal(m.get("clockChaos"));
+        if (clockChaos != null) cfg.clockChaos = clockChaos;
+
+        String clockPreset = strVal(m.get("clockEpochPreset"));
+        if (clockPreset != null && !clockPreset.isBlank()) cfg.clockEpochPreset = clockPreset.trim();
+
+        Boolean listdirShuffle = boolVal(m.get("listdirShuffle"));
+        if (listdirShuffle != null) cfg.listdirShuffle = listdirShuffle;
+
+        Boolean hermeticFs = boolVal(m.get("hermeticFs"));
+        if (hermeticFs != null) cfg.hermeticFs = hermeticFs;
+
+        Boolean failOnUnhermeticFs = boolVal(m.get("failOnUnhermeticFs"));
+        if (failOnUnhermeticFs != null) cfg.failOnUnhermeticFs = failOnUnhermeticFs;
+
+        Boolean gcChaos = boolVal(m.get("gcChaos"));
+        if (gcChaos != null) cfg.gcChaos = gcChaos;
+
+        cfg.testOrderSeed = longVal(m.get("testOrderSeed"));
+
+        Boolean checkStateLeak = boolVal(m.get("checkStateLeak"));
+        if (checkStateLeak != null) cfg.checkStateLeak = checkStateLeak;
+
+        Boolean detectSubprocess = boolVal(m.get("detectSubprocess"));
+        if (detectSubprocess != null) cfg.detectSubprocess = detectSubprocess;
+
+        String projectRoot = strVal(m.get("projectRoot"));
+        if (projectRoot != null && !projectRoot.isBlank()) cfg.projectRoot = Path.of(projectRoot);
         return cfg;
+    }
+
+    private static boolean parseEnvBool(String name) {
+        String v = System.getenv(name);
+        return v != null && ("true".equalsIgnoreCase(v.trim()) || "1".equals(v.trim()));
     }
 
     private static SessionConfig buildEnvConfig() {
@@ -426,6 +513,23 @@ public final class RewindRunner {
         String locEnv = System.getenv("REWIND_LOCALE");
         if (locEnv != null && !locEnv.isBlank()) {
             cfg.locale = locEnv.trim();
+        }
+        if (parseEnvBool("REWIND_CLOCK_CHAOS")) cfg.clockChaos = true;
+        String presetEnv = System.getenv("REWIND_CLOCK_EPOCH_PRESET");
+        if (presetEnv != null && !presetEnv.isBlank()) cfg.clockEpochPreset = presetEnv.trim();
+        if (parseEnvBool("REWIND_LISTDIR_SHUFFLE")) cfg.listdirShuffle = true;
+        if (parseEnvBool("REWIND_HERMETIC_FS")) cfg.hermeticFs = true;
+        if (parseEnvBool("REWIND_FAIL_ON_UNHERMETIC_FS")) cfg.failOnUnhermeticFs = true;
+        if (parseEnvBool("REWIND_GC_CHAOS")) cfg.gcChaos = true;
+        String testOrderEnv = System.getenv("REWIND_TEST_ORDER_SEED");
+        if (testOrderEnv != null && !testOrderEnv.isBlank()) {
+            cfg.testOrderSeed = Long.parseUnsignedLong(testOrderEnv.trim());
+        }
+        if (parseEnvBool("REWIND_CHECK_STATE_LEAK")) cfg.checkStateLeak = true;
+        if (parseEnvBool("REWIND_DETECT_SUBPROCESS")) cfg.detectSubprocess = true;
+        String projectRootEnv = System.getenv("REWIND_PROJECT_ROOT");
+        if (projectRootEnv != null && !projectRootEnv.isBlank()) {
+            cfg.projectRoot = Path.of(projectRootEnv.trim());
         }
         return cfg;
     }

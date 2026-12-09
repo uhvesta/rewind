@@ -4,6 +4,10 @@ pub const SCHED_RNG_SALT: u64 = 0x5245_5749_4E44_5343;
 pub const USER_RNG_SALT: u64 = 0x5245_5749_4E44_5553;
 /// Salt for Python PYTHONHASHSEED derivation (`"REWINDHS"`).
 pub const PYTHONHASHSEED_SALT: u64 = 0x5245_5749_4E44_4853;
+/// Salt for deterministic environment scrubbing (`"REWINDEV"`).
+pub const SCRUB_ENV_SALT: u64 = 0x5245_5749_4E44_4556;
+/// Salt for deterministic test execution order shuffling (`"REWINDTO"`).
+pub const TEST_ORDER_SALT: u64 = 0x5245_5749_4E44_544F;
 
 /// Bit-exact SplitMix64 PRNG matching Python and Java runtime implementations.
 #[derive(Clone, Debug, Eq, PartialEq)]

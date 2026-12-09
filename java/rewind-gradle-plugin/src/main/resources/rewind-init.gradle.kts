@@ -3,7 +3,9 @@
 //   gradle test -Prewind.enabled=true -I /path/to/rewind-init.gradle.kts
 
 initscript {
-    val pluginJarProp = System.getProperty("rewind.pluginJar") ?: System.getenv("REWIND_PLUGIN_JAR")
+    val pluginJarProp = System.getProperty("rewind.pluginJar")
+        ?: runCatching { gradle.startParameter.systemPropertiesArgs["rewind.pluginJar"] }.getOrNull()
+        ?: System.getenv("REWIND_PLUGIN_JAR")
     if (pluginJarProp != null && file(pluginJarProp).isFile) {
         dependencies {
             classpath(files(pluginJarProp))

@@ -261,8 +261,28 @@ def main(argv: list[str] | None = None) -> int:
         timezone=cfg.timezone,
         locale=cfg.locale,
         granularity=cfg.granularity,
+        clock_chaos=cfg.clock_chaos,
+        clock_epoch_preset=cfg.clock_epoch_preset,
+        listdir_shuffle=cfg.listdir_shuffle,
+        hermetic_fs=cfg.hermetic_fs,
+        fail_on_unhermetic_fs=cfg.fail_on_unhermetic_fs,
+        gc_chaos=cfg.gc_chaos,
+        test_order_seed=cfg.test_order_seed,
+        check_state_leak=cfg.check_state_leak,
+        detect_subprocess=cfg.detect_subprocess,
     )
-    result = session.run(target_fn, write_result=True)
+    had_order_env = "REWIND_TEST_ORDER_SEED" in os.environ
+    prev_order_env = os.environ.get("REWIND_TEST_ORDER_SEED")
+    if cfg.test_order_seed is not None:
+        os.environ["REWIND_TEST_ORDER_SEED"] = str(cfg.test_order_seed)
+    try:
+        result = session.run(target_fn, write_result=True)
+    finally:
+        if cfg.test_order_seed is not None:
+            if had_order_env and prev_order_env is not None:
+                os.environ["REWIND_TEST_ORDER_SEED"] = prev_order_env
+            else:
+                os.environ.pop("REWIND_TEST_ORDER_SEED", None)
     return result.exit_code
 
 

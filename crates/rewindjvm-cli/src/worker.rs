@@ -91,7 +91,7 @@ impl WorkerAdapter for JvmWorker {
 mod tests {
     use super::*;
     use rewind_core::runner::RunMode;
-    use rewind_core::schema::{RuntimeKind, StrategyKind};
+    use rewind_core::schema::{PerturbationConfig, RuntimeKind, StrategyKind};
 
     #[test]
     fn jvm_worker_builds_javaagent_and_rewind_runner_cmd() {
@@ -125,6 +125,7 @@ mod tests {
             virtual_cpus: 4,
             timezone: "UTC".to_string(),
             locale: "ROOT".to_string(),
+            perturbations: PerturbationConfig::default(),
         };
         let cmd = worker
             .build_command(&req, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
@@ -180,6 +181,7 @@ mod tests {
             virtual_cpus: 4,
             timezone: "America/New_York".to_string(),
             locale: "en_US".to_string(),
+            perturbations: PerturbationConfig::default(),
         };
         let cmd = worker
             .build_command(&req, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))

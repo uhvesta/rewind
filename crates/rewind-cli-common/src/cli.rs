@@ -1,6 +1,6 @@
 use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use rewind_core::schema::StrategyKind;
+use rewind_core::schema::{ClockEpoch, PerturbationConfig, StrategyKind};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -29,6 +29,149 @@ impl From<CliStrategy> for StrategyKind {
         match v {
             CliStrategy::Pct => StrategyKind::Pct,
             CliStrategy::Random => StrategyKind::Random,
+        }
+    }
+}
+
+/// CLI value enum for virtual-clock epoch presets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum CliClockEpoch {
+    Midnight,
+    #[value(alias = "leap-day")]
+    LeapDay,
+    Y2038,
+    Dst,
+}
+
+impl From<CliClockEpoch> for ClockEpoch {
+    fn from(v: CliClockEpoch) -> Self {
+        match v {
+            CliClockEpoch::Midnight => ClockEpoch::Midnight,
+            CliClockEpoch::LeapDay => ClockEpoch::LeapDay,
+            CliClockEpoch::Y2038 => ClockEpoch::Y2038,
+            CliClockEpoch::Dst => ClockEpoch::Dst,
+        }
+    }
+}
+
+/// Shared opt-in perturbation flags accepted by `rewindpy check` and `rewindjvm check`.
+#[derive(Clone, Debug, Default, Args)]
+pub struct PerturbationArgs {
+    /// Inject deterministic virtual-clock chaos jumps.
+    #[arg(long)]
+    pub clock_chaos: bool,
+
+    /// Start virtual clock near an edge-case epoch (`midnight`, `leap_day`, `y2038`, `dst`).
+    #[arg(long, value_enum, value_name = "EPOCH")]
+    pub clock_epoch: Option<CliClockEpoch>,
+
+    /// Deterministically shuffle directory listing order (`os.listdir`, `File.list`, etc.).
+    #[arg(long)]
+    pub listdir_shuffle: bool,
+
+    /// Enable hermetic filesystem tracking/isolation.
+    #[arg(long)]
+    pub hermetic_fs: bool,
+
+    /// Fail runs that perform unhermetic filesystem writes outside isolated roots.
+    #[arg(long)]
+    pub fail_on_unhermetic_fs: bool,
+
+    /// Clear parent environment variables and seed `USER`, `TZ`, `LANG`.
+    #[arg(long)]
+    pub scrub_env: bool,
+
+    /// Trigger deterministic GC/finalization pressure at scheduling points.
+    #[arg(long)]
+    pub gc_chaos: bool,
+
+    /// Deterministically shuffle test execution order using this seed.
+    #[arg(long, value_name = "U64")]
+    pub test_order_seed: Option<u64>,
+
+    /// Check for cross-test mutable state leaks across repeated runs.
+    #[arg(long)]
+    pub check_state_leak: bool,
+
+    /// Detect child subprocess spawning during test execution.
+    #[arg(long)]
+    pub detect_subprocess: bool,
+}
+
+impl PerturbationArgs {
+    /// Convert parsed CLI flags into a serializable `PerturbationConfig`.
+    pub fn to_config(&self) -> PerturbationConfig {
+        PerturbationConfig {
+            clock_chaos: self.clock_chaos,
+            clock_epoch: self.clock_epoch.map(Into::into),
+            listdir_shuffle: self.listdir_shuffle,
+            hermetic_fs: self.hermetic_fs,
+            fail_on_unhermetic_fs: self.fail_on_unhermetic_fs,
+            scrub_env: self.scrub_env,
+            gc_chaos: self.gc_chaos,
+            test_order_seed: self.test_order_seed,
+            check_state_leak: self.check_state_leak,
+            detect_subprocess: self.detect_subprocess,
+        }
+    }
+}
+
+/// Shared opt-in perturbation flags excluding `--test-order-seed` (for commands such as
+/// `bisect-order` that declare their own `--test-order-seed` flag).
+#[derive(Clone, Debug, Default, Args)]
+pub struct CommonPerturbationArgs {
+    /// Inject deterministic virtual-clock chaos jumps.
+    #[arg(long)]
+    pub clock_chaos: bool,
+
+    /// Start virtual clock near an edge-case epoch (`midnight`, `leap_day`, `y2038`, `dst`).
+    #[arg(long, value_enum, value_name = "EPOCH")]
+    pub clock_epoch: Option<CliClockEpoch>,
+
+    /// Deterministically shuffle directory listing order (`os.listdir`, `File.list`, etc.).
+    #[arg(long)]
+    pub listdir_shuffle: bool,
+
+    /// Enable hermetic filesystem tracking/isolation.
+    #[arg(long)]
+    pub hermetic_fs: bool,
+
+    /// Fail runs that perform unhermetic filesystem writes outside isolated roots.
+    #[arg(long)]
+    pub fail_on_unhermetic_fs: bool,
+
+    /// Clear parent environment variables and seed `USER`, `TZ`, `LANG`.
+    #[arg(long)]
+    pub scrub_env: bool,
+
+    /// Trigger deterministic GC/finalization pressure at scheduling points.
+    #[arg(long)]
+    pub gc_chaos: bool,
+
+    /// Check for cross-test mutable state leaks across repeated runs.
+    #[arg(long)]
+    pub check_state_leak: bool,
+
+    /// Detect child subprocess spawning during test execution.
+    #[arg(long)]
+    pub detect_subprocess: bool,
+}
+
+impl CommonPerturbationArgs {
+    /// Convert into `PerturbationArgs` with an explicit `test_order_seed`.
+    pub fn to_perturbation_args(&self, test_order_seed: Option<u64>) -> PerturbationArgs {
+        PerturbationArgs {
+            clock_chaos: self.clock_chaos,
+            clock_epoch: self.clock_epoch,
+            listdir_shuffle: self.listdir_shuffle,
+            hermetic_fs: self.hermetic_fs,
+            fail_on_unhermetic_fs: self.fail_on_unhermetic_fs,
+            scrub_env: self.scrub_env,
+            gc_chaos: self.gc_chaos,
+            test_order_seed,
+            check_state_leak: self.check_state_leak,
+            detect_subprocess: self.detect_subprocess,
         }
     }
 }
@@ -109,6 +252,9 @@ pub struct CheckArgs {
 
     #[arg(long, value_delimiter = ',', value_name = "MODES")]
     pub fault_inject: Vec<String>,
+
+    #[command(flatten)]
+    pub perturbations: PerturbationArgs,
 
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "TARGET")]
     pub target: Vec<String>,
@@ -432,6 +578,67 @@ mod tests {
         match cli_fork.command {
             CliCommand::Fork(f) => assert_eq!(f.granularity, Some(CliGranularity::Full)),
             _ => panic!("expected fork"),
+        }
+    }
+
+    #[test]
+    fn check_parses_all_perturbation_flags_and_epoch_alias() {
+        let cli = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindpy",
+            "check",
+            "--clock-chaos",
+            "--clock-epoch",
+            "leap-day",
+            "--listdir-shuffle",
+            "--hermetic-fs",
+            "--fail-on-unhermetic-fs",
+            "--scrub-env",
+            "--gc-chaos",
+            "--test-order-seed",
+            "12345",
+            "--check-state-leak",
+            "--detect-subprocess",
+            "--",
+            "tests/test_p.py::test_fn",
+        ])
+        .unwrap();
+
+        match cli.command {
+            CliCommand::Check(c) => {
+                let cfg = c.perturbations.to_config();
+                assert_eq!(
+                    cfg,
+                    PerturbationConfig {
+                        clock_chaos: true,
+                        clock_epoch: Some(ClockEpoch::LeapDay),
+                        listdir_shuffle: true,
+                        hermetic_fs: true,
+                        fail_on_unhermetic_fs: true,
+                        scrub_env: true,
+                        gc_chaos: true,
+                        test_order_seed: Some(12345),
+                        check_state_leak: true,
+                        detect_subprocess: true,
+                    }
+                );
+            }
+            _ => panic!("expected check"),
+        }
+
+        let cli_snake = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--clock-epoch",
+            "leap_day",
+            "--",
+            "SampleTest",
+        ])
+        .unwrap();
+        match cli_snake.command {
+            CliCommand::Check(c) => {
+                assert_eq!(c.perturbations.clock_epoch, Some(CliClockEpoch::LeapDay));
+            }
+            _ => panic!("expected check"),
         }
     }
 }

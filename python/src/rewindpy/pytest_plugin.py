@@ -5,6 +5,7 @@ PYTEST_DONT_REWRITE
 
 from __future__ import annotations
 
+import os
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -12,8 +13,9 @@ from typing import Any
 import pytest
 
 from .patch import install_patches
-from .runtime import RewindSession
-from .scheduler import VALID_FAULT_INJECT, get_active_scheduler
+from .prng import TEST_ORDER_SEED_MASK, SplitMix64
+from .runtime import RewindSession, capture_state_snapshot, diff_state_snapshots
+from .scheduler import VALID_FAULT_INJECT, get_active_scheduler, resolve_clock_epoch_preset
 
 
 def _parse_fault_inject(raw: Any) -> list[str]:
@@ -100,21 +102,83 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--rewind-fault-inject",
         action="append",
         default=None,
-        help="Deterministic external fault/latency injection (net-latency, net-error, proc-latency, proc-error, all)",
+        help="Deterministic external fault/latency injection (net-latency, net-error, proc-latency, proc-error, tcp-partial-read, subprocess-slow, subprocess-fail, all)",
     )
+    group.addoption(
+        "--rewind-clock-chaos",
+        action="store_true",
+        default=False,
+        help="Deterministically inject forward/backward wall-clock jumps on time.time() reads",
+    )
+    group.addoption(
+        "--rewind-clock-epoch-preset",
+        type=str,
+        default=None,
+        help="Wall-clock epoch preset (midnight, leap_day, y2038, dst)",
+    )
+    group.addoption(
+        "--rewind-listdir-shuffle",
+        action="store_true",
+        default=False,
+        help="Deterministically shuffle os.listdir(), os.scandir(), and Path.iterdir() ordering",
+    )
+    group.addoption(
+        "--rewind-hermetic-fs",
+        action="store_true",
+        default=False,
+        help="Audit filesystem reads/writes outside workspace and temp directories as EXTERNAL_IO",
+    )
+    group.addoption(
+        "--rewind-fail-on-unhermetic-fs",
+        action="store_true",
+        default=False,
+        help="Fail tests on filesystem access outside workspace and temp directories",
+    )
+    group.addoption(
+        "--rewind-gc-chaos",
+        action="store_true",
+        default=False,
+        help="Deterministically trigger sparse gc.collect() at yield points and single-thread steps",
+    )
+    group.addoption(
+        "--rewind-test-order-seed",
+        type=int,
+        default=None,
+        help="Seed for deterministic Fisher-Yates shuffling of collected pytest items",
+    )
+    group.addoption(
+        "--rewind-check-state-leak",
+        action="store_true",
+        default=False,
+        help="Detect global state leaks (environ, cwd, sys.path, locale, warnings, threads) across tests",
+    )
+    group.addoption(
+        "--rewind-detect-subprocess",
+        action="store_true",
+        default=False,
+        help="Isolate spawned subprocesses in process groups and fail if orphan descendants survive",
+    )
+
+
+_PATCH_TRIGGER_PREFIXES = (
+    "--rewind-detect-external-io",
+    "--rewind-fail-on-external-io",
+    "--rewind-fault-inject",
+    "--rewind-clock-chaos",
+    "--rewind-clock-epoch-preset",
+    "--rewind-listdir-shuffle",
+    "--rewind-hermetic-fs",
+    "--rewind-fail-on-unhermetic-fs",
+    "--rewind-gc-chaos",
+    "--rewind-detect-subprocess",
+)
 
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_load_initial_conftests(
     early_config: pytest.Config, parser: pytest.Parser, args: list[str]
 ) -> None:
-    if any(
-        a == "--rewind"
-        or a.startswith("--rewind-detect-external-io")
-        or a.startswith("--rewind-fail-on-external-io")
-        or a.startswith("--rewind-fault-inject")
-        for a in args
-    ):
+    if any(a == "--rewind" or any(a.startswith(p) for p in _PATCH_TRIGGER_PREFIXES) for a in args):
         install_patches()
 
 
@@ -123,13 +187,48 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "rewind(seeds=20, seed=0, strategy='pct', depth=3, max_steps=100000): run test under rewindpy scheduler",
     )
+    preset = config.getoption("--rewind-clock-epoch-preset")
+    if preset is not None and str(preset).strip():
+        try:
+            resolve_clock_epoch_preset(preset)
+        except ValueError as exc:
+            raise pytest.UsageError(str(exc)) from exc
     if (
         config.getoption("--rewind")
         or config.getoption("--rewind-detect-external-io")
         or config.getoption("--rewind-fail-on-external-io")
         or config.getoption("--rewind-fault-inject")
+        or config.getoption("--rewind-clock-chaos")
+        or config.getoption("--rewind-clock-epoch-preset")
+        or config.getoption("--rewind-listdir-shuffle")
+        or config.getoption("--rewind-hermetic-fs")
+        or config.getoption("--rewind-fail-on-unhermetic-fs")
+        or config.getoption("--rewind-gc-chaos")
+        or config.getoption("--rewind-detect-subprocess")
     ):
         install_patches()
+
+
+def pytest_collection_modifyitems(
+    session: pytest.Session, config: pytest.Config, items: list[pytest.Item]
+) -> None:
+    seed_val = config.getoption("--rewind-test-order-seed")
+    if seed_val is None:
+        env_seed = os.environ.get("REWIND_TEST_ORDER_SEED")
+        if env_seed is not None and env_seed.strip():
+            seed_val = int(env_seed)
+    if seed_val is None:
+        sched = get_active_scheduler()
+        if sched is not None and sched.test_order_seed is not None:
+            seed_val = sched.test_order_seed
+    if seed_val is None:
+        return
+    items.sort(key=lambda it: it.nodeid)
+    if len(items) > 1:
+        rng = SplitMix64(int(seed_val) ^ TEST_ORDER_SEED_MASK)
+        for i in range(len(items) - 1, 0, -1):
+            j = rng.next_bound(i + 1)
+            items[i], items[j] = items[j], items[i]
 
 
 def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
@@ -137,7 +236,28 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
     cli_detect = bool(config.getoption("--rewind-detect-external-io"))
     cli_fail = bool(config.getoption("--rewind-fail-on-external-io"))
     cli_faults = _parse_fault_inject(config.getoption("--rewind-fault-inject"))
-    cli_enabled = bool(config.getoption("--rewind") or cli_detect or cli_fail or cli_faults)
+    cli_clock_chaos = bool(config.getoption("--rewind-clock-chaos"))
+    cli_epoch_preset = config.getoption("--rewind-clock-epoch-preset")
+    cli_listdir_shuffle = bool(config.getoption("--rewind-listdir-shuffle"))
+    cli_hermetic_fs = bool(config.getoption("--rewind-hermetic-fs"))
+    cli_fail_unhermetic_fs = bool(config.getoption("--rewind-fail-on-unhermetic-fs"))
+    cli_gc_chaos = bool(config.getoption("--rewind-gc-chaos"))
+    cli_test_order_seed = config.getoption("--rewind-test-order-seed")
+    cli_check_state_leak = bool(config.getoption("--rewind-check-state-leak"))
+    cli_detect_subprocess = bool(config.getoption("--rewind-detect-subprocess"))
+    cli_enabled = bool(
+        config.getoption("--rewind")
+        or cli_detect
+        or cli_fail
+        or cli_faults
+        or cli_clock_chaos
+        or (cli_epoch_preset is not None and str(cli_epoch_preset).strip())
+        or cli_listdir_shuffle
+        or cli_hermetic_fs
+        or cli_fail_unhermetic_fs
+        or cli_gc_chaos
+        or cli_detect_subprocess
+    )
     marker = item.get_closest_marker("rewind")
     dec_cfg = getattr(item.obj, "_rewind_config", None) if hasattr(item, "obj") else None
 
@@ -155,37 +275,46 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
         "detect_external_io": False,
         "fail_on_external_io": False,
         "fault_inject": [],
+        "clock_chaos": False,
+        "clock_epoch_preset": None,
+        "listdir_shuffle": False,
+        "hermetic_fs": False,
+        "fail_on_unhermetic_fs": False,
+        "gc_chaos": False,
+        "test_order_seed": None,
+        "check_state_leak": False,
+        "detect_subprocess": False,
     }
 
+    opt_keys = (
+        "seed",
+        "seeds",
+        "strategy",
+        "depth",
+        "max_steps",
+        "preempt_on",
+        "timeout_virtual_ns",
+        "detect_external_io",
+        "fail_on_external_io",
+        "fault_inject",
+        "clock_chaos",
+        "clock_epoch_preset",
+        "listdir_shuffle",
+        "hermetic_fs",
+        "fail_on_unhermetic_fs",
+        "gc_chaos",
+        "test_order_seed",
+        "check_state_leak",
+        "detect_subprocess",
+    )
+
     if isinstance(dec_cfg, dict):
-        for k in (
-            "seed",
-            "seeds",
-            "strategy",
-            "depth",
-            "max_steps",
-            "preempt_on",
-            "timeout_virtual_ns",
-            "detect_external_io",
-            "fail_on_external_io",
-            "fault_inject",
-        ):
+        for k in opt_keys:
             if k in dec_cfg and dec_cfg[k] is not None:
                 opts[k] = dec_cfg[k]
 
     if marker is not None:
-        for k in (
-            "seed",
-            "seeds",
-            "strategy",
-            "depth",
-            "max_steps",
-            "preempt_on",
-            "timeout_virtual_ns",
-            "detect_external_io",
-            "fail_on_external_io",
-            "fault_inject",
-        ):
+        for k in opt_keys:
             if k in marker.kwargs and marker.kwargs[k] is not None:
                 opts[k] = marker.kwargs[k]
 
@@ -198,6 +327,25 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
     else:
         opts["fault_inject"] = _parse_fault_inject(opts["fault_inject"])
 
+    if cli_clock_chaos:
+        opts["clock_chaos"] = True
+    if cli_epoch_preset is not None and str(cli_epoch_preset).strip():
+        opts["clock_epoch_preset"] = str(cli_epoch_preset).strip()
+    if cli_listdir_shuffle:
+        opts["listdir_shuffle"] = True
+    if cli_hermetic_fs:
+        opts["hermetic_fs"] = True
+    if cli_fail_unhermetic_fs:
+        opts["fail_on_unhermetic_fs"] = True
+    if cli_gc_chaos:
+        opts["gc_chaos"] = True
+    if cli_test_order_seed is not None:
+        opts["test_order_seed"] = int(cli_test_order_seed)
+    if cli_check_state_leak:
+        opts["check_state_leak"] = True
+    if cli_detect_subprocess:
+        opts["detect_subprocess"] = True
+
     cli_seed = config.getoption("--rewind-seed")
     cli_seeds = config.getoption("--rewind-seeds")
     if cli_seed is not None:
@@ -208,6 +356,46 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
         opts["seeds"] = int(cli_seeds)
 
     return opts
+
+
+def _is_state_leak_check_enabled(item: pytest.Item) -> bool:
+    if item.config.getoption("--rewind-check-state-leak"):
+        return True
+    env_flag = os.environ.get("REWIND_CHECK_STATE_LEAK", "").strip().lower()
+    if env_flag in ("1", "true", "yes"):
+        return True
+    sched = get_active_scheduler()
+    if sched is not None and sched.check_state_leak:
+        return True
+    opts = _extract_rewind_options(item)
+    return bool(opts is not None and opts.get("check_state_leak"))
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    if _is_state_leak_check_enabled(item):
+        snap = capture_state_snapshot(exclude_tz=(get_active_scheduler() is not None))
+        setattr(item, "_rewind_state_snapshot", snap)
+
+
+@pytest.hookimpl(wrapper=True, trylast=True)
+def pytest_runtest_teardown(item: pytest.Item) -> Any:
+    snap = getattr(item, "_rewind_state_snapshot", None)
+    res = yield
+    if snap is None:
+        return res
+    try:
+        delattr(item, "_rewind_state_snapshot")
+    except AttributeError:
+        pass
+    sched = get_active_scheduler()
+    after = capture_state_snapshot(exclude_tz=(sched is not None))
+    diff_str = diff_state_snapshots(snap, after)
+    if diff_str:
+        if sched is not None:
+            sched.emit_state_leak(res=item.nodeid, detail=diff_str)
+        raise AssertionError(f"[rewindpy] State leak detected after {item.nodeid}: {diff_str}")
+    return res
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -280,6 +468,16 @@ def _run_single_seed(
         detect_external_io=bool(opts["detect_external_io"]),
         fail_on_external_io=bool(opts["fail_on_external_io"]),
         fault_inject=list(opts["fault_inject"]),
+        clock_chaos=bool(opts["clock_chaos"]),
+        clock_epoch_preset=opts["clock_epoch_preset"],
+        listdir_shuffle=bool(opts["listdir_shuffle"]),
+        hermetic_fs=bool(opts["hermetic_fs"]),
+        fail_on_unhermetic_fs=bool(opts["fail_on_unhermetic_fs"]),
+        gc_chaos=bool(opts["gc_chaos"]),
+        test_order_seed=opts["test_order_seed"],
+        check_state_leak=bool(opts["check_state_leak"]),
+        detect_subprocess=bool(opts["detect_subprocess"]),
+        _state_leak_threads_only=True,
     )
     res = session.run(_wrapped_runtest)
     if outcome_exc:

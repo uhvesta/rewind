@@ -92,7 +92,7 @@ impl WorkerAdapter for PythonWorker {
 mod tests {
     use super::*;
     use rewind_core::runner::RunMode;
-    use rewind_core::schema::{RuntimeKind, StrategyKind};
+    use rewind_core::schema::{PerturbationConfig, RuntimeKind, StrategyKind};
 
     #[test]
     fn python_worker_sets_pythonhashseed_and_module_invocation() {
@@ -124,6 +124,7 @@ mod tests {
             virtual_cpus: 4,
             timezone: "UTC".to_string(),
             locale: "ROOT".to_string(),
+            perturbations: PerturbationConfig::default(),
         };
         let cmd = worker
             .build_command(&req, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))

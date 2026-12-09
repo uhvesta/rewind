@@ -6,7 +6,7 @@ use clap::Args;
 use project::{classify_target_kind, discover_project, PreemptOn, RunnerMode};
 use rewind_cli_common::cli::CheckArgs;
 use rewind_cli_common::commands::{CliBackend, ResolvedRunContext};
-use rewind_core::hash::hash_python_inputs_with_host;
+use rewind_core::hash::hash_python_inputs_with_config;
 use rewind_core::runner::WorkerAdapter;
 use rewind_core::schema::{
     RunRecord, RuntimeKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
@@ -84,7 +84,8 @@ impl CliBackend for PythonBackend {
             PreemptOn::Instruction => "instruction".to_string(),
         };
 
-        let inputs_hash = hash_python_inputs_with_host(
+        let perturbations = args.perturbations.to_config();
+        let inputs_hash = hash_python_inputs_with_config(
             &proj.project_root,
             &proj.python_version,
             &target,
@@ -94,6 +95,7 @@ impl CliBackend for PythonBackend {
             DEFAULT_VIRTUAL_CPUS,
             DEFAULT_TIMEZONE,
             DEFAULT_LOCALE,
+            &perturbations,
         )?;
 
         let adapter = PythonWorker {
@@ -113,6 +115,7 @@ impl CliBackend for PythonBackend {
             virtual_cpus: DEFAULT_VIRTUAL_CPUS,
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
+            perturbations,
             adapter: Box::new(adapter),
         })
     }

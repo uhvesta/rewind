@@ -51,6 +51,26 @@ public final class RewindExtension implements
         cfg.unmanagedBlockMs = Long.parseLong(System.getProperty("rewind.unmanagedBlockMs",
                 System.getenv().getOrDefault("REWIND_UNMANAGED_BLOCK_MS", "2000")));
 
+        cfg.clockChaos = Boolean.parseBoolean(System.getProperty("rewind.clockChaos", "false"));
+        String clockPreset = System.getProperty("rewind.clockEpochPreset");
+        if (clockPreset != null && !clockPreset.isBlank()) {
+            cfg.clockEpochPreset = clockPreset.trim();
+        }
+        cfg.listdirShuffle = Boolean.parseBoolean(System.getProperty("rewind.listdirShuffle", "false"));
+        cfg.hermeticFs = Boolean.parseBoolean(System.getProperty("rewind.hermeticFs", "false"));
+        cfg.failOnUnhermeticFs = Boolean.parseBoolean(System.getProperty("rewind.failOnUnhermeticFs", "false"));
+        cfg.gcChaos = Boolean.parseBoolean(System.getProperty("rewind.gcChaos", "false"));
+        cfg.checkStateLeak = Boolean.parseBoolean(System.getProperty("rewind.checkStateLeak", "false"));
+        cfg.detectSubprocess = Boolean.parseBoolean(System.getProperty("rewind.detectSubprocess", "false"));
+        String testOrderSeedProp = System.getProperty("rewind.testOrderSeed");
+        if (testOrderSeedProp != null && !testOrderSeedProp.isBlank()) {
+            cfg.testOrderSeed = Long.parseUnsignedLong(testOrderSeedProp.trim());
+        }
+        String projectRootProp = System.getProperty("rewind.projectRoot");
+        if (projectRootProp != null && !projectRootProp.isBlank()) {
+            cfg.projectRoot = Path.of(projectRootProp.trim());
+        }
+
         String storeDir = System.getProperty("rewind.storeDir", System.getenv("REWIND_STORE_DIR"));
         if (storeDir != null && !storeDir.isBlank()) {
             String testSlug = context.getRequiredTestClass().getName() + "_" + context.getRequiredTestMethod().getName()

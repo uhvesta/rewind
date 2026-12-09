@@ -1,5 +1,7 @@
 package dev.rewind.agent;
 
+import dev.rewind.rt.RewindScheduler;
+import dev.rewind.rt.StateSnapshot;
 import org.junit.platform.engine.ConfigurationParameters;
 import org.junit.platform.engine.DiscoveryFilter;
 import org.junit.platform.engine.DiscoverySelector;
@@ -18,10 +20,13 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.ServiceLoader;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -35,15 +40,37 @@ final class JUnitPlatformInvoker {
     private JUnitPlatformInvoker() {}
 
     static boolean tryRun(Class<?> clazz, String methodName) throws Throwable {
+        return tryRun(clazz, methodName, null, false);
+    }
+
+    static boolean tryRun(Class<?> clazz, String methodName, Long testOrderSeed, boolean checkStateLeak)
+            throws Throwable {
+        if (testOrderSeed != null) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.recordTestOrderShuffle(testOrderSeed);
+            }
+        }
         List<DiscoverySelector> selectors = buildSelectors(clazz, methodName);
         if (isLauncherAvailable()) {
-            return LauncherBridge.run(selectors);
+            return LauncherBridge.run(selectors, testOrderSeed, checkStateLeak);
         }
-        return tryRunWithServiceLoader(selectors);
+        return tryRunWithServiceLoader(selectors, testOrderSeed, checkStateLeak);
     }
 
     static boolean tryRunWithServiceLoader(Class<?> clazz, String methodName) throws Throwable {
-        return tryRunWithServiceLoader(buildSelectors(clazz, methodName));
+        return tryRunWithServiceLoader(buildSelectors(clazz, methodName), null, false);
+    }
+
+    static boolean tryRunWithServiceLoader(
+            Class<?> clazz, String methodName, Long testOrderSeed, boolean checkStateLeak) throws Throwable {
+        if (testOrderSeed != null) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.recordTestOrderShuffle(testOrderSeed);
+            }
+        }
+        return tryRunWithServiceLoader(buildSelectors(clazz, methodName), testOrderSeed, checkStateLeak);
     }
 
     private static List<DiscoverySelector> buildSelectors(Class<?> clazz, String methodName) throws NoSuchMethodException {
@@ -87,26 +114,35 @@ final class JUnitPlatformInvoker {
     }
 
     @SuppressWarnings("deprecation")
-    private static boolean tryRunWithServiceLoader(List<DiscoverySelector> selectors) throws Throwable {
+    private static boolean tryRunWithServiceLoader(
+            List<DiscoverySelector> selectors, Long testOrderSeed, boolean checkStateLeak) throws Throwable {
+        Map<String, String> paramMap = new LinkedHashMap<>();
+        paramMap.put("junit.jupiter.execution.parallel.enabled", "false");
+        if (testOrderSeed != null) {
+            paramMap.put("junit.jupiter.testmethod.order.default", "org.junit.jupiter.api.MethodOrderer$Random");
+            paramMap.put("junit.jupiter.execution.order.random.seed", Long.toString(testOrderSeed));
+            paramMap.put("junit.jupiter.testclass.order.default", "org.junit.jupiter.api.ClassOrderer$Random");
+        }
         ConfigurationParameters configParams = new ConfigurationParameters() {
             @Override
             public Optional<String> get(String key) {
-                return Optional.empty();
+                return Optional.ofNullable(paramMap.get(key));
             }
 
             @Override
             public Optional<Boolean> getBoolean(String key) {
-                return Optional.empty();
+                String v = paramMap.get(key);
+                return v != null ? Optional.of(Boolean.parseBoolean(v)) : Optional.empty();
             }
 
             @Override
             public int size() {
-                return 0;
+                return paramMap.size();
             }
 
             @Override
             public Set<String> keySet() {
-                return Collections.emptySet();
+                return Collections.unmodifiableSet(paramMap.keySet());
             }
         };
 
@@ -149,10 +185,21 @@ final class JUnitPlatformInvoker {
 
         AtomicInteger executedOrSkipped = new AtomicInteger(0);
         AtomicReference<Throwable> firstFailure = new AtomicReference<>();
+        Map<UniqueId, StateSnapshot> snapshots = checkStateLeak ? new ConcurrentHashMap<>() : null;
 
         EngineExecutionListener listener = new EngineExecutionListener() {
             @Override
+            public void executionStarted(TestDescriptor testDescriptor) {
+                if (snapshots != null && testDescriptor.isTest()) {
+                    snapshots.put(testDescriptor.getUniqueId(), StateSnapshot.capture());
+                }
+            }
+
+            @Override
             public void executionSkipped(TestDescriptor testDescriptor, String reason) {
+                if (snapshots != null) {
+                    snapshots.remove(testDescriptor.getUniqueId());
+                }
                 if (testDescriptor.isTest()
                         || (testDescriptor.isContainer() && testDescriptor.getParent().isPresent())) {
                     executedOrSkipped.incrementAndGet();
@@ -161,6 +208,9 @@ final class JUnitPlatformInvoker {
 
             @Override
             public void executionFinished(TestDescriptor testDescriptor, TestExecutionResult testExecutionResult) {
+                StateSnapshot before = (snapshots != null && testDescriptor.isTest())
+                        ? snapshots.remove(testDescriptor.getUniqueId())
+                        : null;
                 if (testDescriptor.isTest()) {
                     executedOrSkipped.incrementAndGet();
                 }
@@ -168,6 +218,19 @@ final class JUnitPlatformInvoker {
                     Throwable err = testExecutionResult.getThrowable()
                             .orElseGet(() -> new AssertionError("Test failed: " + testDescriptor.getDisplayName()));
                     firstFailure.compareAndSet(null, err);
+                }
+                if (before != null) {
+                    String diff = before.diff(StateSnapshot.capture());
+                    if (diff != null) {
+                        RewindScheduler sched = RewindScheduler.current();
+                        if (sched != null) {
+                            sched.recordStateLeak(testDescriptor.getDisplayName(), diff);
+                        }
+                        if (testExecutionResult.getStatus() == TestExecutionResult.Status.SUCCESSFUL) {
+                            firstFailure.compareAndSet(null, new AssertionError(
+                                    "State leak detected after " + testDescriptor.getDisplayName() + ": " + diff));
+                        }
+                    }
                 }
             }
         };
@@ -189,12 +252,24 @@ final class JUnitPlatformInvoker {
     private static final class LauncherBridge {
         private LauncherBridge() {}
 
-        static boolean run(List<DiscoverySelector> selectors) throws Throwable {
-            org.junit.platform.launcher.LauncherDiscoveryRequest request =
+        static boolean run(List<DiscoverySelector> selectors, Long testOrderSeed, boolean checkStateLeak)
+                throws Throwable {
+            org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder builder =
                     org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder.request()
                             .selectors(selectors)
-                            .configurationParameter("junit.jupiter.execution.parallel.enabled", "false")
-                            .build();
+                            .configurationParameter("junit.jupiter.execution.parallel.enabled", "false");
+            if (testOrderSeed != null) {
+                builder.configurationParameter(
+                                "junit.jupiter.testmethod.order.default",
+                                "org.junit.jupiter.api.MethodOrderer$Random")
+                        .configurationParameter(
+                                "junit.jupiter.execution.order.random.seed",
+                                Long.toString(testOrderSeed))
+                        .configurationParameter(
+                                "junit.jupiter.testclass.order.default",
+                                "org.junit.jupiter.api.ClassOrderer$Random");
+            }
+            org.junit.platform.launcher.LauncherDiscoveryRequest request = builder.build();
 
             org.junit.platform.launcher.Launcher launcher =
                     org.junit.platform.launcher.core.LauncherFactory.create();
@@ -205,10 +280,21 @@ final class JUnitPlatformInvoker {
 
             AtomicInteger executedOrSkipped = new AtomicInteger(0);
             AtomicReference<Throwable> firstFailure = new AtomicReference<>();
+            Map<String, StateSnapshot> snapshots = checkStateLeak ? new ConcurrentHashMap<>() : null;
 
             launcher.execute(plan, new org.junit.platform.launcher.TestExecutionListener() {
                 @Override
+                public void executionStarted(org.junit.platform.launcher.TestIdentifier testIdentifier) {
+                    if (snapshots != null && testIdentifier.isTest()) {
+                        snapshots.put(testIdentifier.getUniqueId(), StateSnapshot.capture());
+                    }
+                }
+
+                @Override
                 public void executionSkipped(org.junit.platform.launcher.TestIdentifier testIdentifier, String reason) {
+                    if (snapshots != null) {
+                        snapshots.remove(testIdentifier.getUniqueId());
+                    }
                     if (testIdentifier.isTest()
                             || (testIdentifier.isContainer() && testIdentifier.getParentId().isPresent())) {
                         executedOrSkipped.incrementAndGet();
@@ -219,6 +305,9 @@ final class JUnitPlatformInvoker {
                 public void executionFinished(
                         org.junit.platform.launcher.TestIdentifier testIdentifier,
                         TestExecutionResult testExecutionResult) {
+                    StateSnapshot before = (snapshots != null && testIdentifier.isTest())
+                            ? snapshots.remove(testIdentifier.getUniqueId())
+                            : null;
                     if (testIdentifier.isTest()) {
                         executedOrSkipped.incrementAndGet();
                     }
@@ -226,6 +315,19 @@ final class JUnitPlatformInvoker {
                         Throwable err = testExecutionResult.getThrowable()
                                 .orElseGet(() -> new AssertionError("Test failed: " + testIdentifier.getDisplayName()));
                         firstFailure.compareAndSet(null, err);
+                    }
+                    if (before != null) {
+                        String diff = before.diff(StateSnapshot.capture());
+                        if (diff != null) {
+                            RewindScheduler sched = RewindScheduler.current();
+                            if (sched != null) {
+                                sched.recordStateLeak(testIdentifier.getDisplayName(), diff);
+                            }
+                            if (testExecutionResult.getStatus() == TestExecutionResult.Status.SUCCESSFUL) {
+                                firstFailure.compareAndSet(null, new AssertionError(
+                                        "State leak detected after " + testIdentifier.getDisplayName() + ": " + diff));
+                            }
+                        }
                     }
                 }
             });

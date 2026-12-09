@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import asyncio as _asyncio
 import asyncio.base_events as _asyncio_base_events
+import builtins as _builtins
 import concurrent.futures
-import asyncio as _asyncio
-import asyncio.base_events as _asyncio_base_events
 import concurrent.futures.thread
+import io as _io
 import os as _os
 import queue as _queue
 import random as _random
@@ -86,6 +86,9 @@ orig_monotonic = _time.monotonic
 orig_monotonic_ns = _time.monotonic_ns
 orig_perf_counter = _time.perf_counter
 orig_perf_counter_ns = _time.perf_counter_ns
+orig_localtime = _time.localtime
+orig_gmtime = _time.gmtime
+orig_ctime = _time.ctime
 
 # Original queue classes
 orig_Queue = _queue.Queue
@@ -151,6 +154,7 @@ orig_BaseEventLoop_run_once = _asyncio.BaseEventLoop._run_once
 
 # Original socket / subprocess / os / select / selectors
 orig_select_select = _select.select
+orig_socket_bind = _socket.socket.bind
 orig_socket_connect = _socket.socket.connect
 orig_socket_accept = _socket.socket.accept
 orig_socket_recv = _socket.socket.recv
@@ -160,6 +164,18 @@ orig_socket_global_default_timeout = _socket._GLOBAL_DEFAULT_TIMEOUT  # type: ig
 orig_Popen = _subprocess.Popen
 orig_cpu_count = _os.cpu_count
 orig_process_cpu_count = getattr(_os, "process_cpu_count", None)
+orig_listdir = _os.listdir
+orig_scandir = _os.scandir
+orig_builtins_open = _builtins.open
+orig_io_open = _io.open
+orig_os_open = _os.open
+orig_os_remove = _os.remove
+orig_os_unlink = _os.unlink
+orig_os_rmdir = _os.rmdir
+orig_os_mkdir = _os.mkdir
+orig_os_makedirs = _os.makedirs
+orig_os_rename = _os.rename
+orig_os_replace = _os.replace
 
 orig_selector_selects: dict[type, object] = {}
 for _sel_name in (

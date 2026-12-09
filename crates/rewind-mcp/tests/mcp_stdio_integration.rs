@@ -165,90 +165,16 @@ fn mcp_stdio_end_to_end_py_uv_project() {
         );
     }
 
-    // 4. tools/call(rewind_ls) against existing runs in examples/py-uv-project
-    let ls_resp = send_rpc(
-        &mut stdin,
-        &mut stdout,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {
-                "name": "rewind_ls",
-                "arguments": {
-                    "working_dir": py_example.to_string_lossy(),
-                    "status": "fail",
-                    "limit": 10
-                }
-            }
-        }),
-    );
-    let ls_json = parse_tool_json(&ls_resp);
-    let runs = ls_json["runs"].as_array().unwrap();
-    assert!(!runs.is_empty(), "expected recorded failing runs in py-uv-project");
-    let existing_fail_id = runs[0]["runId"].as_str().unwrap().to_string();
-
-    // 5. tools/call(rewind_where) on the recorded failing run
-    let where_resp = send_rpc(
-        &mut stdin,
-        &mut stdout,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 5,
-            "method": "tools/call",
-            "params": {
-                "name": "rewind_where",
-                "arguments": {
-                    "working_dir": py_example.to_string_lossy(),
-                    "run_id": existing_fail_id,
-                    "step": 53,
-                    "context_window": 3
-                }
-            }
-        }),
-    );
-    let where_json = parse_tool_json(&where_resp);
-    assert_eq!(where_json["step"], 53);
-    assert!(where_json["active_thread"].is_string());
-    assert!(where_json["threads"]["T0"].is_object());
-    assert!(where_json["event_at_step"].is_object());
-    let surrounding = where_json["surrounding_events"].as_array().unwrap();
-    assert!(!surrounding.is_empty());
-    assert!(surrounding
-        .iter()
-        .all(|e| e["step"].as_u64().unwrap() >= 50 && e["step"].as_u64().unwrap() <= 56));
-
-    // Also test rewind_events on the same run
-    let events_resp = send_rpc(
-        &mut stdin,
-        &mut stdout,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 6,
-            "method": "tools/call",
-            "params": {
-                "name": "rewind_events",
-                "arguments": {
-                    "working_dir": py_example.to_string_lossy(),
-                    "run_id": existing_fail_id,
-                    "kind": "SYNC_BLOCK",
-                    "limit": 10
-                }
-            }
-        }),
-    );
-    let events_json = parse_tool_json(&events_resp);
-    assert!(events_json["returned"].as_u64().unwrap() >= 1);
-
-    // 6. tools/call(rewind_check) on examples/py-uv-project tests/test_counter.py::test_counter_buggy
-    // Use a temporary store dir so we don't leave test artifacts in examples/py-uv-project.
+    // 4. tools/call(rewind_check) into a temporary store dir so we never depend on stale
+    // untracked artifacts in examples/py-uv-project.
     let tmp_store = tempdir().unwrap();
+    let tmp_store_str = tmp_store.path().to_string_lossy().into_owned();
     let check_resp = send_rpc(
         &mut stdin,
         &mut stdout,
         json!({
             "jsonrpc": "2.0",
-            "id": 7,
+            "id": 4,
             "method": "tools/call",
             "params": {
                 "name": "rewind_check",
@@ -257,7 +183,7 @@ fn mcp_stdio_end_to_end_py_uv_project() {
                     "target": "tests/test_counter.py::test_counter_buggy",
                     "working_dir": py_example.to_string_lossy(),
                     "seeds": 50,
-                    "store": tmp_store.path().to_string_lossy()
+                    "store": tmp_store_str
                 }
             }
         }),
@@ -275,11 +201,100 @@ fn mcp_stdio_end_to_end_py_uv_project() {
     );
     assert!(check_json["firstDivergence"].is_object());
 
-    // 7. Also verify rewind_replay and rewind_fork on the newly discovered failing run
     let new_fail_id = check_json["firstFailure"]["runId"]
         .as_str()
         .unwrap()
         .to_string();
+    let target_step = check_json["decidingStep"]
+        .as_u64()
+        .or_else(|| check_json["firstFailure"]["failure"]["step"].as_u64())
+        .expect("expected decidingStep or firstFailure.failure.step");
+
+    // 5. tools/call(rewind_ls) against tmp_store verifying new_fail_id is listed
+    let ls_resp = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "rewind_ls",
+                "arguments": {
+                    "store": tmp_store_str,
+                    "status": "fail",
+                    "limit": 10
+                }
+            }
+        }),
+    );
+    let ls_json = parse_tool_json(&ls_resp);
+    let runs = ls_json["runs"].as_array().unwrap();
+    assert!(
+        runs.iter()
+            .any(|r| r["runId"].as_str() == Some(new_fail_id.as_str())),
+        "expected {new_fail_id} in rewind_ls output: {ls_json}"
+    );
+
+    // 6. tools/call(rewind_where) on the newly recorded failing run at target_step
+    let where_resp = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "rewind_where",
+                "arguments": {
+                    "store": tmp_store_str,
+                    "run_id": new_fail_id,
+                    "step": target_step,
+                    "context_window": 3
+                }
+            }
+        }),
+    );
+    let where_json = parse_tool_json(&where_resp);
+    assert_eq!(where_json["step"], target_step);
+    assert!(where_json["active_thread"].is_string());
+    assert!(where_json["threads"]["T0"].is_object());
+    assert!(where_json["event_at_step"].is_object());
+    let surrounding = where_json["surrounding_events"].as_array().unwrap();
+    assert!(!surrounding.is_empty());
+    let win_lo = target_step.saturating_sub(3);
+    let win_hi = target_step + 3;
+    assert!(surrounding
+        .iter()
+        .all(|e| {
+            let s = e["step"].as_u64().unwrap();
+            s >= win_lo && s <= win_hi
+        }));
+
+    // 7. tools/call(rewind_events) on the same run around target_step
+    let events_resp = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "rewind_events",
+                "arguments": {
+                    "store": tmp_store_str,
+                    "run_id": new_fail_id,
+                    "from": target_step.saturating_sub(5),
+                    "to": target_step + 5,
+                    "limit": 10
+                }
+            }
+        }),
+    );
+    let events_json = parse_tool_json(&events_resp);
+    assert!(events_json["returned"].as_u64().unwrap() >= 1);
+
+    // 8. Verify rewind_replay and rewind_fork on the newly discovered failing run
     let replay_resp = send_rpc(
         &mut stdin,
         &mut stdout,
@@ -292,7 +307,7 @@ fn mcp_stdio_end_to_end_py_uv_project() {
                 "arguments": {
                     "run_id": new_fail_id,
                     "working_dir": py_example.to_string_lossy(),
-                    "store": tmp_store.path().to_string_lossy()
+                    "store": tmp_store_str
                 }
             }
         }),
@@ -316,7 +331,7 @@ fn mcp_stdio_end_to_end_py_uv_project() {
                     "step": fork_step,
                     "seed": 99,
                     "working_dir": py_example.to_string_lossy(),
-                    "store": tmp_store.path().to_string_lossy()
+                    "store": tmp_store_str
                 }
             }
         }),

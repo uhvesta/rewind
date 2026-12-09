@@ -29,6 +29,8 @@ fn help_displays_four_step_workflow_and_subcommands() {
     assert!(stdout.contains("fork"));
     assert!(stdout.contains("jvm"));
     assert!(stdout.contains("py"));
+    assert!(stdout.contains("bisect-order"));
+    assert!(stdout.contains("diff-artifacts"));
     assert!(stdout.contains("install-skills"));
     assert!(stdout.contains("uninstall-plugin"));
     assert!(stdout.contains("install-gradle"));
@@ -197,6 +199,7 @@ fn ls_where_and_events_auto_resolve_gradle_store_and_emit_pointers() {
         virtual_cpus: DEFAULT_VIRTUAL_CPUS,
         timezone: DEFAULT_TIMEZONE.to_string(),
         locale: DEFAULT_LOCALE.to_string(),
+        perturbations: Default::default(),
     };
     store.write_run_record(&run_dir, &rec).unwrap();
     fs::write(run_dir.join("events.jsonl"), serialize_events(&events).unwrap()).unwrap();
@@ -235,4 +238,210 @@ fn ls_where_and_events_auto_resolve_gradle_store_and_emit_pointers() {
     let ev_json: Value = serde_json::from_slice(&ev_out.stdout).unwrap();
     assert_eq!(ev_json["count"], 2);
     assert_eq!(ev_json["next"][0], "rewind where cafe1234 --step 2");
+}
+
+fn build_stored_zip(entries: &[(&str, &[u8], u16, u16)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cd = Vec::new();
+
+    for &(name, data, dos_time, dos_date) in entries {
+        let crc = rewind_core::artifact_diff::crc32_ieee(data);
+        let lfh_offset = out.len() as u32;
+        let nb = name.as_bytes();
+
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&dos_time.to_le_bytes());
+        out.extend_from_slice(&dos_date.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(nb);
+        out.extend_from_slice(data);
+
+        cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        cd.extend_from_slice(&0x031Eu16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&dos_time.to_le_bytes());
+        cd.extend_from_slice(&dos_date.to_le_bytes());
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&lfh_offset.to_le_bytes());
+        cd.extend_from_slice(nb);
+    }
+
+    let cd_offset = out.len() as u32;
+    let cd_size = cd.len() as u32;
+    out.extend_from_slice(&cd);
+
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn diff_artifacts_cli_reports_identical_timestamp_order_and_content_diffs() {
+    let dir = tempdir().unwrap();
+    let jar_a = dir.path().join("a.jar");
+    let jar_same = dir.path().join("same.jar");
+    let jar_ts = dir.path().join("ts.jar");
+    let jar_order = dir.path().join("order.jar");
+    let jar_content = dir.path().join("content.jar");
+
+    fs::write(
+        &jar_a,
+        build_stored_zip(&[
+            ("a.txt", b"alpha", 0x0800, 0x5821),
+            ("b.txt", b"beta", 0x0800, 0x5821),
+        ]),
+    )
+    .unwrap();
+    fs::write(
+        &jar_same,
+        build_stored_zip(&[
+            ("a.txt", b"alpha", 0x0800, 0x5821),
+            ("b.txt", b"beta", 0x0800, 0x5821),
+        ]),
+    )
+    .unwrap();
+    fs::write(
+        &jar_ts,
+        build_stored_zip(&[
+            ("a.txt", b"alpha", 0x1000, 0x5821),
+            ("b.txt", b"beta", 0x0800, 0x5821),
+        ]),
+    )
+    .unwrap();
+    fs::write(
+        &jar_order,
+        build_stored_zip(&[
+            ("b.txt", b"beta", 0x0800, 0x5821),
+            ("a.txt", b"alpha", 0x0800, 0x5821),
+        ]),
+    )
+    .unwrap();
+    fs::write(
+        &jar_content,
+        build_stored_zip(&[
+            ("a.txt", b"alpha", 0x0800, 0x5821),
+            ("b.txt", b"BETA-CHANGED", 0x0800, 0x5821),
+        ]),
+    )
+    .unwrap();
+
+    // Identical: exit 0
+    let ident_txt = Command::new(rewind_bin())
+        .arg("diff-artifacts")
+        .arg(&jar_a)
+        .arg(&jar_same)
+        .output()
+        .unwrap();
+    assert_eq!(ident_txt.status.code(), Some(0));
+    let txt = String::from_utf8_lossy(&ident_txt.stdout);
+    assert!(txt.contains("kind=identical"));
+    assert!(txt.contains("next: rewind ls"));
+
+    let ident_json = Command::new(rewind_bin())
+        .arg("diff-artifacts")
+        .arg(&jar_a)
+        .arg(&jar_same)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(ident_json.status.code(), Some(0));
+    let parsed_ident: Value = serde_json::from_slice(&ident_json.stdout).unwrap();
+    assert_eq!(parsed_ident["kind"], "identical");
+    assert!(!parsed_ident["next"].as_array().unwrap().is_empty());
+
+    // Timestamp-only: exit 1
+    let ts_txt = Command::new(rewind_bin())
+        .arg("diff-artifacts")
+        .arg(&jar_a)
+        .arg(&jar_ts)
+        .output()
+        .unwrap();
+    assert_eq!(ts_txt.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&ts_txt.stdout).contains("kind=timestamp_only"));
+
+    let ts_json = Command::new(rewind_bin())
+        .arg("diff-artifacts")
+        .arg(&jar_a)
+        .arg(&jar_ts)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(ts_json.status.code(), Some(1));
+    let parsed_ts: Value = serde_json::from_slice(&ts_json.stdout).unwrap();
+    assert_eq!(parsed_ts["kind"], "timestamp_only");
+    assert_eq!(parsed_ts["timestampChanged"], 1);
+    assert!(!parsed_ts["next"].as_array().unwrap().is_empty());
+
+    // Order-only: exit 1
+    let order_json = Command::new(rewind_bin())
+        .arg("diff-artifacts")
+        .arg(&jar_a)
+        .arg(&jar_order)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(order_json.status.code(), Some(1));
+    let parsed_order: Value = serde_json::from_slice(&order_json.stdout).unwrap();
+    assert_eq!(parsed_order["kind"], "order_only");
+    assert_eq!(parsed_order["orderChanged"], 2);
+
+    // Content-diff: exit 1
+    let content_txt = Command::new(rewind_bin())
+        .arg("diff-artifacts")
+        .arg(&jar_a)
+        .arg(&jar_content)
+        .output()
+        .unwrap();
+    assert_eq!(content_txt.status.code(), Some(1));
+    let content_s = String::from_utf8_lossy(&content_txt.stdout);
+    assert!(content_s.contains("kind=content_diff"));
+    assert!(content_s.contains("next: rewind check-build"));
+
+    let content_json = Command::new(rewind_bin())
+        .arg("diff-artifacts")
+        .arg(&jar_a)
+        .arg(&jar_content)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(content_json.status.code(), Some(1));
+    let parsed_content: Value = serde_json::from_slice(&content_json.stdout).unwrap();
+    assert_eq!(parsed_content["kind"], "content_diff");
+    assert_eq!(parsed_content["contentChanged"], 1);
+}
+
+#[test]
+fn bisect_order_help_succeeds() {
+    let out = Command::new(rewind_bin())
+        .args(["bisect-order", "--help"])
+        .output()
+        .expect("run rewind bisect-order --help");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--victim"));
+    assert!(stdout.contains("--test-order-seed"));
+    assert!(stdout.contains("--max-runs"));
 }

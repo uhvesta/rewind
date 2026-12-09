@@ -423,6 +423,480 @@ class RewindDiagnosePluginTest {
             .withArguments("verifyZeroOverhead")
             .build()
         assertTrue(result.output.contains("ZERO_OVERHEAD_OK"), result.output)
+        val hermeticityReport = File(projectDir, "build/reports/rewind/hermeticity-report.json")
+        assertFalse(hermeticityReport.exists(), "Default build must not create hermeticity-report.json")
+    }
+
+    @Test
+    fun `standard java project with audit flags reports clean and zero task overlaps`(@TempDir projectDir: File) {
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"clean-java-audit\"\n")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+                id("dev.rewind.diagnose")
+            }
+            repositories {
+                mavenCentral()
+            }
+            dependencies {
+                testImplementation("org.junit.jupiter:junit-jupiter:5.11.3")
+                testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+            }
+            tasks.test {
+                useJUnitPlatform()
+            }
+            """.trimIndent()
+        )
+        File(projectDir, "src/main/java/sample/Greeter.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package sample;
+                public class Greeter {
+                    public String greet() { return "hello"; }
+                }
+                """.trimIndent()
+            )
+        }
+        File(projectDir, "src/main/resources/greeting.txt").apply {
+            parentFile.mkdirs()
+            writeText("hi\n")
+        }
+        File(projectDir, "src/test/java/sample/GreeterTest.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package sample;
+                import org.junit.jupiter.api.Test;
+                import static org.junit.jupiter.api.Assertions.assertEquals;
+                public class GreeterTest {
+                    @Test
+                    void greets() {
+                        assertEquals("hello", new Greeter().greet());
+                    }
+                }
+                """.trimIndent()
+            )
+        }
+
+        val result = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("jar", "test", "-Prewind.auditTaskOverlap=true", "-Prewind.auditCache=true")
+            .build()
+
+        val hermeticityFile = File(projectDir, "build/reports/rewind/hermeticity-report.json")
+        assertTrue(hermeticityFile.isFile, "Expected hermeticity-report.json\n${result.output}")
+        assertTrue(
+            result.output.contains("[rewind-diagnose] Hermeticity report: file://${hermeticityFile.canonicalPath}"),
+            result.output
+        )
+
+        val json = parseJsonObject(hermeticityFile.readText())
+        assertEquals("rewind-hermeticity/v1", json["schemaVersion"])
+        assertEquals("clean", json["status"], "Expected clean status for standard java project: $json")
+        assertEquals("passive", json["mode"])
+
+        @Suppress("UNCHECKED_CAST")
+        val summary = json["summary"] as Map<String, Any?>
+        assertEquals(0L, summary["totalFindings"])
+        assertEquals(0L, summary["taskOverlaps"])
+        assertEquals(0L, summary["cacheMissDiagnostics"])
+        assertEquals(0L, summary["undeclaredOutputs"])
+        assertEquals(0L, summary["cachePoisoningRisks"])
+        assertEquals(0L, summary["nonReproducibleArtifacts"])
+        assertEquals(0L, summary["orderDependentFailures"])
+
+        @Suppress("UNCHECKED_CAST")
+        val taskOverlaps = json["taskOverlaps"] as List<Map<String, Any?>>
+        assertTrue(taskOverlaps.isEmpty(), "Expected no taskOverlaps on standard Java build: $taskOverlaps")
+
+        @Suppress("UNCHECKED_CAST")
+        val cacheAudit = json["cacheAudit"] as Map<String, Any?>
+        assertTrue((cacheAudit["executedCount"] as Long) > 0L, "cacheAudit=$cacheAudit")
+        assertEquals(0L, cacheAudit["failedCount"])
+    }
+
+    @Test
+    fun `detects read_write_unordered_overlap, write_write_overlap, self_read_write_overlap, and ignores sibling files`(@TempDir projectDir: File) {
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"overlap-audit\"\n")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                id("dev.rewind.diagnose")
+            }
+
+            val sharedDir = layout.buildDirectory.dir("shared")
+            val siblingDir = layout.buildDirectory.dir("libs")
+            val selfFile = layout.buildDirectory.file("self/data.txt")
+
+            val producer = tasks.register("produceShared") {
+                val outFile = sharedDir.map { it.file("payload.txt") }
+                outputs.file(outFile)
+                doLast {
+                    val f = outFile.get().asFile
+                    f.parentFile.mkdirs()
+                    f.writeText("v1")
+                }
+            }
+
+            // shouldRunAfter MUST NOT count as an ordering/dependency edge.
+            val unorderedConsumer = tasks.register("consumeUnordered") {
+                val inFile = sharedDir.map { it.file("payload.txt") }
+                val outFile = layout.buildDirectory.file("consumed/out.txt")
+                inputs.file(inFile)
+                outputs.file(outFile)
+                shouldRunAfter(producer)
+                doLast {
+                    val f = outFile.get().asFile
+                    f.parentFile.mkdirs()
+                    f.writeText(if (inFile.get().asFile.exists()) inFile.get().asFile.readText() else "missing")
+                }
+            }
+
+            val writerA = tasks.register("writerAlpha") {
+                val outDir = layout.buildDirectory.dir("collision")
+                outputs.dir(outDir)
+                doLast {
+                    outDir.get().asFile.mkdirs()
+                    outDir.get().file("a.txt").asFile.writeText("a")
+                }
+            }
+
+            val writerB = tasks.register("writerBeta") {
+                val outFile = layout.buildDirectory.file("collision/b.txt")
+                outputs.file(outFile)
+                mustRunAfter(writerA)
+                doLast {
+                    val f = outFile.get().asFile
+                    f.parentFile.mkdirs()
+                    f.writeText("b")
+                }
+            }
+
+            val selfOverlap = tasks.register("selfMutate") {
+                inputs.file(selfFile)
+                outputs.file(selfFile)
+                doLast {
+                    val f = selfFile.get().asFile
+                    f.parentFile.mkdirs()
+                    f.writeText("self")
+                }
+            }
+
+            // Sibling files in the same directory MUST NOT overlap.
+            val siblingA = tasks.register("siblingA") {
+                val out = siblingDir.map { it.file("a.jar") }
+                outputs.file(out)
+                doLast {
+                    out.get().asFile.apply { parentFile.mkdirs(); writeText("a") }
+                }
+            }
+            val siblingB = tasks.register("siblingB") {
+                val out = siblingDir.map { it.file("b.jar") }
+                outputs.file(out)
+                doLast {
+                    out.get().asFile.apply { parentFile.mkdirs(); writeText("b") }
+                }
+            }
+
+            // Inverted dependency: reader runs BEFORE writer (read_before_write_overlap).
+            val earlyReader = tasks.register("earlyReader") {
+                val inFile = layout.buildDirectory.file("inverted/data.txt")
+                val outFile = layout.buildDirectory.file("inverted-out/res.txt")
+                inputs.file(inFile)
+                outputs.file(outFile)
+                doLast {
+                    outFile.get().asFile.apply { parentFile.mkdirs(); writeText("read") }
+                }
+            }
+            val lateWriter = tasks.register("lateWriter") {
+                val outFile = layout.buildDirectory.file("inverted/data.txt")
+                outputs.file(outFile)
+                dependsOn(earlyReader)
+                doLast {
+                    outFile.get().asFile.apply { parentFile.mkdirs(); writeText("late") }
+                }
+            }
+
+            tasks.register("auditAll") {
+                dependsOn(producer, unorderedConsumer, writerA, writerB, selfOverlap, siblingA, siblingB, lateWriter)
+            }
+            """.trimIndent()
+        )
+        File(projectDir, "build/self/data.txt").apply {
+            parentFile.mkdirs()
+            writeText("init")
+        }
+        File(projectDir, "build/shared/payload.txt").apply {
+            parentFile.mkdirs()
+            writeText("init")
+        }
+        File(projectDir, "build/inverted/data.txt").apply {
+            parentFile.mkdirs()
+            writeText("init")
+        }
+
+        val result = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("auditAll", "-Drewind.auditTaskOverlap=true")
+            .buildAndFail()
+
+        val hermeticityFile = File(projectDir, "build/reports/rewind/hermeticity-report.json")
+        assertTrue(hermeticityFile.isFile, "Expected hermeticity-report.json\n${result.output}")
+        val json = parseJsonObject(hermeticityFile.readText())
+        assertEquals("failed", json["status"], "json=$json")
+
+        @Suppress("UNCHECKED_CAST")
+        val overlaps = json["taskOverlaps"] as List<Map<String, Any?>>
+
+        val selfFinding = overlaps.firstOrNull { it["kind"] == "self_read_write_overlap" }
+        assertNotNull(selfFinding, "Expected self_read_write_overlap in $overlaps")
+        assertEquals(":selfMutate", selfFinding!!["producerTask"])
+        assertEquals(":selfMutate", selfFinding["consumerTask"])
+        assertEquals("self", selfFinding["orderedBy"])
+        assertEquals(listOf("build/self/data.txt"), selfFinding["overlappingPaths"])
+
+        val writeWriteFinding = overlaps.firstOrNull { it["kind"] == "write_write_overlap" }
+        assertNotNull(writeWriteFinding, "Expected write_write_overlap in $overlaps")
+        assertEquals(":writerAlpha", writeWriteFinding!!["producerTask"])
+        assertEquals(":writerBeta", writeWriteFinding["consumerTask"])
+        assertEquals("mustRunAfter_only", writeWriteFinding["orderedBy"])
+        assertEquals(listOf("build/collision/b.txt"), writeWriteFinding["overlappingPaths"])
+
+        val unorderedFinding = overlaps.firstOrNull { it["kind"] == "read_write_unordered_overlap" }
+        assertNotNull(unorderedFinding, "Expected read_write_unordered_overlap in $overlaps")
+        assertEquals(":produceShared", unorderedFinding!!["producerTask"])
+        assertEquals(":consumeUnordered", unorderedFinding["consumerTask"])
+        assertEquals("none", unorderedFinding["orderedBy"])
+        assertEquals(listOf("build/shared/payload.txt"), unorderedFinding["overlappingPaths"])
+
+        val readBeforeWriteFinding = overlaps.firstOrNull { it["kind"] == "read_before_write_overlap" }
+        assertNotNull(readBeforeWriteFinding, "Expected read_before_write_overlap in $overlaps")
+        assertEquals(":lateWriter", readBeforeWriteFinding!!["producerTask"])
+        assertEquals(":earlyReader", readBeforeWriteFinding["consumerTask"])
+        assertEquals("dependsOn", readBeforeWriteFinding["orderedBy"])
+        assertEquals(listOf("build/inverted/data.txt"), readBeforeWriteFinding["overlappingPaths"])
+
+        assertTrue(
+            overlaps.none {
+                it["producerTask"] == ":siblingA" || it["consumerTask"] == ":siblingA" ||
+                    it["producerTask"] == ":siblingB" || it["consumerTask"] == ":siblingB"
+            },
+            "Sibling files in same dir must not be flagged: $overlaps"
+        )
+    }
+
+    @Test
+    fun `configuration cache cold and warm runs preserve overlaps and detect cache miss diagnostics`(@TempDir projectDir: File) {
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"cc-hermeticity\"\n")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                id("dev.rewind.diagnose")
+            }
+
+            abstract class DynamicInputTask : DefaultTask() {
+                @get:InputFile
+                abstract val inFile: RegularFileProperty
+
+                @get:OutputFile
+                abstract val outFile: RegularFileProperty
+
+                @TaskAction
+                fun run() {
+                    val f = outFile.get().asFile
+                    f.parentFile.mkdirs()
+                    f.writeText(inFile.get().asFile.readText())
+                }
+            }
+
+            val stable = tasks.register("stableTask") {
+                val src = file("input.txt")
+                val out = layout.buildDirectory.file("stable/out.txt")
+                inputs.file(src)
+                outputs.file(out)
+                doLast {
+                    out.get().asFile.apply { parentFile.mkdirs(); writeText(src.readText()) }
+                }
+            }
+
+            val neverUpToDate = tasks.register("neverUpToDateTask") {
+                val out = layout.buildDirectory.file("volatile/out.txt")
+                outputs.file(out)
+                outputs.upToDateWhen { false }
+                doLast {
+                    out.get().asFile.apply { parentFile.mkdirs(); writeText("volatile") }
+                }
+            }
+
+            val changingInput = tasks.register<DynamicInputTask>("changingInputTask") {
+                inFile.set(layout.projectDirectory.file("dynamic-input.txt"))
+                outFile.set(layout.buildDirectory.file("dynamic/out.txt"))
+            }
+
+            val selfOverlap = tasks.register("selfOverlapTask") {
+                val f = layout.buildDirectory.file("self/s.txt")
+                inputs.file(f)
+                outputs.file(f)
+                doLast {
+                    f.get().asFile.apply { parentFile.mkdirs(); writeText("x") }
+                }
+            }
+
+            tasks.register("runAll") {
+                dependsOn(stable, neverUpToDate, changingInput, selfOverlap)
+            }
+            """.trimIndent()
+        )
+        File(projectDir, "input.txt").writeText("hello")
+        val dynamicInputFile = File(projectDir, "dynamic-input.txt").apply { writeText("v1") }
+        File(projectDir, "build/self/s.txt").apply {
+            parentFile.mkdirs()
+            writeText("init")
+        }
+
+        val hermeticityFile = File(projectDir, "build/reports/rewind/hermeticity-report.json")
+
+        val cold = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                "runAll",
+                "--configuration-cache",
+                "-Prewind.auditTaskOverlap=true",
+                "-Prewind.auditCache=true"
+            )
+            .build()
+        assertTrue(cold.output.contains("Configuration cache entry stored."), cold.output)
+        assertTrue(hermeticityFile.isFile)
+        val coldJson = parseJsonObject(hermeticityFile.readText())
+        assertEquals("violations_found", coldJson["status"])
+        @Suppress("UNCHECKED_CAST")
+        val coldOverlaps = coldJson["taskOverlaps"] as List<Map<String, Any?>>
+        assertEquals(1, coldOverlaps.size)
+        assertEquals("self_read_write_overlap", coldOverlaps[0]["kind"])
+
+        assertTrue(hermeticityFile.delete())
+        dynamicInputFile.writeText("v2")
+
+        val warm = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                "runAll",
+                "--configuration-cache",
+                "-Prewind.auditTaskOverlap=true",
+                "-Prewind.auditCache=true"
+            )
+            .build()
+        assertTrue(warm.output.contains("Reusing configuration cache."), warm.output)
+        assertTrue(hermeticityFile.isFile, "Warm CC run must still emit hermeticity-report.json\n${warm.output}")
+
+        val warmJson = parseJsonObject(hermeticityFile.readText())
+        assertEquals("violations_found", warmJson["status"])
+
+        @Suppress("UNCHECKED_CAST")
+        val warmOverlaps = warmJson["taskOverlaps"] as List<Map<String, Any?>>
+        assertEquals(1, warmOverlaps.size, "CC warm run must preserve taskOverlaps: $warmOverlaps")
+        assertEquals("self_read_write_overlap", warmOverlaps[0]["kind"])
+        assertEquals(":selfOverlapTask", warmOverlaps[0]["producerTask"])
+
+        @Suppress("UNCHECKED_CAST")
+        val cacheAudit = warmJson["cacheAudit"] as Map<String, Any?>
+        @Suppress("UNCHECKED_CAST")
+        val tasksList = cacheAudit["tasks"] as List<Map<String, Any?>>
+        val stableRecord = tasksList.first { it["taskPath"] == ":stableTask" }
+        assertEquals("UP-TO-DATE", stableRecord["outcome"])
+
+        val neverRecord = tasksList.first { it["taskPath"] == ":neverUpToDateTask" }
+        assertEquals("EXECUTED", neverRecord["outcome"])
+        @Suppress("UNCHECKED_CAST")
+        val neverReasons = neverRecord["executionReasons"] as List<String>
+        assertTrue(neverReasons.any { it.contains("upToDateWhen is false") }, "reasons=$neverReasons")
+
+        val dynamicRecord = tasksList.first { it["taskPath"] == ":changingInputTask" }
+        assertEquals("EXECUTED", dynamicRecord["outcome"])
+        @Suppress("UNCHECKED_CAST")
+        val dynamicReasons = dynamicRecord["executionReasons"] as List<String>
+        assertTrue(dynamicReasons.any { it.contains("has changed") }, "reasons=$dynamicReasons")
+
+        @Suppress("UNCHECKED_CAST")
+        val diagnostics = cacheAudit["notUpToDateOnRerun"] as List<Map<String, Any?>>
+        val diagPaths = diagnostics.map { it["taskPath"] }.toSet()
+        assertTrue(diagPaths.contains(":neverUpToDateTask"), "diagnostics=$diagnostics")
+        assertTrue(diagPaths.contains(":changingInputTask"), "diagnostics=$diagnostics")
+        assertFalse(diagPaths.contains(":stableTask"), "diagnostics=$diagnostics")
+
+        @Suppress("UNCHECKED_CAST")
+        val summary = warmJson["summary"] as Map<String, Any?>
+        assertEquals(1L, summary["taskOverlaps"])
+        assertTrue((summary["cacheMissDiagnostics"] as Long) >= 2L, "summary=$summary")
+    }
+
+    @Test
+    fun `succeeding build with ordered overlaps reports violations_found and rewindAuditBuild skips report`(@TempDir projectDir: File) {
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"ordered-overlap\"\n")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                id("dev.rewind.diagnose")
+            }
+
+            val writerA = tasks.register("writerA") {
+                val outDir = layout.buildDirectory.dir("shared-out")
+                outputs.dir(outDir)
+                doLast {
+                    outDir.get().asFile.mkdirs()
+                    outDir.get().file("a.txt").asFile.writeText("a")
+                }
+            }
+
+            val writerB = tasks.register("writerB") {
+                val outFile = layout.buildDirectory.file("shared-out/b.txt")
+                outputs.file(outFile)
+                mustRunAfter(writerA)
+                doLast {
+                    outFile.get().asFile.apply { parentFile.mkdirs(); writeText("b") }
+                }
+            }
+
+            tasks.register("all") {
+                dependsOn(writerA, writerB)
+            }
+
+            tasks.register("rewindAuditBuild") {
+                doLast { println("AUDIT_TASK_OK") }
+            }
+            """.trimIndent()
+        )
+
+        val hermeticityFile = File(projectDir, "build/reports/rewind/hermeticity-report.json")
+        val buildResult = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("all", "-Prewind.auditTaskOverlap=true")
+            .build()
+        assertTrue(hermeticityFile.isFile, buildResult.output)
+        val json = parseJsonObject(hermeticityFile.readText())
+        assertEquals("violations_found", json["status"])
+
+        @Suppress("UNCHECKED_CAST")
+        val overlaps = json["taskOverlaps"] as List<Map<String, Any?>>
+        assertEquals(1, overlaps.size)
+        assertEquals("write_write_overlap", overlaps[0]["kind"])
+        assertEquals("mustRunAfter_only", overlaps[0]["orderedBy"])
+
+        assertTrue(hermeticityFile.delete())
+        val skipResult = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("rewindAuditBuild", "-Prewind.auditTaskOverlap=true", "-Prewind.auditCache=true")
+            .build()
+        assertTrue(skipResult.output.contains("AUDIT_TASK_OK"), skipResult.output)
+        assertFalse(hermeticityFile.exists(), "rewindAuditBuild must skip passive hermeticity-report.json")
     }
 
     @Suppress("UNCHECKED_CAST")

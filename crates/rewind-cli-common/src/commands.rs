@@ -8,8 +8,8 @@ use rewind_core::runner::{
     RunRequest, WorkerAdapter,
 };
 use rewind_core::schema::{
-    CanonicalEvent, EventKind, RunRecord, RunStatus, RuntimeKind, StrategyKind, DEFAULT_LOCALE,
-    DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+    CanonicalEvent, EventKind, PerturbationConfig, RunRecord, RunStatus, RuntimeKind,
+    StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
 };
 use rewind_core::store::{resolve_store_dir, RunStore};
 use serde::Serialize;
@@ -26,6 +26,7 @@ pub struct ResolvedRunContext {
     pub virtual_cpus: u32,
     pub timezone: String,
     pub locale: String,
+    pub perturbations: PerturbationConfig,
     pub adapter: Box<dyn WorkerAdapter>,
 }
 
@@ -159,6 +160,7 @@ pub fn execute_check_with_backend(
         } else {
             ctx.locale
         },
+        perturbations: ctx.perturbations,
     };
 
     let batch = execute_check_batch(
@@ -420,6 +422,7 @@ pub fn execute_replay_with_backend(
         } else {
             parent.locale.clone()
         },
+        perturbations: parent.perturbations.clone(),
     };
 
     let rec = execute_single_run(store, adapter.as_ref(), &req)?;
@@ -593,6 +596,7 @@ pub fn execute_fork_with_backend(
         } else {
             parent.locale.clone()
         },
+        perturbations: parent.perturbations.clone(),
     };
 
     let rec = execute_single_run(store, adapter.as_ref(), &req)?;
@@ -827,8 +831,9 @@ mod tests {
 
     #[test]
     fn check_replay_and_fork_inherit_external_io_and_fault_inject_settings() {
-        use crate::cli::{CliGranularity, CliStrategy};
+        use crate::cli::{CliClockEpoch, CliGranularity, CliStrategy, PerturbationArgs};
         use rewind_core::runner::WorkerCommand;
+        use rewind_core::schema::ClockEpoch;
         use std::path::{Path, PathBuf};
 
         struct TempDir(PathBuf);
@@ -894,7 +899,7 @@ EOF
 
             fn resolve_for_check(
                 &self,
-                _args: &CheckArgs,
+                args: &CheckArgs,
                 _timeout_virtual_ns: u64,
             ) -> Result<ResolvedRunContext> {
                 Ok(ResolvedRunContext {
@@ -907,6 +912,7 @@ EOF
                     virtual_cpus: DEFAULT_VIRTUAL_CPUS,
                     timezone: DEFAULT_TIMEZONE.to_string(),
                     locale: DEFAULT_LOCALE.to_string(),
+                    perturbations: args.perturbations.to_config(),
                     adapter: Box::new(EchoConfigAdapter),
                 })
             }
@@ -945,6 +951,18 @@ EOF
             detect_external_io: true,
             fail_on_external_io: true,
             fault_inject: vec!["net-error".to_string(), "proc-latency".to_string()],
+            perturbations: PerturbationArgs {
+                clock_chaos: true,
+                clock_epoch: Some(CliClockEpoch::Midnight),
+                listdir_shuffle: true,
+                hermetic_fs: true,
+                fail_on_unhermetic_fs: true,
+                scrub_env: false,
+                gc_chaos: true,
+                test_order_seed: Some(77),
+                check_state_leak: true,
+                detect_subprocess: true,
+            },
             target: vec!["tests/test_net.py::test_fetch".to_string()],
         };
         assert_eq!(handle_check(&check_args, &backend).unwrap(), 0);
@@ -959,6 +977,19 @@ EOF
             parent.fault_inject,
             vec!["net-error".to_string(), "proc-latency".to_string()]
         );
+        let expected_perturbations = PerturbationConfig {
+            clock_chaos: true,
+            clock_epoch: Some(ClockEpoch::Midnight),
+            listdir_shuffle: true,
+            hermetic_fs: true,
+            fail_on_unhermetic_fs: true,
+            scrub_env: false,
+            gc_chaos: true,
+            test_order_seed: Some(77),
+            check_state_leak: true,
+            detect_subprocess: true,
+        };
+        assert_eq!(parent.perturbations, expected_perturbations);
 
         let (_, parent_dir) = store.resolve_run(&parent.run_id).unwrap();
         let captured_cfg: serde_json::Value = serde_json::from_str(
@@ -975,6 +1006,17 @@ EOF
             serde_json::json!(["net-error", "proc-latency"])
         );
         assert_eq!(captured_cfg["granularity"], "sync");
+        assert_eq!(captured_cfg["clockChaos"], true);
+        assert_eq!(captured_cfg["clockEpoch"], "midnight");
+        assert_eq!(captured_cfg["clockEpochPreset"], "midnight");
+        assert_eq!(captured_cfg["listdirShuffle"], true);
+        assert_eq!(captured_cfg["hermeticFs"], true);
+        assert_eq!(captured_cfg["failOnUnhermeticFs"], true);
+        assert_eq!(captured_cfg["scrubEnv"], false);
+        assert_eq!(captured_cfg["gcChaos"], true);
+        assert_eq!(captured_cfg["testOrderSeed"], 77);
+        assert_eq!(captured_cfg["checkStateLeak"], true);
+        assert_eq!(captured_cfg["detectSubprocess"], true);
 
         // Replay inherits the exact same opt-in settings from parent RunRecord.
         let replay_args = ReplayArgs {
@@ -1015,6 +1057,16 @@ EOF
                 vec!["net-error".to_string(), "proc-latency".to_string()]
             );
             assert_eq!(rec.granularity, "sync");
+            assert_eq!(rec.perturbations, expected_perturbations);
+            let (_, rdir) = store.resolve_run(&rec.run_id).unwrap();
+            let rcfg: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(rdir.join("captured_config.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(rcfg["clockChaos"], true);
+            assert_eq!(rcfg["clockEpoch"], "midnight");
+            assert_eq!(rcfg["clockEpochPreset"], "midnight");
+            assert_eq!(rcfg["testOrderSeed"], 77);
         }
     }
 
@@ -1104,6 +1156,7 @@ EOF
             virtual_cpus: DEFAULT_VIRTUAL_CPUS,
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
         };
         let mut ls_writer = BrokenPipeAfter {
             remaining_bytes: 20,

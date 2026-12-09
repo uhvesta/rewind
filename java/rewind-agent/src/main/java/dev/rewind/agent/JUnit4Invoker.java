@@ -1,5 +1,8 @@
 package dev.rewind.agent;
 
+import dev.rewind.rt.RewindScheduler;
+import dev.rewind.rt.SplitMix64;
+import dev.rewind.rt.StateSnapshot;
 import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.rules.TestRule;
@@ -12,6 +15,9 @@ import org.junit.runner.RunWith;
 import org.junit.runner.Runner;
 import org.junit.runner.manipulation.Filter;
 import org.junit.runner.manipulation.NoTestsRemainException;
+import org.junit.runner.manipulation.Sorter;
+import org.junit.runner.notification.Failure;
+import org.junit.runner.notification.RunListener;
 import org.junit.runners.BlockJUnit4ClassRunner;
 import org.junit.runners.JUnit4;
 import org.junit.runners.model.FrameworkMethod;
@@ -19,7 +25,15 @@ import org.junit.runners.model.InitializationError;
 import org.junit.runners.model.Statement;
 
 import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Executes JUnit 4 targets (including @Before/@After, @BeforeClass/@AfterClass,
@@ -30,8 +44,19 @@ final class JUnit4Invoker {
     private JUnit4Invoker() {}
 
     static boolean tryRun(Class<?> clazz, String methodName) throws Throwable {
+        return tryRun(clazz, methodName, null, false);
+    }
+
+    static boolean tryRun(Class<?> clazz, String methodName, Long testOrderSeed, boolean checkStateLeak)
+            throws Throwable {
         if (clazz.isAnnotationPresent(Ignore.class)) {
             return true;
+        }
+        if (testOrderSeed != null) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.recordTestOrderShuffle(testOrderSeed);
+            }
         }
         RunWith runWith = clazz.getAnnotation(RunWith.class);
         if (runWith != null) {
@@ -40,7 +65,11 @@ final class JUnit4Invoker {
                 Request request = (methodName == null)
                         ? Request.aClass(clazz)
                         : Request.method(clazz, methodName);
-                return executeRequest(request);
+                if (testOrderSeed != null) {
+                    Runner customRunner = request.getRunner();
+                    request = request.sortWith(buildShuffledComparator(customRunner.getDescription(), testOrderSeed));
+                }
+                return executeRequest(request, checkStateLeak);
             }
         }
 
@@ -81,14 +110,94 @@ final class JUnit4Invoker {
             }
         }
 
-        return executeRequest(Request.runner(runner));
+        if (testOrderSeed != null) {
+            runner.sort(new Sorter(buildShuffledComparator(runner.getDescription(), testOrderSeed)));
+        }
+
+        return executeRequest(Request.runner(runner), checkStateLeak);
     }
 
-    private static boolean executeRequest(Request request) throws Throwable {
+    private static Comparator<Description> buildShuffledComparator(Description root, long seed) {
+        List<String> names = new ArrayList<>();
+        collectTestDisplayNames(root, names);
+        Collections.sort(names);
+        SplitMix64 rng = new SplitMix64(seed ^ 0x524557494E44544FL);
+        for (int i = names.size() - 1; i > 0; i--) {
+            int j = rng.nextIntBound(i + 1);
+            Collections.swap(names, i, j);
+        }
+        Map<String, Integer> rank = new HashMap<>(names.size() * 2);
+        for (int i = 0; i < names.size(); i++) {
+            rank.putIfAbsent(names.get(i), i);
+        }
+        return (a, b) -> {
+            int c = Integer.compare(
+                    rank.getOrDefault(a.getDisplayName(), Integer.MAX_VALUE),
+                    rank.getOrDefault(b.getDisplayName(), Integer.MAX_VALUE));
+            if (c != 0) {
+                return c;
+            }
+            return a.getDisplayName().compareTo(b.getDisplayName());
+        };
+    }
+
+    private static void collectTestDisplayNames(Description desc, List<String> out) {
+        if (desc == null) return;
+        if (desc.isTest()) {
+            out.add(desc.getDisplayName());
+            return;
+        }
+        for (Description child : desc.getChildren()) {
+            collectTestDisplayNames(child, out);
+        }
+    }
+
+    private static boolean executeRequest(Request request, boolean checkStateLeak) throws Throwable {
         JUnitCore core = new JUnitCore();
+        AtomicReference<Throwable> leakFailure = new AtomicReference<>();
+        if (checkStateLeak) {
+            Map<Description, StateSnapshot> snapshots = new ConcurrentHashMap<>();
+            Set<Description> failedDescs = ConcurrentHashMap.newKeySet();
+            core.addListener(new RunListener() {
+                @Override
+                public void testStarted(Description description) {
+                    if (description.isTest()) {
+                        snapshots.put(description, StateSnapshot.capture());
+                    }
+                }
+
+                @Override
+                public void testFailure(Failure failure) {
+                    if (failure != null && failure.getDescription() != null) {
+                        failedDescs.add(failure.getDescription());
+                    }
+                }
+
+                @Override
+                public void testFinished(Description description) {
+                    StateSnapshot before = description.isTest() ? snapshots.remove(description) : null;
+                    if (before != null) {
+                        String diff = before.diff(StateSnapshot.capture());
+                        if (diff != null) {
+                            RewindScheduler sched = RewindScheduler.current();
+                            if (sched != null) {
+                                sched.recordStateLeak(description.getDisplayName(), diff);
+                            }
+                            if (!failedDescs.contains(description)) {
+                                leakFailure.compareAndSet(null, new AssertionError(
+                                        "State leak detected after " + description.getDisplayName() + ": " + diff));
+                            }
+                        }
+                    }
+                }
+            });
+        }
         Result result = core.run(request);
         if (result.getFailureCount() > 0) {
             throw result.getFailures().get(0).getException();
+        }
+        if (leakFailure.get() != null) {
+            throw leakFailure.get();
         }
         return result.getRunCount() > 0 || result.getIgnoreCount() > 0;
     }

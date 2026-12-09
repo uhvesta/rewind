@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import asyncio.base_events
 import base64
+import builtins
 import collections
 import concurrent.futures
 import concurrent.futures._base
 import concurrent.futures.thread
 import heapq
 import inspect
+import io
 import math
 import os
 import queue
@@ -20,6 +22,7 @@ import select
 import selectors
 import socket
 import subprocess
+import sys
 import sysconfig
 import threading
 import time
@@ -33,6 +36,48 @@ from .scheduler import ManagedThread, get_active_scheduler
 
 _PATCHED = False
 _IN_CREATE_CONNECTION: set[int] = set()
+_IN_HERMETIC_FS_HOOK: set[int] = set()
+_FS_INTERNAL_SKIP_PREFIXES = (
+    "importlib",
+    "_frozen_importlib",
+    "pkgutil",
+    "zipimport",
+    "_pytest",
+    "pytest",
+    "pluggy",
+)
+_FS_WRAPPER_MODULES = ("pathlib", "glob", "os", "posixpath", "ntpath", "genericpath")
+_HERMETIC_INTERNAL_SKIP_PREFIXES = (
+    "importlib",
+    "_frozen_importlib",
+    "zipimport",
+    "pkgutil",
+    "linecache",
+    "traceback",
+    "warnings",
+    "logging",
+    "_pytest",
+    "pytest",
+    "pluggy",
+    "zoneinfo",
+    "ssl",
+    "locale",
+    "encodings",
+    "site",
+    "sysconfig",
+)
+_HERMETIC_WRAPPER_MODULES = (
+    "pathlib",
+    "shutil",
+    "io",
+    "_io",
+    "codecs",
+    "json",
+    "os",
+    "posixpath",
+    "ntpath",
+    "genericpath",
+)
 _STDLIB_DIRS = tuple(
     os.path.abspath(p)
     for p in (sysconfig.get_path("stdlib"), sysconfig.get_path("platstdlib"))
@@ -869,15 +914,44 @@ def _rewind_perf_counter() -> float:
 def _rewind_time_ns() -> int:
     sched = get_active_scheduler()
     if sched is not None:
-        return sched.read_time_ns()
+        loc = _caller_loc(sched) if sched.clock_chaos else ""
+        return sched.read_time_ns(loc=loc)
     return _orig.orig_time_ns()
 
 
 def _rewind_time() -> float:
     sched = get_active_scheduler()
     if sched is not None:
-        return sched.read_time_ns() / 1_000_000_000.0
+        loc = _caller_loc(sched) if sched.clock_chaos else ""
+        return sched.read_time_ns(loc=loc) / 1_000_000_000.0
     return _orig.orig_time()
+
+
+def _rewind_localtime(secs: float | None = None) -> time.struct_time:
+    if secs is None:
+        sched = get_active_scheduler()
+        if sched is not None:
+            loc = _caller_loc(sched) if sched.clock_chaos else ""
+            return _orig.orig_localtime(sched.read_time_ns(loc=loc) / 1_000_000_000.0)
+    return _orig.orig_localtime(secs)
+
+
+def _rewind_gmtime(secs: float | None = None) -> time.struct_time:
+    if secs is None:
+        sched = get_active_scheduler()
+        if sched is not None:
+            loc = _caller_loc(sched) if sched.clock_chaos else ""
+            return _orig.orig_gmtime(sched.read_time_ns(loc=loc) / 1_000_000_000.0)
+    return _orig.orig_gmtime(secs)
+
+
+def _rewind_ctime(secs: float | None = None) -> str:
+    if secs is None:
+        sched = get_active_scheduler()
+        if sched is not None:
+            loc = _caller_loc(sched) if sched.clock_chaos else ""
+            return _orig.orig_ctime(sched.read_time_ns(loc=loc) / 1_000_000_000.0)
+    return _orig.orig_ctime(secs)
 
 
 # ----------------------------------------------------------------------
@@ -1068,6 +1142,15 @@ def _format_cmd(cmd_arg: Any) -> str:
     return str(cmd_arg)
 
 
+def _patched_socket_bind(self: Any, address: Any) -> Any:
+    sched = get_active_scheduler()
+    if sched is not None and sched.external_io_enabled:
+        host, port = _extract_host_port(address)
+        if isinstance(port, int) and not isinstance(port, bool) and port > 0:
+            sched.on_external_net_bind(host=host, port=port, loc=_external_caller_loc(sched))
+    return _orig.orig_socket_bind(self, address)
+
+
 def _patched_socket_connect(self: Any, address: Any) -> Any:
     sched = get_active_scheduler()
     if sched is None or not sched.external_io_enabled:
@@ -1163,11 +1246,36 @@ def _cooperative_socket_recv(self: Any, recv_fn: Callable[[], Any]) -> Any:
 
 
 def _patched_socket_recv(self: Any, bufsize: int, flags: int = 0) -> bytes:
-    return _cooperative_socket_recv(self, lambda: _orig.orig_socket_recv(self, bufsize, flags))
+    eff_bufsize = bufsize
+    sched = get_active_scheduler()
+    if (
+        sched is not None
+        and sched.inject_tcp_partial_read
+        and (self.type & socket.SOCK_STREAM) == socket.SOCK_STREAM
+        and self.type != socket.SOCK_DGRAM
+        and flags == 0
+        and bufsize > 1
+    ):
+        eff_bufsize = sched.next_tcp_partial_read_cap(bufsize, loc=_external_caller_loc(sched))
+    return _cooperative_socket_recv(self, lambda: _orig.orig_socket_recv(self, eff_bufsize, flags))
 
 
 def _patched_socket_recv_into(self: Any, buffer: Any, nbytes: int = 0, flags: int = 0) -> int:
-    return _cooperative_socket_recv(self, lambda: _orig.orig_socket_recv_into(self, buffer, nbytes, flags))
+    eff_nbytes = nbytes
+    sched = get_active_scheduler()
+    if (
+        sched is not None
+        and sched.inject_tcp_partial_read
+        and (self.type & socket.SOCK_STREAM) == socket.SOCK_STREAM
+        and self.type != socket.SOCK_DGRAM
+        and flags == 0
+    ):
+        req_n = nbytes if nbytes > 0 else memoryview(buffer).nbytes
+        if req_n > 1:
+            eff_nbytes = sched.next_tcp_partial_read_cap(req_n, loc=_external_caller_loc(sched))
+    return _cooperative_socket_recv(
+        self, lambda: _orig.orig_socket_recv_into(self, buffer, eff_nbytes, flags)
+    )
 
 
 def _patched_create_connection(
@@ -1199,18 +1307,250 @@ class _RewindPopen(_orig.orig_Popen):  # type: ignore[type-arg]
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self._child_created = False
         sched = get_active_scheduler()
-        if sched is None or not sched.external_io_enabled:
+        if sched is None or (not sched.external_io_enabled and not sched.detect_subprocess):
             super().__init__(*args, **kwargs)
             self._waitpid_lock = _orig.orig_Lock()
             return
         cmd_arg = args[0] if args else kwargs.get("args", "")
         cmd = _format_cmd(cmd_arg)
         loc = _external_caller_loc(sched)
-        sched.on_external_proc_spawn(cmd=cmd, loc=loc)
+        if sched.external_io_enabled:
+            sched.on_external_proc_spawn(cmd=cmd, loc=loc)
+        if sched.detect_subprocess and os.name == "posix":
+            has_pg_override = (
+                kwargs.get("process_group") is not None
+                or kwargs.get("start_new_session", False)
+                or kwargs.get("preexec_fn") is not None
+            )
+            if not has_pg_override:
+                if sys.version_info >= (3, 11):
+                    kwargs["process_group"] = 0
+                else:
+                    kwargs["preexec_fn"] = os.setpgrp
         super().__init__(*args, **kwargs)
         self._waitpid_lock = _orig.orig_Lock()
-        if sched.detect_external_io:
+        if sched.detect_external_io or sched.detect_subprocess:
             sched.register_spawned_process(self, cmd=cmd, loc=loc)
+
+
+# ----------------------------------------------------------------------
+# Deterministic Filesystem Ordering & Hermetic Filesystem Auditing
+# ----------------------------------------------------------------------
+
+
+def _is_module_in(mod_name: str, prefixes: tuple[str, ...]) -> bool:
+    for p in prefixes:
+        if mod_name == p or mod_name.startswith(p + "."):
+            return True
+    return False
+
+
+def _inspect_fs_caller(
+    sched: Any,
+    wrapper_modules: tuple[str, ...],
+    skip_prefixes: tuple[str, ...],
+    start_depth: int = 2,
+) -> tuple[bool, str]:
+    try:
+        frame: Any = sys._getframe(start_depth)
+    except Exception:
+        return False, ""
+    project_root = getattr(sched, "project_root", None)
+    while frame is not None:
+        fn = frame.f_code.co_filename
+        f_globals = frame.f_globals
+        mod_name = f_globals.get("__name__", "") if f_globals else ""
+        if "rewindpy" in fn or _is_module_in(mod_name, ("rewindpy",)):
+            frame = frame.f_back
+            continue
+        if _is_module_in(mod_name, wrapper_modules):
+            frame = frame.f_back
+            continue
+        if fn.startswith("<frozen importlib") or _is_module_in(mod_name, skip_prefixes):
+            return True, ""
+        return False, normalize_loc(fn, frame.f_lineno, project_root)
+    return False, ""
+
+
+class _RewindScandirIterator:
+    """Deterministic wrapper for os.scandir() iterator closing the underlying fd cleanly."""
+
+    def __init__(self, entries: list[Any]) -> None:
+        self._entries = entries
+        self._idx = 0
+        self._closed = False
+
+    def __iter__(self) -> _RewindScandirIterator:
+        return self
+
+    def __next__(self) -> Any:
+        if self._closed or self._idx >= len(self._entries):
+            raise StopIteration
+        entry = self._entries[self._idx]
+        self._idx += 1
+        return entry
+
+    def __enter__(self) -> _RewindScandirIterator:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._closed = True
+
+
+def _format_fs_path_for_event(path: Any) -> str:
+    if path is None:
+        return "."
+    if isinstance(path, bytes):
+        return os.fsdecode(path)
+    return str(path)
+
+
+def _patched_listdir(path: Any = None) -> list[Any]:
+    sched = get_active_scheduler()
+    if sched is None or not sched.listdir_shuffle or sched._should_bypass_sync():
+        return _orig.orig_listdir(path)
+    skip, loc = _inspect_fs_caller(sched, _FS_WRAPPER_MODULES, _FS_INTERNAL_SKIP_PREFIXES, start_depth=1)
+    if skip:
+        return _orig.orig_listdir(path)
+    entries = _orig.orig_listdir(path)
+    if len(entries) > 1:
+        entries.sort()
+        sched.shuffle_fs_entries(entries, _format_fs_path_for_event(path), loc=loc)
+    return entries
+
+
+def _patched_scandir(path: Any = None) -> Any:
+    sched = get_active_scheduler()
+    if sched is None or not sched.listdir_shuffle or sched._should_bypass_sync():
+        return _orig.orig_scandir(path)
+    skip, loc = _inspect_fs_caller(sched, _FS_WRAPPER_MODULES, _FS_INTERNAL_SKIP_PREFIXES, start_depth=1)
+    if skip:
+        return _orig.orig_scandir(path)
+    with _orig.orig_scandir(path) as it:
+        entries = list(it)
+    if len(entries) > 1:
+        entries.sort(key=lambda e: e.name)
+        sched.shuffle_fs_entries(entries, _format_fs_path_for_event(path), loc=loc)
+    return _RewindScandirIterator(entries)
+
+
+def _maybe_check_hermetic_fs(path: Any, op: str) -> None:
+    if isinstance(path, int):
+        return
+    sched = get_active_scheduler()
+    if sched is None or not sched.hermetic_fs_active or sched._should_bypass_sync():
+        return
+    ident = _orig.orig_get_ident()
+    if ident in _IN_HERMETIC_FS_HOOK:
+        return
+    _IN_HERMETIC_FS_HOOK.add(ident)
+    try:
+        skip, loc = _inspect_fs_caller(
+            sched, _HERMETIC_WRAPPER_MODULES, _HERMETIC_INTERNAL_SKIP_PREFIXES, start_depth=2
+        )
+        if skip:
+            return
+        sched.check_hermetic_fs(path, op=op, loc=loc)
+    finally:
+        _IN_HERMETIC_FS_HOOK.discard(ident)
+
+
+def _patched_builtins_open(
+    file: Any,
+    mode: str = "r",
+    buffering: int = -1,
+    encoding: str | None = None,
+    errors: str | None = None,
+    newline: str | None = None,
+    closefd: bool = True,
+    opener: Any = None,
+) -> Any:
+    op = "fs.write" if any(c in mode for c in ("w", "a", "x", "+")) else "fs.read"
+    _maybe_check_hermetic_fs(file, op)
+    return _orig.orig_builtins_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
+
+
+def _patched_io_open(
+    file: Any,
+    mode: str = "r",
+    buffering: int = -1,
+    encoding: str | None = None,
+    errors: str | None = None,
+    newline: str | None = None,
+    closefd: bool = True,
+    opener: Any = None,
+) -> Any:
+    op = "fs.write" if any(c in mode for c in ("w", "a", "x", "+")) else "fs.read"
+    _maybe_check_hermetic_fs(file, op)
+    return _orig.orig_io_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
+
+
+def _patched_os_open(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+    if not isinstance(path, int) and (dir_fd is None or os.path.isabs(path)):
+        write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+        op = "fs.write" if (flags & write_flags) else "fs.read"
+        _maybe_check_hermetic_fs(path, op)
+    return _orig.orig_os_open(path, flags, mode, dir_fd=dir_fd)
+
+
+def _patched_os_remove(path: Any, *, dir_fd: int | None = None) -> None:
+    if not isinstance(path, int) and (dir_fd is None or os.path.isabs(path)):
+        _maybe_check_hermetic_fs(path, "fs.delete")
+    _orig.orig_os_remove(path, dir_fd=dir_fd)
+
+
+def _patched_os_unlink(path: Any, *, dir_fd: int | None = None) -> None:
+    if not isinstance(path, int) and (dir_fd is None or os.path.isabs(path)):
+        _maybe_check_hermetic_fs(path, "fs.delete")
+    _orig.orig_os_unlink(path, dir_fd=dir_fd)
+
+
+def _patched_os_rmdir(path: Any, *, dir_fd: int | None = None) -> None:
+    if not isinstance(path, int) and (dir_fd is None or os.path.isabs(path)):
+        _maybe_check_hermetic_fs(path, "fs.delete")
+    _orig.orig_os_rmdir(path, dir_fd=dir_fd)
+
+
+def _patched_os_mkdir(path: Any, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+    if not isinstance(path, int) and (dir_fd is None or os.path.isabs(path)):
+        _maybe_check_hermetic_fs(path, "fs.mkdir")
+    _orig.orig_os_mkdir(path, mode, dir_fd=dir_fd)
+
+
+def _patched_os_makedirs(name: Any, mode: int = 0o777, exist_ok: bool = False) -> None:
+    _maybe_check_hermetic_fs(name, "fs.mkdir")
+    ident = _orig.orig_get_ident()
+    if ident in _IN_HERMETIC_FS_HOOK:
+        _orig.orig_os_makedirs(name, mode, exist_ok)
+        return
+    _IN_HERMETIC_FS_HOOK.add(ident)
+    try:
+        _orig.orig_os_makedirs(name, mode, exist_ok)
+    finally:
+        _IN_HERMETIC_FS_HOOK.discard(ident)
+
+
+def _patched_os_rename(
+    src: Any, dst: Any, *, src_dir_fd: int | None = None, dst_dir_fd: int | None = None
+) -> None:
+    if not isinstance(src, int) and (src_dir_fd is None or os.path.isabs(src)):
+        _maybe_check_hermetic_fs(src, "fs.write")
+    if not isinstance(dst, int) and (dst_dir_fd is None or os.path.isabs(dst)):
+        _maybe_check_hermetic_fs(dst, "fs.write")
+    _orig.orig_os_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+
+def _patched_os_replace(
+    src: Any, dst: Any, *, src_dir_fd: int | None = None, dst_dir_fd: int | None = None
+) -> None:
+    if not isinstance(src, int) and (src_dir_fd is None or os.path.isabs(src)):
+        _maybe_check_hermetic_fs(src, "fs.write")
+    if not isinstance(dst, int) and (dst_dir_fd is None or os.path.isabs(dst)):
+        _maybe_check_hermetic_fs(dst, "fs.write")
+    _orig.orig_os_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
 
 # ----------------------------------------------------------------------
@@ -1490,6 +1830,9 @@ def install_patches(
     time.perf_counter_ns = _rewind_perf_counter_ns
     time.time = _rewind_time
     time.time_ns = _rewind_time_ns
+    time.localtime = _rewind_localtime
+    time.gmtime = _rewind_gmtime
+    time.ctime = _rewind_ctime
 
     # random
     random.Random.__init__ = _patched_Random_init  # type: ignore[method-assign]
@@ -1507,12 +1850,27 @@ def install_patches(
     secrets.choice = _rewind_secrets_choice
 
     # socket & subprocess
+    socket.socket.bind = _patched_socket_bind  # type: ignore[method-assign]
     socket.socket.connect = _patched_socket_connect  # type: ignore[method-assign]
     socket.socket.accept = _patched_socket_accept  # type: ignore[method-assign]
     socket.socket.recv = _patched_socket_recv  # type: ignore[method-assign]
     socket.socket.recv_into = _patched_socket_recv_into  # type: ignore[method-assign]
     socket.create_connection = _patched_create_connection  # type: ignore[assignment]
     subprocess.Popen = _RewindPopen  # type: ignore[misc]
+
+    # filesystem ordering & hermetic filesystem auditing
+    os.listdir = _patched_listdir  # type: ignore[assignment]
+    os.scandir = _patched_scandir  # type: ignore[assignment]
+    builtins.open = _patched_builtins_open  # type: ignore[assignment]
+    io.open = _patched_io_open  # type: ignore[assignment]
+    os.open = _patched_os_open  # type: ignore[assignment]
+    os.remove = _patched_os_remove  # type: ignore[assignment]
+    os.unlink = _patched_os_unlink  # type: ignore[assignment]
+    os.rmdir = _patched_os_rmdir  # type: ignore[assignment]
+    os.mkdir = _patched_os_mkdir  # type: ignore[assignment]
+    os.makedirs = _patched_os_makedirs  # type: ignore[assignment]
+    os.rename = _patched_os_rename  # type: ignore[assignment]
+    os.replace = _patched_os_replace  # type: ignore[assignment]
 
     # os CPU count & select / selectors
     os.cpu_count = _rewind_cpu_count
@@ -1568,6 +1926,9 @@ def uninstall_patches() -> None:
     time.perf_counter_ns = _orig.orig_perf_counter_ns
     time.time = _orig.orig_time
     time.time_ns = _orig.orig_time_ns
+    time.localtime = _orig.orig_localtime
+    time.gmtime = _orig.orig_gmtime
+    time.ctime = _orig.orig_ctime
 
     # random
     random.Random.__init__ = _orig.orig_Random_init  # type: ignore[method-assign]
@@ -1584,12 +1945,27 @@ def uninstall_patches() -> None:
     secrets.choice = _orig.orig_secrets_choice
 
     # socket & subprocess
+    socket.socket.bind = _orig.orig_socket_bind  # type: ignore[method-assign]
     socket.socket.connect = _orig.orig_socket_connect  # type: ignore[method-assign]
     socket.socket.accept = _orig.orig_socket_accept  # type: ignore[method-assign]
     socket.socket.recv = _orig.orig_socket_recv  # type: ignore[method-assign]
     socket.socket.recv_into = _orig.orig_socket_recv_into  # type: ignore[method-assign]
     socket.create_connection = _orig.orig_create_connection  # type: ignore[assignment]
     subprocess.Popen = _orig.orig_Popen  # type: ignore[misc]
+
+    # filesystem ordering & hermetic filesystem auditing
+    os.listdir = _orig.orig_listdir  # type: ignore[assignment]
+    os.scandir = _orig.orig_scandir  # type: ignore[assignment]
+    builtins.open = _orig.orig_builtins_open  # type: ignore[assignment]
+    io.open = _orig.orig_io_open  # type: ignore[assignment]
+    os.open = _orig.orig_os_open  # type: ignore[assignment]
+    os.remove = _orig.orig_os_remove  # type: ignore[assignment]
+    os.unlink = _orig.orig_os_unlink  # type: ignore[assignment]
+    os.rmdir = _orig.orig_os_rmdir  # type: ignore[assignment]
+    os.mkdir = _orig.orig_os_mkdir  # type: ignore[assignment]
+    os.makedirs = _orig.orig_os_makedirs  # type: ignore[assignment]
+    os.rename = _orig.orig_os_rename  # type: ignore[assignment]
+    os.replace = _orig.orig_os_replace  # type: ignore[assignment]
 
     # os CPU count & select / selectors
     os.cpu_count = _orig.orig_cpu_count

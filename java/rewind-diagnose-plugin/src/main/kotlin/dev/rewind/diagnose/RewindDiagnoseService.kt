@@ -1,6 +1,7 @@
 package dev.rewind.diagnose
 
 import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.services.BuildService
 import org.gradle.api.services.BuildServiceParameters
@@ -9,12 +10,17 @@ import org.gradle.tooling.events.FinishEvent
 import org.gradle.tooling.events.OperationCompletionListener
 import org.gradle.tooling.events.task.TaskFailureResult
 import org.gradle.tooling.events.task.TaskFinishEvent
+import org.gradle.tooling.events.task.TaskOperationResult
+import org.gradle.tooling.events.task.TaskSkippedResult
+import org.gradle.tooling.events.task.TaskSuccessResult
 import java.io.File
 import java.util.concurrent.ConcurrentLinkedQueue
 
 /**
  * Zero-overhead BuildService that collects executed/failed tasks and failed tests,
- * emitting `build/reports/rewind/failure-report.json` only when a build fails.
+ * emitting `build/reports/rewind/failure-report.json` only when a build fails, and
+ * optionally emitting `build/reports/rewind/hermeticity-report.json` when passive
+ * cache or task-overlap auditing is opted in.
  */
 abstract class RewindDiagnoseService :
     BuildService<RewindDiagnoseService.Params>,
@@ -27,6 +33,14 @@ abstract class RewindDiagnoseService :
         val javaVersion: Property<String>
         val taskOrderSeed: Property<String>
         val rewindSeed: Property<String>
+        val auditCache: Property<Boolean>
+        val auditTaskOverlap: Property<Boolean>
+        val hermeticityOutputFile: RegularFileProperty
+        val staticOverlapFindingsJson: ListProperty<String>
+        val buildTasks: ListProperty<String>
+        val osName: Property<String>
+        val osArch: Property<String>
+        val skipHermeticityReport: Property<Boolean>
     }
 
     data class FailureDetail(
@@ -52,9 +66,18 @@ abstract class RewindDiagnoseService :
         internal val junitXmlDir: File? = null
     )
 
+    data class TaskAuditRecord(
+        val taskPath: String,
+        val outcome: String,
+        val durationMs: Long,
+        val isIncremental: Boolean,
+        val executionReasons: List<String>
+    )
+
     val executedTasks: ConcurrentLinkedQueue<String> = ConcurrentLinkedQueue()
     val failedTasks: ConcurrentLinkedQueue<FailedTaskRecord> = ConcurrentLinkedQueue()
     val failedTests: ConcurrentLinkedQueue<FailedTestRecord> = ConcurrentLinkedQueue()
+    val taskAuditRecords: ConcurrentLinkedQueue<TaskAuditRecord> = ConcurrentLinkedQueue()
 
     override fun onFinish(event: FinishEvent) {
         if (event is TaskFinishEvent) {
@@ -69,6 +92,71 @@ abstract class RewindDiagnoseService :
                         taskPath = taskPath,
                         durationMs = durationMs,
                         failures = failures
+                    )
+                )
+            }
+            val auditEnabled = parameters.auditCache.getOrElse(false) ||
+                parameters.auditTaskOverlap.getOrElse(false)
+            if (auditEnabled) {
+                recordTaskAudit(taskPath, result)
+            }
+        }
+    }
+
+    private fun recordTaskAudit(taskPath: String, result: TaskOperationResult) {
+        val durationMs = (result.endTime - result.startTime).coerceAtLeast(0L)
+        when (result) {
+            is TaskSuccessResult -> {
+                val outcome = when {
+                    result.isFromCache -> "FROM-CACHE"
+                    result.isUpToDate -> "UP-TO-DATE"
+                    else -> "EXECUTED"
+                }
+                val reasons = runCatching { result.executionReasons.orEmpty() }.getOrDefault(emptyList())
+                val incremental = runCatching { result.isIncremental }.getOrDefault(false)
+                taskAuditRecords.add(
+                    TaskAuditRecord(
+                        taskPath = taskPath,
+                        outcome = outcome,
+                        durationMs = durationMs,
+                        isIncremental = incremental,
+                        executionReasons = reasons
+                    )
+                )
+            }
+            is TaskFailureResult -> {
+                val reasons = runCatching { result.executionReasons.orEmpty() }.getOrDefault(emptyList())
+                val incremental = runCatching { result.isIncremental }.getOrDefault(false)
+                taskAuditRecords.add(
+                    TaskAuditRecord(
+                        taskPath = taskPath,
+                        outcome = "FAILED",
+                        durationMs = durationMs,
+                        isIncremental = incremental,
+                        executionReasons = reasons
+                    )
+                )
+            }
+            is TaskSkippedResult -> {
+                val skipOutcome = result.skipMessage.ifBlank { "SKIPPED" }
+                taskAuditRecords.add(
+                    TaskAuditRecord(
+                        taskPath = taskPath,
+                        outcome = skipOutcome,
+                        durationMs = durationMs,
+                        isIncremental = false,
+                        executionReasons = emptyList()
+                    )
+                )
+            }
+            else -> {
+                taskAuditRecords.add(
+                    TaskAuditRecord(
+                        taskPath = taskPath,
+                        outcome = "UNKNOWN",
+                        durationMs = durationMs,
+                        isIncremental = false,
+                        executionReasons = emptyList()
                     )
                 )
             }
@@ -100,6 +188,17 @@ abstract class RewindDiagnoseService :
     }
 
     override fun close() {
+        writeOrCleanFailureReport()
+
+        val auditCache = parameters.auditCache.getOrElse(false)
+        val auditTaskOverlap = parameters.auditTaskOverlap.getOrElse(false)
+        val skipHermeticity = parameters.skipHermeticityReport.getOrElse(false)
+        if ((auditCache || auditTaskOverlap) && !skipHermeticity) {
+            writeHermeticityReport(auditCache = auditCache, auditTaskOverlap = auditTaskOverlap)
+        }
+    }
+
+    private fun writeOrCleanFailureReport() {
         val out = parameters.outputFile.asFile.get()
         if (failedTasks.isEmpty() && failedTests.isEmpty()) {
             if (out.exists()) {
@@ -128,6 +227,39 @@ abstract class RewindDiagnoseService :
         out.parentFile?.mkdirs()
         out.writeText(json)
         System.err.println("[rewind-diagnose] Failure report: file://${out.absolutePath}")
+    }
+
+    private fun writeHermeticityReport(auditCache: Boolean, auditTaskOverlap: Boolean) {
+        val out = parameters.hermeticityOutputFile.asFile.orNull ?: return
+        val overlapJsonList = if (auditTaskOverlap) {
+            parameters.staticOverlapFindingsJson.orNull.orEmpty()
+        } else {
+            emptyList()
+        }
+        val auditList = taskAuditRecords.toList()
+        val cacheMissTasks = if (auditCache) {
+            auditList.filter { record ->
+                record.outcome == "EXECUTED" &&
+                    record.executionReasons.any { isCacheMissDiagnosticReason(it) }
+            }
+        } else {
+            emptyList()
+        }
+
+        val json = formatHermeticityReportJson(
+            gradleVersion = parameters.gradleVersion.orNull?.takeIf { it.isNotBlank() },
+            javaVersion = parameters.javaVersion.orNull?.takeIf { it.isNotBlank() },
+            osName = parameters.osName.orNull?.takeIf { it.isNotBlank() },
+            osArch = parameters.osArch.orNull?.takeIf { it.isNotBlank() },
+            buildTasks = parameters.buildTasks.orNull.orEmpty(),
+            taskOverlapJsonObjects = overlapJsonList,
+            auditRecords = auditList,
+            cacheMissTasks = cacheMissTasks
+        )
+
+        out.parentFile?.mkdirs()
+        out.writeText(json)
+        System.err.println("[rewind-diagnose] Hermeticity report: file://${out.absolutePath}")
     }
 
     private fun resolveJunitXmlPath(className: String?, junitXmlDir: File?): String? {
@@ -184,7 +316,131 @@ abstract class RewindDiagnoseService :
             return sb.toString()
         }
 
-        private fun appendStringArray(sb: StringBuilder, items: List<String>, indent: String) {
+        internal fun isCacheMissDiagnosticReason(reason: String): Boolean {
+            if (reason.isBlank()) return false
+            if (reason.contains("No history is available", ignoreCase = true)) return false
+            if (reason.contains("has not declared any outputs", ignoreCase = true)) return false
+            if (reason.contains("Task has failed previously", ignoreCase = true)) return false
+            return reason.contains("has changed", ignoreCase = true) ||
+                reason.contains("have changed", ignoreCase = true) ||
+                reason.contains("upToDateWhen is false", ignoreCase = true) ||
+                reason.contains("Caching has been disabled", ignoreCase = true) ||
+                reason.contains("has been removed", ignoreCase = true) ||
+                reason.contains("has been modified", ignoreCase = true) ||
+                reason.contains("has been added", ignoreCase = true) ||
+                reason.contains("was modified", ignoreCase = true)
+        }
+
+        internal fun formatHermeticityReportJson(
+            gradleVersion: String?,
+            javaVersion: String?,
+            osName: String?,
+            osArch: String?,
+            buildTasks: List<String>,
+            taskOverlapJsonObjects: List<String>,
+            auditRecords: List<TaskAuditRecord>,
+            cacheMissTasks: List<TaskAuditRecord>
+        ): String {
+            val executedCount = auditRecords.count { it.outcome == "EXECUTED" }
+            val upToDateCount = auditRecords.count { it.outcome == "UP-TO-DATE" }
+            val fromCacheCount = auditRecords.count { it.outcome == "FROM-CACHE" }
+            val failedCount = auditRecords.count { it.outcome == "FAILED" }
+            val skippedCount = auditRecords.size - executedCount - upToDateCount - fromCacheCount - failedCount
+
+            val taskOverlapsCount = taskOverlapJsonObjects.size
+            val cacheMissDiagnosticsCount = cacheMissTasks.size
+            val totalFindings = taskOverlapsCount + cacheMissDiagnosticsCount
+            val status = when {
+                failedCount > 0 -> "failed"
+                totalFindings == 0 -> "clean"
+                else -> "violations_found"
+            }
+
+            val sb = StringBuilder(1024)
+            sb.append("{\n")
+            sb.append("  \"schemaVersion\": \"rewind-hermeticity/v1\",\n")
+            sb.append("  \"status\": ").append(jsonStringOrNull(status)).append(",\n")
+            sb.append("  \"mode\": \"passive\",\n")
+            sb.append("  \"gradleVersion\": ").append(jsonStringOrNull(gradleVersion)).append(",\n")
+            sb.append("  \"javaVersion\": ").append(jsonStringOrNull(javaVersion)).append(",\n")
+            sb.append("  \"osName\": ").append(jsonStringOrNull(osName)).append(",\n")
+            sb.append("  \"osArch\": ").append(jsonStringOrNull(osArch)).append(",\n")
+            sb.append("  \"buildTasks\": ")
+            appendStringArray(sb, buildTasks, indent = "  ")
+            sb.append(",\n")
+            sb.append("  \"summary\": {\n")
+            sb.append("    \"totalFindings\": ").append(totalFindings).append(",\n")
+            sb.append("    \"taskOverlaps\": ").append(taskOverlapsCount).append(",\n")
+            sb.append("    \"undeclaredOutputs\": 0,\n")
+            sb.append("    \"cachePoisoningRisks\": 0,\n")
+            sb.append("    \"cacheMissDiagnostics\": ").append(cacheMissDiagnosticsCount).append(",\n")
+            sb.append("    \"nonReproducibleArtifacts\": 0,\n")
+            sb.append("    \"orderDependentFailures\": 0\n")
+            sb.append("  },\n")
+            sb.append("  \"taskOverlaps\": ")
+            appendRawJsonObjectsArray(sb, taskOverlapJsonObjects)
+            sb.append(",\n")
+            sb.append("  \"undeclaredOutputs\": [],\n")
+            sb.append("  \"cachePoisoningRisks\": [],\n")
+            sb.append("  \"cacheAudit\": {\n")
+            sb.append("    \"executedCount\": ").append(executedCount).append(",\n")
+            sb.append("    \"upToDateCount\": ").append(upToDateCount).append(",\n")
+            sb.append("    \"fromCacheCount\": ").append(fromCacheCount).append(",\n")
+            sb.append("    \"skippedCount\": ").append(skippedCount).append(",\n")
+            sb.append("    \"failedCount\": ").append(failedCount).append(",\n")
+            sb.append("    \"notUpToDateOnRerun\": ")
+            appendTaskAuditArray(sb, cacheMissTasks, indent = "    ")
+            sb.append(",\n")
+            sb.append("    \"cacheMissDiagnostics\": ")
+            appendTaskAuditArray(sb, cacheMissTasks, indent = "    ")
+            sb.append(",\n")
+            sb.append("    \"tasks\": ")
+            appendTaskAuditArray(sb, auditRecords, indent = "    ")
+            sb.append("\n  },\n")
+            sb.append("  \"nonReproducibleArtifacts\": [],\n")
+            sb.append("  \"orderDependentFailures\": null\n")
+            sb.append("}\n")
+            return sb.toString()
+        }
+
+        private fun appendRawJsonObjectsArray(sb: StringBuilder, items: List<String>) {
+            if (items.isEmpty()) {
+                sb.append("[]")
+                return
+            }
+            sb.append("[\n")
+            items.forEachIndexed { idx, rawJson ->
+                val indented = rawJson.trim().lines().joinToString("\n") { "    $it" }
+                sb.append(indented)
+                if (idx + 1 < items.size) sb.append(",")
+                sb.append("\n")
+            }
+            sb.append("  ]")
+        }
+
+        private fun appendTaskAuditArray(sb: StringBuilder, records: List<TaskAuditRecord>, indent: String) {
+            if (records.isEmpty()) {
+                sb.append("[]")
+                return
+            }
+            val inner = "$indent  "
+            sb.append("[\n")
+            records.forEachIndexed { idx, record ->
+                sb.append(inner).append("{\n")
+                sb.append(inner).append("  \"taskPath\": ").append(jsonStringOrNull(record.taskPath)).append(",\n")
+                sb.append(inner).append("  \"outcome\": ").append(jsonStringOrNull(record.outcome)).append(",\n")
+                sb.append(inner).append("  \"durationMs\": ").append(record.durationMs).append(",\n")
+                sb.append(inner).append("  \"isIncremental\": ").append(record.isIncremental).append(",\n")
+                sb.append(inner).append("  \"executionReasons\": ")
+                appendStringArray(sb, record.executionReasons, indent = "$inner  ")
+                sb.append("\n").append(inner).append("}")
+                if (idx + 1 < records.size) sb.append(",")
+                sb.append("\n")
+            }
+            sb.append(indent).append("]")
+        }
+
+        internal fun appendStringArray(sb: StringBuilder, items: List<String>, indent: String) {
             if (items.isEmpty()) {
                 sb.append("[]")
                 return

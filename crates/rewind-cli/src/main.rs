@@ -1,7 +1,11 @@
+mod bisect_diff;
 mod commands;
 mod pointers;
 mod skills;
 
+use bisect_diff::{
+    handle_bisect_order, handle_diff_artifacts, BisectOrderArgs, DiffArtifactsArgs,
+};
 use clap::{Parser, Subcommand};
 use commands::{
     handle_check_build, handle_check_unified, handle_diagnose, handle_events_unified,
@@ -26,8 +30,10 @@ Explicit Runtime Namespaces:
   rewind jvm <check|replay|fork|where|events|ls> ...
   rewind py  <check|replay|fork|where|events|ls> ...
 
-Gradle & Human-Only Setup:
+Gradle, Order Bisection & Artifact Diffs:
   rewind check-build -- <tasks...>            Detect flaky Gradle task-order dependencies
+  rewind bisect-order -- <tests...>           Delta-debug test-order pollution into minimal pair
+  rewind diff-artifacts <pathA> <pathB>       Diff ZIP/JAR/WHL archives, files, or directories
   rewind install-gradle                       Extract Gradle plugin JARs & init scripts to ~/.rewind
   rewind install-skills [--target all|...]    Interactive terminal-only plugin & skill installer
   rewind uninstall-plugin [--target all|...]  Interactive terminal-only plugin uninstaller";
@@ -94,6 +100,20 @@ Examples:
   rewind check-build --dir examples/jvm-gradle-project --seeds 10 -- :sub-a:gen :sub-b:use")]
     CheckBuild(CheckBuildArgs),
 
+    /// Delta-debug test-order pollution into a minimal `(polluter, victim)` pair.
+    #[command(after_help = "\
+Examples:
+  rewind bisect-order -- test_a test_b test_c
+  rewind bisect-order --runtime jvm --junit --victim com.example.T#victim -- com.example.T#p1 com.example.T#victim")]
+    BisectOrder(BisectOrderArgs),
+
+    /// Compare two build artifacts (ZIP/JAR/WHL archives, files, or directories) deterministically.
+    #[command(after_help = "\
+Examples:
+  rewind diff-artifacts build/libs/a.jar build/libs/b.jar
+  rewind diff-artifacts dist/run1 dist/run2 --json")]
+    DiffArtifacts(DiffArtifactsArgs),
+
     /// List recorded runs across `.rewind-rt/runs`, `.rewind/runs`, and `build/reports/rewind/runs`.
     #[command(after_help = "\
 Examples:
@@ -153,6 +173,8 @@ fn dispatch(cli: RewindUnifiedCli) -> anyhow::Result<i32> {
         RewindCommand::Replay(args) => handle_replay_unified(&args),
         RewindCommand::Fork(args) => handle_fork_unified(&args),
         RewindCommand::CheckBuild(args) => handle_check_build(&args),
+        RewindCommand::BisectOrder(args) => handle_bisect_order(&args),
+        RewindCommand::DiffArtifacts(args) => handle_diff_artifacts(&args),
         RewindCommand::Ls(args) => handle_ls_unified(&args),
         RewindCommand::Jvm(args) => handle_jvm_namespace(&args),
         RewindCommand::Py(args) => handle_py_namespace(&args),
@@ -255,5 +277,36 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(p6.command, RewindCommand::UninstallPlugin(_)));
+
+        let p7 = RewindUnifiedCli::try_parse_from([
+            "rewind",
+            "bisect-order",
+            "--runtime",
+            "python",
+            "--test-order-seed",
+            "42",
+            "--victim",
+            "test_victim",
+            "--clock-chaos",
+            "--max-runs",
+            "25",
+            "--",
+            "test_a",
+            "test_victim",
+        ])
+        .unwrap();
+        assert!(matches!(p7.command, RewindCommand::BisectOrder(_)));
+
+        let p8 = RewindUnifiedCli::try_parse_from([
+            "rewind",
+            "diff-artifacts",
+            "a.jar",
+            "b.jar",
+            "--max-entries",
+            "20",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(p8.command, RewindCommand::DiffArtifacts(_)));
     }
 }

@@ -422,8 +422,9 @@ impl RunStore {
 mod tests {
     use super::*;
     use crate::schema::{
-    RunStatus, RuntimeKind, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
-};
+        PerturbationConfig, RunStatus, RuntimeKind, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE,
+        DEFAULT_VIRTUAL_CPUS,
+    };
     use tempfile::tempdir;
 
     fn dummy_record(run_id: &str, status: RunStatus) -> RunRecord {
@@ -458,6 +459,7 @@ mod tests {
             virtual_cpus: DEFAULT_VIRTUAL_CPUS,
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
         }
     }
 

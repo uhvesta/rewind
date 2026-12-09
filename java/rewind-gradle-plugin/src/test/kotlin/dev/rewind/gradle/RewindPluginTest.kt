@@ -4,13 +4,19 @@ import org.gradle.testfixtures.ProjectBuilder
 import org.gradle.testkit.runner.GradleRunner
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.nio.charset.StandardCharsets
+import java.nio.file.attribute.FileTime
 import java.util.jar.JarEntry
 import java.util.jar.JarFile
 import java.util.jar.JarOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 class RewindPluginTest {
 
@@ -18,16 +24,31 @@ class RewindPluginTest {
         val pluginClasspath = GradleRunner.create().withPluginClasspath().pluginClasspath
         JarOutputStream(target.outputStream()).use { jarOut ->
             val seen = HashSet<String>()
+            // Write a clean, unsealed manifest first so no upstream manifest/signature entries leak in
+            if (seen.add("META-INF/MANIFEST.MF")) {
+                jarOut.putNextEntry(JarEntry("META-INF/MANIFEST.MF"))
+                jarOut.write("Manifest-Version: 1.0\n".toByteArray(StandardCharsets.UTF_8))
+                jarOut.closeEntry()
+            }
+
+            fun copyDirectoryEntries(dir: File) {
+                if (!dir.isDirectory) return
+                dir.walkTopDown().filter { it.isFile }.forEach { file ->
+                    val relPath = file.relativeTo(dir).invariantSeparatorsPath
+                    if (relPath.equals("META-INF/MANIFEST.MF", ignoreCase = true)) {
+                        return@forEach
+                    }
+                    if (seen.add(relPath)) {
+                        jarOut.putNextEntry(JarEntry(relPath))
+                        file.inputStream().use { it.copyTo(jarOut) }
+                        jarOut.closeEntry()
+                    }
+                }
+            }
+
             for (entry in pluginClasspath) {
                 if (entry.isDirectory) {
-                    entry.walkTopDown().filter { it.isFile }.forEach { file ->
-                        val relPath = file.relativeTo(entry).invariantSeparatorsPath
-                        if (seen.add(relPath)) {
-                            jarOut.putNextEntry(JarEntry(relPath))
-                            file.inputStream().use { it.copyTo(jarOut) }
-                            jarOut.closeEntry()
-                        }
-                    }
+                    copyDirectoryEntries(entry)
                 } else if (entry.isFile && entry.name.endsWith(".jar")) {
                     JarFile(entry).use { srcJar ->
                         val entries = srcJar.entries()
@@ -35,8 +56,18 @@ class RewindPluginTest {
                             val srcEntry = entries.nextElement()
                             val name = srcEntry.name
                             if (srcEntry.isDirectory) continue
-                            if (name.startsWith("META-INF/")
-                                && (name.endsWith(".SF") || name.endsWith(".DSA") || name.endsWith(".RSA"))
+                            val upper = name.uppercase(java.util.Locale.ROOT)
+                            if (upper == "META-INF/MANIFEST.MF" ||
+                                upper == "META-INF/INDEX.LIST" ||
+                                upper == "MODULE-INFO.CLASS" ||
+                                upper.endsWith("/MODULE-INFO.CLASS") ||
+                                (upper.startsWith("META-INF/") && (
+                                    upper.endsWith(".SF") ||
+                                        upper.endsWith(".DSA") ||
+                                        upper.endsWith(".RSA") ||
+                                        upper.endsWith(".EC") ||
+                                        upper.startsWith("META-INF/SIG-")
+                                    ))
                             ) {
                                 continue
                             }
@@ -48,6 +79,25 @@ class RewindPluginTest {
                         }
                     }
                 }
+            }
+
+            val descriptorPath = "META-INF/gradle-plugins/dev.rewind.jvm.properties"
+            if (seen.add(descriptorPath)) {
+                jarOut.putNextEntry(JarEntry(descriptorPath))
+                val descriptorFile = File("build/pluginDescriptors/dev.rewind.jvm.properties")
+                if (descriptorFile.isFile) {
+                    descriptorFile.inputStream().use { it.copyTo(jarOut) }
+                } else {
+                    jarOut.write("implementation-class=dev.rewind.gradle.RewindPlugin\n".toByteArray(StandardCharsets.UTF_8))
+                }
+                jarOut.closeEntry()
+            }
+
+            if ("dev/rewind/gradle/RewindPlugin.class" !in seen) {
+                copyDirectoryEntries(File("build/classes/kotlin/main"))
+            }
+            check("dev/rewind/gradle/RewindPlugin.class" in seen) {
+                "Incomplete plugin JAR built at ${target.absolutePath}: missing dev/rewind/gradle/RewindPlugin.class (classpath=$pluginClasspath)"
             }
         }
         return target
@@ -805,10 +855,10 @@ class RewindPluginTest {
                 implementation(project(":lib"))
             }
             tasks.register("verifySubprojectConfigured") {
-                val hasRewind = providers.provider { plugins.hasPlugin("dev.rewind.jvm") }
+                val hasRewind = plugins.hasPlugin("dev.rewind.jvm")
                 val testJvmArgs = tasks.test.map { it.allJvmArgs.joinToString("|") }
                 doLast {
-                    println("APP_HAS_REWIND=" + hasRewind.get())
+                    println("APP_HAS_REWIND=" + hasRewind)
                     println("APP_TEST_JVM_ARGS=" + testJvmArgs.get())
                 }
             }
@@ -1504,5 +1554,638 @@ class RewindPluginTest {
         assertTrue(result.output.contains("-Drewind.granularity=sync"), result.output)
         assertTrue(result.output.contains("-Drewind.recordEvents=onFailure"), result.output)
         assertTrue(result.output.contains("-Drewind.seed=0"), result.output)
+    }
+
+    private fun writeJarWithEntries(
+        target: File,
+        entries: List<Triple<String, ByteArray, Pair<Long, ByteArray?>>>
+    ) {
+        target.parentFile.mkdirs()
+        ZipOutputStream(target.outputStream()).use { zos ->
+            for ((name, bytes, meta) in entries) {
+                val (timeMillis, extra) = meta
+                val entry = ZipEntry(name)
+                entry.lastModifiedTime = FileTime.fromMillis(timeMillis)
+                if (extra != null) {
+                    entry.extra = extra
+                }
+                zos.putNextEntry(entry)
+                zos.write(bytes)
+                zos.closeEntry()
+            }
+        }
+    }
+
+    private fun prepareInitAndPluginJar(tempDir: File): Pair<File, File> {
+        val initScriptText = checkNotNull(
+            javaClass.classLoader.getResource("rewind-init.gradle.kts")
+        ) { "rewind-init.gradle.kts resource missing" }.readText()
+        val initScriptFile = File(tempDir, "rewind-init.gradle.kts").apply {
+            writeText(initScriptText)
+        }
+        val pluginJar = buildPluginJar(File(tempDir, "rewind-gradle-plugin.jar"))
+        return initScriptFile to pluginJar
+    }
+
+    @Test
+    fun `RewindArtifactAuditor detects reproducible, timestamp, order, combined, extra, and text diffs`(@TempDir tempDir: File) {
+        val fixedTime = 1_700_000_000_000L
+        val otherTime = 1_700_000_120_000L
+        val manifestV1 = "Manifest-Version: 1.0\nBuilt-By: alice\n".toByteArray(StandardCharsets.UTF_8)
+        val manifestV2 = "Manifest-Version: 1.0\nBuilt-By: bob\n".toByteArray(StandardCharsets.UTF_8)
+        val propsBytes = "version=1.0.0\n".toByteArray(StandardCharsets.UTF_8)
+        val classBytes = byteArrayOf(0xCA.toByte(), 0xFE.toByte(), 0xBA.toByte(), 0xBE.toByte(), 1, 2, 3, 4)
+
+        // 1. Identical reproducible JARs -> null (0 diffs)
+        val jarReproA = File(tempDir, "repro-a.jar")
+        val jarReproB = File(tempDir, "repro-b.jar")
+        writeJarWithEntries(
+            jarReproA,
+            listOf(
+                Triple("META-INF/MANIFEST.MF", manifestV1, fixedTime to null),
+                Triple("app.properties", propsBytes, fixedTime to null),
+                Triple("pkg/Main.class", classBytes, fixedTime to null)
+            )
+        )
+        writeJarWithEntries(
+            jarReproB,
+            listOf(
+                Triple("META-INF/MANIFEST.MF", manifestV1, fixedTime to null),
+                Triple("app.properties", propsBytes, fixedTime to null),
+                Triple("pkg/Main.class", classBytes, fixedTime to null)
+            )
+        )
+        assertNull(
+            RewindArtifactAuditor.diffArtifacts(
+                jarReproA, jarReproB, "build/libs/app.jar", ":jar", "run-0", "run-1"
+            )
+        )
+
+        // 2. Timestamp + 0x5455 Info-ZIP extended timestamp extra field difference ONLY
+        val extTsA = byteArrayOf(
+            0x55, 0x54, 0x05, 0x00, 0x01,
+            0x10, 0x20, 0x30, 0x40
+        )
+        val extTsB = byteArrayOf(
+            0x55, 0x54, 0x05, 0x00, 0x01,
+            0x50, 0x60, 0x70, 0x71
+        )
+        val jarTsA = File(tempDir, "ts-a.jar")
+        val jarTsB = File(tempDir, "ts-b.jar")
+        writeJarWithEntries(
+            jarTsA,
+            listOf(
+                Triple("META-INF/MANIFEST.MF", manifestV1, fixedTime to extTsA),
+                Triple("pkg/Main.class", classBytes, fixedTime to null)
+            )
+        )
+        writeJarWithEntries(
+            jarTsB,
+            listOf(
+                Triple("META-INF/MANIFEST.MF", manifestV1, otherTime to extTsB),
+                Triple("pkg/Main.class", classBytes, otherTime to null)
+            )
+        )
+        val tsReport = RewindArtifactAuditor.diffArtifacts(
+            jarTsA, jarTsB, "build/libs/app.jar", ":jar", "run-0", "run-1"
+        )
+        assertNotNull(tsReport)
+        assertEquals(listOf("timestamp_difference"), tsReport!!.summaryKinds)
+        assertTrue(tsReport.remediation.contains("isPreserveFileTimestamps = false"))
+
+        // 3. Entry order difference only
+        val jarOrderB = File(tempDir, "order-b.jar")
+        writeJarWithEntries(
+            jarOrderB,
+            listOf(
+                Triple("pkg/Main.class", classBytes, fixedTime to null),
+                Triple("app.properties", propsBytes, fixedTime to null),
+                Triple("META-INF/MANIFEST.MF", manifestV1, fixedTime to null)
+            )
+        )
+        val orderReport = RewindArtifactAuditor.diffArtifacts(
+            jarReproA, jarOrderB, "build/libs/app.jar", ":jar", "run-0", "run-1"
+        )
+        assertNotNull(orderReport)
+        assertEquals(listOf("entry_order_difference"), orderReport!!.summaryKinds)
+        assertTrue(orderReport.remediation.contains("isReproducibleFileOrder = true"))
+
+        // 4. Adding 1 extra entry at index 0 must emit ONLY extra_entry (no false entry_order_difference!)
+        val jarExtra = File(tempDir, "extra.jar")
+        writeJarWithEntries(
+            jarExtra,
+            listOf(
+                Triple("EXTRA.txt", "extra\n".toByteArray(StandardCharsets.UTF_8), fixedTime to null),
+                Triple("META-INF/MANIFEST.MF", manifestV1, fixedTime to null),
+                Triple("app.properties", propsBytes, fixedTime to null),
+                Triple("pkg/Main.class", classBytes, fixedTime to null)
+            )
+        )
+        val extraReport = RewindArtifactAuditor.diffArtifacts(
+            jarReproA, jarExtra, "build/libs/app.jar", ":jar", "run-0", "run-1"
+        )
+        assertNotNull(extraReport)
+        assertEquals(listOf("extra_entry"), extraReport!!.summaryKinds)
+
+        // 5. Combined timestamp AND entry order difference preserves BOTH
+        val jarBoth = File(tempDir, "both.jar")
+        writeJarWithEntries(
+            jarBoth,
+            listOf(
+                Triple("pkg/Main.class", classBytes, otherTime to null),
+                Triple("app.properties", propsBytes, otherTime to null),
+                Triple("META-INF/MANIFEST.MF", manifestV1, otherTime to null)
+            )
+        )
+        val bothReport = RewindArtifactAuditor.diffArtifacts(
+            jarReproA, jarBoth, "build/libs/app.jar", ":jar", "run-0", "run-1"
+        )
+        assertNotNull(bothReport)
+        assertTrue("timestamp_difference" in bothReport!!.summaryKinds, "${bothReport.summaryKinds}")
+        assertTrue("entry_order_difference" in bothReport.summaryKinds, "${bothReport.summaryKinds}")
+
+        // 6. Text content difference reports 1-based line diff detail
+        val jarTextB = File(tempDir, "text-b.jar")
+        writeJarWithEntries(
+            jarTextB,
+            listOf(
+                Triple("META-INF/MANIFEST.MF", manifestV2, fixedTime to null),
+                Triple("app.properties", propsBytes, fixedTime to null),
+                Triple("pkg/Main.class", classBytes, fixedTime to null)
+            )
+        )
+        val textReport = RewindArtifactAuditor.diffArtifacts(
+            jarReproA, jarTextB, "build/libs/app.jar", ":jar", "run-0", "run-1"
+        )
+        assertNotNull(textReport)
+        assertEquals(listOf("content_difference"), textReport!!.summaryKinds)
+        val diffDetail = textReport.entryDiffs.first().detail
+        assertTrue(diffDetail.contains("line 2"), "Expected line 2 in $diffDetail")
+        assertTrue(diffDetail.contains("alice") && diffDetail.contains("bob"), "Expected snippet in $diffDetail")
+    }
+
+    @Test
+    fun `RewindJson and analyzeTaskGraphOverlaps handle sibling paths, shouldRunAfter, and all overlap kinds`(@TempDir tempDir: File) {
+        val sampleJson = RewindJson.write(
+            linkedMapOf(
+                "schemaVersion" to RewindHermeticityAuditor.SCHEMA_VERSION,
+                "count" to 3,
+                "flag" to true,
+                "items" to listOf("a", "b\"c\nd"),
+                "nested" to linkedMapOf("k" to null)
+            )
+        )
+        val parsed = RewindJson.asObject(RewindJson.parse(sampleJson))
+        assertEquals(RewindHermeticityAuditor.SCHEMA_VERSION, RewindJson.asString(parsed["schemaVersion"]))
+        assertEquals(3, RewindJson.asInt(parsed["count"]))
+        assertTrue(RewindJson.asBoolean(parsed["flag"]))
+        assertEquals(listOf("a", "b\"c\nd"), RewindJson.asStringList(parsed["items"]))
+
+        val project = ProjectBuilder.builder().withProjectDir(tempDir).build()
+        val fooFile = File(tempDir, "build/foo")
+        val foobarFile = File(tempDir, "build/foobar")
+        val sharedOut = File(tempDir, "build/shared")
+        val selfDir = File(tempDir, "build/self").apply { mkdirs(); File(this, "data.txt").writeText("self") }
+        val unorderedDir = File(tempDir, "build/unordered").apply { mkdirs(); File(this, "data.txt").writeText("unord") }
+        val invertedDir = File(tempDir, "build/inverted").apply { mkdirs(); File(this, "data.txt").writeText("inv") }
+
+        val tSiblingA = project.tasks.register("siblingA") {
+            outputs.file(fooFile)
+            doLast {}
+        }.get()
+        val tSiblingB = project.tasks.register("siblingB") {
+            inputs.file(foobarFile)
+            doLast {}
+        }.get()
+
+        val tSelf = project.tasks.register("selfOverlap") {
+            inputs.dir(selfDir)
+            outputs.dir(selfDir)
+            doLast {}
+        }.get()
+
+        val tWrite1 = project.tasks.register("writeOne") {
+            outputs.dir(sharedOut)
+            doLast {}
+        }.get()
+        val tWrite2 = project.tasks.register("writeTwo") {
+            outputs.dir(File(sharedOut, "sub/out.txt"))
+            doLast {}
+        }.get()
+
+        val tUnorderedWriter = project.tasks.register("unorderedWriter") {
+            outputs.dir(unorderedDir)
+            doLast {}
+        }.get()
+        val tUnorderedReader = project.tasks.register("unorderedReader") {
+            inputs.dir(unorderedDir)
+            shouldRunAfter(tUnorderedWriter) // shouldRunAfter must NOT suppress overlap!
+            doLast {}
+        }.get()
+
+        val tInvertedReader = project.tasks.register("invertedReader") {
+            inputs.dir(invertedDir)
+            doLast {}
+        }.get()
+        val tInvertedWriter = project.tasks.register("invertedWriter") {
+            outputs.dir(invertedDir)
+            mustRunAfter(tInvertedReader) // inverted: reader must run before writer!
+            doLast {}
+        }.get()
+
+        val overlaps = RewindHermeticityAuditor.analyzeTaskGraphOverlaps(
+            tasks = listOf(
+                tSiblingA, tSiblingB, tSelf, tWrite1, tWrite2,
+                tUnorderedWriter, tUnorderedReader, tInvertedReader, tInvertedWriter
+            ),
+            rootDir = tempDir
+        )
+
+        assertFalse(overlaps.any { it.taskA == ":siblingA" || it.taskB == ":siblingA" })
+        assertTrue(overlaps.any { it.kind == "self_read_write_overlap" && it.taskA == ":selfOverlap" })
+        assertTrue(overlaps.any { it.kind == "write_write_overlap" && it.taskA == ":writeOne" && it.taskB == ":writeTwo" })
+        assertTrue(overlaps.any { it.kind == "read_write_unordered_overlap" && it.taskA == ":unorderedReader" && it.taskB == ":unorderedWriter" })
+        assertTrue(overlaps.any { it.kind == "read_before_write_overlap" && it.taskA == ":invertedReader" && it.taskB == ":invertedWriter" })
+    }
+
+    @Test
+    fun `rewindAuditBuild passes cleanly with zero false positives on hermetic java project`(@TempDir tempDir: File) {
+        val (initScriptFile, pluginJar) = prepareInitAndPluginJar(tempDir)
+        val projectDir = File(tempDir, "clean-java").apply { mkdirs() }
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"clean-java\"\n")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+            }
+            tasks.withType<AbstractArchiveTask>().configureEach {
+                isPreserveFileTimestamps = false
+                isReproducibleFileOrder = true
+            }
+            """.trimIndent()
+        )
+        File(projectDir, "src/main/java/demo/Hello.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package demo;
+                public class Hello {
+                    public static String greet() { return "hello"; }
+                }
+                """.trimIndent()
+            )
+        }
+        File(projectDir, "src/main/resources/app.properties").apply {
+            parentFile.mkdirs()
+            writeText("app.name=clean-java\n")
+        }
+
+        val runner = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withArguments(
+                "rewindAuditBuild",
+                "-I", initScriptFile.absolutePath,
+                "-Drewind.pluginJar=${pluginJar.absolutePath}",
+                "-Prewind.seeds=3",
+                "-Dorg.gradle.daemon=false"
+            )
+        val reportFile = File(projectDir, "build/reports/rewind/hermeticity-report.json")
+        val result = try {
+            runner.build()
+        } catch (e: Throwable) {
+            val reportDump = if (reportFile.isFile) reportFile.readText() else "<missing>"
+            throw AssertionError("rewindAuditBuild failed on clean project. Report:\n$reportDump", e)
+        }
+        assertTrue(reportFile.isFile, "Expected hermeticity-report.json:\n${result.output}")
+        val report = RewindJson.asObject(RewindJson.parse(reportFile.readText()))
+        assertEquals("rewind-hermeticity/v1", RewindJson.asString(report["schemaVersion"]))
+        assertEquals("audit_build", RewindJson.asString(report["mode"]))
+        assertEquals("clean", RewindJson.asString(report["status"]), reportFile.readText())
+        assertEquals(0, RewindJson.asInt(report["totalFindings"]), reportFile.readText())
+    }
+
+    @Test
+    fun `rewindAuditBuild catches undeclared I O, foreign output poisoning, volatile inputs, cache misses, and non-reproducible JARs`(@TempDir tempDir: File) {
+        val (initScriptFile, pluginJar) = prepareInitAndPluginJar(tempDir)
+        val projectDir = File(tempDir, "dirty-build").apply { mkdirs() }
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"dirty-build\"\n")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            import java.util.UUID
+
+            plugins {
+                java
+            }
+
+            // Undeclared writer + reader
+            val undeclaredWriter by tasks.registering {
+                doLast {
+                    val out = project.layout.buildDirectory.file("undeclared/secret.txt").get().asFile
+                    out.parentFile.mkdirs()
+                    out.writeText("secret-value\n")
+                }
+            }
+            val undeclaredReader by tasks.registering {
+                mustRunAfter(undeclaredWriter)
+                val secretIn = project.layout.buildDirectory.file("undeclared/secret.txt")
+                val readerOut = project.layout.buildDirectory.file("reader/copied.txt")
+                inputs.file(secretIn).optional()
+                outputs.file(readerOut)
+                doLast {
+                    val dest = readerOut.get().asFile
+                    dest.parentFile.mkdirs()
+                    val src = secretIn.get().asFile
+                    dest.writeText(if (src.isFile) src.readText() else "missing")
+                }
+            }
+
+            // Preexisting foreign output inside another task's @OutputDirectory
+            val foreignDropper by tasks.registering {
+                val dropFile = project.layout.buildDirectory.file("sharedOut/foreign.txt")
+                outputs.file(dropFile)
+                doLast {
+                    val f = dropFile.get().asFile
+                    f.parentFile.mkdirs()
+                    f.writeText("foreign-poison\n")
+                }
+            }
+            val sharedConsumer by tasks.registering {
+                dependsOn(foreignDropper)
+                val outDir = project.layout.buildDirectory.dir("sharedOut")
+                outputs.dir(outDir)
+                doLast {
+                    val f = outDir.get().file("mine.txt").asFile
+                    f.parentFile.mkdirs()
+                    f.writeText("mine\n")
+                }
+            }
+
+            // Volatile @Input property + upToDateWhen { false }
+            val volatileTask by tasks.registering {
+                val stampProp = System.nanoTime().toString()
+                inputs.property("buildNonce", stampProp)
+                outputs.upToDateWhen { false }
+                val outFile = project.layout.buildDirectory.file("volatile/out.txt")
+                outputs.file(outFile)
+                doLast {
+                    val f = outFile.get().asFile
+                    f.parentFile.mkdirs()
+                    f.writeText("stable-content\n")
+                }
+            }
+
+            // Non-deterministic output with identical inputs
+            val nondetTask by tasks.registering {
+                inputs.property("stableKey", "constant")
+                val outFile = project.layout.buildDirectory.file("nondet/random.txt")
+                outputs.file(outFile)
+                doLast {
+                    val f = outFile.get().asFile
+                    f.parentFile.mkdirs()
+                    f.writeText("id=" + UUID.randomUUID().toString() + "\n")
+                }
+            }
+
+            // Non-reproducible JAR (timestamps + volatile resource entry)
+            val genProps by tasks.registering {
+                outputs.upToDateWhen { false }
+                val propFile = project.layout.buildDirectory.file("generated-res/build-info.properties")
+                outputs.file(propFile)
+                doLast {
+                    val f = propFile.get().asFile
+                    f.parentFile.mkdirs()
+                    f.writeText("build.id=" + UUID.randomUUID().toString() + "\n")
+                }
+            }
+            tasks.named<Jar>("jar") {
+                dependsOn(genProps)
+                isPreserveFileTimestamps = true
+                from(genProps.map { it.outputs.files })
+            }
+
+            val auditTarget by tasks.registering {
+                dependsOn("jar", undeclaredWriter, undeclaredReader, sharedConsumer, volatileTask, nondetTask)
+            }
+            """.trimIndent()
+        )
+        File(projectDir, "src/main/java/demo/App.java").apply {
+            parentFile.mkdirs()
+            writeText("package demo; public class App {}\n")
+        }
+
+        val result = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withArguments(
+                "rewindAuditBuild",
+                "-I", initScriptFile.absolutePath,
+                "-Drewind.pluginJar=${pluginJar.absolutePath}",
+                "-Prewind.buildTasks=auditTarget",
+                "-Prewind.seeds=2",
+                "-Dorg.gradle.daemon=false"
+            )
+            .buildAndFail()
+
+        val reportFile = File(projectDir, "build/reports/rewind/hermeticity-report.json")
+        assertTrue(reportFile.isFile, "Expected hermeticity-report.json:\n${result.output}")
+        val reportText = reportFile.readText()
+        val report = RewindJson.asObject(RewindJson.parse(reportText))
+        assertEquals("violations_found", RewindJson.asString(report["status"]), reportText)
+
+        val undeclared = RewindJson.asArray(report["undeclaredOutputs"]).map { RewindJson.asObject(it) }
+        assertTrue(
+            undeclared.any { RewindJson.asString(it["kind"]) == "undeclared_output" && RewindJson.asString(it["taskPath"]) == ":undeclaredWriter" },
+            "Expected undeclared_output for :undeclaredWriter in $reportText"
+        )
+        assertTrue(
+            undeclared.any { RewindJson.asString(it["kind"]) == "read_after_undeclared_write" && RewindJson.asString(it["taskPath"]) == ":undeclaredReader" },
+            "Expected read_after_undeclared_write for :undeclaredReader in $reportText"
+        )
+
+        val poison = RewindJson.asArray(report["cachePoisoningRisks"]).map { RewindJson.asObject(it) }
+        assertTrue(
+            poison.any { RewindJson.asString(it["kind"]) == "preexisting_foreign_output" && RewindJson.asString(it["taskPath"]) == ":sharedConsumer" },
+            "Expected preexisting_foreign_output for :sharedConsumer in $reportText"
+        )
+        assertTrue(
+            poison.any { RewindJson.asString(it["kind"]) == "volatile_input_property" && RewindJson.asString(it["taskPath"]) == ":volatileTask" },
+            "Expected volatile_input_property for :volatileTask in $reportText"
+        )
+        assertTrue(
+            poison.any { RewindJson.asString(it["kind"]) == "nondeterministic_output_with_identical_inputs" && RewindJson.asString(it["taskPath"]) == ":nondetTask" },
+            "Expected nondeterministic_output_with_identical_inputs for :nondetTask in $reportText"
+        )
+
+        val cacheAudit = RewindJson.asObject(report["cacheAudit"])
+        val notUpToDate = RewindJson.asArray(cacheAudit["notUpToDateOnRerun"]).map { RewindJson.asObject(it) }
+        assertTrue(
+            notUpToDate.any { RewindJson.asString(it["taskPath"]) == ":volatileTask" },
+            "Expected :volatileTask in notUpToDateOnRerun in $reportText"
+        )
+
+        val artifacts = RewindJson.asArray(report["nonReproducibleArtifacts"]).map { RewindJson.asObject(it) }
+        val jarDiff = artifacts.firstOrNull { RewindJson.asString(it["artifactPath"])?.endsWith(".jar") == true }
+        assertNotNull(jarDiff, "Expected JAR diff in $reportText")
+        val jarSummaryKinds = RewindJson.asStringList(jarDiff!!["summaryKinds"])
+        assertTrue("content_difference" in jarSummaryKinds, "Expected content_difference in $jarSummaryKinds")
+    }
+
+    @Test
+    fun `rewindCheckBuild with auditOutputs and rewindDiffArtifacts detect non-reproducible JARs`(@TempDir tempDir: File) {
+        val (initScriptFile, pluginJar) = prepareInitAndPluginJar(tempDir)
+        val projectDir = File(tempDir, "check-outputs").apply { mkdirs() }
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"check-outputs\"\n")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            import java.util.UUID
+
+            plugins {
+                java
+            }
+
+            val genInfo by tasks.registering {
+                outputs.upToDateWhen { false }
+                val out = project.layout.buildDirectory.file("gen/info.properties")
+                outputs.file(out)
+                doLast {
+                    val f = out.get().asFile
+                    f.parentFile.mkdirs()
+                    f.writeText("seed.run=" + UUID.randomUUID().toString() + "\n")
+                }
+            }
+            tasks.named<Jar>("jar") {
+                dependsOn(genInfo)
+                isPreserveFileTimestamps = false
+                isReproducibleFileOrder = true
+                from(genInfo.map { it.outputs.files })
+            }
+            """.trimIndent()
+        )
+        File(projectDir, "src/main/java/demo/Sample.java").apply {
+            parentFile.mkdirs()
+            writeText("package demo; public class Sample {}\n")
+        }
+
+        val checkBuildResult = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withArguments(
+                "rewindCheckBuild",
+                "-I", initScriptFile.absolutePath,
+                "-Drewind.pluginJar=${pluginJar.absolutePath}",
+                "-Prewind.buildTasks=jar",
+                "-Prewind.seeds=2",
+                "-Prewind.auditOutputs=true",
+                "-Dorg.gradle.daemon=false"
+            )
+            .buildAndFail()
+
+        val flakinessFile = File(projectDir, "build/reports/rewind/build-flakiness.json")
+        assertTrue(flakinessFile.isFile, "Expected build-flakiness.json:\n${checkBuildResult.output}")
+        val flakiness = RewindJson.asObject(RewindJson.parse(flakinessFile.readText()))
+        val variants = RewindJson.asArray(flakiness["output_variants"])
+        assertEquals(2, variants.size, flakinessFile.readText())
+        val artifactDiffs = RewindJson.asArray(flakiness["artifact_diffs"]).map { RewindJson.asObject(it) }
+        assertTrue(artifactDiffs.isNotEmpty(), flakinessFile.readText())
+
+        // Also test rewindDiffArtifacts on two directories/JARs
+        val dirA = File(tempDir, "cmp-a").apply { mkdirs() }
+        val dirB = File(tempDir, "cmp-b").apply { mkdirs() }
+        writeJarWithEntries(
+            File(dirA, "libs/demo.jar"),
+            listOf(Triple("info.properties", "k=v1\n".toByteArray(), 1_700_000_000_000L to null))
+        )
+        writeJarWithEntries(
+            File(dirB, "libs/demo.jar"),
+            listOf(Triple("info.properties", "k=v2\n".toByteArray(), 1_700_000_000_000L to null))
+        )
+
+        val diffFail = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withArguments(
+                "rewindDiffArtifacts",
+                "-I", initScriptFile.absolutePath,
+                "-Drewind.pluginJar=${pluginJar.absolutePath}",
+                "-Prewind.artifactA=${dirA.absolutePath}",
+                "-Prewind.artifactB=${dirB.absolutePath}"
+            )
+            .buildAndFail()
+
+        val hermFile = File(projectDir, "build/reports/rewind/hermeticity-report.json")
+        assertTrue(hermFile.isFile, diffFail.output)
+        val herm = RewindJson.asObject(RewindJson.parse(hermFile.readText()))
+        assertEquals("compare_outputs", RewindJson.asString(herm["mode"]))
+        val nonRepro = RewindJson.asArray(herm["nonReproducibleArtifacts"])
+        assertEquals(1, nonRepro.size, hermFile.readText())
+    }
+
+    @Test
+    fun `passive auditTaskOverlap and auditOutputs compareDir detect violations on single build`(@TempDir tempDir: File) {
+        val (initScriptFile, pluginJar) = prepareInitAndPluginJar(tempDir)
+        val projectDir = File(tempDir, "passive-audit").apply { mkdirs() }
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"passive-audit\"\n")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+            }
+
+            val sharedOutDir = project.layout.buildDirectory.dir("shared")
+            val producerTask by tasks.registering {
+                outputs.dir(sharedOutDir)
+                doLast {
+                    val f = sharedOutDir.get().file("data.txt").asFile
+                    f.parentFile.mkdirs()
+                    f.writeText("current-data\n")
+                }
+            }
+            val unorderedConsumer by tasks.registering {
+                inputs.dir(sharedOutDir)
+                shouldRunAfter(producerTask)
+                doLast {
+                    println("READ_SHARED")
+                }
+            }
+            val passiveTarget by tasks.registering {
+                dependsOn(producerTask, unorderedConsumer)
+            }
+            """.trimIndent()
+        )
+
+        val baselineDir = File(tempDir, "passive-baseline").apply { mkdirs() }
+        File(baselineDir, "build/shared/data.txt").apply {
+            parentFile.mkdirs()
+            writeText("previous-data\n")
+        }
+
+        val result = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withArguments(
+                "passiveTarget",
+                "-I", initScriptFile.absolutePath,
+                "-Drewind.pluginJar=${pluginJar.absolutePath}",
+                "-Prewind.auditTaskOverlap=true",
+                "-Prewind.auditOutputs=true",
+                "-Prewind.compareDir=${baselineDir.absolutePath}",
+                "-Prewind.failOnHermeticityViolation=true",
+                "--max-workers=1"
+            )
+            .buildAndFail()
+
+        val hermFile = File(projectDir, "build/reports/rewind/hermeticity-report.json")
+        assertTrue(hermFile.isFile, "Expected hermeticity-report.json:\n${result.output}")
+        val hermText = hermFile.readText()
+        val herm = RewindJson.asObject(RewindJson.parse(hermText))
+        assertEquals("passive", RewindJson.asString(herm["mode"]))
+        assertEquals("violations_found", RewindJson.asString(herm["status"]))
+
+        val overlaps = RewindJson.asArray(herm["taskOverlaps"]).map { RewindJson.asObject(it) }
+        assertTrue(
+            overlaps.any { RewindJson.asString(it["kind"]) == "read_write_unordered_overlap" },
+            "Expected read_write_unordered_overlap in $hermText"
+        )
+        val diffs = RewindJson.asArray(herm["nonReproducibleArtifacts"]).map { RewindJson.asObject(it) }
+        assertTrue(
+            diffs.any { RewindJson.asString(it["artifactPath"]) == "build/shared/data.txt" },
+            "Expected build/shared/data.txt diff vs compareDir in $hermText"
+        )
     }
 }

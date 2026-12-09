@@ -2,16 +2,118 @@
 
 from __future__ import annotations
 
+import locale as _locale
 import os
 import sys
 import sysconfig
+import warnings
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from . import _orig
 from .monitor import RewindMonitor
 from .patch import apply_session_timezone, install_patches, restore_session_timezone
 from .protocol import EventWriter, ScheduleWriter, WorkerResult, write_worker_result
 from .scheduler import RewindAbortError, RewindScheduler, get_active_scheduler
+
+
+@dataclass(slots=True)
+class StateLeakSnapshot:
+    environ: dict[str, str]
+    cwd: str
+    sys_path: list[str]
+    locale_str: str | None
+    warnings_filters: list[Any]
+    live_os_thread_ids: set[int]
+    live_managed_tids: set[int]
+
+
+def capture_state_snapshot(*, threads_only: bool = False, exclude_tz: bool = False) -> StateLeakSnapshot:
+    """Capture process/thread global state for leak detection."""
+    if threads_only:
+        env: dict[str, str] = {}
+        cwd = ""
+        sys_path: list[str] = []
+        locale_str: str | None = None
+        warnings_filters: list[Any] = []
+    else:
+        excluded = {"PYTEST_CURRENT_TEST"}
+        if exclude_tz:
+            excluded.add("TZ")
+        env = {k: v for k, v in os.environ.items() if k not in excluded}
+        try:
+            cwd = os.getcwd()
+        except OSError as exc:
+            cwd = f"<error:{exc}>"
+        sys_path = list(sys.path)
+        try:
+            locale_str = _locale.setlocale(_locale.LC_ALL, None)
+        except Exception:
+            locale_str = None
+        warnings_filters = list(warnings.filters)
+
+    live_os_thread_ids = {
+        id(t) for t in _orig.orig_enumerate() if not t.daemon and t.is_alive()
+    }
+    sched = get_active_scheduler()
+    if sched is not None:
+        live_managed_tids = {
+            mt.tid
+            for mt in sched._threads.values()
+            if mt.tid != 0 and mt.state != "finished" and not mt.daemon
+        }
+    else:
+        live_managed_tids = set()
+
+    return StateLeakSnapshot(
+        environ=env,
+        cwd=cwd,
+        sys_path=sys_path,
+        locale_str=locale_str,
+        warnings_filters=warnings_filters,
+        live_os_thread_ids=live_os_thread_ids,
+        live_managed_tids=live_managed_tids,
+    )
+
+
+def diff_state_snapshots(
+    before: StateLeakSnapshot,
+    after: StateLeakSnapshot,
+    *,
+    threads_only: bool = False,
+) -> str:
+    """Return human-readable diff between two StateLeakSnapshots, or empty string if clean."""
+    diffs: list[str] = []
+    if not threads_only:
+        added = sorted(after.environ.keys() - before.environ.keys())
+        removed = sorted(before.environ.keys() - after.environ.keys())
+        changed = sorted(
+            k for k in (before.environ.keys() & after.environ.keys()) if before.environ[k] != after.environ[k]
+        )
+        if added:
+            diffs.append(f"env_added={added}")
+        if removed:
+            diffs.append(f"env_removed={removed}")
+        if changed:
+            diffs.append(f"env_changed={changed}")
+        if after.cwd != before.cwd:
+            diffs.append(f"cwd={before.cwd!r}->{after.cwd!r}")
+        if after.sys_path != before.sys_path:
+            diffs.append(f"sys.path_changed({len(before.sys_path)}->{len(after.sys_path)})")
+        if after.locale_str != before.locale_str:
+            diffs.append(f"locale={before.locale_str!r}->{after.locale_str!r}")
+        if after.warnings_filters != before.warnings_filters:
+            diffs.append(
+                f"warnings.filters_changed({len(before.warnings_filters)}->{len(after.warnings_filters)})"
+            )
+
+    new_os = after.live_os_thread_ids - before.live_os_thread_ids
+    new_managed = after.live_managed_tids - before.live_managed_tids
+    if new_os or new_managed:
+        diffs.append(f"leaked_threads(os={len(new_os)},managed={len(new_managed)})")
+
+    return "; ".join(diffs)
 
 
 class RewindUnsupportedPythonError(RuntimeError):
@@ -60,6 +162,16 @@ class RewindSession:
         timezone: str = "UTC",
         locale: str = "ROOT",
         granularity: str = "full",
+        clock_chaos: bool = False,
+        clock_epoch_preset: str | None = None,
+        listdir_shuffle: bool = False,
+        hermetic_fs: bool = False,
+        fail_on_unhermetic_fs: bool = False,
+        gc_chaos: bool = False,
+        test_order_seed: int | None = None,
+        check_state_leak: bool = False,
+        detect_subprocess: bool = False,
+        _state_leak_threads_only: bool = False,
     ) -> None:
         ensure_supported_python()
         if get_active_scheduler() is not None:
@@ -94,6 +206,18 @@ class RewindSession:
         self.timezone = str(timezone or "UTC")
         self.locale = str(locale or "ROOT")
         self.granularity = str(granularity or "full").strip().lower() or "full"
+        self.clock_chaos = bool(clock_chaos)
+        self.clock_epoch_preset = (
+            str(clock_epoch_preset).strip() if clock_epoch_preset and str(clock_epoch_preset).strip() else None
+        )
+        self.listdir_shuffle = bool(listdir_shuffle)
+        self.hermetic_fs = bool(hermetic_fs)
+        self.fail_on_unhermetic_fs = bool(fail_on_unhermetic_fs)
+        self.gc_chaos = bool(gc_chaos)
+        self.test_order_seed: int | None = int(test_order_seed) if test_order_seed is not None else None
+        self.check_state_leak = bool(check_state_leak)
+        self.detect_subprocess = bool(detect_subprocess)
+        self._state_leak_threads_only = bool(_state_leak_threads_only)
 
         self._schedule_writer: ScheduleWriter | None = None
         self._event_writer: EventWriter | None = None
@@ -101,6 +225,7 @@ class RewindSession:
         self.monitor: RewindMonitor | None = None
         self.result: WorkerResult | None = None
         self._tz_state: tuple[bool, str | None] | None = None
+        self._state_snapshot: StateLeakSnapshot | None = None
 
     def __enter__(self) -> RewindSession:
         install_patches(
@@ -134,6 +259,15 @@ class RewindSession:
                 timezone=self.timezone,
                 locale=self.locale,
                 granularity=self.granularity,
+                clock_chaos=self.clock_chaos,
+                clock_epoch_preset=self.clock_epoch_preset,
+                listdir_shuffle=self.listdir_shuffle,
+                hermetic_fs=self.hermetic_fs,
+                fail_on_unhermetic_fs=self.fail_on_unhermetic_fs,
+                gc_chaos=self.gc_chaos,
+                test_order_seed=self.test_order_seed,
+                check_state_leak=self.check_state_leak,
+                detect_subprocess=self.detect_subprocess,
             )
             self.monitor = RewindMonitor(
                 self.scheduler,
@@ -144,6 +278,11 @@ class RewindSession:
             )
             self.scheduler.start()
             self.monitor.start()
+            if self.check_state_leak:
+                self._state_snapshot = capture_state_snapshot(
+                    threads_only=self._state_leak_threads_only,
+                    exclude_tz=False,
+                )
         except BaseException:
             if self._tz_state is not None:
                 had_tz, prev_tz = self._tz_state
@@ -153,7 +292,25 @@ class RewindSession:
         return self
 
     def __exit__(self, exc_type: Any, exc_val: BaseException | None, exc_tb: Any) -> bool:
+        leak_exc: AssertionError | None = None
+        orig_exc = exc_val
         try:
+            if self.check_state_leak and self._state_snapshot is not None and self.scheduler is not None:
+                after_snap = capture_state_snapshot(
+                    threads_only=self._state_leak_threads_only,
+                    exclude_tz=False,
+                )
+                leak_diff = diff_state_snapshots(
+                    self._state_snapshot,
+                    after_snap,
+                    threads_only=self._state_leak_threads_only,
+                )
+                self._state_snapshot = None
+                if leak_diff:
+                    self.scheduler.emit_state_leak(res="session", detail=leak_diff)
+                    if exc_val is None:
+                        leak_exc = AssertionError(f"[rewindpy] State leak detected: {leak_diff}")
+                        exc_val = leak_exc
             try:
                 if self.monitor is not None:
                     self.monitor.stop()
@@ -174,6 +331,8 @@ class RewindSession:
                 had_tz, prev_tz = self._tz_state
                 self._tz_state = None
                 restore_session_timezone(had_tz, prev_tz)
+        if leak_exc is not None and orig_exc is None and not self.suppress_exceptions:
+            raise leak_exc
         if exc_val is not None:
             if isinstance(exc_val, RewindAbortError) or self.suppress_exceptions:
                 return True

@@ -132,6 +132,7 @@ pub fn analyze_failure(
                 virtual_cpus: template_req.virtual_cpus,
                 timezone: template_req.timezone.clone(),
                 locale: template_req.locale.clone(),
+                perturbations: template_req.perturbations.clone(),
             }
         };
 
@@ -357,6 +358,7 @@ pub fn analyze_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::PerturbationConfig;
     use crate::events::serialize_events;
     use crate::runner::WorkerCommand;
     use crate::schedule::{DecisionKind, Schedule, ScheduleStep};
@@ -473,6 +475,7 @@ fi
             virtual_cpus: DEFAULT_VIRTUAL_CPUS,
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
         };
 
         let mut pass_req = base_req.clone();
@@ -536,6 +539,7 @@ fi
             virtual_cpus: DEFAULT_VIRTUAL_CPUS,
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
         };
 
         let run_with_jobs = |jobs: Option<usize>| -> AnalysisResult {
@@ -697,6 +701,7 @@ fi
             virtual_cpus: DEFAULT_VIRTUAL_CPUS,
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
         };
         store.write_run_record(&run_dir, &fail_rec).unwrap();
 
@@ -722,6 +727,7 @@ fi
             virtual_cpus: DEFAULT_VIRTUAL_CPUS,
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
         };
 
         let analysis = analyze_failure(
@@ -819,6 +825,7 @@ fi
             virtual_cpus: DEFAULT_VIRTUAL_CPUS,
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
         };
         store.write_run_record(&pass_sync_dir, &pass_sync_rec).unwrap();
 
@@ -898,6 +905,7 @@ fi
             virtual_cpus: DEFAULT_VIRTUAL_CPUS,
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
         };
 
         // Even when passed via store AND extra_passing_runs, "sync" baseline must be ignored for "full" fail

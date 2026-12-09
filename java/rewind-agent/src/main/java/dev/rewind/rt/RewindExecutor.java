@@ -4,10 +4,12 @@ import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
 import java.util.PriorityQueue;
+import java.util.Set;
 import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
@@ -32,6 +34,12 @@ import java.util.concurrent.locks.Condition;
 public final class RewindExecutor extends AbstractExecutorService {
 
     private static final List<WeakReference<RewindExecutor>> SESSION_EXECUTORS = new ArrayList<>();
+    private static final Set<Thread> IDLE_WORKERS =
+            Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+
+    public static boolean isIdleWorker(Thread t) {
+        return t != null && IDLE_WORKERS.contains(t);
+    }
 
     private volatile int maxPoolSize;
     private final ThreadFactory threadFactory;
@@ -228,13 +236,25 @@ public final class RewindExecutor extends AbstractExecutorService {
                             if (shutdown) {
                                 return;
                             }
-                            notEmpty.await();
+                            Thread me = Thread.currentThread();
+                            IDLE_WORKERS.add(me);
+                            try {
+                                notEmpty.await();
+                            } finally {
+                                IDLE_WORKERS.remove(me);
+                            }
                             continue;
                         }
                         QueueEntry head = queue.peek();
                         long remainingNs = head.deadlineNs - RewindHooks.nanoTime();
                         if (remainingNs > 0L) {
-                            notEmpty.awaitNanos(remainingNs);
+                            Thread me = Thread.currentThread();
+                            IDLE_WORKERS.add(me);
+                            try {
+                                notEmpty.awaitNanos(remainingNs);
+                            } finally {
+                                IDLE_WORKERS.remove(me);
+                            }
                             continue;
                         }
                         task = queue.poll().task;

@@ -237,6 +237,15 @@ class WorkerConfig:
     timezone: str = "UTC"
     locale: str = "ROOT"
     granularity: str = "full"
+    clock_chaos: bool = False
+    clock_epoch_preset: str | None = None
+    listdir_shuffle: bool = False
+    hermetic_fs: bool = False
+    fail_on_unhermetic_fs: bool = False
+    gc_chaos: bool = False
+    test_order_seed: int | None = None
+    check_state_leak: bool = False
+    detect_subprocess: bool = False
 
 
 def read_worker_config(path: str | Path) -> WorkerConfig:
@@ -281,6 +290,14 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
     if granularity not in ("full", "sync"):
         raise ValueError(f"Unsupported granularity {granularity!r}; expected 'full' or 'sync'")
 
+    raw_epoch_preset = raw.get("clockEpochPreset")
+    clock_epoch_preset = str(raw_epoch_preset).strip() if raw_epoch_preset is not None else None
+    if clock_epoch_preset == "":
+        clock_epoch_preset = None
+
+    raw_test_order_seed = raw.get("testOrderSeed")
+    test_order_seed = int(raw_test_order_seed) if raw_test_order_seed is not None else None
+
     return WorkerConfig(
         run_id=str(raw["runId"]),
         run_dir=run_dir,
@@ -306,6 +323,15 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
         timezone=timezone,
         locale=locale,
         granularity=granularity,
+        clock_chaos=bool(raw.get("clockChaos", False)),
+        clock_epoch_preset=clock_epoch_preset,
+        listdir_shuffle=bool(raw.get("listdirShuffle", False)),
+        hermetic_fs=bool(raw.get("hermeticFs", False)),
+        fail_on_unhermetic_fs=bool(raw.get("failOnUnhermeticFs", False)),
+        gc_chaos=bool(raw.get("gcChaos", False)),
+        test_order_seed=test_order_seed,
+        check_state_leak=bool(raw.get("checkStateLeak", False)),
+        detect_subprocess=bool(raw.get("detectSubprocess", False)),
     )
 
 

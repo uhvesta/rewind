@@ -39,6 +39,12 @@ public final class RewindClassTransformer implements ClassFileTransformer {
     private static final String REWIND_COMPLETABLE_FUTURE = "dev/rewind/rt/RewindCompletableFuture";
     private static final String REWIND_PHASER = "dev/rewind/rt/RewindPhaser";
     private static final String REWIND_DATE = "dev/rewind/rt/RewindDate";
+    private static final String REWIND_FIS = "dev/rewind/rt/RewindFileInputStream";
+    private static final String REWIND_FOS = "dev/rewind/rt/RewindFileOutputStream";
+    private static final String REWIND_FR = "dev/rewind/rt/RewindFileReader";
+    private static final String REWIND_FW = "dev/rewind/rt/RewindFileWriter";
+    private static final String REWIND_RAF = "dev/rewind/rt/RewindRandomAccessFile";
+    private static final String REWIND_SERVER_SOCKET = "dev/rewind/rt/RewindServerSocket";
 
     private static final java.util.Map<String, String> TYPE_REWRITES = java.util.Map.ofEntries(
             java.util.Map.entry("java/lang/Thread", REWIND_THREAD),
@@ -59,7 +65,13 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             java.util.Map.entry("java/util/concurrent/PriorityBlockingQueue", REWIND_PBQ),
             java.util.Map.entry("java/util/Timer", REWIND_TIMER),
             java.util.Map.entry("java/util/Date", REWIND_DATE),
-            java.util.Map.entry("java/util/concurrent/CompletableFuture", REWIND_COMPLETABLE_FUTURE)
+            java.util.Map.entry("java/util/concurrent/CompletableFuture", REWIND_COMPLETABLE_FUTURE),
+            java.util.Map.entry("java/io/FileInputStream", REWIND_FIS),
+            java.util.Map.entry("java/io/FileOutputStream", REWIND_FOS),
+            java.util.Map.entry("java/io/FileReader", REWIND_FR),
+            java.util.Map.entry("java/io/FileWriter", REWIND_FW),
+            java.util.Map.entry("java/io/RandomAccessFile", REWIND_RAF),
+            java.util.Map.entry("java/net/ServerSocket", REWIND_SERVER_SOCKET)
     );
 
     private static final java.util.Map<String, String> REVERSE_TYPE_REWRITES = java.util.Map.ofEntries(
@@ -82,7 +94,13 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             java.util.Map.entry(REWIND_PBQ, "java/util/concurrent/PriorityBlockingQueue"),
             java.util.Map.entry(REWIND_TIMER, "java/util/Timer"),
             java.util.Map.entry(REWIND_DATE, "java/util/Date"),
-            java.util.Map.entry(REWIND_COMPLETABLE_FUTURE, "java/util/concurrent/CompletableFuture")
+            java.util.Map.entry(REWIND_COMPLETABLE_FUTURE, "java/util/concurrent/CompletableFuture"),
+            java.util.Map.entry(REWIND_FIS, "java/io/FileInputStream"),
+            java.util.Map.entry(REWIND_FOS, "java/io/FileOutputStream"),
+            java.util.Map.entry(REWIND_FR, "java/io/FileReader"),
+            java.util.Map.entry(REWIND_FW, "java/io/FileWriter"),
+            java.util.Map.entry(REWIND_RAF, "java/io/RandomAccessFile"),
+            java.util.Map.entry(REWIND_SERVER_SOCKET, "java/net/ServerSocket")
     );
 
     private static final String[] EXCLUDED_PREFIXES = {
@@ -831,6 +849,138 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             return null;
         }
 
+        private static String filesStaticHook(String name, String descriptor) {
+            if ("list".equals(name) && "(Ljava/nio/file/Path;)Ljava/util/stream/Stream;".equals(descriptor)) {
+                return "filesList";
+            }
+            if ("newDirectoryStream".equals(name)
+                    && ("(Ljava/nio/file/Path;)Ljava/nio/file/DirectoryStream;".equals(descriptor)
+                    || "(Ljava/nio/file/Path;Ljava/lang/String;)Ljava/nio/file/DirectoryStream;".equals(descriptor)
+                    || "(Ljava/nio/file/Path;Ljava/nio/file/DirectoryStream$Filter;)Ljava/nio/file/DirectoryStream;".equals(descriptor))) {
+                return "filesNewDirectoryStream";
+            }
+            if ("readString".equals(name)
+                    && ("(Ljava/nio/file/Path;)Ljava/lang/String;".equals(descriptor)
+                    || "(Ljava/nio/file/Path;Ljava/nio/charset/Charset;)Ljava/lang/String;".equals(descriptor))) {
+                return "filesReadString";
+            }
+            if ("readAllBytes".equals(name) && "(Ljava/nio/file/Path;)[B".equals(descriptor)) {
+                return "filesReadAllBytes";
+            }
+            if ("readAllLines".equals(name)
+                    && ("(Ljava/nio/file/Path;)Ljava/util/List;".equals(descriptor)
+                    || "(Ljava/nio/file/Path;Ljava/nio/charset/Charset;)Ljava/util/List;".equals(descriptor))) {
+                return "filesReadAllLines";
+            }
+            if ("lines".equals(name)
+                    && ("(Ljava/nio/file/Path;)Ljava/util/stream/Stream;".equals(descriptor)
+                    || "(Ljava/nio/file/Path;Ljava/nio/charset/Charset;)Ljava/util/stream/Stream;".equals(descriptor))) {
+                return "filesLines";
+            }
+            if ("newBufferedReader".equals(name)
+                    && ("(Ljava/nio/file/Path;)Ljava/io/BufferedReader;".equals(descriptor)
+                    || "(Ljava/nio/file/Path;Ljava/nio/charset/Charset;)Ljava/io/BufferedReader;".equals(descriptor))) {
+                return "filesNewBufferedReader";
+            }
+            if ("newInputStream".equals(name)
+                    && "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream;".equals(descriptor)) {
+                return "filesNewInputStream";
+            }
+            if ("newByteChannel".equals(name)
+                    && ("(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/SeekableByteChannel;".equals(descriptor)
+                    || "(Ljava/nio/file/Path;Ljava/util/Set;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/channels/SeekableByteChannel;".equals(descriptor))) {
+                return "filesNewByteChannel";
+            }
+            if ("writeString".equals(name)
+                    && ("(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;".equals(descriptor)
+                    || "(Ljava/nio/file/Path;Ljava/lang/CharSequence;Ljava/nio/charset/Charset;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;".equals(descriptor))) {
+                return "filesWriteString";
+            }
+            if ("write".equals(name)
+                    && ("(Ljava/nio/file/Path;[B[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;".equals(descriptor)
+                    || "(Ljava/nio/file/Path;Ljava/lang/Iterable;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;".equals(descriptor)
+                    || "(Ljava/nio/file/Path;Ljava/lang/Iterable;Ljava/nio/charset/Charset;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;".equals(descriptor))) {
+                return "filesWrite";
+            }
+            if ("newBufferedWriter".equals(name)
+                    && ("(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/BufferedWriter;".equals(descriptor)
+                    || "(Ljava/nio/file/Path;Ljava/nio/charset/Charset;[Ljava/nio/file/OpenOption;)Ljava/io/BufferedWriter;".equals(descriptor))) {
+                return "filesNewBufferedWriter";
+            }
+            if ("newOutputStream".equals(name)
+                    && "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/OutputStream;".equals(descriptor)) {
+                return "filesNewOutputStream";
+            }
+            if ("createFile".equals(name)
+                    && "(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;".equals(descriptor)) {
+                return "filesCreateFile";
+            }
+            if ("createDirectory".equals(name)
+                    && "(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;".equals(descriptor)) {
+                return "filesCreateDirectory";
+            }
+            if ("createDirectories".equals(name)
+                    && "(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;".equals(descriptor)) {
+                return "filesCreateDirectories";
+            }
+            if ("delete".equals(name) && "(Ljava/nio/file/Path;)V".equals(descriptor)) {
+                return "filesDelete";
+            }
+            if ("deleteIfExists".equals(name) && "(Ljava/nio/file/Path;)Z".equals(descriptor)) {
+                return "filesDeleteIfExists";
+            }
+            if ("copy".equals(name)
+                    && ("(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;".equals(descriptor)
+                    || "(Ljava/io/InputStream;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)J".equals(descriptor)
+                    || "(Ljava/nio/file/Path;Ljava/io/OutputStream;)J".equals(descriptor))) {
+                return "filesCopy";
+            }
+            if ("move".equals(name)
+                    && "(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;".equals(descriptor)) {
+                return "filesMove";
+            }
+            return null;
+        }
+
+        private static String fileChannelStaticHook(String name, String descriptor) {
+            if ("open".equals(name)
+                    && ("(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;".equals(descriptor)
+                    || "(Ljava/nio/file/Path;Ljava/util/Set;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/channels/FileChannel;".equals(descriptor))) {
+                return "fileChannelOpen";
+            }
+            return null;
+        }
+
+        private static String fileInstanceHook(String name, String descriptor) {
+            if ("list".equals(name)
+                    && ("()[Ljava/lang/String;".equals(descriptor)
+                    || "(Ljava/io/FilenameFilter;)[Ljava/lang/String;".equals(descriptor))) {
+                return "fileList";
+            }
+            if ("listFiles".equals(name)
+                    && ("()[Ljava/io/File;".equals(descriptor)
+                    || "(Ljava/io/FilenameFilter;)[Ljava/io/File;".equals(descriptor)
+                    || "(Ljava/io/FileFilter;)[Ljava/io/File;".equals(descriptor))) {
+                return "fileListFiles";
+            }
+            if ("createNewFile".equals(name) && "()Z".equals(descriptor)) {
+                return "fileCreateNewFile";
+            }
+            if ("mkdir".equals(name) && "()Z".equals(descriptor)) {
+                return "fileMkdir";
+            }
+            if ("mkdirs".equals(name) && "()Z".equals(descriptor)) {
+                return "fileMkdirs";
+            }
+            if ("delete".equals(name) && "()Z".equals(descriptor)) {
+                return "fileDelete";
+            }
+            if ("renameTo".equals(name) && "(Ljava/io/File;)Z".equals(descriptor)) {
+                return "fileRenameTo";
+            }
+            return null;
+        }
+
         private Handle rewriteLambdaHandle(Handle h) {
             int tag = h.getTag();
             String owner = h.getOwner();
@@ -880,6 +1030,10 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     if ("(J)V".equals(desc)) {
                         return new Handle(Opcodes.H_NEWINVOKESPECIAL, REWIND_RANDOM, "<init>", desc, false);
                     }
+                }
+                String mappedCtor = TYPE_REWRITES.get(owner);
+                if (mappedCtor != null && !"java/util/concurrent/CompletableFuture".equals(owner)) {
+                    return new Handle(Opcodes.H_NEWINVOKESPECIAL, mappedCtor, "<init>", desc, false);
                 }
             }
             if (tag == Opcodes.H_INVOKESTATIC) {
@@ -949,6 +1103,18 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         || "(JLjava/util/concurrent/TimeUnit;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/Executor;".equals(desc))) {
                     return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "delayedExecutor", desc, false);
                 }
+                if ("java/nio/file/Files".equals(owner)) {
+                    String fsHook = filesStaticHook(name, desc);
+                    if (fsHook != null) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, fsHook, desc, false);
+                    }
+                }
+                if ("java/nio/channels/FileChannel".equals(owner)) {
+                    String fcHook = fileChannelStaticHook(name, desc);
+                    if (fcHook != null) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, fcHook, desc, false);
+                    }
+                }
             }
             if (tag == Opcodes.H_INVOKEVIRTUAL) {
                 if ("java/lang/Thread".equals(owner) || REWIND_THREAD.equals(owner)) {
@@ -1010,6 +1176,59 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         && "getPhase".equals(name) && "()I".equals(desc)) {
                     return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "phaserGetPhase",
                             "(Ljava/util/concurrent/Phaser;)I", false);
+                }
+                if ("java/io/File".equals(owner)) {
+                    String fileHook = fileInstanceHook(name, desc);
+                    if (fileHook != null) {
+                        String hookDesc = "(Ljava/io/File;" + desc.substring(1);
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, fileHook, hookDesc, false);
+                    }
+                }
+                if ("java/net/Socket".equals(owner)) {
+                    if ("bind".equals(name) && "(Ljava/net/SocketAddress;)V".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "socketBind",
+                                "(Ljava/net/Socket;Ljava/net/SocketAddress;)V", false);
+                    }
+                    if ("getInputStream".equals(name) && "()Ljava/io/InputStream;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "socketGetInputStream",
+                                "(Ljava/net/Socket;)Ljava/io/InputStream;", false);
+                    }
+                }
+                if (("java/net/ServerSocket".equals(owner) || REWIND_SERVER_SOCKET.equals(owner))
+                        && "bind".equals(name)) {
+                    if ("(Ljava/net/SocketAddress;)V".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "serverSocketBind",
+                                "(Ljava/net/ServerSocket;Ljava/net/SocketAddress;)V", false);
+                    }
+                    if ("(Ljava/net/SocketAddress;I)V".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "serverSocketBind",
+                                "(Ljava/net/ServerSocket;Ljava/net/SocketAddress;I)V", false);
+                    }
+                }
+                if ("java/nio/channels/ServerSocketChannel".equals(owner) && "bind".equals(name)) {
+                    if ("(Ljava/net/SocketAddress;)Ljava/nio/channels/ServerSocketChannel;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "serverSocketChannelBind",
+                                "(Ljava/nio/channels/ServerSocketChannel;Ljava/net/SocketAddress;)Ljava/nio/channels/ServerSocketChannel;", false);
+                    }
+                    if ("(Ljava/net/SocketAddress;I)Ljava/nio/channels/ServerSocketChannel;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "serverSocketChannelBind",
+                                "(Ljava/nio/channels/ServerSocketChannel;Ljava/net/SocketAddress;I)Ljava/nio/channels/ServerSocketChannel;", false);
+                    }
+                }
+                if ("java/nio/channels/SocketChannel".equals(owner)) {
+                    if ("bind".equals(name) && "(Ljava/net/SocketAddress;)Ljava/nio/channels/SocketChannel;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "socketChannelBind",
+                                "(Ljava/nio/channels/SocketChannel;Ljava/net/SocketAddress;)Ljava/nio/channels/SocketChannel;", false);
+                    }
+                    if ("read".equals(name) && "(Ljava/nio/ByteBuffer;)I".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "socketChannelRead",
+                                "(Ljava/nio/channels/SocketChannel;Ljava/nio/ByteBuffer;)I", false);
+                    }
+                }
+                if ("java/nio/channels/DatagramChannel".equals(owner) && "bind".equals(name)
+                        && "(Ljava/net/SocketAddress;)Ljava/nio/channels/DatagramChannel;".equals(desc)) {
+                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "datagramChannelBind",
+                            "(Ljava/nio/channels/DatagramChannel;Ljava/net/SocketAddress;)Ljava/nio/channels/DatagramChannel;", false);
                 }
             }
             if (tag == Opcodes.H_INVOKEINTERFACE && FUTURE_INTERFACE_OWNERS.contains(owner)
@@ -1151,7 +1370,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             }
 
             if (isClinit) {
-                if (tryRewriteExternalIo(opcode, owner, name, descriptor, isInterface)) {
+                if (tryRewriteFilesystem(opcode, owner, name, descriptor)
+                        || tryRewriteExternalIo(opcode, owner, name, descriptor, isInterface)) {
                     return;
                 }
                 super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
@@ -1475,11 +1695,52 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
             }
 
-            if (tryRewriteExternalIo(opcode, owner, name, descriptor, isInterface)) {
+            if (tryRewriteFilesystem(opcode, owner, name, descriptor)
+                    || tryRewriteExternalIo(opcode, owner, name, descriptor, isInterface)) {
                 return;
             }
 
             super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+        }
+
+        private boolean tryRewriteFilesystem(int opcode, String owner, String name, String descriptor) {
+            if (opcode == Opcodes.INVOKESTATIC) {
+                if ("java/nio/file/Files".equals(owner)) {
+                    String hook = filesStaticHook(name, descriptor);
+                    if (hook != null) {
+                        int rp = descriptor.indexOf(')');
+                        String hookDesc = "(" + descriptor.substring(1, rp) + "Ljava/lang/String;I)"
+                                + descriptor.substring(rp + 1);
+                        pushFileLine();
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, hook, hookDesc, false);
+                        return true;
+                    }
+                }
+                if ("java/nio/channels/FileChannel".equals(owner)) {
+                    String hook = fileChannelStaticHook(name, descriptor);
+                    if (hook != null) {
+                        int rp = descriptor.indexOf(')');
+                        String hookDesc = "(" + descriptor.substring(1, rp) + "Ljava/lang/String;I)"
+                                + descriptor.substring(rp + 1);
+                        pushFileLine();
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, hook, hookDesc, false);
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (opcode == Opcodes.INVOKEVIRTUAL && "java/io/File".equals(owner)) {
+                String hook = fileInstanceHook(name, descriptor);
+                if (hook != null) {
+                    int rp = descriptor.indexOf(')');
+                    String hookDesc = "(Ljava/io/File;" + descriptor.substring(1, rp) + "Ljava/lang/String;I)"
+                            + descriptor.substring(rp + 1);
+                    pushFileLine();
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, hook, hookDesc, false);
+                    return true;
+                }
+            }
+            return false;
         }
 
         private boolean tryRewriteExternalIo(int opcode, String owner, String name, String descriptor, boolean isInterface) {
@@ -1587,43 +1848,97 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     return true;
                 }
             }
-            if ("java/net/Socket".equals(owner) && "connect".equals(name)) {
-                if ("(Ljava/net/SocketAddress;)V".equals(descriptor)) {
+            if ("java/net/Socket".equals(owner)) {
+                if ("connect".equals(name)) {
+                    if ("(Ljava/net/SocketAddress;)V".equals(descriptor)) {
+                        pushFileLine();
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketConnect",
+                                "(Ljava/net/Socket;Ljava/net/SocketAddress;Ljava/lang/String;I)V", false);
+                        return true;
+                    }
+                    if ("(Ljava/net/SocketAddress;I)V".equals(descriptor)) {
+                        pushFileLine();
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketConnect",
+                                "(Ljava/net/Socket;Ljava/net/SocketAddress;ILjava/lang/String;I)V", false);
+                        return true;
+                    }
+                }
+                if ("bind".equals(name) && "(Ljava/net/SocketAddress;)V".equals(descriptor)) {
                     pushFileLine();
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketConnect",
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketBind",
                             "(Ljava/net/Socket;Ljava/net/SocketAddress;Ljava/lang/String;I)V", false);
                     return true;
                 }
-                if ("(Ljava/net/SocketAddress;I)V".equals(descriptor)) {
+                if ("getInputStream".equals(name) && "()Ljava/io/InputStream;".equals(descriptor)) {
                     pushFileLine();
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketConnect",
-                            "(Ljava/net/Socket;Ljava/net/SocketAddress;ILjava/lang/String;I)V", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketGetInputStream",
+                            "(Ljava/net/Socket;Ljava/lang/String;I)Ljava/io/InputStream;", false);
                     return true;
                 }
             }
-            if ("java/nio/channels/SocketChannel".equals(owner)
-                    && "connect".equals(name)
-                    && "(Ljava/net/SocketAddress;)Z".equals(descriptor)) {
-                pushFileLine();
-                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketChannelConnect",
-                        "(Ljava/nio/channels/SocketChannel;Ljava/net/SocketAddress;Ljava/lang/String;I)Z", false);
-                return true;
+            if ("java/nio/channels/SocketChannel".equals(owner)) {
+                if ("connect".equals(name) && "(Ljava/net/SocketAddress;)Z".equals(descriptor)) {
+                    pushFileLine();
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketChannelConnect",
+                            "(Ljava/nio/channels/SocketChannel;Ljava/net/SocketAddress;Ljava/lang/String;I)Z", false);
+                    return true;
+                }
+                if ("bind".equals(name) && "(Ljava/net/SocketAddress;)Ljava/nio/channels/SocketChannel;".equals(descriptor)) {
+                    pushFileLine();
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketChannelBind",
+                            "(Ljava/nio/channels/SocketChannel;Ljava/net/SocketAddress;Ljava/lang/String;I)Ljava/nio/channels/SocketChannel;", false);
+                    return true;
+                }
+                if ("read".equals(name) && "(Ljava/nio/ByteBuffer;)I".equals(descriptor)) {
+                    pushFileLine();
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "socketChannelRead",
+                            "(Ljava/nio/channels/SocketChannel;Ljava/nio/ByteBuffer;Ljava/lang/String;I)I", false);
+                    return true;
+                }
             }
-            if ("java/nio/channels/ServerSocketChannel".equals(owner)
-                    && "accept".equals(name)
-                    && "()Ljava/nio/channels/SocketChannel;".equals(descriptor)) {
-                pushFileLine();
-                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "serverSocketChannelAccept",
-                        "(Ljava/nio/channels/ServerSocketChannel;Ljava/lang/String;I)Ljava/nio/channels/SocketChannel;", false);
-                return true;
+            if ("java/nio/channels/ServerSocketChannel".equals(owner)) {
+                if ("accept".equals(name) && "()Ljava/nio/channels/SocketChannel;".equals(descriptor)) {
+                    pushFileLine();
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "serverSocketChannelAccept",
+                            "(Ljava/nio/channels/ServerSocketChannel;Ljava/lang/String;I)Ljava/nio/channels/SocketChannel;", false);
+                    return true;
+                }
+                if ("bind".equals(name)) {
+                    if ("(Ljava/net/SocketAddress;)Ljava/nio/channels/ServerSocketChannel;".equals(descriptor)) {
+                        pushFileLine();
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "serverSocketChannelBind",
+                                "(Ljava/nio/channels/ServerSocketChannel;Ljava/net/SocketAddress;Ljava/lang/String;I)Ljava/nio/channels/ServerSocketChannel;", false);
+                        return true;
+                    }
+                    if ("(Ljava/net/SocketAddress;I)Ljava/nio/channels/ServerSocketChannel;".equals(descriptor)) {
+                        pushFileLine();
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "serverSocketChannelBind",
+                                "(Ljava/nio/channels/ServerSocketChannel;Ljava/net/SocketAddress;ILjava/lang/String;I)Ljava/nio/channels/ServerSocketChannel;", false);
+                        return true;
+                    }
+                }
             }
-            if ("java/net/ServerSocket".equals(owner)
-                    && "accept".equals(name)
-                    && "()Ljava/net/Socket;".equals(descriptor)) {
-                pushFileLine();
-                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "serverSocketAccept",
-                        "(Ljava/net/ServerSocket;Ljava/lang/String;I)Ljava/net/Socket;", false);
-                return true;
+            if ("java/net/ServerSocket".equals(owner) || REWIND_SERVER_SOCKET.equals(owner)) {
+                if ("accept".equals(name) && "()Ljava/net/Socket;".equals(descriptor)) {
+                    pushFileLine();
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "serverSocketAccept",
+                            "(Ljava/net/ServerSocket;Ljava/lang/String;I)Ljava/net/Socket;", false);
+                    return true;
+                }
+                if ("bind".equals(name)) {
+                    if ("(Ljava/net/SocketAddress;)V".equals(descriptor)) {
+                        pushFileLine();
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "serverSocketBind",
+                                "(Ljava/net/ServerSocket;Ljava/net/SocketAddress;Ljava/lang/String;I)V", false);
+                        return true;
+                    }
+                    if ("(Ljava/net/SocketAddress;I)V".equals(descriptor)) {
+                        pushFileLine();
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "serverSocketBind",
+                                "(Ljava/net/ServerSocket;Ljava/net/SocketAddress;ILjava/lang/String;I)V", false);
+                        return true;
+                    }
+                }
             }
             if ("java/net/URL".equals(owner) && "openConnection".equals(name)) {
                 if ("()Ljava/net/URLConnection;".equals(descriptor)) {

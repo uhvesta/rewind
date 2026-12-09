@@ -86,4 +86,9 @@ abstract class RewindExtension @Inject constructor(objects: ObjectFactory) {
     val autoSeed: Property<Boolean> = objects.property(Boolean::class.java).convention(
         tier.map { RewindTierPreset.fromName(it).autoSeed }.orElse(false)
     )
+
+    val auditTaskOverlap: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
+    val auditOutputs: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
+    val auditCache: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
+    val failOnHermeticityViolation: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
 }
