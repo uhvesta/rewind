@@ -1015,27 +1015,88 @@ class CoreRtTest {
         assertTrue(RewindScheduler.isNonPureJavaTopFrame(socketReadStack));
         assertFalse(RewindScheduler.isNonPureJavaTopFrame(new StackTraceElement[0]));
 
-        // Verify unmanaged_blocking fires cleanly without halting when haltOnUnwindTimeout == false
+        // Verify unmanaged_blocking fires cleanly without halting when haltOnUnwindTimeout == false,
+        // omits wall-clock elapsedMs for deterministic replay eventHash, and wakes sleeping monitor owners.
+        String firstHash = null;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+            cfg.runDir = dir.resolve("unmanaged-sleep-" + attempt);
+            cfg.seed = 404L;
+            cfg.unmanagedBlockMs = 150L;
+            cfg.haltOnUnwindTimeout = false;
+            RewindScheduler sched = RewindScheduler.startSession(cfg);
+            Throwable err = null;
+            try {
+                try {
+                    Thread.sleep(1000L);
+                } catch (InterruptedException ignored) {
+                    // Expected watchdog interrupt
+                }
+            } catch (Throwable t) {
+                err = t;
+            } finally {
+                RewindScheduler.SessionResult res = sched.endSession(err);
+                assertEquals("unmanaged_error", res.status);
+                assertNotNull(res.failure);
+                assertEquals("unmanaged_blocking", res.failure.kind);
+                assertTrue(res.failure.message.startsWith("unmanaged blocking exceeded limit 150ms at "),
+                        "Unexpected message: " + res.failure.message);
+                assertFalse(res.failure.message.contains("detected after"),
+                        "Non-deterministic elapsedMs must not appear in: " + res.failure.message);
+                if (firstHash == null) {
+                    firstHash = res.eventHash;
+                } else {
+                    assertEquals(firstHash, res.eventHash, "UNMANAGED blocking eventHash must be deterministic across runs");
+                }
+            }
+        }
+    }
+
+    @Test
+    void tryHandTurnToMonitorOwnerWakesSleepingMonitorOwnerAndHandsOffQuickly(@TempDir Path dir) throws Exception {
         RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
-        cfg.runDir = dir.resolve("unmanaged-sleep");
-        cfg.seed = 404L;
-        cfg.unmanagedBlockMs = 150L;
-        cfg.haltOnUnwindTimeout = false;
+        cfg.runDir = dir.resolve("monitor-handoff-sleeping-owner");
+        cfg.seed = 909L;
+        cfg.unmanagedBlockMs = 1500L;
         RewindScheduler sched = RewindScheduler.startSession(cfg);
         Throwable err = null;
         try {
-            try {
-                Thread.sleep(1000L);
-            } catch (InterruptedException ignored) {
-                // Expected watchdog interrupt
+            Object rawMonitor = new Object();
+            AtomicBoolean ownerHoldingAndSleeping = new AtomicBoolean(false);
+            AtomicBoolean ownerFinished = new AtomicBoolean(false);
+            AtomicBoolean waiterEntered = new AtomicBoolean(false);
+
+            RewindThread owner = new RewindThread(() -> {
+                synchronized (rawMonitor) {
+                    ownerHoldingAndSleeping.set(true);
+                    try {
+                        RewindHooks.threadSleep(50L, "CoreRtTest.java", 1070);
+                    } catch (InterruptedException ignored) {
+                    }
+                    ownerFinished.set(true);
+                }
+            });
+            owner.start();
+
+            while (!ownerHoldingAndSleeping.get()) {
+                RewindHooks.threadYield("CoreRtTest.java", 1079);
             }
+
+            // Enter raw uninstrumented monitor while owner is SLEEPING inside RewindScheduler:
+            // watchdog must advance virtual time to wake owner and hand turn within ~5ms poll.
+            synchronized (rawMonitor) {
+                waiterEntered.set(true);
+                assertTrue(ownerFinished.get());
+            }
+            assertTrue(waiterEntered.get());
+            RewindHooks.threadJoin(owner, "CoreRtTest.java", 1089);
         } catch (Throwable t) {
             err = t;
+            throw t;
         } finally {
             RewindScheduler.SessionResult res = sched.endSession(err);
-            assertEquals("unmanaged_error", res.status);
-            assertNotNull(res.failure);
-            assertEquals("unmanaged_blocking", res.failure.kind);
+            assertEquals("pass", res.status, () -> res.failure != null ? res.failure.message : res.status);
+            assertTrue(res.virtualTimeNs >= 50_000_000L, "Expected virtual clock to advance past 50ms sleep");
         }
     }
 

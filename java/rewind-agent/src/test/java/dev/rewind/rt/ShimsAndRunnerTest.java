@@ -263,6 +263,56 @@ class ShimsAndRunnerTest {
         }
     }
 
+    private static void transitiveHelperInClinit() {
+        for (int i = 0; i < 25; i++) {
+            RewindHooks.onFieldAccess("ClinitHelper", "count", (i & 1) == 0, "ShimsAndRunnerTest.java", 268);
+            RewindHooks.onAtomicAccess("java/util/concurrent/atomic/AtomicInteger", "getAndIncrement", "ShimsAndRunnerTest.java", 269);
+            RewindHooks.threadYield("ShimsAndRunnerTest.java", 270);
+            RewindHooks.onSpinWait("ShimsAndRunnerTest.java", 271);
+        }
+    }
+
+    @Test
+    void clinitDepthGuardsOnFieldAccessAndCooperativeYields(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("clinit-guards-field-access");
+        cfg.seed = 7L;
+        cfg.strategy = RewindScheduler.Strategy.PCT;
+        cfg.depth = 3;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            AtomicBoolean otherRanDuringClinit = new AtomicBoolean(false);
+            AtomicBoolean inClinit = new AtomicBoolean(false);
+            RewindThread worker = new RewindThread(() -> {
+                if (inClinit.get()) {
+                    otherRanDuringClinit.set(true);
+                }
+            });
+            worker.start();
+
+            RewindHooks.onClinitEnter();
+            inClinit.set(true);
+            try {
+                transitiveHelperInClinit();
+            } finally {
+                inClinit.set(false);
+                RewindHooks.onClinitExit();
+            }
+
+            RewindHooks.threadJoin(worker, "ShimsAndRunnerTest.java", 300);
+            assertFalse(otherRanDuringClinit.get());
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            assertEquals("pass", res.status);
+            // Only worker.start() and worker.join() should advance steps; transitive calls inside <clinit> must be guarded
+            assertTrue(res.steps <= 4L, "Expected <= 4 steps when <clinit> guards field/cooperative yields, got " + res.steps);
+        }
+    }
+
     @Test
     void scheduledExecutorOrdersByDeadlineAndSharesVirtualTime(@TempDir Path dir) throws Exception {
         RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();

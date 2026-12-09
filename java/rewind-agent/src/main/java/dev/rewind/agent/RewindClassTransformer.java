@@ -126,7 +126,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             "worker/org/gradle/",
             "com/gradle/",
             "org/gradle/",
-            "kotlin/"
+            "kotlin/",
+            "com/intellij/rt/coverage/"
     };
 
     private static final Set<String> FUTURE_INTERFACE_OWNERS = Set.of(

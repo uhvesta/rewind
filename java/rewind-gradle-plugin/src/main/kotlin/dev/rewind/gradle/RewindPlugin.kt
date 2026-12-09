@@ -178,8 +178,11 @@ abstract class RewindPlugin @Inject constructor(
             }
         }
 
+        val isKmp = project.plugins.hasPlugin("org.jetbrains.kotlin.multiplatform")
         val javaExt = project.extensions.findByType(JavaPluginExtension::class.java)
-        if (javaExt != null) {
+        val hasJvmTest = project.tasks.names.contains("jvmTest")
+        val hasTestClasses = project.tasks.names.contains("testClasses")
+        if (javaExt != null && !isKmp && !hasJvmTest && hasTestClasses) {
             val testSourceSet = javaExt.sourceSets.findByName("test")
             registerVerificationTasks(
                 project = project,
@@ -756,8 +759,19 @@ abstract class RewindPlugin @Inject constructor(
 
         private val SKIPPED_TASK_PREFIXES = listOf(
             "publish", "sign", "spotless", "dokka", "javadoc",
-            "js", "wasm", "ios", "macos", "linux", "mingw",
-            "native", "link", "cinterop"
+            "compileKotlinJs", "compileTestKotlinJs",
+            "compileKotlinWasm", "compileTestKotlinWasm",
+            "compileKotlinNative", "compileTestKotlinNative",
+            "compileKotlinIos", "compileTestKotlinIos",
+            "compileKotlinMacos", "compileTestKotlinMacos",
+            "compileKotlinTvos", "compileTestKotlinTvos",
+            "compileKotlinWatchos", "compileTestKotlinWatchos",
+            "compileKotlinMingw", "compileTestKotlinMingw",
+            "compileKotlinLinux", "compileTestKotlinLinux",
+            "kotlin",
+            "js", "wasm", "ios", "macos", "tvos", "watchos",
+            "linux", "mingw", "native", "link", "cinterop",
+            "embedAndSign", "pod"
         )
 
         internal fun shouldSkipTaskForOrdering(name: String): Boolean {

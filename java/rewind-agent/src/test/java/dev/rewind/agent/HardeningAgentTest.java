@@ -2288,6 +2288,8 @@ class HardeningAgentTest {
         assertFalse(RewindClassTransformer.isExcluded("org/junit/jupiter/api/AssertTimeoutPreemptively"));
         assertFalse(RewindClassTransformer.isExcluded("org/junit/jupiter/api/AssertTimeoutPreemptively$TimeoutThreadFactory"));
         assertTrue(RewindClassTransformer.isExcluded("org/junit/jupiter/api/Assertions"));
+        assertTrue(RewindClassTransformer.isExcluded("com/intellij/rt/coverage/instrumentation/CoverageRuntime"));
+        assertTrue(RewindClassTransformer.isExcluded("com/intellij/rt/coverage/data/ProjectData"));
 
         RewindClassTransformer transformer = new RewindClassTransformer();
 

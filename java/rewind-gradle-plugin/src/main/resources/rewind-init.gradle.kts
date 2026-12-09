@@ -62,18 +62,22 @@ if (gradle.parent == null) {
                     val agentJar = providers.gradleProperty("rewind.agentJar").orNull
                         ?: System.getenv("REWIND_AGENT_JAR")
                     if (enabled && agentJar != null && file(agentJar).isFile) {
-                        val tier = providers.gradleProperty("rewind.tier").orNull?.trim()
-                            ?.toLowerCase(java.util.Locale.ROOT)
-                        val defaultGranularity = if (tier == "fast") "sync" else "full"
-                        val defaultRecordEvents = if (tier == "fast" || tier == "balanced") "onFailure" else "always"
-                        val defaultReuseForks = (tier == "fast" || tier == "balanced")
-                        val defaultPreserveCache = (tier == "fast")
-                        val defaultAutoSeed = (tier == "fast" || tier == "balanced")
+                        val tierRaw = providers.gradleProperty("rewind.tier").orNull?.trim()
+                        val isFast = tierRaw.equals("fast", ignoreCase = true)
+                        val isBalanced = tierRaw.equals("balanced", ignoreCase = true)
+                        val defaultGranularity = if (isFast) "sync" else "full"
+                        val defaultRecordEvents = if (isFast || isBalanced) "onFailure" else "always"
+                        val defaultReuseForks = (isFast || isBalanced)
+                        val defaultPreserveCache = isFast
+                        val defaultAutoSeed = (isFast || isBalanced)
 
-                        fun parseStrictBool(raw: String?): Boolean? = when (raw?.trim()) {
-                            "true" -> true
-                            "false" -> false
-                            else -> null
+                        fun parseStrictBool(raw: String?): Boolean? {
+                            val v = raw?.trim() ?: return null
+                            return when {
+                                v.equals("true", ignoreCase = true) -> true
+                                v.equals("false", ignoreCase = true) -> false
+                                else -> null
+                            }
                         }
 
                         val granularity = providers.gradleProperty("rewind.granularity").orNull?.trim()?.takeIf { it.isNotEmpty() } ?: defaultGranularity

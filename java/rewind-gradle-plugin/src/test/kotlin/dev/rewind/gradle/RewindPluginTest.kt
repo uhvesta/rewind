@@ -1161,8 +1161,20 @@ class RewindPluginTest {
         assertTrue(RewindPlugin.shouldSkipTaskForOrdering("nativeTest"))
         assertTrue(RewindPlugin.shouldSkipTaskForOrdering("linkDebugTestLinuxX64"))
         assertTrue(RewindPlugin.shouldSkipTaskForOrdering("cinteropMyLib"))
+        assertTrue(RewindPlugin.shouldSkipTaskForOrdering("compileKotlinJs"))
+        assertTrue(RewindPlugin.shouldSkipTaskForOrdering("compileTestKotlinJs"))
+        assertTrue(RewindPlugin.shouldSkipTaskForOrdering("compileKotlinWasmJs"))
+        assertTrue(RewindPlugin.shouldSkipTaskForOrdering("compileTestKotlinWasmJs"))
+        assertTrue(RewindPlugin.shouldSkipTaskForOrdering("kotlinNodeJsSetup"))
+        assertTrue(RewindPlugin.shouldSkipTaskForOrdering("kotlinNpmInstall"))
+        assertTrue(RewindPlugin.shouldSkipTaskForOrdering("tvosArm64Test"))
+        assertTrue(RewindPlugin.shouldSkipTaskForOrdering("watchosArm64Test"))
+        assertTrue(RewindPlugin.shouldSkipTaskForOrdering("embedAndSignAppleFrameworkForXcode"))
+        assertTrue(RewindPlugin.shouldSkipTaskForOrdering("podInstall"))
         assertFalse(RewindPlugin.shouldSkipTaskForOrdering("jvmTest"))
         assertFalse(RewindPlugin.shouldSkipTaskForOrdering("compileKotlinJvm"))
+        assertFalse(RewindPlugin.shouldSkipTaskForOrdering("compileTestKotlinJvm"))
+        assertFalse(RewindPlugin.shouldSkipTaskForOrdering("compileKotlin"))
         assertFalse(RewindPlugin.shouldSkipTaskForOrdering("test"))
         assertFalse(RewindPlugin.shouldSkipTaskForOrdering("check"))
 
@@ -1505,7 +1517,8 @@ class RewindPluginTest {
             javaClass.classLoader.getResource("rewind-init.gradle.kts")
         ) { "rewind-init.gradle.kts resource missing" }.readText()
 
-        assertFalse(initScriptText.contains(".lowercase("), "Must avoid Kotlin 1.5+ lowercase() for Gradle 7.4")
+        assertFalse(initScriptText.contains(".lowercase("), "Must avoid Kotlin 1.5+ lowercase() for Gradle 7.4");
+        assertFalse(initScriptText.contains(".toLowerCase("), "Must avoid deprecated toLowerCase() for Gradle 9.4+ / Kotlin 2.3+")
         assertFalse(initScriptText.contains("toBooleanStrictOrNull"), "Must avoid Kotlin 1.5+ toBooleanStrictOrNull() for Gradle 7.4")
         assertTrue(initScriptText.contains("setForkEvery(1L)"), "Must use setForkEvery(1L) for Gradle 7.4 compatibility")
 
@@ -1544,9 +1557,9 @@ class RewindPluginTest {
                 "-Prewind.enabled=true",
                 "-Prewind.agentJar=${fakeAgent.absolutePath}",
                 "-Prewind.tier=FAST",
-                "-Prewind.reuseForks=false",
-                "-Prewind.preserveCache=false",
-                "-Prewind.autoSeed=false"
+                "-Prewind.reuseForks=FALSE",
+                "-Prewind.preserveCache=False",
+                "-Prewind.autoSeed=FALSE"
             )
             .build()
 
@@ -2187,5 +2200,118 @@ class RewindPluginTest {
             diffs.any { RewindJson.asString(it["artifactPath"]) == "build/shared/data.txt" },
             "Expected build/shared/data.txt diff vs compareDir in $hermText"
         )
+    }
+
+    @Test
+    fun `kmp project with JavaPluginExtension prefers jvmTest and jvmTestClasses over missing testClasses`(@TempDir tempDir: File) {
+        val (initScriptFile, pluginJar) = prepareInitAndPluginJar(tempDir)
+        val projectDir = File(tempDir, "kmp-java-ext").apply { mkdirs() }
+        val buildSrcDir = File(projectDir, "buildSrc").apply { mkdirs() }
+        File(buildSrcDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                `kotlin-dsl`
+            }
+            repositories {
+                gradlePluginPortal()
+            }
+            """.trimIndent()
+        )
+        // Simulate KMP with JavaPluginExtension registered (e.g. jvm { withJava() }) where jvmTest / jvmTestClasses exist, not testClasses
+        File(buildSrcDir, "src/main/kotlin/org.jetbrains.kotlin.multiplatform.gradle.kts").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                plugins {
+                    `java-base`
+                }
+                val classesDir = layout.buildDirectory.dir("classes/kotlin/jvm/test")
+                val jvmTestClasses by tasks.registering {
+                    val outDir = classesDir
+                    doLast {
+                        val pkg = File(outDir.get().asFile, "sample")
+                        pkg.mkdirs()
+                        File(pkg, "KmpWithJavaTest.class").writeBytes(
+                            byteArrayOf(
+                                0xCA.toByte(), 0xFE.toByte(), 0xBA.toByte(), 0xBE.toByte(),
+                                0x00, 0x00, 0x00, 0x3D, 0x00, 0x01, 0x00, 0x21
+                            )
+                        )
+                    }
+                }
+                val jvmTest by tasks.registering(Test::class) {
+                    dependsOn(jvmTestClasses)
+                    testClassesDirs = files(classesDir).builtBy(jvmTestClasses)
+                    classpath = files(classesDir)
+                }
+                """.trimIndent()
+            )
+        }
+
+        val fakeAgent = File(tempDir, "fake-agent.jar").apply { writeText("stub") }
+        val argsFile = File(tempDir, "kmp-java-ext-args.txt")
+        val fakeRewindBin = File(tempDir, "fake-rewindjvm.sh").apply {
+            writeText(
+                """
+                #!/usr/bin/env sh
+                printf '%s\n' "$@" > "${argsFile.absolutePath}"
+                echo '{"status":"pass"}'
+                """.trimIndent()
+            )
+            setExecutable(true)
+        }
+
+        File(projectDir, "settings.gradle.kts").writeText(
+            """
+            dependencyResolutionManagement {
+                repositoriesMode.set(RepositoriesMode.PREFER_PROJECT)
+            }
+            rootProject.name = "kmp-java-ext"
+            """.trimIndent()
+        )
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                id("org.jetbrains.kotlin.multiplatform")
+            }
+            tasks.register("compileKotlinJs") {
+                throw org.gradle.api.GradleException("Must not realize compileKotlinJs")
+            }
+            tasks.register("compileKotlinWasmJs") {
+                throw org.gradle.api.GradleException("Must not realize compileKotlinWasmJs")
+            }
+            tasks.register("kotlinNodeJsSetup") {
+                throw org.gradle.api.GradleException("Must not realize kotlinNodeJsSetup")
+            }
+            tasks.register("tvosArm64Test") {
+                throw org.gradle.api.GradleException("Must not realize tvosArm64Test")
+            }
+            tasks.register("watchosArm64Test") {
+                throw org.gradle.api.GradleException("Must not realize watchosArm64Test")
+            }
+            tasks.register("embedAndSignAppleFrameworkForXcode") {
+                throw org.gradle.api.GradleException("Must not realize embedAndSignAppleFrameworkForXcode")
+            }
+            tasks.register("podInstall") {
+                throw org.gradle.api.GradleException("Must not realize podInstall")
+            }
+            """.trimIndent()
+        )
+
+        val result = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withArguments(
+                "rewindCheck",
+                "-I", initScriptFile.absolutePath,
+                "-Drewind.pluginJar=${pluginJar.absolutePath}",
+                "-Prewind.agentJar=${fakeAgent.absolutePath}",
+                "-Prewind.rewindBinary=${fakeRewindBin.absolutePath}",
+                "-Prewind.taskOrderSeed=42"
+            )
+            .build()
+
+        assertTrue(argsFile.isFile, "Expected rewindCheck to run via jvmTest/jvmTestClasses: ${result.output}")
+        val captured = argsFile.readLines()
+        assertTrue(captured.contains("sample.KmpWithJavaTest"), "Expected KmpWithJavaTest in $captured")
     }
 }
