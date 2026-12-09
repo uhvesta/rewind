@@ -406,7 +406,7 @@ class RewindMonitor:
             elif opname in ("STORE_ATTR", "DELETE_ATTR"):
                 base_expr = stack[-1] if stack else _UNKNOWN_EXPR
                 mem_ops[offset] = ("attr_write", base_expr, argval)
-            elif opname == "BINARY_SUBSCR":
+            elif opname == "BINARY_SUBSCR" or (opname == "BINARY_OP" and arg == 26):
                 base_expr = stack[-2] if len(stack) >= 2 else _UNKNOWN_EXPR
                 key_expr = stack[-1] if len(stack) >= 1 else _UNKNOWN_EXPR
                 mem_ops[offset] = ("subscr_read", base_expr, key_expr)
@@ -428,9 +428,16 @@ class RewindMonitor:
                 _apply_effect(j_stack, jump_eff, opname)
                 block_stacks[argval] = j_stack
 
-            if opname in ("LOAD_FAST", "LOAD_FAST_CHECK", "LOAD_FAST_AND_CLEAR", "LOAD_DEREF", "LOAD_CLASSDEREF"):
+            if opname in (
+                "LOAD_FAST",
+                "LOAD_FAST_BORROW",
+                "LOAD_FAST_CHECK",
+                "LOAD_FAST_AND_CLEAR",
+                "LOAD_DEREF",
+                "LOAD_CLASSDEREF",
+            ):
                 stack.append(("local", argval))
-            elif opname == "LOAD_FAST_LOAD_FAST":
+            elif opname in ("LOAD_FAST_LOAD_FAST", "LOAD_FAST_BORROW_LOAD_FAST_BORROW"):
                 a, b = argval
                 stack.append(("local", a))
                 stack.append(("local", b))
@@ -443,7 +450,7 @@ class RewindMonitor:
                 if fall_eff == 2:
                     stack.append(_UNKNOWN_EXPR)
                 stack.append(("global", argval))
-            elif opname == "LOAD_CONST":
+            elif opname in ("LOAD_CONST", "LOAD_SMALL_INT"):
                 stack.append(("const", argval))
             elif opname == "COPY":
                 idx = int(arg or 1)
@@ -471,7 +478,7 @@ class RewindMonitor:
                 else:
                     base_expr = stack.pop() if stack else _UNKNOWN_EXPR
                     stack.append(("attr", base_expr, argval))
-            elif opname == "BINARY_SUBSCR":
+            elif opname == "BINARY_SUBSCR" or (opname == "BINARY_OP" and arg == 26):
                 key_expr = stack.pop() if stack else _UNKNOWN_EXPR
                 base_expr = stack.pop() if stack else _UNKNOWN_EXPR
                 stack.append(("subscr", base_expr, key_expr))

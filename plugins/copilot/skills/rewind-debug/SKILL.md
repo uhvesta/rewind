@@ -2,62 +2,38 @@
 name: rewind-debug
 description: >-
   Diagnose and fix flaky multi-threaded tests, race conditions, deadlocks,
-  virtual-clock timing bugs, and unseeded randomness in Java/JVM and Python/uv
-  projects using Rewind MCP tools (`rewind_check`, `rewind_where`,
-  `rewind_events`, `rewind_replay`, `rewind_fork`, `rewind_ls`). Use whenever a
-  test fails intermittently, deadlocks, depends on sleep timing, or exhibits
+  virtual-clock timing bugs, test-order pollution, and unseeded randomness in
+  Java/JVM and Python projects using Rewind. Use whenever a test fails
+  intermittently, deadlocks, depends on sleep timing, or exhibits
   non-deterministic ordering.
-compatibility: "Requires rewind-mcp on PATH (or target/release/rewind-mcp) with rewindjvm, rewindpy, and rewind-agent-all.jar."
+compatibility: "Requires rewind / rewind-mcp on PATH with rewindjvm, rewindpy, and rewind-agent-all.jar."
 ---
 
 # Rewind Deterministic Concurrency Debugging
 
-Rewind executes multi-threaded tests under a single cooperative token
-controlling scheduling (`PCT depth=3` or `random`), synchronization (`synchronized`,
-`ReentrantLock`, `threading.Lock`, queues), virtual time (`Thread.sleep`,
-`time.sleep`, `nanoTime`, `monotonic`), and randomness (`Random`, `random`,
-`PYTHONHASHSEED`). Every run records `schedule.bin` and canonical `events.jsonl`
-verified by SHA-256 `eventHash`.
+## Intent & Outcome
 
-## Non-Negotiable Workflow
+Turn intermittent concurrency, timing, and ordering bugs into deterministic, localized root causes and verified fixes—never guesswork or sleep retries. A successful outcome requires:
 
-1. **Locate or reproduce a failing run**:
-   - Check existing failures first via `rewind_ls(status="fail")` (or omit `status` to catch `deadlock`, `timeout`, or `unmanaged_error`).
-   - Otherwise run `rewind_check(target=..., seeds=50, strategy="pct")`.
-   - Target formats:
-     - **Python (`uv` / `pytest`)**: `tests/test_counter.py::test_counter_buggy` or `script.py`
-     - **JVM (JUnit 5 / method)**: `dev.rewind.examples.CounterTest#counterBuggy` (pass `junit=true`; in Gradle builds you may also run `./gradlew rewindCheck -Prewind.test=...`, which writes to `.rewind/runs`).
-2. **Always call `rewind_where` BEFORE editing code**:
-   - Pass `run_id = firstFailure.runId` and `step = decidingStep` (fall back to `failure.step` if `decidingStep` is absent), plus `compare_run_id = passingForkRunId` when available.
-   - Read the reconstructed `threads` state (`state`, `held_resources`, `waiting_on`, `last_loc`), `event_at_step`, `surrounding_events`, and `source_snippet` instead of dumping raw `events.jsonl` or `schedule.txt`.
-3. **Verify causality or replay parity when needed**:
-   - If `decidingStep` is absent (`decidingRange` returned) or external state may have leaked, call `rewind_replay(run_id=..., repeat=5)` to verify `identical=true`.
-   - To confirm a causal branch point, call `rewind_fork(run_id=..., step=decidingStep - 1, seed=0)` and compare against the failing parent with `rewind_where`.
-   - Only call `rewind_events` when `rewind_where` needs wider history; always bound `[from, to]` (`<= 30` steps) or filter by `thread`, `kind`, or `resource`.
-4. **Fix the root cause cleanly**:
-   - **Data race / check-then-act** (`MEM_READ` followed by stale `MEM_WRITE` on shared `res`): synchronize the full read-modify-write or check-then-act critical section under one lock/monitor or atomic CAS.
-   - **Deadlock** (`status = "deadlock"`, `failure.deadlock.cycle` naming `T1`/`T2` and `lock:1`/`lock:2`): enforce a total canonical lock acquisition order (e.g., sort locks by resource ID).
-   - **Virtual-clock timeout / sleep race** (`SLEEP` + `CLOCK_JUMP` ending in assertion): remove `Thread.sleep` / `time.sleep` synchronization barriers; await explicit completion (`Thread.join()`, `CountDownLatch`, `CompletableFuture`, `Condition`, or `threading.Event`).
-   - **Unseeded randomness / hash order** (`RANDOM` event or `PYTHONHASHSEED` variance): seed PRNG explicitly for reproducible sequences, or assert order-independent invariants (`sorted(...)`).
-   - **Unmanaged thread or blocking syscall** (`status = "unmanaged_error"`): spawn workers via managed `Thread`/`ExecutorService`/`threading.Thread` and avoid unbounded blocking syscalls while holding the scheduler token.
-5. **Prove the fix (`seeds >= 200`)**:
-   - Re-run `rewind_check(target=..., seeds=200, strategy="pct")` and confirm **200/200 passing** (`failed == 0`).
-   - Also run the standard uninstrumented test suite (`uv run pytest`, `./gradlew test`, or `bazel test`).
+1. **Reproduced failure** with a recorded `run_id` (or `decidingStep == 0` confirming a deterministic single-threaded bug).
+2. **Localized root cause** inspected via `where` / `rewind_where` at `decidingStep` (or `failure.step` / `divergence.step`) *before* editing source code.
+3. **Verified fix** meeting the proof bar with zero suppressed determinism errors (`unmanaged_error` or `divergence`).
 
-## Reading `decidingStep` & `firstDivergence`
+## How Rewind Works (Brief Overview)
 
-- `decidingStep = K`: forks at `0..K-1` can still pass, whereas forks from `K` onward fail deterministically -> `event[step = K]` is the exact racing operation.
-- `decidingStep = 0`: every fork fails from step `0` -> **this is NOT a concurrency race**; stop running schedule seeds and debug as deterministic single-threaded logic.
-- `status = "divergence"` on replay: the test bypassed instrumentation or leaked external/static state across runs; inspect `divergence.step` with `rewind_where`.
+Rewind separates diagnosis into two layers. **Layer 0 (passive observation)** surfaces latent hazards without perturbing execution order—such as Goodlock lock-order cycle detection (`--detect-lock-cycles`), lockset data-race detection (`--detect-races`), resource/subprocess leak checks, and post-failure triage (`diagnose`). **Layer 1 (seeded perturbation & cooperative scheduling)** executes threads under a single deterministic scheduler token controlling interleavings (`pct`, `pct-sync`, `wakeup`, `conflict`, `random` with PCT auto-calibration), synchronization primitives, virtual clocks, and PRNG/entropy seeds. Every run writes canonical `events.jsonl` and `schedule.bin` artifacts hashed with SHA-256 (`eventHash`), enabling exact replay, binary-search localization of `decidingStep`, delta-debugging (`minimize`, `bisect-order`, `bisect-parallel`), and side-by-side run diffing (`diff-runs`). Every command and MCP response emits `next:` pointers guiding the next step.
 
-## Decision Table: `rewind_where` + `rewind_fork` vs. Traditional Debugger
+## Workflow & Proof Bar
 
-| Symptom / Failure Pattern | `rewind_where` + `rewind_fork` Sufficient? | Reach for Traditional Debugger (`jdb`/IDE/`pdb`/`lldb`)? |
-| --- | --- | --- |
-| **Data race / check-then-act** (`assertion`, torn increment, duplicate cache load) | **Yes.** `decidingStep` + `rewind_where` pinpoints the racing `MEM_READ`/`MEM_WRITE` line & `res`; `rewind_fork(step=decidingStep-1)` confirms causality. | Rarely — only if deep multi-object heap graphs must be inspected live. |
-| **Lock-order deadlock** (`status = "deadlock"`) | **Yes.** `failure.deadlock.cycle` and `rewind_where.threads` show exact `held_resources` / `waiting_on` edges (`T1`/`T2`, `lock:1`/`lock:2`) and line numbers. | Only if locks are acquired through dynamic proxies/reflection where static `loc` is opaque. |
-| **Sleep / timeout race** (`SLEEP`, `CLOCK_JUMP`) | **Yes.** Virtual clock jumps `Thread.sleep`/`time.sleep` in `<1 ms` and records exact wakeup ordering in `events.jsonl`. | **No.** Real-time breakpoints destroy virtual-clock timing and hide sleep races. |
-| **Unseeded PRNG / collection order** (`RANDOM`, `PYTHONHASHSEED`) | **Yes.** Fixed `seed` reproduces the exact failure; `rewind_events(kind="RANDOM")` + `rewind_where` finds the call site. | No. |
-| **Unmanaged thread / blocking syscall** (`status = "unmanaged_error"`) | **Usually.** Watchdog captures the offending thread and location where execution stalled or escaped instrumentation. | **Yes, if inside JNI / C-extension / native syscall** requiring `lldb` or native stack dumps. |
-| **Schedule-independent logic bug** (`decidingStep = 0`) | **Use only to rule out concurrency.** Immediately stop exploring schedules. | **Yes.** Debug normally with `pytest --pdb`, IDE breakpoints, or unit assertions. |
-| **Replay divergence** (`identical = false`) | **Call `rewind_where(step=divergence.step)` first** to find leaked wall-clock calls, unpatched static caches, or temp files. | **Yes, if non-determinism lives in native FFI/C++** invisible to JVM/Python hooks. |
+1. **Reproduce**: Inspect existing failures (`ls`) or search schedules (`check` / `rewind_check`; or `bisect-order` / `bisect-parallel` when isolating multi-test pollution or parallel collisions). If `decidingStep == 0`, stop schedule exploration immediately and debug as single-threaded logic.
+2. **Localize**: Inspect `where` / `rewind_where` at `decidingStep` before editing code (rather than reading raw `events.jsonl`); use bounded `events` / `rewind_events` queries (`<= 30` steps) only when wider context is needed.
+3. **Minimize / Diff / Verify Causality**: Use `replay` (confirm `identical=true`), `fork` / `fork-sweep` (confirm passing counterfactuals), `minimize` (shrink failing context switches via `ddmin`), or `diff-runs` (pinpoint first divergence between passing and failing runs).
+4. **Fix**: Address the root cause—mutual exclusion for races, canonical lock ordering for deadlocks, explicit completion signals instead of `sleep`, seeded PRNG or order-independent assertions. Never suppress `unmanaged_error` (escaped OS threads / blocking syscalls) or `divergence` (leaked wall clock / external state).
+5. **Prove**: Re-run `check` / `rewind_check` with **`seeds >= 200`** (`failed == 0`), plus the standard uninstrumented test suite (`./gradlew test`, `uv run pytest`, or `bazel test`).
+
+## Where to Learn Exact Tool Usage
+
+Discover flags, algorithms, and concrete examples directly from the tools rather than memorizing flag tables:
+
+- **CLI self-help**: `rewind --help` and `rewind <subcommand> --help` for `diagnose`, `check`, `where`, `events`, `replay`, `fork`, `fork-sweep`, `diff-runs`, `minimize`, `bisect-order`, `bisect-parallel`, `check-build`, `diff-artifacts`, and `ls`.
+- **MCP tool schemas**: Inspect the `rewind` MCP server schemas (`rewind_ls`, `rewind_check`, `rewind_where`, `rewind_events`, `rewind_replay`, `rewind_fork`, `rewind_gradle_diagnose`, `rewind_gradle_check_build`).

@@ -190,16 +190,24 @@ pub fn execute_check_with_backend(
 
     let analysis = if !args.no_analyze {
         if let Some(fail_rec) = batch.failed_runs.first() {
-            let (_, fail_dir) = store.resolve_run(&fail_rec.run_id)?;
-            Some(analyze_failure(
-                &store,
-                ctx.adapter.as_ref(),
-                &template_req,
-                fail_rec,
-                &fail_dir,
-                &batch.retained_passing,
-                Some(jobs),
-            )?)
+            let skip_schedule_analysis = matches!(
+                fail_rec.failure.as_ref().map(|f| f.kind.as_str()),
+                Some("resource_leak" | "state_leak")
+            );
+            if skip_schedule_analysis {
+                None
+            } else {
+                let (_, fail_dir) = store.resolve_run(&fail_rec.run_id)?;
+                Some(analyze_failure(
+                    &store,
+                    ctx.adapter.as_ref(),
+                    &template_req,
+                    fail_rec,
+                    &fail_dir,
+                    &batch.retained_passing,
+                    Some(jobs),
+                )?)
+            }
         } else {
             None
         }
