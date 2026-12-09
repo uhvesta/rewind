@@ -1,0 +1,236 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0). Leave empty for a dry-run artifact build."
+        required: false
+        default: ""
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Cross-compile & Release (Hermetic LLVM)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Setup Bazel
+        uses: bazel-contrib/setup-bazel@0.12.0
+        with:
+          bazelisk-cache: true
+          disk-cache: release-linux-amd64
+          repository-cache: true
+
+      - name: Resolve version
+        id: version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            PUBLISH="true"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            TAG="${INPUT_TAG}"
+            PUBLISH="true"
+          else
+            TAG="v0.0.0-${GITHUB_SHA::7}"
+            PUBLISH="false"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "publish=${PUBLISH}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build JVM agent & Gradle plugins
+        run: |
+          set -euo pipefail
+          (cd java && ./gradlew --no-daemon build shadowJar)
+          mkdir -p crates/rewindjvm-cli/embedded
+          cp java/rewind-agent/build/libs/rewind-agent-all.jar crates/rewindjvm-cli/embedded/rewind-agent-all.jar
+
+      - name: Run Rust unit tests (Bazel)
+        run: bazel test //crates/...
+
+      - name: Build Python wheel
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          uv build python/ --wheel --out-dir dist/
+
+      - name: Cross-compile release binaries & package artifacts
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          cp java/rewind-agent/build/libs/rewind-agent-all.jar dist/rewind-agent-all.jar
+          cp java/rewind-gradle-plugin/build/libs/rewind-gradle-plugin-0.1.0.jar dist/rewind-gradle-plugin-0.1.0.jar
+          cp java/rewind-diagnose-plugin/build/libs/rewind-diagnose-plugin-0.1.0.jar dist/rewind-diagnose-plugin-0.1.0.jar
+
+          stage_platform() {
+            local bazel_config="$1"
+            local dist_platform="$2"
+            local stage_dir="dist/stage/${dist_platform}"
+
+            bazel build -c opt --config="${bazel_config}" \
+              //crates/rewindjvm-cli:rewindjvm \
+              //crates/rewindpy-cli:rewindpy \
+              //crates/rewind-mcp:rewind-mcp
+
+            rm -rf "${stage_dir}"
+            mkdir -p "${stage_dir}/bin" "${stage_dir}/lib" "${stage_dir}/gradle"
+
+            cp bazel-bin/crates/rewindjvm-cli/rewindjvm "${stage_dir}/bin/rewindjvm"
+            cp bazel-bin/crates/rewindpy-cli/rewindpy "${stage_dir}/bin/rewindpy"
+            cp bazel-bin/crates/rewind-mcp/rewind-mcp "${stage_dir}/bin/rewind-mcp"
+            chmod +x "${stage_dir}/bin/rewindjvm" "${stage_dir}/bin/rewindpy" "${stage_dir}/bin/rewind-mcp"
+
+            cp java/rewind-agent/build/libs/rewind-agent-all.jar "${stage_dir}/lib/rewind-agent-all.jar"
+            cp java/rewind-gradle-plugin/build/libs/rewind-gradle-plugin-0.1.0.jar "${stage_dir}/lib/rewind-gradle-plugin.jar"
+            cp java/rewind-diagnose-plugin/build/libs/rewind-diagnose-plugin-0.1.0.jar "${stage_dir}/lib/rewind-diagnose-plugin.jar"
+
+            cp java/rewind-gradle-plugin/src/main/resources/rewind-init.gradle.kts "${stage_dir}/gradle/rewind-init.gradle.kts"
+            cp java/rewind-diagnose-plugin/src/main/resources/rewind-diagnose-init.gradle.kts "${stage_dir}/gradle/rewind-diagnose-init.gradle.kts"
+
+            tar -C "${stage_dir}" -czf "dist/rewind-${TAG}-${dist_platform}.tar.gz" bin lib gradle
+          }
+
+          stage_platform linux_x86_64 linux_amd64
+          stage_platform linux_arm64 linux_arm64
+          stage_platform macos_arm64 darwin_arm64
+
+          rm -rf dist/stage
+          (cd dist && sha256sum rewind-*.tar.gz *.jar *.whl > SHA256SUMS)
+          ls -lh dist/
+          cat dist/SHA256SUMS
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rewind-${{ steps.version.outputs.tag }}
+          path: |
+            dist/rewind-*.tar.gz
+            dist/*.jar
+            dist/*.whl
+            dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        if: steps.version.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          gh release create "${TAG}" \
+            dist/rewind-*.tar.gz \
+            dist/*.jar \
+            dist/*.whl \
+            dist/SHA256SUMS \
+            --target "$(git rev-parse HEAD)" \
+            --title "rewind ${TAG}" \
+            --generate-notes
+
+      - name: Update Homebrew Tap formula
+        if: steps.version.outputs.publish == 'true'
+        env:
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          TAG: ${{ steps.version.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${HOMEBREW_TAP_DEPLOY_KEY}" ]]; then
+            echo "HOMEBREW_TAP_DEPLOY_KEY is not set; skipping Homebrew tap bump."
+            exit 0
+          fi
+          VERSION="${TAG#v}"
+          DARWIN_ARM64_SHA="$(awk '/darwin_arm64\.tar\.gz$/ {print $1}' dist/SHA256SUMS)"
+          LINUX_ARM64_SHA="$(awk '/linux_arm64\.tar\.gz$/ {print $1}' dist/SHA256SUMS)"
+          LINUX_AMD64_SHA="$(awk '/linux_amd64\.tar\.gz$/ {print $1}' dist/SHA256SUMS)"
+
+          SSH_DIR="$(mktemp -d)"
+          trap 'rm -rf "${SSH_DIR}" /tmp/homebrew-tap' EXIT
+          chmod 700 "${SSH_DIR}"
+          printf '%s\n' "${HOMEBREW_TAP_DEPLOY_KEY}" > "${SSH_DIR}/id_ed25519"
+          chmod 600 "${SSH_DIR}/id_ed25519"
+          ssh-keyscan -H github.com > "${SSH_DIR}/known_hosts" 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i ${SSH_DIR}/id_ed25519 -o UserKnownHostsFile=${SSH_DIR}/known_hosts -o StrictHostKeyChecking=yes"
+
+          git clone "git@github.com:uhvesta/homebrew-tap.git" /tmp/homebrew-tap
+          mkdir -p /tmp/homebrew-tap/Formula
+          cat > /tmp/homebrew-tap/Formula/rewind.rb <<EOF
+          class Rewind < Formula
+            desc "Deterministic concurrency testing and time-travel replay for JVM and Python"
+            homepage "https://github.com/${REPO}"
+            version "${VERSION}"
+            license "Apache-2.0"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/${REPO}/releases/download/${TAG}/rewind-${TAG}-darwin_arm64.tar.gz"
+                sha256 "${DARWIN_ARM64_SHA}"
+              end
+            end
+
+            on_linux do
+              on_arm do
+                url "https://github.com/${REPO}/releases/download/${TAG}/rewind-${TAG}-linux_arm64.tar.gz"
+                sha256 "${LINUX_ARM64_SHA}"
+              end
+
+              on_intel do
+                url "https://github.com/${REPO}/releases/download/${TAG}/rewind-${TAG}-linux_amd64.tar.gz"
+                sha256 "${LINUX_AMD64_SHA}"
+              end
+            end
+
+            def install
+              bin.install Dir["bin/*"]
+              libexec.install "lib", "gradle"
+            end
+
+            def caveats
+              <<~EOS
+                Gradle init scripts and plugin JARs are installed under:
+                  #{libexec}/gradle/rewind-init.gradle.kts
+                  #{libexec}/gradle/rewind-diagnose-init.gradle.kts
+                  #{libexec}/lib/
+              EOS
+            end
+
+            test do
+              assert_match "Usage: rewindjvm", shell_output("#{bin}/rewindjvm --help")
+              assert_match "Usage: rewindpy", shell_output("#{bin}/rewindpy --help")
+              assert_match "${VERSION}", shell_output("#{bin}/rewindjvm --version")
+            end
+          end
+          EOF
+          cd /tmp/homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/rewind.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: bump rewind to ${TAG}"
+            git push origin main
+          fi

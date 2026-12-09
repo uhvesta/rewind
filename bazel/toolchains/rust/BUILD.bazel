@@ -1,0 +1,7 @@
+exports_files(
+    [
+        "rules_rust_libtool_ar.patch",
+        "toolchain.bzl",
+    ],
+    visibility = ["//:__pkg__"],
+)

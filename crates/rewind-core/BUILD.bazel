@@ -1,0 +1,29 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+rust_library(
+    name = "rewind-core",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "rewind_core",
+    edition = "2021",
+    rustc_env = {"CARGO_PKG_VERSION": "0.1.0"},
+    deps = [
+        "@crates//:anyhow",
+        "@crates//:chrono",
+        "@crates//:hex",
+        "@crates//:rayon",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:sha2",
+        "@crates//:walkdir",
+    ],
+)
+
+rust_test(
+    name = "rewind-core_test",
+    crate = ":rewind-core",
+    deps = [
+        "@crates//:tempfile",
+    ],
+)

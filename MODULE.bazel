@@ -1,0 +1,64 @@
+module(
+    name = "rewind",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rules_rust", version = "0.74.0")
+bazel_dep(name = "rules_cc", version = "0.2.26")
+bazel_dep(name = "rules_shell", version = "0.8.0")
+bazel_dep(name = "llvm", version = "0.8.18")
+bazel_dep(name = "platforms", version = "1.1.0")
+
+# @llvm passes -rtlib=compiler-rt on every link; clang's Darwin driver ignores
+# it (it always links libclang_rt.osx), so every macOS link warned. Keep it for
+# ELF targets only.
+single_version_override(
+    module_name = "llvm",
+    patch_strip = 1,
+    patches = ["//bazel/toolchains/llvm:llvm_no_rtlib_on_macos.patch"],
+)
+
+# rules_rust's build script runner drops AR when it is libtool, as @llvm's is
+# on macOS, so cc-rs falls back to /usr/bin/ar, which needs Xcode/CLT.
+single_version_override(
+    module_name = "rules_rust",
+    patch_strip = 1,
+    patches = ["//bazel/toolchains/rust:rules_rust_libtool_ar.patch"],
+)
+
+# Hermetic LLVM: zero-sysroot C/C++ toolchain for every exec/target pair.
+register_toolchains("@llvm//toolchain:all")
+
+rust_toolchains_ext = use_extension("//bazel/toolchains/rust:toolchain.bzl", "rust_toolchains")
+use_repo(rust_toolchains_ext, "rust_toolchains")
+
+# musl first: the glibc toolchains leave libc unconstrained, so they would
+# otherwise also match the musl platforms.
+register_toolchains(
+    "@rust_toolchains//:rust_darwin_amd64__aarch64-unknown-linux-musl__stable",
+    "@rust_toolchains//:rust_darwin_amd64__x86_64-unknown-linux-musl__stable",
+    "@rust_toolchains//:rust_darwin_arm64__aarch64-unknown-linux-musl__stable",
+    "@rust_toolchains//:rust_darwin_arm64__x86_64-unknown-linux-musl__stable",
+    "@rust_toolchains//:rust_linux_amd64__aarch64-unknown-linux-musl__stable",
+    "@rust_toolchains//:rust_linux_amd64__x86_64-unknown-linux-musl__stable",
+    "@rust_toolchains//:rust_linux_arm64__aarch64-unknown-linux-musl__stable",
+    "@rust_toolchains//:rust_linux_arm64__x86_64-unknown-linux-musl__stable",
+    "@rust_toolchains//:all",
+)
+
+crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+crate.from_cargo(
+    name = "crates",
+    cargo_lockfile = "//:Cargo.lock",
+    lockfile = "//:cargo-bazel-lock.json",
+    manifests = ["//:Cargo.toml"],
+    # rules_rust matches crate selects on OS and CPU only, so the gnu triples
+    # also cover the musl platforms.
+    supported_platform_triples = [
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-gnu",
+    ],
+)
+use_repo(crate, "crates")

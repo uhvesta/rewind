@@ -1,0 +1,26 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+rust_binary(
+    name = "rewind-mcp",
+    srcs = glob(["src/**/*.rs"]),
+    edition = "2021",
+    rustc_env = {"CARGO_PKG_VERSION": "0.1.0"},
+    deps = [
+        "//crates/rewind-core:rewind-core",
+        "@crates//:anyhow",
+        "@crates//:hex",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:sha2",
+    ],
+)
+
+rust_test(
+    name = "rewind-mcp_test",
+    crate = ":rewind-mcp",
+    deps = [
+        "@crates//:tempfile",
+    ],
+)

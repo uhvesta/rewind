@@ -18,8 +18,10 @@ target/
 **/.pytest_cache/
 **/*.egg-info/
 
-# Bazel convenience symlinks
-examples/bazel-project/bazel-*
+# Bazel convenience symlinks & generated release staging
+bazel-*
+crates/rewindjvm-cli/embedded/
+dist/
 
 # OS
 .DS_Store

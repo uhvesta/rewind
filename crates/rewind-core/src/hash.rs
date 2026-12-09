@@ -286,6 +286,12 @@ pub fn hash_jvm_inputs_with_host(
     Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
 }
 
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

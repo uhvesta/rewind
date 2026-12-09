@@ -1,0 +1,38 @@
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+_EMBEDDED_JARS = glob(
+    ["embedded/rewind-agent-all.jar"],
+    allow_empty = True,
+)
+
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    build_script_env = {
+        "REWIND_EMBED_AGENT_JAR": "$(execpath embedded/rewind-agent-all.jar)",
+    } if _EMBEDDED_JARS else {},
+    data = _EMBEDDED_JARS,
+    edition = "2021",
+)
+
+rust_binary(
+    name = "rewindjvm",
+    srcs = glob(["src/**/*.rs"]),
+    edition = "2021",
+    rustc_env = {"CARGO_PKG_VERSION": "0.1.0"},
+    deps = [
+        ":build_script",
+        "//crates/rewind-cli-common:rewind-cli-common",
+        "//crates/rewind-core:rewind-core",
+        "@crates//:anyhow",
+        "@crates//:clap",
+    ],
+)
+
+rust_test(
+    name = "rewindjvm_test",
+    crate = ":rewindjvm",
+)

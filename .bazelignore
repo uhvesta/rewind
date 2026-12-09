@@ -1,0 +1,15 @@
+target
+build
+dist
+java/.gradle
+java/.kotlin
+java/build
+java/rewind-agent/build
+java/rewind-gradle-plugin/build
+java/rewind-diagnose-plugin/build
+bazel/rules_rewind
+examples
+.rewind
+.rewind-rt
+.venv
+python/build
