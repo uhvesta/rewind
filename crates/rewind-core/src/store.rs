@@ -8,17 +8,171 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_STORE_DIR: &str = ".rewind-rt/runs";
 
+pub fn env_store_dir() -> Option<String> {
+    std::env::var("REWIND_STORE_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 pub fn resolve_store_dir(cli_override: Option<&Path>) -> PathBuf {
     if let Some(p) = cli_override {
         return p.to_path_buf();
     }
-    if let Ok(env_dir) = std::env::var("REWIND_STORE_DIR") {
-        let trimmed = env_dir.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
+    if let Some(trimmed) = env_store_dir() {
+        return PathBuf::from(trimmed);
     }
     PathBuf::from(DEFAULT_STORE_DIR)
+}
+
+pub fn resolve_store_with_workdir(store: Option<&Path>, working_dir: Option<&Path>) -> PathBuf {
+    let base = resolve_store_dir(store);
+    if base.is_relative() {
+        if let Some(wd) = working_dir {
+            return wd.join(base);
+        }
+    }
+    base
+}
+
+pub fn candidate_store_dirs(working_dir: Option<&Path>) -> Vec<PathBuf> {
+    let base = working_dir.unwrap_or_else(|| Path::new("."));
+    vec![
+        base.join(".rewind-rt/runs"),
+        base.join(".rewind/runs"),
+        base.join("build/reports/rewind/runs"),
+    ]
+}
+
+pub fn resolve_store_for_run(
+    run_id: &str,
+    store: Option<&Path>,
+    working_dir: Option<&Path>,
+) -> Result<(RunStore, RunRecord, PathBuf, PathBuf)> {
+    if store.is_some() || env_store_dir().is_some() {
+        let store_dir = resolve_store_with_workdir(store, working_dir);
+        let rs = RunStore::new(store_dir.clone());
+        let (rec, run_dir) = rs.read_run_record(run_id)?;
+        return Ok((rs, rec, run_dir, store_dir));
+    }
+
+    let candidates = candidate_store_dirs(working_dir);
+    let mut matches: Vec<(RunStore, RunRecord, PathBuf, PathBuf)> = Vec::new();
+
+    for dir in &candidates {
+        if !dir.is_dir() {
+            continue;
+        }
+        let rs = RunStore::new(dir.clone());
+        match rs.read_run_record(run_id) {
+            Ok((rec, run_dir)) => {
+                if rec.run_id == run_id {
+                    return Ok((rs, rec, run_dir, dir.clone()));
+                }
+                matches.push((rs, rec, run_dir, dir.clone()));
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if msg.contains("ambiguous run ID prefix") {
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    match matches.len() {
+        1 => Ok(matches.into_iter().next().unwrap()),
+        0 => {
+            let searched: Vec<String> = candidates
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            bail!(
+                "run '{}' not found in checked stores: {}",
+                run_id,
+                searched.join(", ")
+            )
+        }
+        _ => {
+            let ids: Vec<String> = matches
+                .iter()
+                .map(|(_, rec, _, dir)| format!("{} ({})", rec.run_id, dir.display()))
+                .collect();
+            bail!(
+                "ambiguous run ID prefix '{}' across stores; matches: {}",
+                run_id,
+                ids.join(", ")
+            )
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MultiStoreLsResult {
+    pub primary_store_dir: PathBuf,
+    pub searched_stores: Vec<PathBuf>,
+    pub runs: Vec<RunRecord>,
+}
+
+pub fn list_runs_across_stores(
+    store: Option<&Path>,
+    working_dir: Option<&Path>,
+    status_filter: Option<RunStatus>,
+    target_substr: Option<&str>,
+    limit: usize,
+) -> Result<MultiStoreLsResult> {
+    if store.is_some() || env_store_dir().is_some() {
+        let store_dir = resolve_store_with_workdir(store, working_dir);
+        let rs = RunStore::new(store_dir.clone());
+        let runs = rs.list_runs(status_filter, target_substr, limit)?;
+        return Ok(MultiStoreLsResult {
+            primary_store_dir: store_dir.clone(),
+            searched_stores: vec![store_dir],
+            runs,
+        });
+    }
+
+    let candidates = candidate_store_dirs(working_dir);
+    let existing: Vec<PathBuf> = candidates.iter().filter(|d| d.is_dir()).cloned().collect();
+
+    if existing.is_empty() {
+        let default_dir = candidates.into_iter().next().unwrap();
+        return Ok(MultiStoreLsResult {
+            primary_store_dir: default_dir,
+            searched_stores: Vec::new(),
+            runs: Vec::new(),
+        });
+    }
+
+    let mut combined: Vec<(PathBuf, RunRecord)> = Vec::new();
+    for dir in &existing {
+        let rs = RunStore::new(dir.clone());
+        for rec in rs.list_runs(status_filter, target_substr, 0)? {
+            combined.push((dir.clone(), rec));
+        }
+    }
+
+    combined.sort_by(|a, b| {
+        b.1.started_at_utc
+            .cmp(&a.1.started_at_utc)
+            .then_with(|| a.1.run_id.cmp(&b.1.run_id))
+    });
+
+    if limit > 0 && combined.len() > limit {
+        combined.truncate(limit);
+    }
+
+    let primary_store_dir = combined
+        .first()
+        .map(|(dir, _)| dir.clone())
+        .unwrap_or_else(|| existing[0].clone());
+    let runs = combined.into_iter().map(|(_, rec)| rec).collect();
+
+    Ok(MultiStoreLsResult {
+        primary_store_dir,
+        searched_stores: existing,
+        runs,
+    })
 }
 
 #[derive(Clone, Debug)]

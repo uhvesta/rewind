@@ -1,10 +1,15 @@
-load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
-rust_binary(
-    name = "rewindpy",
-    srcs = glob(["src/**/*.rs"]),
+rust_library(
+    name = "rewindpy-cli",
+    srcs = [
+        "src/lib.rs",
+        "src/project.rs",
+        "src/worker.rs",
+    ],
+    crate_name = "rewindpy_cli",
     edition = "2021",
     rustc_env = {"CARGO_PKG_VERSION": "0.1.0"},
     deps = [
@@ -18,7 +23,19 @@ rust_binary(
     ],
 )
 
+rust_binary(
+    name = "rewindpy",
+    srcs = ["src/main.rs"],
+    edition = "2021",
+    rustc_env = {"CARGO_PKG_VERSION": "0.1.0"},
+    deps = [
+        ":rewindpy-cli",
+        "//crates/rewind-cli-common:rewind-cli-common",
+        "@crates//:clap",
+    ],
+)
+
 rust_test(
     name = "rewindpy_test",
-    crate = ":rewindpy",
+    crate = ":rewindpy-cli",
 )

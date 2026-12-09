@@ -1,12 +1,43 @@
-# Rewind (`rewindjvm` / `rewindpy`)
+# Rewind (`rewind` — Unified CLI for JVM, Gradle & Python)
 
-Deterministic concurrency testing, virtual-clock simulation, exact SHA-256 `eventHash` replay, deciding-step analysis, and step-level schedule forking for **Java/JVM/Gradle** and **Python/`uv`**.
+Deterministic concurrency testing, virtual-clock simulation, exact SHA-256 `eventHash` replay, deciding-step analysis, and step-level schedule forking for **Java/JVM/Gradle** and **Python/`uv`** — driven from one self-teaching `rewind` binary (`rewindjvm` and `rewindpy` remain available for direct use).
 
 ---
 
-## 1. Install the CLIs & Gradle Init Script
+## 1. Quickstart (`rewind` Single Entry Point)
 
-**One-liner (installs `rewindjvm`, `rewindpy`, `rewind-mcp`, the JVM agent jar, and the Gradle plugin + init script into `~/.rewind`):**
+Follow the 4-step workflow and the copy-pasteable `next:` pointers emitted by every command:
+
+```bash
+# 1. Triage a failed Gradle build or test suite (`failure-report.json` or JUnit XML)
+rewind diagnose --dir .
+
+# 2. Search N schedules (auto-detects Python or JVM; or use `rewind jvm` / `rewind py`)
+rewind check --seeds 50 -- tests/test_counter.py::test_counter_buggy
+rewind check --runtime jvm --cp build/classes/java/test --junit --seeds 50 -- com.example.MyTest#myTest
+
+# 3. Inspect threads, held locks, blocked/sleeping state at `decidingStep`
+rewind where <RUN_ID> --step <STEP>
+
+# 4. Verify SHA-256 `eventHash` replay parity or fork from `<STEP>`
+rewind replay <RUN_ID>
+rewind fork <RUN_ID> <STEP> --seed 1
+```
+
+Other unified commands:
+```bash
+rewind events <RUN_ID> --from 30 --to 45 --tid T1     # Filtered event slice
+rewind ls                                            # List runs across .rewind-rt/runs & .rewind/runs
+rewind check-build --dir . --seeds 10 -- :a:t1 :b:t2 # Level 2 Gradle task-order shuffling
+rewind install-gradle                                # Extract Gradle JARs & init scripts to ~/.rewind
+rewind install-skills                                # Interactive human-only plugin/skill installer
+```
+
+---
+
+## 2. Install the CLIs & Gradle Init Script
+
+**One-liner (installs `rewind`, `rewindjvm`, `rewindpy`, `rewind-mcp`, the JVM agent jar, and the Gradle plugin + init script into `~/.rewind`):**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/uhvesta/rewind/main/install.sh | bash
@@ -15,17 +46,26 @@ source ~/.rewind/env.sh
 
 *(Pass `--with-plugins` via `bash -s -- --with-plugins` to also install plugins for any detected Claude Code / Copilot CLI / Antigravity installations.)*
 
-Or install just the Rust binaries with Cargo:
+Or install the unified Rust CLI (or individual binaries) with Cargo:
 
 ```bash
-cargo install --git https://github.com/uhvesta/rewind.git rewindjvm-cli rewindpy-cli rewind-mcp
+cargo install --git https://github.com/uhvesta/rewind.git rewind-cli
+# Or install individual binaries:
+cargo install --git https://github.com/uhvesta/rewind.git rewind-cli rewindjvm-cli rewindpy-cli rewind-mcp
 ```
 
 ---
 
-## 2. Install the Agent Plugins
+## 3. Install the Agent Plugins
 
-With `rewind-mcp`, `rewindjvm`, and `rewindpy` on your `PATH`, install the plugin for your CLI (exposes `rewind_check`, `rewind_where`, `rewind_events`, `rewind_replay`, `rewind_fork`, `rewind_ls`, `rewind_gradle_check_build`, and `rewind_gradle_diagnose` + skills):
+From an interactive human terminal, run `rewind install-skills` (alias `rewind install-plugin`) to install the full Rewind plugin bundle (MCP config, rules/agent, and skills) for Antigravity, GitHub Copilot CLI, and Claude Code:
+
+```bash
+rewind install-skills                # Interactive terminal prompt (supports --target all|copilot|claude|antigravity)
+rewind uninstall-plugin              # Cleanly removes only Rewind plugin directories
+```
+
+Or with `rewind-mcp`, `rewindjvm`, and `rewindpy` on your `PATH`, install via each CLI's marketplace:
 
 **Claude Code:**
 ```bash
@@ -55,26 +95,29 @@ copilot --plugin-dir .
 
 ---
 
-## 3. Usage & Project Integration
+## 4. Usage & Project Integration
 
 ### Core CLI Workflow
 
-Both `rewindjvm` (`Class#method`) and `rewindpy` (`path/to/test.py::test_name`) share the same 5 commands:
+Use `rewind` (auto-detecting Python vs JVM, or explicit `rewind jvm ...` / `rewind py ...`), or call `rewindjvm` / `rewindpy` directly:
 
 ```bash
 # Search N schedules (PCT depth=3 default) and pinpoint the deciding step
-rewindjvm check --cp <classpath> --junit --seeds 200 com.example.MyTest#myTest
-rewindpy  check --seeds 200 tests/test_cache.py::test_race
+rewind check --cp <classpath> --junit --seeds 200 -- com.example.MyTest#myTest
+rewind check --seeds 200 -- tests/test_cache.py::test_race
+
+# Inspect thread/lock state at deciding step
+rewind where <RUN_ID> --step <STEP>
 
 # Deterministically replay a failing run (exit 0 = identical eventHash, exit 2 = divergence)
-rewindjvm replay <RUN_ID>
+rewind replay <RUN_ID>
 
 # Fork right before the deciding step under a new seed
-rewindjvm fork <RUN_ID> <STEP> --seed 1
+rewind fork <RUN_ID> <STEP> --seed 1
 
 # Inspect recorded events or list runs
-rewindjvm events <RUN_ID> --from 30 --to 45
-rewindjvm ls
+rewind events <RUN_ID> --from 30 --to 45
+rewind ls
 ```
 
 ### Add to a Gradle Project

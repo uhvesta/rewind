@@ -1,5 +1,5 @@
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
-load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -18,9 +18,14 @@ cargo_build_script(
     edition = "2021",
 )
 
-rust_binary(
-    name = "rewindjvm",
-    srcs = glob(["src/**/*.rs"]),
+rust_library(
+    name = "rewindjvm-cli",
+    srcs = [
+        "src/agent.rs",
+        "src/lib.rs",
+        "src/worker.rs",
+    ],
+    crate_name = "rewindjvm_cli",
     edition = "2021",
     rustc_env = {"CARGO_PKG_VERSION": "0.1.0"},
     deps = [
@@ -32,7 +37,19 @@ rust_binary(
     ],
 )
 
+rust_binary(
+    name = "rewindjvm",
+    srcs = ["src/main.rs"],
+    edition = "2021",
+    rustc_env = {"CARGO_PKG_VERSION": "0.1.0"},
+    deps = [
+        ":rewindjvm-cli",
+        "//crates/rewind-cli-common:rewind-cli-common",
+        "@crates//:clap",
+    ],
+)
+
 rust_test(
     name = "rewindjvm_test",
-    crate = ":rewindjvm",
+    crate = ":rewindjvm-cli",
 )

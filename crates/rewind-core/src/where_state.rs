@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
-use rewind_core::schema::{CanonicalEvent, EventKind, FailureInfo, RunRecord, RunStatus};
-use rewind_core::store::RunStore;
+use crate::schema::{CanonicalEvent, EventKind, FailureInfo, RunRecord, RunStatus};
+use crate::store::RunStore;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -320,8 +320,8 @@ fn wake_waiters_from_release(ev: &CanonicalEvent, threads: &mut BTreeMap<String,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rewind_core::events::serialize_events;
-    use rewind_core::schema::{
+    use crate::events::serialize_events;
+    use crate::schema::{
         RuntimeKind, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
     };
     use std::fs;

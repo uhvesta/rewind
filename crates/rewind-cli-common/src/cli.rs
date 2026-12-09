@@ -200,7 +200,7 @@ pub struct EventsArgs {
     #[arg(long, value_name = "STEP")]
     pub to: Option<u64>,
 
-    #[arg(long, value_name = "TID")]
+    #[arg(long, visible_alias = "tid", value_name = "TID")]
     pub thread: Option<String>,
 
     #[arg(long, value_name = "KIND")]

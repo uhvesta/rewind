@@ -6,6 +6,7 @@ members = [
   "crates/rewindpy-cli",
   "crates/rewindjvm-cli",
   "crates/rewind-mcp",
+  "crates/rewind-cli",
 ]
 
 [workspace.dependencies]

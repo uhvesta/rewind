@@ -477,6 +477,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rewind-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "rewind-cli-common",
+ "rewind-core",
+ "rewindjvm-cli",
+ "rewindpy-cli",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "rewind-cli-common"
 version = "0.1.0"
 dependencies = [

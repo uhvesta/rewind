@@ -14,7 +14,7 @@ use rewind_core::schema::{
 use rewind_core::store::{resolve_store_dir, RunStore};
 use serde::Serialize;
 use std::io::{ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub struct ResolvedRunContext {
     pub runtime: RuntimeKind,
@@ -88,7 +88,31 @@ fn resolve_jobs(jobs: Option<usize>) -> usize {
     })
 }
 
-fn handle_check(args: &CheckArgs, backend: &dyn CliBackend) -> Result<i32> {
+pub struct CheckOutcome {
+    pub batch: CheckBatchResult,
+    pub analysis: Option<AnalysisResult>,
+    pub target: String,
+}
+
+pub struct ReplayOutcome {
+    pub parent_run_id: String,
+    pub parent_failure_step: Option<u64>,
+    pub run: RunRecord,
+    pub identical: bool,
+    pub store_dir: PathBuf,
+}
+
+pub struct ForkOutcome {
+    pub parent_run_id: String,
+    pub from_step: u64,
+    pub run: RunRecord,
+    pub store_dir: PathBuf,
+}
+
+pub fn execute_check_with_backend(
+    args: &CheckArgs,
+    backend: &dyn CliBackend,
+) -> Result<CheckOutcome> {
     let timeout_virtual_ns = parse_duration_ns(&args.timeout_virtual)?;
     let ctx = backend.resolve_for_check(args, timeout_virtual_ns)?;
     let store = RunStore::new(resolve_store_dir(args.store.as_deref()));
@@ -150,8 +174,6 @@ fn handle_check(args: &CheckArgs, backend: &dyn CliBackend) -> Result<i32> {
         write_junit_xml(junit_path, &ctx.target, &batch.records)?;
     }
 
-    let failed_count = batch.failed_runs.len();
-
     let analysis = if !args.no_analyze {
         if let Some(fail_rec) = batch.failed_runs.first() {
             let (_, fail_dir) = store.resolve_run(&fail_rec.run_id)?;
@@ -171,12 +193,23 @@ fn handle_check(args: &CheckArgs, backend: &dyn CliBackend) -> Result<i32> {
         None
     };
 
+    Ok(CheckOutcome {
+        batch,
+        analysis,
+        target: ctx.target,
+    })
+}
+
+fn handle_check(args: &CheckArgs, backend: &dyn CliBackend) -> Result<i32> {
+    let outcome = execute_check_with_backend(args, backend)?;
+    let failed_count = outcome.batch.failed_runs.len();
+
     {
         let stdout = std::io::stdout();
         let mut out = stdout.lock();
         write_check_output(
-            &batch,
-            analysis.as_ref(),
+            &outcome.batch,
+            outcome.analysis.as_ref(),
             backend.tool_name(),
             args.json,
             &mut out,
@@ -327,17 +360,14 @@ struct ReplayJsonOutput<'a> {
     run: &'a RunRecord,
 }
 
-fn handle_replay(args: &ReplayArgs, backend: &dyn CliBackend) -> Result<i32> {
-    let store = RunStore::new(resolve_store_dir(args.store.as_deref()));
-    let (parent, parent_dir) = match store.read_run_record(&args.run_id) {
-        Ok(res) => res,
-        Err(e) => {
-            eprintln!("error: {e:#}");
-            return Ok(1);
-        }
-    };
-
-    let (adapter, target_kind, preempt_on) = backend.resolve_for_existing(&parent)?;
+pub fn execute_replay_with_backend(
+    args: &ReplayArgs,
+    backend: &dyn CliBackend,
+    store: &RunStore,
+    parent: &RunRecord,
+    parent_dir: PathBuf,
+) -> Result<ReplayOutcome> {
+    let (adapter, target_kind, preempt_on) = backend.resolve_for_existing(parent)?;
     let max_steps = args.max_steps.unwrap_or(parent.max_steps);
     let timeout_virtual_ns = match &args.timeout_virtual {
         Some(dur) => parse_duration_ns(dur)?,
@@ -392,16 +422,44 @@ fn handle_replay(args: &ReplayArgs, backend: &dyn CliBackend) -> Result<i32> {
         },
     };
 
-    let rec = execute_single_run(&store, adapter.as_ref(), &req)?;
+    let rec = execute_single_run(store, adapter.as_ref(), &req)?;
 
     let identical = rec.status != RunStatus::Divergence
         && rec.status != RunStatus::Error
         && rec.event_hash == parent.event_hash;
 
+    let parent_failure_step = parent
+        .failure
+        .as_ref()
+        .and_then(|f| f.step.or_else(|| f.divergence.as_ref().map(|d| d.step)));
+
+    Ok(ReplayOutcome {
+        parent_run_id: parent.run_id.clone(),
+        parent_failure_step,
+        run: rec,
+        identical,
+        store_dir: store.root().to_path_buf(),
+    })
+}
+
+fn handle_replay(args: &ReplayArgs, backend: &dyn CliBackend) -> Result<i32> {
+    let store = RunStore::new(resolve_store_dir(args.store.as_deref()));
+    let (parent, parent_dir) = match store.read_run_record(&args.run_id) {
+        Ok(res) => res,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            return Ok(1);
+        }
+    };
+
+    let outcome = execute_replay_with_backend(args, backend, &store, &parent, parent_dir)?;
+    let rec = &outcome.run;
+    let identical = outcome.identical;
+
     {
         let stdout = std::io::stdout();
         let mut out = stdout.lock();
-        write_replay_output(&parent.run_id, &rec, identical, args.json, &mut out)?;
+        write_replay_output(&outcome.parent_run_id, rec, identical, args.json, &mut out)?;
     }
     if !args.json && !identical && rec.status != RunStatus::Divergence {
         if let Some(failure) = &rec.failure {
@@ -463,11 +521,15 @@ fn write_replay_output(
     flush_ignoring_broken_pipe(out)
 }
 
-fn handle_fork(args: &ForkArgs, backend: &dyn CliBackend) -> Result<i32> {
-    let from_step = args.resolve_from_step()?;
-    let store = RunStore::new(resolve_store_dir(args.store.as_deref()));
-    let (parent, parent_dir) = store.read_run_record(&args.run_id)?;
-    let (adapter, target_kind, preempt_on) = backend.resolve_for_existing(&parent)?;
+pub fn execute_fork_with_backend(
+    args: &ForkArgs,
+    backend: &dyn CliBackend,
+    store: &RunStore,
+    parent: &RunRecord,
+    parent_dir: PathBuf,
+    from_step: u64,
+) -> Result<ForkOutcome> {
+    let (adapter, target_kind, preempt_on) = backend.resolve_for_existing(parent)?;
 
     let strategy: StrategyKind = args
         .strategy
@@ -533,15 +595,29 @@ fn handle_fork(args: &ForkArgs, backend: &dyn CliBackend) -> Result<i32> {
         },
     };
 
-    let rec = execute_single_run(&store, adapter.as_ref(), &req)?;
+    let rec = execute_single_run(store, adapter.as_ref(), &req)?;
+
+    Ok(ForkOutcome {
+        parent_run_id: parent.run_id.clone(),
+        from_step,
+        run: rec,
+        store_dir: store.root().to_path_buf(),
+    })
+}
+
+fn handle_fork(args: &ForkArgs, backend: &dyn CliBackend) -> Result<i32> {
+    let from_step = args.resolve_from_step()?;
+    let store = RunStore::new(resolve_store_dir(args.store.as_deref()));
+    let (parent, parent_dir) = store.read_run_record(&args.run_id)?;
+    let outcome = execute_fork_with_backend(args, backend, &store, &parent, parent_dir, from_step)?;
 
     {
         let stdout = std::io::stdout();
         let mut out = stdout.lock();
-        write_fork_output(&parent.run_id, from_step, &rec, args.json, &mut out)?;
+        write_fork_output(&outcome.parent_run_id, from_step, &outcome.run, args.json, &mut out)?;
     }
 
-    Ok(match rec.status {
+    Ok(match outcome.run.status {
         RunStatus::Pass => 0,
         RunStatus::Divergence => 2,
         _ => 1,
@@ -578,7 +654,7 @@ fn write_fork_output(
     flush_ignoring_broken_pipe(out)
 }
 
-fn write_line_ignoring_broken_pipe(
+pub fn write_line_ignoring_broken_pipe(
     out: &mut impl Write,
     args: std::fmt::Arguments<'_>,
 ) -> Result<bool> {
@@ -589,7 +665,7 @@ fn write_line_ignoring_broken_pipe(
     }
 }
 
-fn flush_ignoring_broken_pipe(out: &mut impl Write) -> Result<()> {
+pub fn flush_ignoring_broken_pipe(out: &mut impl Write) -> Result<()> {
     match out.flush() {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == ErrorKind::BrokenPipe => Ok(()),

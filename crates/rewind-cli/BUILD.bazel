@@ -1,0 +1,66 @@
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+_AGENT_JARS = glob(["embedded/rewind-agent-all.jar"], allow_empty = True)
+_GRADLE_PLUGIN_JARS = glob(["embedded/rewind-gradle-plugin-0.1.0.jar"], allow_empty = True)
+_DIAGNOSE_PLUGIN_JARS = glob(["embedded/rewind-diagnose-plugin-0.1.0.jar"], allow_empty = True)
+
+_BUILD_SCRIPT_ENV = dict(
+    ({"REWIND_EMBED_AGENT_JAR": "$(execpath embedded/rewind-agent-all.jar)"} if _AGENT_JARS else {})
+    | ({"REWIND_EMBED_GRADLE_PLUGIN_JAR": "$(execpath embedded/rewind-gradle-plugin-0.1.0.jar)"} if _GRADLE_PLUGIN_JARS else {})
+    | ({"REWIND_EMBED_DIAGNOSE_PLUGIN_JAR": "$(execpath embedded/rewind-diagnose-plugin-0.1.0.jar)"} if _DIAGNOSE_PLUGIN_JARS else {})
+)
+
+_COMPILE_DATA = [
+    "//:CLAUDE.md",
+    "//:.mcp.json",
+    "//:.claude-plugin/plugin.json",
+    "//:.agents/plugins/rewind/plugin.json",
+    "//:.agents/plugins/rewind/mcp_config.json",
+    "//:.agents/plugins/rewind/rules/AGENTS.md",
+    "//:plugins/copilot/plugin.json",
+    "//:plugins/copilot/mcp.json",
+    "//:plugins/copilot/com.github.copilot/agents/rewind.agent.md",
+    "//:skills/rewind-debug/SKILL.md",
+    "//:skills/rewind-gradle-build/SKILL.md",
+    "//:java/rewind-gradle-plugin/src/main/resources/rewind-init.gradle.kts",
+    "//:java/rewind-diagnose-plugin/src/main/resources/rewind-diagnose-init.gradle.kts",
+]
+
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    build_script_env = _BUILD_SCRIPT_ENV,
+    data = _AGENT_JARS + _GRADLE_PLUGIN_JARS + _DIAGNOSE_PLUGIN_JARS,
+    edition = "2021",
+)
+
+rust_binary(
+    name = "rewind",
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = _COMPILE_DATA,
+    edition = "2021",
+    rustc_env = {"CARGO_PKG_VERSION": "0.1.0"},
+    deps = [
+        ":build_script",
+        "//crates/rewind-cli-common:rewind-cli-common",
+        "//crates/rewind-core:rewind-core",
+        "//crates/rewindjvm-cli:rewindjvm-cli",
+        "//crates/rewindpy-cli:rewindpy-cli",
+        "@crates//:anyhow",
+        "@crates//:clap",
+        "@crates//:serde",
+        "@crates//:serde_json",
+    ],
+)
+
+rust_test(
+    name = "rewind_test",
+    crate = ":rewind",
+    compile_data = _COMPILE_DATA,
+    deps = [
+        "@crates//:tempfile",
+    ],
+)

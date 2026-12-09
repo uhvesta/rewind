@@ -1,10 +1,13 @@
-use crate::gradle::{
+use anyhow::{bail, Context, Result};
+use rewind_core::gradle::{
     run_gradle_check_build, run_gradle_diagnose, GradleCheckBuildParams, GradleDiagnoseParams,
 };
-use crate::where_state::reconstruct_where_from_store;
-use anyhow::{bail, Context, Result};
 use rewind_core::schema::{CanonicalEvent, EventKind, RunRecord, RunStatus, RuntimeKind};
-use rewind_core::store::{resolve_store_dir, RunStore};
+use rewind_core::store::{
+    env_store_dir, list_runs_across_stores, resolve_store_for_run as core_resolve_store_for_run,
+    RunStore,
+};
+use rewind_core::where_state::reconstruct_where_from_store;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -603,93 +606,12 @@ fn infer_check_runtime(
     }
 }
 
-fn env_store_dir() -> Option<String> {
-    std::env::var("REWIND_STORE_DIR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-fn resolve_store_with_workdir(store: Option<&str>, working_dir: Option<&str>) -> PathBuf {
-    let base = resolve_store_dir(store.map(Path::new));
-    if base.is_relative() {
-        if let Some(wd) = working_dir {
-            return Path::new(wd).join(base);
-        }
-    }
-    base
-}
-
-fn candidate_store_dirs(working_dir: Option<&str>) -> Vec<PathBuf> {
-    let base = working_dir.map(Path::new).unwrap_or_else(|| Path::new("."));
-    vec![
-        base.join(".rewind-rt/runs"),
-        base.join(".rewind/runs"),
-        base.join("build/reports/rewind/runs"),
-    ]
-}
-
 fn resolve_store_for_run(
     run_id: &str,
     store: Option<&str>,
     working_dir: Option<&str>,
 ) -> Result<(RunStore, RunRecord, PathBuf, PathBuf)> {
-    if store.is_some() || env_store_dir().is_some() {
-        let store_dir = resolve_store_with_workdir(store, working_dir);
-        let rs = RunStore::new(store_dir.clone());
-        let (rec, run_dir) = rs.read_run_record(run_id)?;
-        return Ok((rs, rec, run_dir, store_dir));
-    }
-
-    let candidates = candidate_store_dirs(working_dir);
-    let mut matches: Vec<(RunStore, RunRecord, PathBuf, PathBuf)> = Vec::new();
-
-    for dir in &candidates {
-        if !dir.is_dir() {
-            continue;
-        }
-        let rs = RunStore::new(dir.clone());
-        match rs.read_run_record(run_id) {
-            Ok((rec, run_dir)) => {
-                if rec.run_id == run_id {
-                    return Ok((rs, rec, run_dir, dir.clone()));
-                }
-                matches.push((rs, rec, run_dir, dir.clone()));
-            }
-            Err(e) => {
-                let msg = format!("{e:#}");
-                if msg.contains("ambiguous run ID prefix") {
-                    return Err(e);
-                }
-            }
-        }
-    }
-
-    match matches.len() {
-        1 => Ok(matches.into_iter().next().unwrap()),
-        0 => {
-            let searched: Vec<String> = candidates
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect();
-            bail!(
-                "run '{}' not found in checked stores: {}",
-                run_id,
-                searched.join(", ")
-            )
-        }
-        _ => {
-            let ids: Vec<String> = matches
-                .iter()
-                .map(|(_, rec, _, dir)| format!("{} ({})", rec.run_id, dir.display()))
-                .collect();
-            bail!(
-                "ambiguous run ID prefix '{}' across stores; matches: {}",
-                run_id,
-                ids.join(", ")
-            )
-        }
-    }
+    core_resolve_store_for_run(run_id, store.map(Path::new), working_dir.map(Path::new))
 }
 
 fn run_cli_json(bin: &Path, args: &[String], working_dir: Option<&str>) -> Result<Value> {
@@ -993,63 +915,24 @@ fn run_rewind_ls(p: LsParams) -> Result<Value> {
         None => None,
     };
 
-    if p.store.is_some() || env_store_dir().is_some() {
-        let store_dir = resolve_store_with_workdir(p.store.as_deref(), p.working_dir.as_deref());
-        let store = RunStore::new(store_dir.clone());
-        let runs = store.list_runs(status_filter, p.target.as_deref(), p.limit)?;
-        let formatted = format_ls_runs(&runs, p.verbose)?;
-        return Ok(json!({
-            "storeDir": store_dir.to_string_lossy(),
-            "count": formatted.len(),
-            "runs": formatted,
-        }));
-    }
-
-    let candidates = candidate_store_dirs(p.working_dir.as_deref());
-    let existing: Vec<PathBuf> = candidates.iter().filter(|d| d.is_dir()).cloned().collect();
-
-    if existing.is_empty() {
-        let default_dir = candidates.into_iter().next().unwrap();
-        return Ok(json!({
-            "storeDir": default_dir.to_string_lossy(),
-            "count": 0,
-            "runs": [],
-        }));
-    }
-
-    let mut combined: Vec<(PathBuf, RunRecord)> = Vec::new();
-    for dir in &existing {
-        let store = RunStore::new(dir.clone());
-        for rec in store.list_runs(status_filter, p.target.as_deref(), 0)? {
-            combined.push((dir.clone(), rec));
-        }
-    }
-
-    combined.sort_by(|a, b| {
-        b.1.started_at_utc
-            .cmp(&a.1.started_at_utc)
-            .then_with(|| a.1.run_id.cmp(&b.1.run_id))
-    });
-
-    if p.limit > 0 && combined.len() > p.limit {
-        combined.truncate(p.limit);
-    }
-
-    let primary_store_dir = combined
-        .first()
-        .map(|(dir, _)| dir.clone())
-        .unwrap_or_else(|| existing[0].clone());
-    let runs: Vec<RunRecord> = combined.into_iter().map(|(_, rec)| rec).collect();
-    let formatted = format_ls_runs(&runs, p.verbose)?;
+    let res = list_runs_across_stores(
+        p.store.as_deref().map(Path::new),
+        p.working_dir.as_deref().map(Path::new),
+        status_filter,
+        p.target.as_deref(),
+        p.limit,
+    )?;
+    let formatted = format_ls_runs(&res.runs, p.verbose)?;
 
     let mut payload = json!({
-        "storeDir": primary_store_dir.to_string_lossy(),
+        "storeDir": res.primary_store_dir.to_string_lossy(),
         "count": formatted.len(),
         "runs": formatted,
     });
-    if existing.len() > 1 {
+    if res.searched_stores.len() > 1 {
         if let Some(obj) = payload.as_object_mut() {
-            let dirs: Vec<String> = existing
+            let dirs: Vec<String> = res
+                .searched_stores
                 .iter()
                 .map(|d| d.to_string_lossy().into_owned())
                 .collect();
