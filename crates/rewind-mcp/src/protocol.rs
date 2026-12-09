@@ -230,7 +230,7 @@ mod tests {
     }
 
     #[test]
-    fn lists_all_seven_tools_with_valid_schemas() {
+    fn lists_all_eight_tools_with_valid_schemas() {
         let req = json!({
             "jsonrpc": "2.0",
             "id": 3,
@@ -250,6 +250,7 @@ mod tests {
                 "rewind_where",
                 "rewind_ls",
                 "rewind_gradle_check_build",
+                "rewind_gradle_diagnose",
             ]
         );
         for t in tools {

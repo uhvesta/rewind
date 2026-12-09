@@ -25,7 +25,7 @@ cargo install --git https://github.com/uhvesta/rewind.git rewindjvm-cli rewindpy
 
 ## 2. Install the Agent Plugins
 
-With `rewind-mcp`, `rewindjvm`, and `rewindpy` on your `PATH`, install the plugin for your CLI (exposes `rewind_check`, `rewind_where`, `rewind_events`, `rewind_replay`, `rewind_fork`, `rewind_ls`, and `rewind_gradle_check_build` + skills):
+With `rewind-mcp`, `rewindjvm`, and `rewindpy` on your `PATH`, install the plugin for your CLI (exposes `rewind_check`, `rewind_where`, `rewind_events`, `rewind_replay`, `rewind_fork`, `rewind_ls`, `rewind_gradle_check_build`, and `rewind_gradle_diagnose` + skills):
 
 **Claude Code:**
 ```bash
@@ -109,6 +109,8 @@ Then run:
 ./gradlew rewindCheckBuild -Prewind.buildTasks=:app:taskA,:app:taskB -Prewind.seeds=10  # Find flaky task-order dependencies
 ```
 
+For zero-overhead failure capture on every Gradle build, apply `id("dev.rewind.diagnose")` (writes `build/reports/rewind/failure-report.json` on failure); call the `rewind_gradle_diagnose` MCP tool first to triage either `failure-report.json` or plain JUnit `TEST-*.xml` into `rewind_check` / `rewind_gradle_check_build` next actions.
+
 ### Add to a `uv` / Python Project (CPython 3.12+ with GIL)
 
 ```bash
@@ -169,6 +171,19 @@ For a given `(seed, inputsHash)`, Rewind guarantees an **identical `eventHash`**
 - **Recorded & hashed**: `virtualCpus`, `timezone`, and `locale` are recorded in each run's `run.json` and hashed into `inputsHash`, so matching `(seed, inputsHash)` pairs share identical virtual host parameters.
 - **Cross-host `replay`**: Running `rewindjvm replay <RUN_ID>` or `rewindpy replay <RUN_ID>` against a copied `.rewind/runs/<RUN_ID>` / `.rewind-rt/runs/<RUN_ID>` directory reproduces the exact schedule and `eventHash` on another host.
 - **Limits**: Portability requires the same runtime version (JDK / Python) and identical dependency lockfile / classpath bytes (`uv.lock` / jars & classes); uninstrumented host syscalls or external network/filesystem I/O remain outside the deterministic boundary.
+
+---
+
+## Layering & Composing
+
+Every layer is independently usable and communicates through stable, versioned contracts — adopt only the pieces you need or build your own abstractions on top:
+
+| Layer | Components | Depends On | Public Contract |
+|---|---|---|---|
+| **0. Failure Capture** | `dev.rewind.diagnose` (`java/rewind-diagnose-plugin`, 36 KB) | Nothing (0% pass overhead) | `build/reports/rewind/failure-report.json` (`rewind-diagnose/v1`) |
+| **1. Runtime & CLI** | `rewind-core`, `rewindjvm`, `rewindpy`, `rewind-agent-all.jar`, `rewindpy.RewindSession` | Nothing (works with Make, Maven, Bazel, Gradle, Poetry, raw scripts) | `rewind-rt/v1` (`run.json`, `schedule.bin`, `events.jsonl`) + `--json` CLI + Rust `WorkerBackend` trait |
+| **2. Gradle Plugin** | `dev.rewind.jvm` (`java/rewind-gradle-plugin`) | Layer 1 (zero coupling to `dev.rewind.diagnose`) | Language-agnostic Level 2 `rewindTaskOrder` / `rewindCheckBuild` + Level 1 `rewindCheck` |
+| **3. Agentic Adapter** | `rewind-mcp` + Antigravity / Claude / Copilot plugins | Layers 0–1 contracts (with JUnit XML fallback) | MCP stdio JSON-RPC (`rewind_gradle_diagnose`, `rewind_check`, `rewind_where`, ...) |
 
 ---
 

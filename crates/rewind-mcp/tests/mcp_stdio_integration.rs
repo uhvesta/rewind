@@ -147,7 +147,7 @@ fn mcp_stdio_end_to_end_py_uv_project() {
         }),
     );
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 8);
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for expected in [
         "rewind_check",
@@ -157,6 +157,7 @@ fn mcp_stdio_end_to_end_py_uv_project() {
         "rewind_where",
         "rewind_ls",
         "rewind_gradle_check_build",
+        "rewind_gradle_diagnose",
     ] {
         assert!(
             tool_names.contains(&expected),

@@ -2,18 +2,28 @@
 name: rewind-gradle-build
 description: >-
   Detect, diagnose, and fix flaky Gradle builds and concurrent JVM tests using
-  Rewind Level 2 (`rewind_gradle_check_build`, `./gradlew rewindCheckBuild`,
-  `rewindTaskOrder`) and Level 1 (`./gradlew rewindCheck`, `rewind_check`). Use
-  whenever a multi-project Gradle build fails depending on task order, produces
+  Rewind (`rewind_gradle_diagnose`, `dev.rewind.diagnose`, Level 2
+  `rewind_gradle_check_build` / `./gradlew rewindCheckBuild` / `rewindTaskOrder`,
+  and Level 1 `./gradlew rewindCheck` / `rewind_check`). Use whenever a Gradle
+  build or test suite fails, passes/fails depending on task order, produces
   nondeterministic artifacts, or has flaky JUnit 5 concurrency tests.
 compatibility: "Requires Gradle wrapper (./gradlew), Java 17+, and rewind-mcp / rewindjvm."
 ---
 
 # Rewind Gradle Build & Test Concurrency Verification
 
-Rewind integrates with Gradle (`dev.rewind.jvm` plugin and `rewind-init.gradle.kts`)
-at two levels:
+Rewind integrates with Gradle (`dev.rewind.jvm`, `dev.rewind.diagnose`, and `rewind-init.gradle.kts`)
+at three levels:
 
+- **Triage — Failure Capture & Triage (`dev.rewind.diagnose` / `rewind_gradle_diagnose`)**:
+  `dev.rewind.diagnose` is a zero-overhead Gradle plugin that records failed tasks,
+  failed tests, seeds, and versions into `build/reports/rewind/failure-report.json`
+  whenever a build fails. Call `rewind_gradle_diagnose` **first** when any Gradle
+  build or test suite fails: it parses `failure-report.json` (if present) and scans
+  `**/build/test-results/**/TEST-*.xml` (so it also works on plain Gradle builds),
+  deduplicates `failed_tests`, truncates stack traces (`max_stack_frames`), and
+  emits `next_actions` pointing directly to `rewind_check` (failed tests) or
+  `rewind_gradle_check_build` (non-test failed tasks).
 - **Level 2 — Task-Order & Build Output Flakiness (`rewind_gradle_check_build` / `rewindCheckBuild` / `rewindTaskOrder`)**:
   Permutes independent sibling tasks deterministically using `SplitMix64(taskOrderSeed)`
   with cycle-free `mustRunAfter` constraints (preserving all declared `dependsOn`
@@ -23,6 +33,14 @@ at two levels:
 - **Level 1 — Concurrent JVM Test Verification (`./gradlew rewindCheck` / `rewind_check`)**:
   Compiles `testClasses`, resolves `testRuntimeClasspath`, runs `rewindjvm check --junit`,
   stores runs in `<projectDir>/.rewind/runs`, and writes `build/reports/rewind/index.html`.
+
+## Workflow: Triage First (`rewind_gradle_diagnose`)
+
+1. Call `rewind_gradle_diagnose(project_dir=...)` after any Gradle failure (before guessing tasks or test targets).
+2. Follow the returned `next_actions`:
+   - If `failed_tests` are reported, run the suggested `rewind_check(target="<Class#method>", runtime="jvm", seeds=50)` (Level 1) to find `decidingStep`.
+   - If non-test `failed_tasks` are reported, run the suggested `rewind_gradle_check_build(project_dir=..., tasks=[...], seeds=10)` (Level 2) to check for task-order or missing-dependency flakiness.
+   - If `status == "no_failures_found"`, the latest build artifacts show no failures.
 
 ## Workflow: Level 2 (Order-Dependent Gradle Builds & Output Drift)
 

@@ -1,3 +1,3 @@
 rootProject.name = "rewind-java"
 
-include(":rewind-agent", ":rewind-gradle-plugin")
+include(":rewind-agent", ":rewind-diagnose-plugin", ":rewind-gradle-plugin")

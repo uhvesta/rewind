@@ -1,4 +1,6 @@
-use crate::gradle::{run_gradle_check_build, GradleCheckBuildParams};
+use crate::gradle::{
+    run_gradle_check_build, run_gradle_diagnose, GradleCheckBuildParams, GradleDiagnoseParams,
+};
 use crate::where_state::reconstruct_where_from_store;
 use anyhow::{bail, Context, Result};
 use rewind_core::schema::{CanonicalEvent, EventKind, RunRecord, RunStatus, RuntimeKind};
@@ -340,6 +342,30 @@ pub fn tool_definitions() -> Value {
                 "required": ["project_dir", "tasks"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "rewind_gradle_diagnose",
+            "description": "Diagnose a failed or flaky Gradle build by reading `<project_dir>/build/reports/rewind/failure-report.json` (when `dev.rewind.diagnose` is applied) and scanning `<project_dir>/**/build/test-results/**/TEST-*.xml` (works on plain Gradle builds too).\nWhen to call: First when a Gradle build or test suite fails, before guessing which Rewind check to run.\nReturns: `status` (`failed` or `no_failures_found`), `kind`, Gradle/Java versions, `task_order_seed`, `rewind_seed`, `executed_tasks`, `failed_tasks`, deduplicated `failed_tests` (stack traces truncated to `max_stack_frames`), and `next_actions`.\nWhat to do next: Run the synthesized `next_actions` — `rewind_check` (`runtime=\"jvm\"`, `seeds=50`) for failed tests to locate `decidingStep`, or `rewind_gradle_check_build` (`seeds=10`) for non-test failed tasks to detect task-order/missing-dependency build flakes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": {
+                        "type": "string",
+                        "description": "Path to the Gradle project root (defaults to current working directory)."
+                    },
+                    "report_path": {
+                        "type": "string",
+                        "description": "Optional path to `failure-report.json` (defaults to `<project_dir>/build/reports/rewind/failure-report.json`)."
+                    },
+                    "max_stack_frames": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 15,
+                        "description": "Maximum number of stack trace lines/frames to retain per failure (default: 15)."
+                    }
+                },
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -379,6 +405,11 @@ pub fn call_tool(name: &str, raw_args: Value) -> std::result::Result<Value, Tool
         "rewind_gradle_check_build" => {
             let p: GradleCheckBuildParams = parse_params(args)?;
             let report = run_gradle_check_build(&p).map_err(err_exec)?;
+            serde_json::to_value(report).map_err(err_exec)
+        }
+        "rewind_gradle_diagnose" => {
+            let p: GradleDiagnoseParams = parse_params(args)?;
+            let report = run_gradle_diagnose(&p).map_err(err_exec)?;
             serde_json::to_value(report).map_err(err_exec)
         }
         other => Err(ToolDispatchError::UnknownTool(other.to_string())),
