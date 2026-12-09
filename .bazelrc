@@ -19,3 +19,4 @@ build:linux_x86_64_gnu --platforms=//bazel/platforms:linux_x86_64_gnu
 common --repo_contents_cache_gc_max_age=7d
 common --repo_contents_cache_gc_idle_delay=1m
 common --http_timeout_scaling=3.0
+common --downloader_config=bazel/downloader.cfg
