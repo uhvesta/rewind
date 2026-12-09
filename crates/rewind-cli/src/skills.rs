@@ -400,16 +400,81 @@ fn prompt_yes_no() -> Result<bool> {
     Ok(answer == "y" || answer == "yes")
 }
 
-fn claude_cli_present() -> bool {
+fn cli_present(name: &str) -> bool {
     let Some(path_var) = env::var_os("PATH") else {
         return false;
     };
     let bin_name = if cfg!(windows) {
-        "claude.exe"
+        format!("{name}.exe")
     } else {
-        "claude"
+        name.to_string()
     };
-    env::split_paths(&path_var).any(|dir| dir.join(bin_name).is_file())
+    env::split_paths(&path_var).any(|dir| dir.join(&bin_name).is_file())
+}
+
+fn register_copilot_plugin(copilot_root: &Path) -> Result<String> {
+    use std::process::Command;
+
+    // Remove any previously registered `rewind` plugin so reinstall overwrites cleanly.
+    let _ = Command::new("copilot")
+        .args(["plugin", "uninstall", "rewind"])
+        .output();
+
+    let out = Command::new("copilot")
+        .arg("plugin")
+        .arg("install")
+        .arg(copilot_root)
+        .output()
+        .context("failed to execute `copilot plugin install`")?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+
+    if !out.status.success() {
+        bail!(
+            "`copilot plugin install {}` failed (exit {:?}): {}{}",
+            copilot_root.display(),
+            out.status.code(),
+            stdout,
+            if stderr.is_empty() {
+                String::new()
+            } else {
+                format!("\n{stderr}")
+            }
+        );
+    }
+
+    // Copilot CLI copies the bundle into `~/.copilot/installed-plugins/_direct/rewind-<hash>/`
+    // and registers it in its own DB; remove the raw staging dir so there is no stale duplicate.
+    if copilot_root.exists() {
+        let _ = fs::remove_dir_all(copilot_root);
+    }
+
+    Ok(if stdout.is_empty() {
+        "Plugin \"rewind\" installed via `copilot plugin install`.".to_string()
+    } else {
+        stdout
+    })
+}
+
+fn unregister_copilot_plugin() -> Result<Option<String>> {
+    use std::process::Command;
+
+    let out = Command::new("copilot")
+        .args(["plugin", "uninstall", "rewind"])
+        .output()
+        .context("failed to execute `copilot plugin uninstall rewind`")?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.status.success() {
+        Ok(Some(if stdout.is_empty() {
+            "Uninstalled `rewind` via `copilot plugin uninstall rewind`.".to_string()
+        } else {
+            stdout
+        }))
+    } else {
+        Ok(None)
+    }
 }
 
 pub fn handle_install_skills(args: &InstallSkillsArgs) -> Result<i32> {
@@ -447,7 +512,20 @@ pub fn handle_install_skills(args: &InstallSkillsArgs) -> Result<i32> {
     let written = install_plugins_to_home(args.target, &home_dir, selection)?;
     println!("Installed {} file(s).", written.len());
 
-    if matches!(args.target, SkillTarget::All | SkillTarget::Claude) && claude_cli_present() {
+    if matches!(args.target, SkillTarget::All | SkillTarget::Copilot) {
+        let copilot_root = home_dir.join(".copilot/installed-plugins/rewind");
+        if cli_present("copilot") {
+            let msg = register_copilot_plugin(&copilot_root)?;
+            println!("[copilot] {msg}");
+        } else {
+            println!(
+                "Note: `copilot` CLI not found on PATH. Once installed, register the plugin with:\n  copilot plugin install {}",
+                copilot_root.display()
+            );
+        }
+    }
+
+    if matches!(args.target, SkillTarget::All | SkillTarget::Claude) && cli_present("claude") {
         let claude_root = home_dir.join(".claude/plugins/rewind");
         println!(
             "Note: `claude` CLI detected. If Claude Code requires a registry entry in installed_plugins.json, run:\n  claude plugin install {}",
@@ -472,19 +550,30 @@ pub fn handle_uninstall_skills(args: &UninstallSkillsArgs) -> Result<i32> {
         let state = if root.exists() { "exists" } else { "absent" };
         println!("  [{host}] {} ({state})", root.display());
     }
+    if matches!(args.target, SkillTarget::All | SkillTarget::Copilot) && cli_present("copilot") {
+        println!("  [copilot] `copilot plugin uninstall rewind`");
+    }
 
     if !prompt_yes_no()? {
         println!("Aborted; nothing removed.");
         return Ok(1);
     }
 
-    let removed = uninstall_plugins_from_home(args.target, &home_dir)?;
-    if removed.is_empty() {
-        println!("No installed Rewind plugin directories found.");
-    } else {
-        for dir in &removed {
-            println!("Removed {}", dir.display());
+    let mut any_removed = false;
+    if matches!(args.target, SkillTarget::All | SkillTarget::Copilot) && cli_present("copilot") {
+        if let Some(msg) = unregister_copilot_plugin()? {
+            println!("[copilot] {msg}");
+            any_removed = true;
         }
+    }
+
+    let removed = uninstall_plugins_from_home(args.target, &home_dir)?;
+    for dir in &removed {
+        println!("Removed {}", dir.display());
+        any_removed = true;
+    }
+    if !any_removed {
+        println!("No installed Rewind plugin directories found.");
     }
     Ok(0)
 }
