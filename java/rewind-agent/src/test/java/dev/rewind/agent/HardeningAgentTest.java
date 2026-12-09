@@ -46,11 +46,16 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.Date;
 import java.util.List;
+import java.util.Locale;
+import java.util.TimeZone;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.DelayQueue;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinTask;
@@ -2081,7 +2086,8 @@ class HardeningAgentTest {
         long realBefore = System.currentTimeMillis();
         Date inactiveDate = (Date) cls.getMethod("newDate").invoke(null);
         long realAfter = System.currentTimeMillis();
-        assertInstanceOf(RewindDate.class, inactiveDate);
+        assertEquals(Date.class, inactiveDate.getClass());
+        assertFalse(inactiveDate instanceof RewindDate);
         assertTrue(inactiveDate.getTime() >= realBefore - 1000L && inactiveDate.getTime() <= realAfter + 1000L);
 
         RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
@@ -2091,33 +2097,35 @@ class HardeningAgentTest {
         Throwable err = null;
         try {
             Date d0 = (Date) cls.getMethod("newDate").invoke(null);
-            assertInstanceOf(RewindDate.class, d0);
+            assertEquals(Date.class, d0.getClass());
+            assertFalse(d0 instanceof RewindDate);
             assertEquals(sched.currentTimeMillis(), d0.getTime());
             assertEquals((long) cls.getMethod("clockDefaultMillis").invoke(null), d0.getTime());
 
             Date dFixed = (Date) cls.getMethod("newDateMillis", long.class).invoke(null, 123_456L);
-            assertInstanceOf(RewindDate.class, dFixed);
+            assertEquals(Date.class, dFixed.getClass());
             assertEquals(123_456L, dFixed.getTime());
 
             @SuppressWarnings("unchecked")
             Supplier<Date> sup = (Supplier<Date>) cls.getMethod("newDateRef").invoke(null);
             Date dRef = sup.get();
-            assertInstanceOf(RewindDate.class, dRef);
+            assertEquals(Date.class, dRef.getClass());
             assertEquals(sched.currentTimeMillis(), dRef.getTime());
 
             @SuppressWarnings("unchecked")
             LongFunction<Date> fn = (LongFunction<Date>) cls.getMethod("newDateMillisRef").invoke(null);
             Date dFn = fn.apply(789L);
-            assertInstanceOf(RewindDate.class, dFn);
+            assertEquals(Date.class, dFn.getClass());
             assertEquals(789L, dFn.getTime());
 
             sched.sleep(2_500L, 0, "HardeningAgentTest.java:date");
             Date dAfter = (Date) cls.getMethod("newDate").invoke(null);
+            assertEquals(Date.class, dAfter.getClass());
             long clockAfter = (long) cls.getMethod("clockDefaultMillis").invoke(null);
             assertTrue(dAfter.getTime() >= d0.getTime() + 2_500L,
                     "Expected new Date() to advance by >= 2500ms: d0=" + d0.getTime() + " dAfter=" + dAfter.getTime());
             assertTrue(clockAfter >= dAfter.getTime() && clockAfter <= dAfter.getTime() + 5L,
-                    "Expected Clock.systemDefaultZone().millis() to match RewindDate virtual clock: dAfter="
+                    "Expected Clock.systemDefaultZone().millis() to match Date virtual clock: dAfter="
                             + dAfter.getTime() + " clockAfter=" + clockAfter);
         } catch (Throwable t) {
             err = t;
@@ -2126,6 +2134,252 @@ class HardeningAgentTest {
             RewindScheduler.SessionResult res = sched.endSession(err);
             if (err == null) {
                 assertEquals("pass", res.status);
+            }
+        }
+    }
+
+    @Test
+    void dateSubclassPreservesSuperclassAndUsesVirtualClock(@TempDir Path dir) throws Exception {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "sample/SubDate", null, "java/util/Date", null);
+
+        MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode();
+        init.visitVarInsn(Opcodes.ALOAD, 0);
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/Date", "<init>", "()V", false);
+        init.visitInsn(Opcodes.RETURN);
+        init.visitMaxs(1, 1);
+        init.visitEnd();
+        cw.visitEnd();
+
+        byte[] transformed = new RewindClassTransformer().transform(
+                null,
+                HardeningAgentTest.class.getClassLoader(),
+                "sample/SubDate",
+                null,
+                null,
+                cw.toByteArray()
+        );
+        assertNotNull(transformed);
+        Class<?> cls = defineClass("sample.SubDate", transformed, HardeningAgentTest.class.getClassLoader());
+        assertEquals(Date.class, cls.getSuperclass());
+
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("rewind-subdate");
+        cfg.seed = 43L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            Date sub0 = (Date) cls.getDeclaredConstructor().newInstance();
+            assertEquals(sched.currentTimeMillis(), sub0.getTime());
+            sched.sleep(1_250L, 0, "HardeningAgentTest.java:subdate");
+            Date sub1 = (Date) cls.getDeclaredConstructor().newInstance();
+            assertTrue(sub1.getTime() >= sub0.getTime() + 1_250L);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            if (err == null) {
+                assertEquals("pass", res.status);
+            }
+        }
+    }
+
+    @Test
+    void calendarGetInstanceOverloadsUseVirtualClock(@TempDir Path dir) throws Exception {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "sample/CalendarSample", null, "java/lang/Object", null);
+
+        MethodVisitor mv0 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "calDefault", "()Ljava/util/Calendar;", null, null);
+        mv0.visitCode();
+        mv0.visitMethodInsn(Opcodes.INVOKESTATIC, "java/util/Calendar", "getInstance", "()Ljava/util/Calendar;", false);
+        mv0.visitInsn(Opcodes.ARETURN);
+        mv0.visitMaxs(1, 0);
+        mv0.visitEnd();
+
+        MethodVisitor mvTz = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "calTz", "(Ljava/util/TimeZone;)Ljava/util/Calendar;", null, null);
+        mvTz.visitCode();
+        mvTz.visitVarInsn(Opcodes.ALOAD, 0);
+        mvTz.visitMethodInsn(Opcodes.INVOKESTATIC, "java/util/Calendar", "getInstance",
+                "(Ljava/util/TimeZone;)Ljava/util/Calendar;", false);
+        mvTz.visitInsn(Opcodes.ARETURN);
+        mvTz.visitMaxs(1, 1);
+        mvTz.visitEnd();
+
+        MethodVisitor mvLoc = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "calLocale", "(Ljava/util/Locale;)Ljava/util/Calendar;", null, null);
+        mvLoc.visitCode();
+        mvLoc.visitVarInsn(Opcodes.ALOAD, 0);
+        mvLoc.visitMethodInsn(Opcodes.INVOKESTATIC, "java/util/Calendar", "getInstance",
+                "(Ljava/util/Locale;)Ljava/util/Calendar;", false);
+        mvLoc.visitInsn(Opcodes.ARETURN);
+        mvLoc.visitMaxs(1, 1);
+        mvLoc.visitEnd();
+
+        MethodVisitor mvTzLoc = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "calTzLocale", "(Ljava/util/TimeZone;Ljava/util/Locale;)Ljava/util/Calendar;", null, null);
+        mvTzLoc.visitCode();
+        mvTzLoc.visitVarInsn(Opcodes.ALOAD, 0);
+        mvTzLoc.visitVarInsn(Opcodes.ALOAD, 1);
+        mvTzLoc.visitMethodInsn(Opcodes.INVOKESTATIC, "java/util/Calendar", "getInstance",
+                "(Ljava/util/TimeZone;Ljava/util/Locale;)Ljava/util/Calendar;", false);
+        mvTzLoc.visitInsn(Opcodes.ARETURN);
+        mvTzLoc.visitMaxs(2, 2);
+        mvTzLoc.visitEnd();
+
+        emitMethodRef(cw, "calDefaultRef", "()Ljava/util/function/Supplier;", "get",
+                "()Ljava/util/function/Supplier;",
+                Type.getMethodType("()Ljava/lang/Object;"),
+                new Handle(Opcodes.H_INVOKESTATIC, "java/util/Calendar", "getInstance", "()Ljava/util/Calendar;", false),
+                Type.getMethodType("()Ljava/util/Calendar;"));
+
+        cw.visitEnd();
+
+        byte[] transformed = new RewindClassTransformer().transform(
+                null,
+                HardeningAgentTest.class.getClassLoader(),
+                "sample/CalendarSample",
+                null,
+                null,
+                cw.toByteArray()
+        );
+        assertNotNull(transformed);
+        Class<?> cls = defineClass("sample.CalendarSample", transformed, HardeningAgentTest.class.getClassLoader());
+
+        // Inactive session: falls back to wall-clock time
+        assertFalse(RewindScheduler.isActive());
+        long realBefore = System.currentTimeMillis();
+        Calendar inactiveCal = (Calendar) cls.getMethod("calDefault").invoke(null);
+        long realAfter = System.currentTimeMillis();
+        assertTrue(inactiveCal.getTimeInMillis() >= realBefore - 1000L
+                && inactiveCal.getTimeInMillis() <= realAfter + 1000L);
+
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("rewind-calendar");
+        cfg.seed = 44L;
+        cfg.timezone = "UTC";
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            long expectedMillis = sched.currentTimeMillis();
+            Calendar c0 = (Calendar) cls.getMethod("calDefault").invoke(null);
+            Calendar cTz = (Calendar) cls.getMethod("calTz", TimeZone.class).invoke(null, TimeZone.getTimeZone("America/New_York"));
+            Calendar cLoc = (Calendar) cls.getMethod("calLocale", Locale.class).invoke(null, Locale.US);
+            Calendar cTzLoc = (Calendar) cls.getMethod("calTzLocale", TimeZone.class, Locale.class)
+                    .invoke(null, TimeZone.getTimeZone("Europe/Berlin"), Locale.GERMANY);
+            @SuppressWarnings("unchecked")
+            Supplier<Calendar> calSup = (Supplier<Calendar>) cls.getMethod("calDefaultRef").invoke(null);
+            Calendar cRef = calSup.get();
+
+            assertEquals(expectedMillis, c0.getTimeInMillis());
+            assertEquals("UTC", c0.getTimeZone().getID());
+            assertEquals(expectedMillis, cTz.getTimeInMillis());
+            assertEquals("America/New_York", cTz.getTimeZone().getID());
+            assertEquals(expectedMillis, cLoc.getTimeInMillis());
+            assertEquals("UTC", cLoc.getTimeZone().getID());
+            assertEquals(expectedMillis, cTzLoc.getTimeInMillis());
+            assertEquals("Europe/Berlin", cTzLoc.getTimeZone().getID());
+            assertEquals(expectedMillis, cRef.getTimeInMillis());
+
+            sched.sleep(3_000L, 0, "HardeningAgentTest.java:calendar");
+            Calendar cAfter = (Calendar) cls.getMethod("calDefault").invoke(null);
+            assertTrue(cAfter.getTimeInMillis() >= c0.getTimeInMillis() + 3_000L);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            if (err == null) {
+                assertEquals("pass", res.status);
+            }
+        }
+    }
+
+    @Test
+    void executorCompletionServiceOneArgRewritesToCooperativeQueue(@TempDir Path dir) throws Exception {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "sample/EcsSample", null, "java/lang/Object", null);
+
+        MethodVisitor mvNew = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "newEcs", "(Ljava/util/concurrent/Executor;)Ljava/util/concurrent/ExecutorCompletionService;", null, null);
+        mvNew.visitCode();
+        mvNew.visitTypeInsn(Opcodes.NEW, "java/util/concurrent/ExecutorCompletionService");
+        mvNew.visitInsn(Opcodes.DUP);
+        mvNew.visitVarInsn(Opcodes.ALOAD, 0);
+        mvNew.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/concurrent/ExecutorCompletionService",
+                "<init>", "(Ljava/util/concurrent/Executor;)V", false);
+        mvNew.visitInsn(Opcodes.ARETURN);
+        mvNew.visitMaxs(3, 1);
+        mvNew.visitEnd();
+
+        emitMethodRef(cw, "newEcsRef", "()Ljava/util/function/Function;", "apply",
+                "()Ljava/util/function/Function;",
+                Type.getMethodType("(Ljava/lang/Object;)Ljava/lang/Object;"),
+                new Handle(Opcodes.H_NEWINVOKESPECIAL, "java/util/concurrent/ExecutorCompletionService",
+                        "<init>", "(Ljava/util/concurrent/Executor;)V", false),
+                Type.getMethodType("(Ljava/util/concurrent/Executor;)Ljava/util/concurrent/ExecutorCompletionService;"));
+
+        cw.visitEnd();
+
+        byte[] transformed = new RewindClassTransformer().transform(
+                null,
+                HardeningAgentTest.class.getClassLoader(),
+                "sample/EcsSample",
+                null,
+                null,
+                cw.toByteArray()
+        );
+        assertNotNull(transformed);
+        Class<?> cls = defineClass("sample.EcsSample", transformed, HardeningAgentTest.class.getClassLoader());
+
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("rewind-ecs");
+        cfg.seed = 45L;
+        cfg.unmanagedBlockMs = 200L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        ExecutorService exec = RewindHooks.newFixedThreadPool(2);
+        try {
+            @SuppressWarnings("unchecked")
+            ExecutorCompletionService<String> ecs =
+                    (ExecutorCompletionService<String>) cls.getMethod("newEcs", Executor.class).invoke(null, exec);
+            ecs.submit(() -> {
+                RewindHooks.threadSleep(20, "HardeningAgentTest.java", 2200);
+                return "done-1";
+            });
+            ecs.submit(() -> {
+                RewindHooks.threadSleep(10, "HardeningAgentTest.java", 2204);
+                return "done-2";
+            });
+
+            // Cooperative timed poll before any task completes returns null cleanly on virtual clock
+            assertNull(ecs.poll(5, TimeUnit.MILLISECONDS));
+
+            // Cooperative take() blocks on RewindLinkedBlockingQueue without unmanaged_error
+            String first = ecs.take().get();
+            String second = ecs.take().get();
+            assertEquals(List.of("done-2", "done-1"), List.of(first, second));
+
+            @SuppressWarnings("unchecked")
+            Function<Executor, ExecutorCompletionService<String>> fn =
+                    (Function<Executor, ExecutorCompletionService<String>>) cls.getMethod("newEcsRef").invoke(null);
+            ExecutorCompletionService<String> ecs2 = fn.apply(exec);
+            ecs2.submit((Callable<String>) () -> {
+                RewindHooks.threadSleep(5, "HardeningAgentTest.java", 2220);
+                return "from-ref";
+            });
+            assertEquals("from-ref", ecs2.take().get());
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            exec.shutdownNow();
+            RewindScheduler.SessionResult res = sched.endSession(err);
+            if (err == null) {
+                assertEquals("pass", res.status, () -> "Failure: " + (res.failure != null ? res.failure.message : res.status));
             }
         }
     }

@@ -4,6 +4,7 @@
 
 initscript {
     val pluginJarProp = System.getProperty("rewind.diagnosePluginJar")
+        ?: runCatching { gradle.startParameter.systemPropertiesArgs["rewind.diagnosePluginJar"] }.getOrNull()
         ?: System.getenv("REWIND_DIAGNOSE_PLUGIN_JAR")
     if (pluginJarProp != null && file(pluginJarProp).isFile) {
         dependencies {

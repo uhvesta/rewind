@@ -45,8 +45,10 @@ import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Calendar;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -56,10 +58,12 @@ import java.util.Objects;
 import java.util.Random;
 import java.util.Set;
 import java.util.TimeZone;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ForkJoinPool;
@@ -947,6 +951,45 @@ public final class RewindHooks {
         return Locale.getDefault();
     }
 
+    public static Date newDate() {
+        return new Date(currentTimeMillis());
+    }
+
+    public static Calendar calendarGetInstance() {
+        if (RewindScheduler.isActive()) {
+            Calendar cal = Calendar.getInstance(timeZoneGetDefault(), localeGetDefault());
+            cal.setTimeInMillis(currentTimeMillis());
+            return cal;
+        }
+        return Calendar.getInstance();
+    }
+
+    public static Calendar calendarGetInstance(TimeZone zone) {
+        if (RewindScheduler.isActive()) {
+            Calendar cal = Calendar.getInstance(zone, localeGetDefault());
+            cal.setTimeInMillis(currentTimeMillis());
+            return cal;
+        }
+        return Calendar.getInstance(zone);
+    }
+
+    public static Calendar calendarGetInstance(Locale aLocale) {
+        if (RewindScheduler.isActive()) {
+            Calendar cal = Calendar.getInstance(timeZoneGetDefault(), aLocale);
+            cal.setTimeInMillis(currentTimeMillis());
+            return cal;
+        }
+        return Calendar.getInstance(aLocale);
+    }
+
+    public static Calendar calendarGetInstance(TimeZone zone, Locale aLocale) {
+        Calendar cal = Calendar.getInstance(zone, aLocale);
+        if (RewindScheduler.isActive()) {
+            cal.setTimeInMillis(currentTimeMillis());
+        }
+        return cal;
+    }
+
     public static Clock clockSystem(ZoneId zone) {
         Objects.requireNonNull(zone, "zone");
         if (ZoneOffset.UTC.equals(zone)) {
@@ -1300,6 +1343,14 @@ public final class RewindHooks {
     public static ScheduledExecutorService newSingleThreadScheduledExecutor(java.util.concurrent.ThreadFactory threadFactory) {
         if (!RewindScheduler.isActive()) return Executors.newSingleThreadScheduledExecutor(threadFactory);
         return new RewindScheduledThreadPoolExecutor(1, threadFactory);
+    }
+
+    public static <E> BlockingQueue<E> newLinkedBlockingQueue() {
+        return new RewindLinkedBlockingQueue<>();
+    }
+
+    public static <V> ExecutorCompletionService<V> newExecutorCompletionService(Executor executor) {
+        return new ExecutorCompletionService<>(executor, new RewindLinkedBlockingQueue<>());
     }
 
     public static RewindExecutor commonPool() {
