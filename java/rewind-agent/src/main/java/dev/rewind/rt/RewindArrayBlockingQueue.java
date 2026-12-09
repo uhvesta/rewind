@@ -134,6 +134,9 @@ public class RewindArrayBlockingQueue<E> extends ArrayBlockingQueue<E> {
         try {
             while (items.isEmpty()) {
                 if (nanos <= 0L) return null;
+                if (RewindScheduler.shouldInjectTimeoutChaosIfActive("queue.poll", "")) {
+                    return null;
+                }
                 nanos = notEmpty.awaitNanos(nanos);
             }
             E v = items.pollFirst();

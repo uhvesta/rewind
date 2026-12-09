@@ -26,6 +26,7 @@ pub enum StrategyKind {
     #[serde(rename = "pct-sync", alias = "pct_sync")]
     PctSync,
     Conflict,
+    Starve,
     Replay,
     Fork,
 }
@@ -38,6 +39,7 @@ impl fmt::Display for StrategyKind {
             StrategyKind::Wakeup => write!(f, "wakeup"),
             StrategyKind::PctSync => write!(f, "pct-sync"),
             StrategyKind::Conflict => write!(f, "conflict"),
+            StrategyKind::Starve => write!(f, "starve"),
             StrategyKind::Replay => write!(f, "replay"),
             StrategyKind::Fork => write!(f, "fork"),
         }
@@ -298,6 +300,14 @@ pub struct PerturbationConfig {
     pub cancel_chaos: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub seed_entropy: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub spurious_wakeups: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stale_reads: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub timeout_chaos: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub interrupt_chaos: bool,
 }
 
 impl PerturbationConfig {
@@ -318,6 +328,10 @@ impl PerturbationConfig {
             && !self.check_resource_leaks
             && !self.cancel_chaos
             && !self.seed_entropy
+            && !self.spurious_wakeups
+            && !self.stale_reads
+            && !self.timeout_chaos
+            && !self.interrupt_chaos
     }
 }
 
@@ -454,6 +468,14 @@ pub struct WorkerConfig {
     pub cancel_chaos: bool,
     #[serde(default)]
     pub seed_entropy: bool,
+    #[serde(default)]
+    pub spurious_wakeups: bool,
+    #[serde(default)]
+    pub stale_reads: bool,
+    #[serde(default)]
+    pub timeout_chaos: bool,
+    #[serde(default)]
+    pub interrupt_chaos: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pct_horizon: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -585,6 +607,10 @@ mod tests {
             "checkResourceLeaks",
             "cancelChaos",
             "seedEntropy",
+            "spuriousWakeups",
+            "staleReads",
+            "timeoutChaos",
+            "interruptChaos",
         ] {
             assert!(
                 !reserialized.contains(key),
@@ -639,6 +665,10 @@ mod tests {
             check_resource_leaks: true,
             cancel_chaos: true,
             seed_entropy: true,
+            spurious_wakeups: true,
+            stale_reads: true,
+            timeout_chaos: true,
+            interrupt_chaos: true,
         };
         assert!(!rec.perturbations.is_default());
 
@@ -658,6 +688,10 @@ mod tests {
         assert_eq!(val["checkResourceLeaks"], true);
         assert_eq!(val["cancelChaos"], true);
         assert_eq!(val["seedEntropy"], true);
+        assert_eq!(val["spuriousWakeups"], true);
+        assert_eq!(val["staleReads"], true);
+        assert_eq!(val["timeoutChaos"], true);
+        assert_eq!(val["interruptChaos"], true);
 
         let decoded: RunRecord = serde_json::from_value(val).unwrap();
         assert_eq!(decoded.perturbations, rec.perturbations);
@@ -715,6 +749,10 @@ mod tests {
         assert!(!cfg.check_resource_leaks);
         assert!(!cfg.cancel_chaos);
         assert!(!cfg.seed_entropy);
+        assert!(!cfg.spurious_wakeups);
+        assert!(!cfg.stale_reads);
+        assert!(!cfg.timeout_chaos);
+        assert!(!cfg.interrupt_chaos);
         assert_eq!(cfg.pct_horizon, None);
         assert!(cfg.conflict_sites.is_empty());
 
@@ -731,6 +769,10 @@ mod tests {
         cfg.check_resource_leaks = true;
         cfg.cancel_chaos = true;
         cfg.seed_entropy = true;
+        cfg.spurious_wakeups = true;
+        cfg.stale_reads = true;
+        cfg.timeout_chaos = true;
+        cfg.interrupt_chaos = true;
         cfg.pct_horizon = Some(64);
         cfg.conflict_sites = vec!["L1".to_string(), "app.py:12".to_string()];
         let val: serde_json::Value = serde_json::to_value(&cfg).unwrap();
@@ -750,6 +792,10 @@ mod tests {
         assert_eq!(val["checkResourceLeaks"], true);
         assert_eq!(val["cancelChaos"], true);
         assert_eq!(val["seedEntropy"], true);
+        assert_eq!(val["spuriousWakeups"], true);
+        assert_eq!(val["staleReads"], true);
+        assert_eq!(val["timeoutChaos"], true);
+        assert_eq!(val["interruptChaos"], true);
         assert_eq!(val["pctHorizon"], 64);
         assert_eq!(val["conflictSites"], serde_json::json!(["L1", "app.py:12"]));
 
@@ -764,6 +810,10 @@ mod tests {
         assert!(decoded.check_resource_leaks);
         assert!(decoded.cancel_chaos);
         assert!(decoded.seed_entropy);
+        assert!(decoded.spurious_wakeups);
+        assert!(decoded.stale_reads);
+        assert!(decoded.timeout_chaos);
+        assert!(decoded.interrupt_chaos);
     }
 
     #[test]
@@ -774,6 +824,7 @@ mod tests {
             (StrategyKind::Wakeup, "wakeup"),
             (StrategyKind::PctSync, "pct-sync"),
             (StrategyKind::Conflict, "conflict"),
+            (StrategyKind::Starve, "starve"),
             (StrategyKind::Replay, "replay"),
             (StrategyKind::Fork, "fork"),
         ];

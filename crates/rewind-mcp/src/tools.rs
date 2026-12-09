@@ -13,6 +13,9 @@ use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+const SUPPORTED_STRATEGIES: &[&str] =
+    &["pct", "pct-sync", "wakeup", "conflict", "starve", "random"];
+
 pub enum ToolDispatchError {
     UnknownTool(String),
     InvalidParams(String),
@@ -20,162 +23,118 @@ pub enum ToolDispatchError {
 }
 
 pub fn tool_definitions() -> Value {
+    let mut check_props = match json!({
+        "target": {
+            "type": "string",
+            "description": "Test or script target. Python: `tests/test_counter.py::test_counter_buggy` or `script.py`. JVM: `dev.rewind.examples.CounterTest#counterBuggy`."
+        },
+        "runtime": {
+            "type": "string",
+            "enum": ["auto", "python", "jvm"],
+            "default": "auto",
+            "description": "Target runtime (`auto` infers from target/working_dir; or explicit `python` / `jvm`)."
+        },
+        "working_dir": {
+            "type": "string",
+            "description": "Project root directory to execute the check command in."
+        },
+        "seeds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10000,
+            "default": 50,
+            "description": "Number of deterministic schedules to execute (default: 50; use >= 200 after fixing)."
+        },
+        "seed": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 0,
+            "description": "Starting seed (default: 0)."
+        },
+        "strategy": {
+            "type": "string",
+            "enum": SUPPORTED_STRATEGIES,
+            "default": "pct",
+            "description": "Scheduling strategy (`pct`, `pct-sync`, `wakeup`, `conflict`, `starve`, or `random`)."
+        },
+        "depth": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16,
+            "default": 3,
+            "description": "PCT preemption depth bound (default: 3)."
+        },
+        "jobs": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Parallel worker job count."
+        },
+        "store": {
+            "type": "string",
+            "description": "Override run store directory (defaults to .rewind-rt/runs or REWIND_STORE_DIR)."
+        },
+        "cp": {
+            "type": "string",
+            "description": "JVM only: explicit classpath passed via `--cp`."
+        },
+        "fault_inject": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Opt-in deterministic fault-injection modes at external boundaries (e.g. `[\"net-latency\", \"net-error\", \"proc-latency\", \"proc-error\"]` or `[\"all\"]`)."
+        },
+        "clock_epoch": {
+            "type": "string",
+            "enum": ["midnight", "leap_day", "y2038", "dst"],
+            "description": "Opt-in: start virtual clock near an edge-case epoch (`midnight`, `leap_day`, `y2038`, `dst`)."
+        },
+        "test_order_seed": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Opt-in: deterministically shuffle test execution order using this seed."
+        }
+    }) {
+        Value::Object(map) => map,
+        _ => unreachable!(),
+    };
+    for (name, description) in [
+        ("junit", "JVM only: run target via JUnit 5 Launcher (`--junit`)."),
+        ("detect_external_io", "Opt-in: record EXTERNAL_IO events when tests cross unvirtualized network or subprocess boundaries."),
+        ("fail_on_external_io", "Opt-in: fail runs that perform unvirtualized external I/O."),
+        ("clock_chaos", "Opt-in: inject deterministic virtual-clock chaos jumps."),
+        ("listdir_shuffle", "Opt-in: deterministically shuffle directory listing order."),
+        ("hermetic_fs", "Opt-in: enable hermetic filesystem tracking/isolation."),
+        ("fail_on_unhermetic_fs", "Opt-in: fail runs that perform unhermetic filesystem writes outside isolated roots."),
+        ("scrub_env", "Opt-in: clear unrelated parent env vars and seed deterministic `USER`, `TZ`, `LANG`."),
+        ("gc_chaos", "Opt-in: trigger deterministic GC/finalization pressure at scheduling points."),
+        ("check_state_leak", "Opt-in: check for cross-test mutable state leaks across repeated runs."),
+        ("detect_subprocess", "Opt-in: detect child subprocess spawning during test execution."),
+        ("detect_lock_cycles", "Opt-in: detect potential lock-order inversion cycles across threads."),
+        ("detect_races", "Opt-in: detect unsynchronized conflicting memory accesses across threads."),
+        ("check_resource_leaks", "Opt-in: check for unclosed/leaked resources at test end."),
+        ("cancel_chaos", "Opt-in: inject deterministic task/thread cancellation chaos."),
+        ("seed_entropy", "Opt-in: perturb RNG / entropy sources deterministically across seeds."),
+        ("spurious_wakeups", "Opt-in: inject deterministic spurious wakeups on condition variables and wait/notify primitives."),
+        ("stale_reads", "Opt-in: perturb unsynchronized or volatile memory reads to expose stale-read visibility bugs."),
+        ("timeout_chaos", "Opt-in: inject deterministic virtual-timeout expirations on timed waits, joins, and locks."),
+        ("interrupt_chaos", "Opt-in: inject deterministic thread interruptions at interruptible blocking points."),
+    ] {
+        check_props.insert(
+            name.to_string(),
+            json!({
+                "type": "boolean",
+                "default": false,
+                "description": description
+            }),
+        );
+    }
+
     Value::Array(vec![
         json!({
             "name": "rewind_check",
             "description": "Run deterministic concurrency schedules (PCT depth=3 or random) on a Python (rewindpy) or JVM (rewindjvm) target to reproduce races, deadlocks, virtual-clock timeouts, unseeded randomness, or opt-in external-boundary I/O flakiness (`detect_external_io`, `fail_on_external_io`, `fault_inject`).\nWhen to call: First to capture a failing `runId` and `decidingStep`, and always after editing code with `seeds >= 200` to verify the fix holds across schedules. (For Gradle build task-order flakiness, use `rewind_gradle_check_build`.)\nReturns: `totalSchedules`, `passed`, `failed`, `firstFailure` (`runId`, `seed`, `status`, `failure`), and root-cause analysis (`decidingStep`, `decidingRange`, `decidingEvent`, `firstDivergence`, `passingForkRunId`, `passingForkStep`).\nWhat to do next: If any seed fails, immediately call `rewind_where(run_id=firstFailure.runId, step=decidingStep)` before reading full files or editing code. Never edit code blind without inspecting `decidingStep`.",
             "inputSchema": {
                 "type": "object",
-                "properties": {
-                    "target": {
-                        "type": "string",
-                        "description": "Test or script target. Python: `tests/test_counter.py::test_counter_buggy` or `script.py`. JVM: `dev.rewind.examples.CounterTest#counterBuggy`."
-                    },
-                    "runtime": {
-                        "type": "string",
-                        "enum": ["auto", "python", "jvm"],
-                        "default": "auto",
-                        "description": "Target runtime (`auto` infers from target/working_dir; or explicit `python` / `jvm`)."
-                    },
-                    "working_dir": {
-                        "type": "string",
-                        "description": "Project root directory to execute the check command in."
-                    },
-                    "seeds": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 10000,
-                        "default": 50,
-                        "description": "Number of deterministic schedules to execute (default: 50; use >= 200 after fixing)."
-                    },
-                    "seed": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "default": 0,
-                        "description": "Starting seed (default: 0)."
-                    },
-                    "strategy": {
-                        "type": "string",
-                        "enum": ["pct", "random", "wakeup", "pct-sync", "conflict"],
-                        "default": "pct",
-                        "description": "Scheduling strategy (`pct`, `random`, `wakeup`, `pct-sync`, or `conflict`)."
-                    },
-                    "depth": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 16,
-                        "default": 3,
-                        "description": "PCT preemption depth bound (default: 3)."
-                    },
-                    "jobs": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Parallel worker job count."
-                    },
-                    "store": {
-                        "type": "string",
-                        "description": "Override run store directory (defaults to .rewind-rt/runs or REWIND_STORE_DIR)."
-                    },
-                    "cp": {
-                        "type": "string",
-                        "description": "JVM only: explicit classpath passed via `--cp`."
-                    },
-                    "junit": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "JVM only: run target via JUnit 5 Launcher (`--junit`)."
-                    },
-                    "detect_external_io": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Opt-in: record EXTERNAL_IO events when tests cross unvirtualized network or subprocess boundaries."
-                    },
-                    "fail_on_external_io": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Opt-in: fail runs that perform unvirtualized external I/O."
-                    },
-                    "fault_inject": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Opt-in deterministic fault-injection modes at external boundaries (e.g. `[\"net-latency\", \"net-error\", \"proc-latency\", \"proc-error\"]` or `[\"all\"]`)."
-                    },
-                    "clock_chaos": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Opt-in: inject deterministic virtual-clock chaos jumps."
-                    },
-                    "clock_epoch": {
-                        "type": "string",
-                        "enum": ["midnight", "leap_day", "y2038", "dst"],
-                        "description": "Opt-in: start virtual clock near an edge-case epoch (`midnight`, `leap_day`, `y2038`, `dst`)."
-                    },
-                    "listdir_shuffle": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Opt-in: deterministically shuffle directory listing order."
-                    },
-                    "hermetic_fs": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Opt-in: enable hermetic filesystem tracking/isolation."
-                    },
-                    "fail_on_unhermetic_fs": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Opt-in: fail runs that perform unhermetic filesystem writes outside isolated roots."
-                    },
-                    "scrub_env": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Opt-in: clear unrelated parent env vars and seed deterministic `USER`, `TZ`, `LANG`."
-                    },
-                    "gc_chaos": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Opt-in: trigger deterministic GC/finalization pressure at scheduling points."
-                    },
-                    "test_order_seed": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Opt-in: deterministically shuffle test execution order using this seed."
-                    },
-                    "check_state_leak": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Opt-in: check for cross-test mutable state leaks across repeated runs."
-                    },
-                    "detect_subprocess": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Opt-in: detect child subprocess spawning during test execution."
-                    },
-                    "detect_lock_cycles": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Opt-in: detect potential lock-order inversion cycles across threads."
-                    },
-                    "detect_races": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Opt-in: detect unsynchronized conflicting memory accesses across threads."
-                    },
-                    "check_resource_leaks": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Opt-in: check for unclosed/leaked resources at test end."
-                    },
-                    "cancel_chaos": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Opt-in: inject deterministic task/thread cancellation chaos."
-                    },
-                    "seed_entropy": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Opt-in: perturb RNG / entropy sources deterministically across seeds."
-                    }
-                },
+                "properties": Value::Object(check_props),
                 "required": ["target"],
                 "additionalProperties": false
             }
@@ -237,8 +196,8 @@ pub fn tool_definitions() -> Value {
                     },
                     "strategy": {
                         "type": "string",
-                        "enum": ["pct", "random", "wakeup", "pct-sync", "conflict"],
-                        "description": "Scheduling strategy for the forked suffix (`pct`, `random`, `wakeup`, `pct-sync`, or `conflict`)."
+                        "enum": SUPPORTED_STRATEGIES,
+                        "description": "Scheduling strategy for the forked suffix (`pct`, `pct-sync`, `wakeup`, `conflict`, `starve`, or `random`)."
                     },
                     "working_dir": {
                         "type": "string",
@@ -544,6 +503,10 @@ struct CheckParams {
     check_resource_leaks: Option<bool>,
     cancel_chaos: Option<bool>,
     seed_entropy: Option<bool>,
+    spurious_wakeups: Option<bool>,
+    stale_reads: Option<bool>,
+    timeout_chaos: Option<bool>,
+    interrupt_chaos: Option<bool>,
 }
 
 fn default_check_seeds() -> u64 {
@@ -848,6 +811,18 @@ fn build_check_args(runtime: RuntimeKind, p: CheckParams) -> Result<Vec<String>>
     if p.seed_entropy.unwrap_or(false) {
         args.push("--seed-entropy".to_string());
     }
+    if p.spurious_wakeups.unwrap_or(false) {
+        args.push("--spurious-wakeups".to_string());
+    }
+    if p.stale_reads.unwrap_or(false) {
+        args.push("--stale-reads".to_string());
+    }
+    if p.timeout_chaos.unwrap_or(false) {
+        args.push("--timeout-chaos".to_string());
+    }
+    if p.interrupt_chaos.unwrap_or(false) {
+        args.push("--interrupt-chaos".to_string());
+    }
 
     args.push("--".to_string());
     args.push(p.target);
@@ -1085,11 +1060,15 @@ fn run_rewind_ls(p: LsParams) -> Result<Value> {
 }
 
 fn validate_strategy(s: &str) -> Result<()> {
-    match s {
-        "pct" | "random" | "wakeup" | "pct-sync" | "conflict" => Ok(()),
-        other => bail!(
-            "unsupported strategy '{other}' (expected 'pct', 'random', 'wakeup', 'pct-sync', or 'conflict')"
-        ),
+    if SUPPORTED_STRATEGIES.contains(&s) {
+        Ok(())
+    } else {
+        let expected = SUPPORTED_STRATEGIES
+            .iter()
+            .map(|name| format!("'{name}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!("unsupported strategy '{s}' (expected {expected})")
     }
 }
 
@@ -1297,8 +1276,13 @@ mod tests {
             "check_resource_leaks",
             "cancel_chaos",
             "seed_entropy",
+            "spurious_wakeups",
+            "stale_reads",
+            "timeout_chaos",
+            "interrupt_chaos",
         ] {
             assert_eq!(props[bool_prop]["type"], "boolean", "prop {bool_prop}");
+            assert_eq!(props[bool_prop]["default"], false, "default {bool_prop}");
         }
         assert_eq!(props["clock_epoch"]["type"], "string");
         assert_eq!(
@@ -1323,7 +1307,11 @@ mod tests {
             "detect_races": true,
             "check_resource_leaks": true,
             "cancel_chaos": true,
-            "seed_entropy": true
+            "seed_entropy": true,
+            "spurious_wakeups": true,
+            "stale_reads": true,
+            "timeout_chaos": true,
+            "interrupt_chaos": true
         }))
         .unwrap_or_else(|_| unreachable!());
 
@@ -1352,6 +1340,10 @@ mod tests {
                 "--check-resource-leaks",
                 "--cancel-chaos",
                 "--seed-entropy",
+                "--spurious-wakeups",
+                "--stale-reads",
+                "--timeout-chaos",
+                "--interrupt-chaos",
                 "--",
                 "tests/test_p.py::test_fn",
             ]
@@ -1362,6 +1354,7 @@ mod tests {
     fn check_and_fork_schemas_and_validators_support_wakeup_and_pct_sync() {
         let defs = tool_definitions();
         let tools = defs.as_array().unwrap();
+        let expected_strategies = json!(["pct", "pct-sync", "wakeup", "conflict", "starve", "random"]);
         for tool_name in ["rewind_check", "rewind_fork"] {
             let tool = tools
                 .iter()
@@ -1369,12 +1362,12 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing tool {tool_name}"));
             assert_eq!(
                 tool["inputSchema"]["properties"]["strategy"]["enum"],
-                json!(["pct", "random", "wakeup", "pct-sync", "conflict"]),
+                expected_strategies,
                 "unexpected enum on {tool_name}"
             );
         }
 
-        for strat in ["pct", "random", "wakeup", "pct-sync", "conflict"] {
+        for strat in ["pct", "pct-sync", "wakeup", "conflict", "starve", "random"] {
             assert!(validate_strategy(strat).is_ok(), "strategy {strat}");
             let params: CheckParams = parse_params(json!({
                 "target": "tests/test_p.py::test_fn",

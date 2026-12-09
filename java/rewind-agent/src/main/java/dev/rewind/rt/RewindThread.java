@@ -6,6 +6,7 @@ package dev.rewind.rt;
 public class RewindThread extends Thread {
 
     private volatile boolean virtualThread = false;
+    private volatile boolean internalJvmBypass = false;
 
     public RewindThread() {
         super();
@@ -49,6 +50,14 @@ public class RewindThread extends Thread {
 
     public void setVirtualFlag(boolean virtualThread) {
         this.virtualThread = virtualThread;
+    }
+
+    public boolean isInternalJvmBypass() {
+        return internalJvmBypass;
+    }
+
+    public void setInternalJvmBypass(boolean internalJvmBypass) {
+        this.internalJvmBypass = internalJvmBypass;
     }
 
     @Override

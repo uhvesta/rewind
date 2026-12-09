@@ -3,6 +3,13 @@ package dev.rewind.rt;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.io.PipedInputStream;
+import java.io.PipedOutputStream;
+import java.lang.ref.Cleaner;
+import java.lang.ref.Reference;
+import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
@@ -39,6 +46,8 @@ import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.StampedLock;
 
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Label;
@@ -2176,6 +2185,335 @@ class HardeningRtTest {
             exec.shutdown();
             assertTrue(exec.awaitTermination(2L, TimeUnit.SECONDS));
             assertTrue(terminatedCalled.get());
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    @Test
+    void stampedLockSupportsAllModesConversionsViewsAndVirtualTimeouts(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("stamped-lock");
+        cfg.seed = 401L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            RewindStampedLock sl = new RewindStampedLock();
+            assertFalse(sl.isWriteLocked());
+            assertFalse(sl.isReadLocked());
+            assertEquals(0, sl.getReadLockCount());
+            assertTrue(sl.toString().endsWith("[Unlocked]"));
+
+            // Optimistic read & validation
+            long opt = sl.tryOptimisticRead();
+            assertTrue(StampedLock.isOptimisticReadStamp(opt));
+            assertFalse(StampedLock.isLockStamp(opt));
+            assertTrue(sl.validate(opt));
+            assertFalse(sl.validate(0L));
+
+            // Write lock invalidates optimistic read
+            long ws = sl.writeLock();
+            assertTrue(StampedLock.isWriteLockStamp(ws));
+            assertTrue(StampedLock.isLockStamp(ws));
+            assertFalse(StampedLock.isReadLockStamp(ws));
+            assertTrue(sl.isWriteLocked());
+            assertTrue(sl.toString().endsWith("[Write-locked]"));
+            assertFalse(sl.validate(opt));
+            assertEquals(0L, sl.tryOptimisticRead());
+            assertEquals(0L, sl.tryWriteLock());
+            assertEquals(0L, sl.tryReadLock());
+
+            // Virtual timeout while write-locked
+            long t0 = RewindHooks.nanoTime();
+            assertEquals(0L, sl.tryReadLock(15L, TimeUnit.MILLISECONDS));
+            assertEquals(0L, sl.tryWriteLock(15L, TimeUnit.MILLISECONDS));
+            assertTrue(RewindHooks.nanoTime() - t0 >= TimeUnit.MILLISECONDS.toNanos(30L));
+
+            // Invalid/wrong unlock throws IllegalMonitorStateException
+            assertThrows(IllegalMonitorStateException.class, () -> sl.unlockRead(ws));
+            assertThrows(IllegalMonitorStateException.class, () -> sl.unlockWrite(opt));
+            assertThrows(IllegalMonitorStateException.class, () -> sl.unlock(0L));
+
+            // Convert write -> read -> optimistic
+            long rs = sl.tryConvertToReadLock(ws);
+            assertTrue(StampedLock.isReadLockStamp(rs));
+            assertFalse(sl.isWriteLocked());
+            assertTrue(sl.isReadLocked());
+            assertEquals(1, sl.getReadLockCount());
+            assertTrue(sl.toString().endsWith("[Read-locks:1]"));
+
+            long opt2 = sl.tryConvertToOptimisticRead(rs);
+            assertTrue(StampedLock.isOptimisticReadStamp(opt2));
+            assertFalse(sl.isReadLocked());
+            assertEquals(0, sl.getReadLockCount());
+            assertEquals(0L, sl.tryConvertToReadLock(rs)); // stale read stamp
+
+            // Convert optimistic -> write
+            long ws2 = sl.tryConvertToWriteLock(opt2);
+            assertTrue(StampedLock.isWriteLockStamp(ws2));
+            sl.unlock(ws2);
+            assertFalse(sl.validate(ws2));
+
+            // Sole reader -> write upgrade
+            long rs2 = sl.readLock();
+            long rs3 = sl.readLock();
+            assertEquals(2, sl.getReadLockCount());
+            assertEquals(0L, sl.tryConvertToWriteLock(rs2)); // 2 readers
+            sl.unlockRead(rs3);
+            long ws3 = sl.tryConvertToWriteLock(rs2);
+            assertTrue(StampedLock.isWriteLockStamp(ws3));
+            assertTrue(sl.tryUnlockWrite());
+            assertFalse(sl.tryUnlockWrite());
+
+            // Views
+            ReadWriteLock rwl = sl.asReadWriteLock();
+            Lock rl = rwl.readLock();
+            Lock wl = rwl.writeLock();
+            assertThrows(UnsupportedOperationException.class, rl::newCondition);
+            assertThrows(UnsupportedOperationException.class, wl::newCondition);
+            assertThrows(IllegalMonitorStateException.class, rl::unlock);
+            assertThrows(IllegalMonitorStateException.class, wl::unlock);
+            rl.lock();
+            assertTrue(sl.isReadLocked());
+            assertFalse(wl.tryLock());
+            rl.unlock();
+            assertTrue(wl.tryLock(5L, TimeUnit.MILLISECONDS));
+            assertTrue(sl.isWriteLocked());
+            wl.unlock();
+
+            // Writer timeout wakes blocked readers when waitingWriters drops to 0
+            long heldRead = sl.readLock();
+            AtomicBoolean writerTimedOut = new AtomicBoolean(false);
+            AtomicBoolean readerAcquired = new AtomicBoolean(false);
+            RewindThread waitingWriter = new RewindThread(() -> {
+                try {
+                    assertEquals(0L, sl.tryWriteLock(20L, TimeUnit.MILLISECONDS));
+                    writerTimedOut.set(true);
+                } catch (InterruptedException e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            RewindThread blockedReader = new RewindThread(() -> {
+                long r = sl.readLock();
+                readerAcquired.set(true);
+                sl.unlockRead(r);
+            });
+            waitingWriter.start();
+            RewindHooks.threadSleep(5L, "HardeningRtTest.java", 2295);
+            blockedReader.start();
+            RewindHooks.threadJoin(waitingWriter, "HardeningRtTest.java", 2297);
+            assertTrue(writerTimedOut.get());
+            RewindHooks.threadJoin(blockedReader, "HardeningRtTest.java", 2299);
+            assertTrue(readerAcquired.get());
+            sl.unlockRead(heldRead);
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    @Test
+    void exchangerPairsConcurrentThreadsAndHandlesTimeouts(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("exchanger");
+        cfg.seed = 402L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            RewindExchanger<String> ex = new RewindExchanger<>();
+            assertThrows(TimeoutException.class, () -> ex.exchange("nobody", 10L, TimeUnit.MILLISECONDS));
+
+            // 4 concurrent threads form 2 clean independent pairs without cross-talk
+            List<String> results = java.util.Collections.synchronizedList(new ArrayList<>());
+            RewindThread[] threads = new RewindThread[4];
+            for (int i = 0; i < 4; i++) {
+                final String mine = i == 3 ? null : "v" + i;
+                threads[i] = new RewindThread(() -> {
+                    try {
+                        String got = ex.exchange(mine);
+                        results.add(mine + "->" + got);
+                    } catch (InterruptedException e) {
+                        throw new RuntimeException(e);
+                    }
+                });
+                threads[i].start();
+            }
+            for (RewindThread t : threads) {
+                RewindHooks.threadJoin(t, "HardeningRtTest.java", 2340);
+            }
+            assertEquals(4, results.size());
+
+            // Timed exchange succeeds when partner arrives in time
+            AtomicReference<String> partnerGot = new AtomicReference<>();
+            RewindThread partner = new RewindThread(() -> {
+                try {
+                    RewindHooks.threadSleep(5L, "HardeningRtTest.java", 2348);
+                    partnerGot.set(ex.exchange("pong"));
+                } catch (InterruptedException e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            partner.start();
+            assertEquals("pong", ex.exchange("ping", 50L, TimeUnit.MILLISECONDS));
+            RewindHooks.threadJoin(partner, "HardeningRtTest.java", 2356);
+            assertEquals("ping", partnerGot.get());
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    @Test
+    void pipedStreamsProvideCooperativeBackpressureEofInterruptAndFallback(@TempDir Path dir) throws Exception {
+        assertThrows(IllegalArgumentException.class, () -> new RewindPipedInputStream(0));
+        assertThrows(IllegalArgumentException.class, () -> new RewindPipedInputStream(-1));
+
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("piped-streams");
+        cfg.seed = 403L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            // Unconnected errors
+            RewindPipedInputStream unconnectedIn = new RewindPipedInputStream();
+            RewindPipedOutputStream unconnectedOut = new RewindPipedOutputStream();
+            assertThrows(IOException.class, unconnectedIn::read);
+            assertThrows(IOException.class, () -> unconnectedOut.write(1));
+            assertThrows(IOException.class, () -> unconnectedOut.write(new byte[4], 0, 0));
+
+            // Small buffer (4 bytes) forces cooperative writer blocking until reader drains
+            RewindPipedInputStream pin = new RewindPipedInputStream(4);
+            RewindPipedOutputStream pout = new RewindPipedOutputStream(pin);
+            byte[] payload = new byte[] {10, 20, 30, 40, 50, 60, 70};
+            RewindThread writer = new RewindThread(() -> {
+                try {
+                    pout.write(payload, 0, payload.length);
+                    pout.flush();
+                    pout.close();
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            writer.start();
+
+            byte[] readBuf = new byte[16];
+            int total = 0;
+            while (true) {
+                int n = pin.read(readBuf, total, readBuf.length - total);
+                if (n < 0) break;
+                total += n;
+            }
+            RewindHooks.threadJoin(writer, "HardeningRtTest.java", 2404);
+            assertEquals(payload.length, total);
+            for (int i = 0; i < payload.length; i++) {
+                assertEquals(payload[i], readBuf[i]);
+            }
+            assertThrows(IOException.class, () -> pout.write(1));
+            pin.close();
+            assertEquals(0, pin.available());
+            assertThrows(IOException.class, pin::read);
+
+            // Interrupting a blocked reader throws InterruptedIOException and preserves interrupt flag
+            RewindPipedOutputStream out2 = new RewindPipedOutputStream();
+            RewindPipedInputStream in2 = new RewindPipedInputStream(out2, 8);
+            AtomicBoolean sawInterruptedIo = new AtomicBoolean(false);
+            AtomicBoolean preservedInterrupt = new AtomicBoolean(false);
+            RewindThread blockedReader = new RewindThread(() -> {
+                try {
+                    in2.read();
+                } catch (InterruptedIOException e) {
+                    sawInterruptedIo.set(true);
+                    preservedInterrupt.set(Thread.currentThread().isInterrupted());
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            blockedReader.start();
+            RewindHooks.threadSleep(5L, "HardeningRtTest.java", 2431);
+            blockedReader.interrupt();
+            RewindHooks.threadJoin(blockedReader, "HardeningRtTest.java", 2433);
+            assertTrue(sawInterruptedIo.get());
+            assertTrue(preservedInterrupt.get());
+            out2.close();
+            in2.close();
+
+            // Fallback pairing with non-Rewind PipedOutputStream
+            PipedOutputStream rawOut = new PipedOutputStream();
+            RewindPipedInputStream rewindIn = new RewindPipedInputStream(rawOut, 8);
+            rawOut.write(42);
+            rawOut.close();
+            assertEquals(42, rewindIn.read());
+            assertEquals(-1, rewindIn.read());
+            rewindIn.close();
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    @Test
+    void cleanerCreateAndReferenceQueueRemoveWorkCooperatively(@TempDir Path dir) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("cleaner-rq");
+        cfg.seed = 404L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            // Cleaner.create(ThreadFactory) marks created RewindThread with internalJvmBypass
+            AtomicReference<RewindThread> cleanerThreadRef = new AtomicReference<>();
+            Cleaner cleaner = RewindHooks.cleanerCreate(r -> {
+                RewindThread rt = new RewindThread(r, "custom-cleaner-worker");
+                cleanerThreadRef.set(rt);
+                return rt;
+            });
+            assertNotNull(cleanerThreadRef.get());
+            assertTrue(cleanerThreadRef.get().isInternalJvmBypass());
+            RewindCountDownLatch cleaned = new RewindCountDownLatch(1);
+            Cleaner.Cleanable cleanable = cleaner.register(new Object(), cleaned::countDown);
+            cleanable.clean();
+            assertTrue(cleaned.await(1L, TimeUnit.SECONDS));
+
+            // ReferenceQueue.remove(timeout) & remove()
+            ReferenceQueue<Object> rq = new ReferenceQueue<>();
+            assertThrows(IllegalArgumentException.class, () -> RewindHooks.referenceQueueRemove(rq, -1L, "t", 1));
+            long t0 = RewindHooks.nanoTime();
+            assertNull(RewindHooks.referenceQueueRemove(rq, 25L, "HardeningRtTest.java", 2480));
+            assertTrue(RewindHooks.nanoTime() - t0 >= TimeUnit.MILLISECONDS.toNanos(25L));
+
+            Object referent = new Object();
+            WeakReference<Object> wr = new WeakReference<>(referent, rq);
+            RewindThread enqueuer = new RewindThread(() -> {
+                try {
+                    RewindHooks.threadSleep(15L, "HardeningRtTest.java", 2487);
+                    wr.enqueue();
+                } catch (InterruptedException e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            enqueuer.start();
+            Reference<? extends Object> removed = RewindHooks.referenceQueueRemove(rq, "HardeningRtTest.java", 2493);
+            assertSame(wr, removed);
+            RewindHooks.threadJoin(enqueuer, "HardeningRtTest.java", 2495);
+
+            // Subclass overriding remove() calling super.remove()
+            ReferenceQueue<Object> subRq = new ReferenceQueue<>() {
+                @Override
+                public Reference<? extends Object> remove(long timeout) throws IllegalArgumentException, InterruptedException {
+                    return RewindHooks.referenceQueueRemoveSuper(this, timeout, "HardeningRtTest.java", 2502);
+                }
+            };
+            WeakReference<Object> wr2 = new WeakReference<>(referent, subRq);
+            wr2.enqueue();
+            assertSame(wr2, RewindHooks.referenceQueueRemove(subRq, 10L, "HardeningRtTest.java", 2507));
         } catch (Throwable t) {
             err = t;
             throw t;

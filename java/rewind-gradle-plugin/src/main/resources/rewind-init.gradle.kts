@@ -129,6 +129,10 @@ if (gradle.parent == null) {
                                 "rewind.detectRaces",
                                 "rewind.checkResourceLeaks",
                                 "rewind.seedEntropy",
+                                "rewind.spuriousWakeups",
+                                "rewind.staleReads",
+                                "rewind.timeoutChaos",
+                                "rewind.interruptChaos",
                                 "rewind.testngGroups",
                                 "rewind.testngExcludedGroups"
                             )

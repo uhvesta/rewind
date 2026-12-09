@@ -2613,7 +2613,7 @@ class RewindPluginTest {
             """.trimIndent()
         )
 
-        for (strategyName in listOf("pct-sync", "wakeup", "conflict")) {
+        for (strategyName in listOf("pct-sync", "wakeup", "conflict", "starve")) {
             val res = GradleRunner.create()
                 .withProjectDir(pluginProjectDir)
                 .withPluginClasspath()
@@ -2625,7 +2625,11 @@ class RewindPluginTest {
                     "-Prewind.detectLockCycles=true",
                     "-Prewind.detectRaces=true",
                     "-Prewind.checkResourceLeaks=true",
-                    "-Prewind.seedEntropy=true"
+                    "-Prewind.seedEntropy=true",
+                    "-Prewind.spuriousWakeups=true",
+                    "-Prewind.staleReads=true",
+                    "-Prewind.timeoutChaos=true",
+                    "-Prewind.interruptChaos=true"
                 )
                 .build()
             assertTrue(res.output.contains("-Drewind.seeds=7"), res.output)
@@ -2634,6 +2638,10 @@ class RewindPluginTest {
             assertTrue(res.output.contains("-Drewind.detectRaces=true"), res.output)
             assertTrue(res.output.contains("-Drewind.checkResourceLeaks=true"), res.output)
             assertTrue(res.output.contains("-Drewind.seedEntropy=true"), res.output)
+            assertTrue(res.output.contains("-Drewind.spuriousWakeups=true"), res.output)
+            assertTrue(res.output.contains("-Drewind.staleReads=true"), res.output)
+            assertTrue(res.output.contains("-Drewind.timeoutChaos=true"), res.output)
+            assertTrue(res.output.contains("-Drewind.interruptChaos=true"), res.output)
         }
 
         // Fallback init script path (when plugin JAR is absent)
@@ -2673,20 +2681,28 @@ class RewindPluginTest {
                 "-Prewind.enabled=true",
                 "-Prewind.agentJar=${fakeAgent.absolutePath}",
                 "-Prewind.seeds=7",
-                "-Prewind.strategy=pct-sync",
+                "-Prewind.strategy=starve",
                 "-Prewind.detectLockCycles=true",
                 "-Prewind.detectRaces=true",
                 "-Prewind.checkResourceLeaks=true",
-                "-Prewind.seedEntropy=true"
+                "-Prewind.seedEntropy=true",
+                "-Prewind.spuriousWakeups=true",
+                "-Prewind.staleReads=true",
+                "-Prewind.timeoutChaos=true",
+                "-Prewind.interruptChaos=true"
             )
             .build()
 
         assertTrue(fbRes.output.contains("-Drewind.seeds=7"), fbRes.output)
-        assertTrue(fbRes.output.contains("-Drewind.strategy=pct-sync"), fbRes.output)
+        assertTrue(fbRes.output.contains("-Drewind.strategy=starve"), fbRes.output)
         assertTrue(fbRes.output.contains("-Drewind.detectLockCycles=true"), fbRes.output)
         assertTrue(fbRes.output.contains("-Drewind.detectRaces=true"), fbRes.output)
         assertTrue(fbRes.output.contains("-Drewind.checkResourceLeaks=true"), fbRes.output)
         assertTrue(fbRes.output.contains("-Drewind.seedEntropy=true"), fbRes.output)
+        assertTrue(fbRes.output.contains("-Drewind.spuriousWakeups=true"), fbRes.output)
+        assertTrue(fbRes.output.contains("-Drewind.staleReads=true"), fbRes.output)
+        assertTrue(fbRes.output.contains("-Drewind.timeoutChaos=true"), fbRes.output)
+        assertTrue(fbRes.output.contains("-Drewind.interruptChaos=true"), fbRes.output)
     }
 
     @Test

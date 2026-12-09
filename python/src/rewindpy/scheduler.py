@@ -22,12 +22,16 @@ from typing import Any, Callable
 
 from . import _orig
 from .prng import (
+    ASYNC_SYNC_SEED_MASK,
     CANCEL_CHAOS_SEED_MASK,
     CLOCK_SEED_MASK,
     ENTROPY_SEED_MASK,
     FS_SEED_MASK,
+    FUTURES_SEED_MASK,
     GC_SEED_MASK,
     SCHED_SEED_MASK,
+    SPURIOUS_SEED_MASK,
+    TIMEOUT_CHAOS_SEED_MASK,
     USER_SEED_MASK,
     WALL_CHAOS_SEED_MASK,
     SplitMix64,
@@ -222,6 +226,51 @@ class BarrierState:
     last_vc: dict[int, int] = field(default_factory=dict)
 
 
+def _safe_val_eq(a: Any, b: Any) -> bool:
+    if a is b:
+        return True
+    try:
+        return bool(a == b)
+    except Exception:
+        return False
+
+
+def _diff_context_dicts(before: dict[Any, Any], after: dict[Any, Any]) -> list[str]:
+    diffs: list[str] = []
+    all_vars = list(dict.fromkeys([*before.keys(), *after.keys()]))
+    all_vars.sort(key=lambda v: str(getattr(v, "name", repr(v))))
+    for var in all_vars:
+        if var not in before or var not in after or not _safe_val_eq(before[var], after[var]):
+            diffs.append(f"ContextVar({getattr(var, 'name', repr(var))})")
+    return diffs
+
+
+def _diff_tls_snapshots(
+    before: dict[int, tuple[Any, str, dict[str, Any]]],
+    after: dict[int, tuple[Any, str, dict[str, Any]]],
+) -> list[str]:
+    diffs: list[str] = []
+    for oid in sorted(set(before.keys()) | set(after.keys())):
+        b_entry = before.get(oid)
+        a_entry = after.get(oid)
+        if b_entry is None:
+            assert a_entry is not None
+            _, cls_name, a_dict = a_entry
+            for k in sorted(a_dict.keys()):
+                diffs.append(f"threading.local({cls_name}).{k}")
+        elif a_entry is None:
+            _, cls_name, b_dict = b_entry
+            for k in sorted(b_dict.keys()):
+                diffs.append(f"threading.local({cls_name}).{k}")
+        else:
+            _, cls_name, b_dict = b_entry
+            _, _, a_dict = a_entry
+            for k in sorted(set(b_dict.keys()) | set(a_dict.keys())):
+                if k not in b_dict or k not in a_dict or not _safe_val_eq(b_dict[k], a_dict[k]):
+                    diffs.append(f"threading.local({cls_name}).{k}")
+    return diffs
+
+
 class RewindScheduler:
     """Single-token cooperative scheduler coordinating threads, virtual time, and synchronization."""
 
@@ -264,6 +313,10 @@ class RewindScheduler:
         seed_entropy: bool = False,
         pct_horizon: int | None = None,
         conflict_sites: list[str] | tuple[str, ...] | None = None,
+        spurious_wakeups: bool = False,
+        stale_reads: bool = False,
+        timeout_chaos: bool = False,
+        interrupt_chaos: bool = False,
     ) -> None:
         self.mode = "run" if mode == "check" else mode
         norm_strategy = str(strategy or "pct").strip().lower() or "pct"
@@ -354,6 +407,10 @@ class RewindScheduler:
         self.conflict_sites: tuple[str, ...] = tuple(
             dict.fromkeys(str(s).strip() for s in (conflict_sites or ()) if str(s).strip())
         )
+        self.spurious_wakeups: bool = bool(spurious_wakeups)
+        self.stale_reads: bool = bool(stale_reads)
+        self.timeout_chaos: bool = bool(timeout_chaos)
+        self.interrupt_chaos: bool = bool(interrupt_chaos)
 
         rw_candidates: list[str] = [
             tempfile.gettempdir(),
@@ -434,8 +491,12 @@ class RewindScheduler:
         self._gc_rng = SplitMix64(init_seed ^ GC_SEED_MASK)
         self._cancel_rng = SplitMix64(init_seed ^ CANCEL_CHAOS_SEED_MASK)
         self._entropy_rng = SplitMix64(init_seed ^ ENTROPY_SEED_MASK)
+        self._spurious_rng = SplitMix64(init_seed ^ SPURIOUS_SEED_MASK)
+        self._timeout_rng = SplitMix64(init_seed ^ TIMEOUT_CHAOS_SEED_MASK)
+        self._async_sync_rng = SplitMix64(init_seed ^ ASYNC_SYNC_SEED_MASK)
+        self._futures_rng = SplitMix64(init_seed ^ FUTURES_SEED_MASK)
 
-        # PCT, Wakeup & Conflict state
+        # PCT, Wakeup, Conflict & Starve state
         self._pct_initialized: bool = False
         self._pct_change_points: list[int] = []
         self._pct_cursor: int = 0
@@ -445,6 +506,10 @@ class RewindScheduler:
         self._res_touch_tids: dict[str, set[int]] = {}
         self._dynamic_conflict_resources: set[str] = set()
         self._conflict_step: int = 0
+        self._spurious_streaks: dict[tuple[int, str], int] = {}
+        self._starve_victim_tid: int | None = None
+        self._starve_remaining: int = 0
+        self._starve_epoch: int = 0
 
         # Lock-order cycle detector state
         self._lock_order_graph: dict[str, dict[str, tuple[str, str]]] = {}
@@ -476,6 +541,12 @@ class RewindScheduler:
         self._reported_orphan_tasks: set[str] = set()
         self._tracked_asyncio_loops: dict[int, weakref.ref[Any]] = {}
         self._chaos_cancel_count: int = 0
+        self._asyncio_sync_res_ids: dict[int, str] = {}
+        self._context_leaks: list[tuple[str, str, str]] = []
+        self._dirty_worker_contexts: dict[int, tuple[str, str]] = {}
+        self._asyncio_task_contexts: dict[int, tuple[weakref.ref[Any], str, str]] = {}
+        self._asyncio_task_entry_ctx: dict[int, dict[Any, Any]] = {}
+        self._dirty_asyncio_contexts: dict[int, tuple[weakref.ref[Any], str, str, str]] = {}
 
         # Logical resource registries (deterministic first-touch order)
         self._res_counters: dict[str, int] = {}
@@ -495,7 +566,7 @@ class RewindScheduler:
         # Register T0 (the main caller thread)
         t0_prio = (
             (0, self._sched_rng.next_u64())
-            if (self.strategy in ("pct", "pct-sync", "wakeup", "conflict") or self._in_prefix)
+            if (self.strategy in ("pct", "pct-sync", "wakeup", "conflict", "starve") or self._in_prefix)
             else (0, 0)
         )
         t0 = ManagedThread(
@@ -865,7 +936,7 @@ class RewindScheduler:
             self._next_tid += 1
             prio = (
                 (0, self._sched_rng.next_u64())
-                if (self.strategy in ("pct", "pct-sync", "wakeup", "conflict") or self._in_prefix)
+                if (self.strategy in ("pct", "pct-sync", "wakeup", "conflict", "starve") or self._in_prefix)
                 else (0, 0)
             )
             child_vc: dict[int, int] = {}
@@ -1908,16 +1979,21 @@ class RewindScheduler:
                 detail=f"count={len(extra_fds)}",
             )
 
-        if (leaked_pools or leaked_sockets or extra_fds) and self.result_status == "pass":
+        if (
+            leaked_pools or leaked_sockets or extra_fds or self._context_leaks
+        ) and self.result_status == "pass":
             if leaked_pools:
                 msg = f"Resource leak detected: {len(leaked_pools)} unclosed threadpool(s)"
                 first_loc = leaked_pools[0][1]
             elif leaked_sockets:
                 msg = f"Resource leak detected: {len(leaked_sockets)} unclosed socket(s)"
                 first_loc = leaked_sockets[0][1]
-            else:
+            elif extra_fds:
                 msg = f"Resource leak detected: {len(extra_fds)} leaked file descriptor(s)"
                 first_loc = ""
+            else:
+                first_res, first_loc, first_detail = self._context_leaks[0]
+                msg = f"Context/thread-local leak detected ({first_res}): {first_detail}"
             self.result_status = "fail"
             self.failure_info = FailureInfo(
                 kind="resource_leak",
@@ -2043,6 +2119,373 @@ class RewindScheduler:
                     loc=eff_loc,
                     res=label,
                     detail=f"coro={coro_name}",
+                )
+
+    def get_asyncio_task_sort_key(self, task: Any) -> tuple[int, str]:
+        label = self.get_asyncio_task_label(task)
+        try:
+            num = int(label.split(":", 1)[1])
+        except (IndexError, ValueError):
+            num = 0
+        return (num, label)
+
+    def _get_asyncio_sync_res_id_locked(self, obj: Any, prefix: str) -> str:
+        if obj is None:
+            return prefix
+        key = id(obj)
+        res_id = self._asyncio_sync_res_ids.get(key)
+        if res_id is None:
+            res_id = self._alloc_res_id(prefix)
+            self._asyncio_sync_res_ids[key] = res_id
+            try:
+                weakref.finalize(obj, self._asyncio_sync_res_ids.pop, key, None)
+            except TypeError:
+                pass
+        return res_id
+
+    def pick_asyncio_waiter_index(
+        self,
+        count: int,
+        *,
+        op: str,
+        res_obj: Any = None,
+        prefix: str = "asyncio",
+        loc: str = "",
+    ) -> int:
+        if count <= 1 or self._should_bypass_sync():
+            return 0
+        with self._sched_lock:
+            if self._abort_requested or self._finished:
+                return 0
+            res_id = self._get_asyncio_sync_res_id_locked(res_obj, prefix)
+            idx = self._async_sync_rng.next_bound(count)
+            caller = self.get_managed_thread()
+            tid_name = caller.name if caller is not None else "T0"
+            eff_loc = loc or (caller.loc if caller is not None else "")
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=tid_name,
+                kind="STEP",
+                op=op,
+                loc=eff_loc,
+                res=res_id,
+                detail=f"idx={idx}/{count}",
+            )
+            return idx
+
+    def permute_asyncio_waiters(
+        self,
+        items: list[Any],
+        *,
+        op: str,
+        res_obj: Any = None,
+        prefix: str = "asyncio",
+        loc: str = "",
+        labels: list[str] | None = None,
+    ) -> list[Any]:
+        if len(items) <= 1 or self._should_bypass_sync():
+            return list(items)
+        with self._sched_lock:
+            if self._abort_requested or self._finished:
+                return list(items)
+            res_id = self._get_asyncio_sync_res_id_locked(res_obj, prefix)
+            out = list(items)
+            out_labels = list(labels) if labels is not None else None
+            for i in range(len(out) - 1, 0, -1):
+                j = self._async_sync_rng.next_bound(i + 1)
+                if i != j:
+                    out[i], out[j] = out[j], out[i]
+                    if out_labels is not None:
+                        out_labels[i], out_labels[j] = out_labels[j], out_labels[i]
+            caller = self.get_managed_thread()
+            tid_name = caller.name if caller is not None else "T0"
+            eff_loc = loc or (caller.loc if caller is not None else "")
+            detail = f"order={','.join(out_labels)}" if out_labels is not None else f"count={len(out)}"
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=tid_name,
+                kind="STEP",
+                op=op,
+                loc=eff_loc,
+                res=res_id,
+                detail=detail,
+            )
+            return out
+
+    def emit_asyncio_sync_event(
+        self,
+        *,
+        op: str,
+        res_obj: Any = None,
+        prefix: str = "asyncio",
+        loc: str = "",
+        detail: str = "",
+    ) -> None:
+        if self._should_bypass_sync():
+            return
+        with self._sched_lock:
+            if self._abort_requested or self._finished:
+                return
+            res_id = self._get_asyncio_sync_res_id_locked(res_obj, prefix)
+            caller = self.get_managed_thread()
+            tid_name = caller.name if caller is not None else "T0"
+            eff_loc = loc or (caller.loc if caller is not None else "")
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=tid_name,
+                kind="STEP",
+                op=op,
+                loc=eff_loc,
+                res=res_id,
+                detail=detail,
+            )
+
+    def should_spurious_wakeup_asyncio(self, cond_obj: Any, loc: str = "") -> bool:
+        if not self.spurious_wakeups or self._should_bypass_sync():
+            return False
+        with self._sched_lock:
+            res_id = self._get_asyncio_sync_res_id_locked(cond_obj, "acond")
+            caller = self.get_managed_thread()
+            tid = caller.tid if caller is not None else 0
+            if self._should_spurious_wakeup_locked(tid, res_id):
+                tid_name = caller.name if caller is not None else "T0"
+                eff_loc = loc or (caller.loc if caller is not None else "")
+                self.event_writer.emit(
+                    step=self.current_step,
+                    t=self.virtual_time_ns,
+                    tid=tid_name,
+                    kind="STEP",
+                    op="chaos.spurious_wakeup",
+                    loc=eff_loc,
+                    res=res_id,
+                    detail="asyncio.Condition.wait",
+                )
+                return True
+            return False
+
+    def permute_futures(
+        self,
+        items: list[Any],
+        *,
+        op: str,
+        res_id: str = "",
+        loc: str = "",
+        label_fn: Callable[[Any], str] | None = None,
+    ) -> list[Any]:
+        if len(items) <= 1 or self._should_bypass_sync():
+            return list(items)
+        with self._sched_lock:
+            if self._abort_requested or self._finished:
+                return list(items)
+            out = list(items)
+            for i in range(len(out) - 1, 0, -1):
+                j = self._futures_rng.next_bound(i + 1)
+                if i != j:
+                    out[i], out[j] = out[j], out[i]
+            caller = self.get_managed_thread()
+            tid_name = caller.name if caller is not None else "T0"
+            eff_loc = loc or (caller.loc if caller is not None else "")
+            detail = (
+                f"order={','.join(label_fn(x) for x in out)}"
+                if label_fn is not None
+                else f"count={len(out)}"
+            )
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=tid_name,
+                kind="STEP",
+                op=op,
+                loc=eff_loc,
+                res=res_id or f"count={len(out)}",
+                detail=detail,
+            )
+            return out
+
+    def emit_futures_wait_event(
+        self,
+        *,
+        done_count: int,
+        total_count: int,
+        loc: str = "",
+    ) -> None:
+        if self._should_bypass_sync():
+            return
+        with self._sched_lock:
+            if self._abort_requested or self._finished:
+                return
+            caller = self.get_managed_thread()
+            tid_name = caller.name if caller is not None else "T0"
+            eff_loc = loc or (caller.loc if caller is not None else "")
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=tid_name,
+                kind="STEP",
+                op="futures.wait",
+                loc=eff_loc,
+                res=f"done={done_count}/{total_count}",
+                detail="",
+            )
+
+    def record_context_leak(self, *, res: str, detail: str, loc: str = "") -> None:
+        with self._sched_lock:
+            if self._abort_requested or self._finished:
+                return
+            caller = self.get_managed_thread()
+            tid_name = caller.name if caller is not None else "T0"
+            eff_loc = loc or (caller.loc if caller is not None else "")
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=tid_name,
+                kind="STEP",
+                op="diag.context_leak",
+                loc=eff_loc,
+                res=res,
+                detail=detail,
+            )
+            self._context_leaks.append((res, eff_loc, detail))
+
+    def check_worker_context_before(
+        self,
+        *,
+        worker_ident: int,
+        ctx_before: dict[Any, Any],
+        tls_before: dict[int, tuple[Any, str, dict[str, Any]]],
+        loc: str = "",
+    ) -> None:
+        del ctx_before, tls_before
+        if not self.check_resource_leaks or self._should_bypass_sync():
+            return
+        with self._sched_lock:
+            dirty = self._dirty_worker_contexts.pop(worker_ident, None)
+            if dirty is not None and not self._abort_requested and not self._finished:
+                prev_diff, prev_loc = dirty
+                caller = self.get_managed_thread()
+                caller_name = caller.name if caller is not None else "T0"
+                caller_loc = caller.loc if caller is not None else ""
+                eff_loc = prev_loc or loc or caller_loc
+                detail = f"worker={caller_name} {prev_diff}"
+                self.event_writer.emit(
+                    step=self.current_step,
+                    t=self.virtual_time_ns,
+                    tid=caller_name,
+                    kind="STEP",
+                    op="diag.context_leak",
+                    loc=eff_loc,
+                    res="threadpool",
+                    detail=detail,
+                )
+                self._context_leaks.append(("threadpool", eff_loc, detail))
+
+    def record_worker_context_after(
+        self,
+        *,
+        worker_ident: int,
+        ctx_before: dict[Any, Any],
+        ctx_after: dict[Any, Any],
+        tls_before: dict[int, tuple[Any, str, dict[str, Any]]],
+        tls_after: dict[int, tuple[Any, str, dict[str, Any]]],
+        loc: str = "",
+    ) -> None:
+        if not self.check_resource_leaks or self._abort_requested or self._finished:
+            return
+        diffs = _diff_context_dicts(ctx_before, ctx_after) + _diff_tls_snapshots(
+            tls_before, tls_after
+        )
+        if diffs:
+            with self._sched_lock:
+                self._dirty_worker_contexts[worker_ident] = (",".join(diffs), loc)
+
+    def on_asyncio_task_created(
+        self,
+        task: Any,
+        explicit_context: Any = None,
+        loc: str = "",
+    ) -> None:
+        label = self.get_asyncio_task_label(task)
+        if not self.check_resource_leaks:
+            return
+        ctx = task.get_context() if hasattr(task, "get_context") else explicit_context
+        if ctx is None:
+            return
+        try:
+            ctx_ref = weakref.ref(ctx)
+        except TypeError:
+            return
+        with self._sched_lock:
+            self._asyncio_task_contexts[id(task)] = (ctx_ref, label, loc)
+        task.add_done_callback(self.on_asyncio_task_done)
+
+    def on_asyncio_task_step_begin(self, task: Any, loc: str = "") -> None:
+        if not self.check_resource_leaks or self._should_bypass_sync():
+            return
+        with self._sched_lock:
+            if self._abort_requested or self._finished:
+                return
+            entry = self._asyncio_task_contexts.get(id(task))
+            if entry is None:
+                return
+            ctx_ref, label, create_loc = entry
+            ctx = ctx_ref()
+            if ctx is None:
+                return
+            ctx_id = id(ctx)
+            dirty = self._dirty_asyncio_contexts.get(ctx_id)
+            if dirty is not None:
+                prev_ctx_ref, prev_label, prev_diff, prev_loc = dirty
+                if prev_ctx_ref() is not ctx:
+                    self._dirty_asyncio_contexts.pop(ctx_id, None)
+                elif prev_label != label:
+                    self._dirty_asyncio_contexts.pop(ctx_id, None)
+                    caller = self.get_managed_thread()
+                    tid_name = caller.name if caller is not None else "T0"
+                    eff_loc = (
+                        prev_loc or loc or create_loc or (caller.loc if caller is not None else "")
+                    )
+                    detail = f"prev_task={prev_label} next_task={label} {prev_diff}"
+                    self.event_writer.emit(
+                        step=self.current_step,
+                        t=self.virtual_time_ns,
+                        tid=tid_name,
+                        kind="STEP",
+                        op="diag.context_leak",
+                        loc=eff_loc,
+                        res="asyncio",
+                        detail=detail,
+                    )
+                    self._context_leaks.append(("asyncio", eff_loc, detail))
+            if id(task) not in self._asyncio_task_entry_ctx:
+                self._asyncio_task_entry_ctx[id(task)] = {var: val for var, val in ctx.items()}
+
+    def on_asyncio_task_done(self, task: Any) -> None:
+        with self._sched_lock:
+            entry = self._asyncio_task_contexts.pop(id(task), None)
+            entry_snap = self._asyncio_task_entry_ctx.pop(id(task), None)
+            if (
+                entry is None
+                or entry_snap is None
+                or not self.check_resource_leaks
+                or self._abort_requested
+                or self._finished
+            ):
+                return
+            ctx_ref, label, create_loc = entry
+            ctx = ctx_ref()
+            if ctx is None:
+                return
+            after_snap = {var: val for var, val in ctx.items()}
+            diffs = _diff_context_dicts(entry_snap, after_snap)
+            if diffs:
+                self._dirty_asyncio_contexts[id(ctx)] = (
+                    weakref.ref(ctx),
+                    label,
+                    ",".join(diffs),
+                    create_loc,
                 )
 
     # ------------------------------------------------------------------
@@ -2386,6 +2829,16 @@ class RewindScheduler:
                 )
                 return True
 
+            if (
+                blocking
+                and timeout is not None
+                and timeout > 0
+                and self._should_timeout_chaos_locked(
+                    caller, op="lock.acquire", res=st.res_id, loc=eff_loc
+                )
+            ):
+                return False
+
             if self.detect_lock_cycles and blocking:
                 for held_res in caller.holds:
                     if held_res != st.res_id:
@@ -2683,6 +3136,41 @@ class RewindScheduler:
                         res=st.res_id,
                         detail=f"woke=T{woke_tid}" if woke_tid is not None else "",
                     )
+                if (
+                    timeout is not None
+                    and timeout > 0
+                    and self._should_timeout_chaos_locked(
+                        caller, op="cond.wait", res=cst.res_id, loc=eff_loc
+                    )
+                ):
+                    self._schedule_decision_locked(
+                        caller=caller,
+                        decision_kind=DECISION_YIELD,
+                        op="chaos.timeout",
+                        loc=eff_loc,
+                        res=cst.res_id,
+                    )
+                    return False
+                if self._should_spurious_wakeup_locked(caller.tid, cst.res_id):
+                    self.event_writer.emit(
+                        step=self.current_step,
+                        t=self.virtual_time_ns,
+                        tid=caller.name,
+                        kind="STEP",
+                        op="chaos.spurious_wakeup",
+                        loc=eff_loc,
+                        res=cst.res_id,
+                        detail="cond.wait",
+                    )
+                    self._schedule_decision_locked(
+                        caller=caller,
+                        decision_kind=DECISION_YIELD,
+                        op="chaos.spurious_wakeup",
+                        loc=eff_loc,
+                        res=cst.res_id,
+                    )
+                    return True
+                self._spurious_streaks[(caller.tid, cst.res_id)] = 0
                 deadline_ns = self._deadline_ns(timeout)
                 caller.state = "blocked"
                 caller.blocked_res = cst.res_id
@@ -2862,6 +3350,21 @@ class RewindScheduler:
                 if self.detect_races and est.set_vc:
                     self._merge_vc(caller.vc, est.set_vc)
                 return True
+            if (
+                timeout is not None
+                and timeout > 0
+                and self._should_timeout_chaos_locked(
+                    caller, op="event.wait", res=est.res_id, loc=loc or caller.loc
+                )
+            ):
+                self._schedule_decision_locked(
+                    caller=caller,
+                    decision_kind=DECISION_YIELD,
+                    op="chaos.timeout",
+                    loc=loc or caller.loc,
+                    res=est.res_id,
+                )
+                return False
             deadline_ns = self._deadline_ns(timeout)
             while not est.flag:
                 if deadline_ns is not None and self.virtual_time_ns >= deadline_ns:
@@ -2940,6 +3443,26 @@ class RewindScheduler:
             sst = self._get_sem_state(sem_obj, initial_value, bounded)
             eff_loc = loc or caller.loc
 
+            if not blocking and timeout is not None:
+                raise ValueError("can't specify a timeout for a non-blocking acquire")
+
+            if (
+                blocking
+                and timeout is not None
+                and timeout > 0
+                and self._should_timeout_chaos_locked(
+                    caller, op="sem.acquire", res=sst.res_id, loc=eff_loc
+                )
+            ):
+                self._schedule_decision_locked(
+                    caller=caller,
+                    decision_kind=DECISION_YIELD,
+                    op="chaos.timeout",
+                    loc=eff_loc,
+                    res=sst.res_id,
+                )
+                return False
+
             if sst.value > 0:
                 sst.value -= 1
                 if self.detect_races and sst.release_vc:
@@ -2957,8 +3480,6 @@ class RewindScheduler:
                 return True
 
             if not blocking:
-                if timeout is not None:
-                    raise ValueError("can't specify a timeout for a non-blocking acquire")
                 return False
 
             deadline_ns = self._deadline_ns(timeout)
@@ -3344,6 +3865,56 @@ class RewindScheduler:
         self._pct_lowest_band = 0
         self._pct_initialized = True
 
+    def _should_spurious_wakeup_locked(self, tid: int, res_id: str) -> bool:
+        if not self.spurious_wakeups or self._abort_requested or self._finished:
+            return False
+        key = (tid, res_id)
+        if self._spurious_streaks.get(key, 0) >= 1:
+            self._spurious_streaks[key] = 0
+            return False
+        if self._spurious_rng.next_bound(2) == 0:
+            self._spurious_streaks[key] = self._spurious_streaks.get(key, 0) + 1
+            return True
+        return False
+
+    def _should_timeout_chaos_locked(
+        self,
+        caller: ManagedThread,
+        *,
+        op: str,
+        res: str,
+        loc: str,
+    ) -> bool:
+        if not self.timeout_chaos or self._abort_requested or self._finished:
+            return False
+        if self._timeout_rng.next_bound(2) == 0:
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=caller.name,
+                kind="STEP",
+                op="chaos.timeout",
+                loc=loc or caller.loc,
+                res=res,
+                detail=op,
+            )
+            return True
+        return False
+
+    def should_timeout_chaos_asyncio(self, timeout: float, loc: str = "") -> bool:
+        if not self.timeout_chaos or self._should_bypass_sync() or timeout <= 0:
+            return False
+        with self._sched_lock:
+            caller = self.get_managed_thread()
+            if caller is None:
+                return False
+            return self._should_timeout_chaos_locked(
+                caller,
+                op="asyncio.wait_for",
+                res="asyncio.wait_for",
+                loc=loc,
+            )
+
     def _perform_fork_handoff_locked(self, k: int) -> None:
         self._in_prefix = False
         self._sched_rng = SplitMix64(self.seed ^ SCHED_SEED_MASK)
@@ -3354,7 +3925,15 @@ class RewindScheduler:
         self._gc_rng = SplitMix64(self.seed ^ GC_SEED_MASK)
         self._cancel_rng = SplitMix64(self.seed ^ CANCEL_CHAOS_SEED_MASK)
         self._entropy_rng = SplitMix64(self.seed ^ ENTROPY_SEED_MASK)
-        if self.strategy in ("pct", "pct-sync", "wakeup", "conflict"):
+        self._spurious_rng = SplitMix64(self.seed ^ SPURIOUS_SEED_MASK)
+        self._timeout_rng = SplitMix64(self.seed ^ TIMEOUT_CHAOS_SEED_MASK)
+        self._async_sync_rng = SplitMix64(self.seed ^ ASYNC_SYNC_SEED_MASK)
+        self._futures_rng = SplitMix64(self.seed ^ FUTURES_SEED_MASK)
+        self._spurious_streaks.clear()
+        self._starve_victim_tid = None
+        self._starve_remaining = 0
+        self._starve_epoch = 0
+        if self.strategy in ("pct", "pct-sync", "wakeup", "conflict", "starve"):
             for tid in sorted(self._threads.keys()):
                 t = self._threads[tid]
                 if t.state != "finished":
@@ -3365,7 +3944,7 @@ class RewindScheduler:
                 self._init_pct_locked(base_step=self.sync_step)
             elif self.strategy == "conflict":
                 self._init_pct_locked(base_step=self._conflict_step)
-            else:
+            elif self.strategy == "wakeup":
                 self._preferred_wakeup_tid = None
                 self._wakeup_skip_steps = 0
                 if self.seed > 0:
@@ -3635,16 +4214,7 @@ class RewindScheduler:
             t.cond.notify_all()
         raise RewindAbortError()
 
-    def _demote_pct_priority_locked(self, t: ManagedThread) -> None:
-        if self.strategy not in ("pct", "pct-sync", "wakeup", "conflict"):
-            return
-        if not self._pct_initialized:
-            base = (
-                self._conflict_step
-                if self.strategy == "conflict"
-                else (self.sync_step if self.strategy in ("pct-sync", "wakeup") else self.current_step)
-            )
-            self._init_pct_locked(base_step=base)
+    def _demote_priority_band_locked(self, t: ManagedThread) -> None:
         min_band = min(
             (other.prio[0] for other in self._threads.values() if other.state != "finished"),
             default=0,
@@ -3654,6 +4224,21 @@ class RewindScheduler:
         else:
             self._pct_lowest_band -= 1
         t.prio = (self._pct_lowest_band, 0)
+
+    def _demote_pct_priority_locked(self, t: ManagedThread) -> None:
+        if self.strategy == "starve":
+            self._demote_priority_band_locked(t)
+            return
+        if self.strategy not in ("pct", "pct-sync", "wakeup", "conflict"):
+            return
+        if not self._pct_initialized:
+            base = (
+                self._conflict_step
+                if self.strategy == "conflict"
+                else (self.sync_step if self.strategy in ("pct-sync", "wakeup") else self.current_step)
+            )
+            self._init_pct_locked(base_step=base)
+        self._demote_priority_band_locked(t)
 
     def _select_thread_locked(
         self,
@@ -3667,6 +4252,29 @@ class RewindScheduler:
             if len(runnable) == 1:
                 return runnable[0]
             return runnable[self._sched_rng.next_bound(len(runnable))]
+
+        if self.strategy == "starve":
+            if len(runnable) == 1:
+                return runnable[0]
+            if (
+                self._starve_victim_tid is None
+                or self._starve_remaining <= 0
+                or not any(t.tid == self._starve_victim_tid for t in runnable)
+            ):
+                if self._starve_remaining <= 0 and self._starve_victim_tid is not None:
+                    self._starve_epoch += 1
+                victim_idx = (self.seed + self._starve_epoch) % len(runnable)
+                self._starve_victim_tid = runnable[victim_idx].tid
+                self._starve_remaining = 16 + self._sched_rng.next_bound(49)
+            siblings = [t for t in runnable if t.tid != self._starve_victim_tid]
+            self._starve_remaining -= 1
+            if self._active_tid is not None and len(siblings) > 1:
+                active_t = self._threads.get(self._active_tid)
+                if active_t is not None and active_t in siblings and active_t.consecutive_steps >= 64:
+                    self._demote_priority_band_locked(active_t)
+                    active_t.consecutive_steps = 0
+                    active_t.consecutive_sync_steps = 0
+            return max(siblings, key=lambda t: (t.prio, -t.tid))
 
         if self.strategy == "wakeup":
             if self._preferred_wakeup_tid is not None:

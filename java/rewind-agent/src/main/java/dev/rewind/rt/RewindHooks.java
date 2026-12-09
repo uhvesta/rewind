@@ -9,6 +9,8 @@ import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.ref.Cleaner;
+import java.lang.ref.Reference;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.InvocationTargetException;
@@ -70,11 +72,13 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Flow;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinTask;
 import java.util.concurrent.Future;
 import java.util.concurrent.Phaser;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.SubmissionPublisher;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
@@ -94,6 +98,8 @@ import java.util.stream.Stream;
  * Bootstrap-loaded (java.base dependencies only).
  */
 public final class RewindHooks {
+    public static volatile boolean STALE_READS_ACTIVE = false;
+
     private RewindHooks() {}
 
     private static final class FallbackMonitor {
@@ -364,10 +370,84 @@ public final class RewindHooks {
         if (!RewindScheduler.isActive()) return;
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null
-                || (sched.liveThreadCount <= 1 && !(sched.isDetectRacesEnabled() && sched.hasSpawnedMultipleThreads()))) {
+                || (sched.liveThreadCount <= 1
+                        && !((sched.isDetectRacesEnabled() || sched.isStaleReadsEnabled())
+                                && sched.hasSpawnedMultipleThreads()))) {
             return;
         }
         sched.onFieldAccess(target, owner, name, isWrite, isVolatile, normalizeLoc(owner, sourceFile, line));
+    }
+
+    public static void recordNonVolatileWrite(
+            Object target,
+            String owner,
+            String name,
+            Object oldVal,
+            Object newVal,
+            String sourceFile,
+            int line
+    ) {
+        if (!STALE_READS_ACTIVE || !RewindScheduler.isActive()) return;
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null) {
+            sched.recordNonVolatileWrite(target, owner, name, oldVal, newVal, normalizeLoc(owner, sourceFile, line));
+        }
+    }
+
+    public static Object maybeStaleReadObject(
+            Object target,
+            String owner,
+            String name,
+            Object actualVal,
+            String sourceFile,
+            int line
+    ) {
+        if (!STALE_READS_ACTIVE || !RewindScheduler.isActive()) return actualVal;
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null) {
+            return sched.maybeStaleRead(target, owner, name, actualVal, normalizeLoc(owner, sourceFile, line));
+        }
+        return actualVal;
+    }
+
+    public static boolean maybeStaleReadBoolean(
+            Object target, String owner, String name, boolean actualVal, String sourceFile, int line) {
+        return (Boolean) maybeStaleReadObject(target, owner, name, actualVal, sourceFile, line);
+    }
+
+    public static byte maybeStaleReadByte(
+            Object target, String owner, String name, byte actualVal, String sourceFile, int line) {
+        return (Byte) maybeStaleReadObject(target, owner, name, actualVal, sourceFile, line);
+    }
+
+    public static char maybeStaleReadChar(
+            Object target, String owner, String name, char actualVal, String sourceFile, int line) {
+        return (Character) maybeStaleReadObject(target, owner, name, actualVal, sourceFile, line);
+    }
+
+    public static short maybeStaleReadShort(
+            Object target, String owner, String name, short actualVal, String sourceFile, int line) {
+        return (Short) maybeStaleReadObject(target, owner, name, actualVal, sourceFile, line);
+    }
+
+    public static int maybeStaleReadInt(
+            Object target, String owner, String name, int actualVal, String sourceFile, int line) {
+        return (Integer) maybeStaleReadObject(target, owner, name, actualVal, sourceFile, line);
+    }
+
+    public static long maybeStaleReadLong(
+            Object target, String owner, String name, long actualVal, String sourceFile, int line) {
+        return (Long) maybeStaleReadObject(target, owner, name, actualVal, sourceFile, line);
+    }
+
+    public static float maybeStaleReadFloat(
+            Object target, String owner, String name, float actualVal, String sourceFile, int line) {
+        return (Float) maybeStaleReadObject(target, owner, name, actualVal, sourceFile, line);
+    }
+
+    public static double maybeStaleReadDouble(
+            Object target, String owner, String name, double actualVal, String sourceFile, int line) {
+        return (Double) maybeStaleReadObject(target, owner, name, actualVal, sourceFile, line);
     }
 
     public static void onAtomicAccess(String owner, String methodName, String sourceFile, int line) {
@@ -375,6 +455,14 @@ public final class RewindHooks {
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
             sched.onAtomicAccess(owner, methodName, fileLoc(sourceFile, line));
+        }
+    }
+
+    public static void onAtomicAfter(Object target, String methodName, boolean succeeded) {
+        if (!STALE_READS_ACTIVE || !RewindScheduler.isActive()) return;
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null) {
+            sched.onAtomicAfter(target, methodName, succeeded);
         }
     }
 
@@ -1457,6 +1545,142 @@ public final class RewindHooks {
         return FORK_JOIN_COMMON_POOL;
     }
 
+    public static SubmissionPublisher<?> newSubmissionPublisher() {
+        return new SubmissionPublisher<>(forkJoinCommonPool(), Flow.defaultBufferSize());
+    }
+
+    public static Cleaner cleanerCreate(ThreadFactory threadFactory) {
+        Objects.requireNonNull(threadFactory, "threadFactory");
+        ThreadFactory wrapped = r -> {
+            Thread t = threadFactory.newThread(r);
+            if (t instanceof RewindThread) {
+                ((RewindThread) t).setInternalJvmBypass(true);
+            }
+            return t;
+        };
+        return Cleaner.create(wrapped);
+    }
+
+    private static final ClassValue<Boolean> OVERRIDES_RQ_REMOVE = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> cls) {
+            if (cls == ReferenceQueue.class) {
+                return Boolean.FALSE;
+            }
+            try {
+                Method m0 = cls.getMethod("remove");
+                if (m0.getDeclaringClass() != ReferenceQueue.class) {
+                    return Boolean.TRUE;
+                }
+                Method m1 = cls.getMethod("remove", long.class);
+                return Boolean.valueOf(m1.getDeclaringClass() != ReferenceQueue.class);
+            } catch (Throwable t) {
+                return Boolean.TRUE;
+            }
+        }
+    };
+
+    public static <T> Reference<? extends T> referenceQueueRemove(ReferenceQueue<T> queue)
+            throws InterruptedException {
+        return referenceQueueRemove(queue, "", 0);
+    }
+
+    public static <T> Reference<? extends T> referenceQueueRemove(
+            ReferenceQueue<T> queue, String sourceFile, int line) throws InterruptedException {
+        return referenceQueueRemoveImpl(queue, false, 0L, false, sourceFile, line);
+    }
+
+    public static <T> Reference<? extends T> referenceQueueRemove(ReferenceQueue<T> queue, long timeout)
+            throws IllegalArgumentException, InterruptedException {
+        return referenceQueueRemove(queue, timeout, "", 0);
+    }
+
+    public static <T> Reference<? extends T> referenceQueueRemove(
+            ReferenceQueue<T> queue, long timeout, String sourceFile, int line)
+            throws IllegalArgumentException, InterruptedException {
+        return referenceQueueRemoveImpl(queue, true, timeout, false, sourceFile, line);
+    }
+
+    public static <T> Reference<? extends T> referenceQueueRemoveSuper(
+            ReferenceQueue<T> queue, String sourceFile, int line) throws InterruptedException {
+        return referenceQueueRemoveImpl(queue, false, 0L, true, sourceFile, line);
+    }
+
+    public static <T> Reference<? extends T> referenceQueueRemoveSuper(
+            ReferenceQueue<T> queue, long timeout, String sourceFile, int line)
+            throws IllegalArgumentException, InterruptedException {
+        return referenceQueueRemoveImpl(queue, true, timeout, true, sourceFile, line);
+    }
+
+    private static <T> Reference<? extends T> referenceQueueRemoveImpl(
+            ReferenceQueue<T> queue,
+            boolean hasTimeout,
+            long timeout,
+            boolean isSuper,
+            String sourceFile,
+            int line) throws InterruptedException {
+        if (queue == null) {
+            throw new NullPointerException();
+        }
+        if (hasTimeout && timeout < 0L) {
+            throw new IllegalArgumentException("Negative timeout value");
+        }
+        boolean overrides = OVERRIDES_RQ_REMOVE.get(queue.getClass());
+        RewindScheduler sched = RewindScheduler.isActive() ? RewindScheduler.current() : null;
+        boolean cooperative = sched != null
+                && sched.isManagedCurrentThread()
+                && !isMockitoMock(queue)
+                && (isSuper || !overrides);
+        if (!cooperative) {
+            if (!isSuper || !overrides) {
+                return hasTimeout ? queue.remove(timeout) : queue.remove();
+            }
+            long remainingMs = timeout;
+            while (true) {
+                Reference<? extends T> ref = queue.poll();
+                if (ref != null) {
+                    return ref;
+                }
+                if (Thread.interrupted()) {
+                    throw new InterruptedException();
+                }
+                if (hasTimeout && timeout > 0L) {
+                    if (remainingMs <= 0L) {
+                        return null;
+                    }
+                    long quantumMs = Math.min(10L, remainingMs);
+                    Thread.sleep(quantumMs);
+                    remainingMs -= quantumMs;
+                } else {
+                    Thread.sleep(10L);
+                }
+            }
+        }
+        String loc = fileLoc(sourceFile, line);
+        long deadlineNs = (hasTimeout && timeout > 0L)
+                ? RewindScheduler.satAdd(sched.getVirtualTimeNs(), RewindScheduler.satMul(timeout, 1_000_000L))
+                : 0L;
+        while (true) {
+            Reference<? extends T> ref = queue.poll();
+            if (ref != null) {
+                return ref;
+            }
+            if (Thread.interrupted()) {
+                throw new InterruptedException();
+            }
+            if (hasTimeout && timeout > 0L) {
+                long remNs = deadlineNs - sched.getVirtualTimeNs();
+                if (remNs <= 0L) {
+                    return null;
+                }
+                long stepNs = Math.min(10_000_000L, remNs);
+                sched.sleepVirtualInternal(stepNs / 1_000_000L, (int) (stepNs % 1_000_000L), loc);
+            } else {
+                sched.sleepVirtualInternal(10L, 0, loc);
+            }
+        }
+    }
+
     static RewindExecutor pushForkJoinExecutor(RewindExecutor exec) {
         RewindExecutor prev = CURRENT_FJ_EXECUTOR.get();
         CURRENT_FJ_EXECUTOR.set(exec);
@@ -1641,7 +1865,7 @@ public final class RewindHooks {
             return cf.get(timeout, unit);
         }
         RewindScheduler sched = RewindScheduler.current();
-        if (sched == null || sched.liveThreadCount <= 1) {
+        if (sched == null || (sched.liveThreadCount <= 1 && !sched.isTimeoutChaosEnabled())) {
             return cf.get(timeout, unit);
         }
         if (Thread.interrupted()) {
@@ -1776,7 +2000,7 @@ public final class RewindHooks {
             return future.get(timeout, unit);
         }
         RewindScheduler sched = RewindScheduler.current();
-        if (sched == null || sched.liveThreadCount <= 1) {
+        if (sched == null || (sched.liveThreadCount <= 1 && !sched.isTimeoutChaosEnabled())) {
             return future.get(timeout, unit);
         }
         if (Thread.interrupted()) {

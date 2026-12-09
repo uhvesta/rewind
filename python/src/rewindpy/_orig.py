@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import asyncio as _asyncio
 import asyncio.base_events as _asyncio_base_events
+import asyncio.locks as _asyncio_locks
+import asyncio.queues as _asyncio_queues
 import asyncio.runners as _asyncio_runners
+import asyncio.tasks as _asyncio_tasks
 import builtins as _builtins
 import concurrent.futures
+import concurrent.futures._base
 import concurrent.futures.thread
 import io as _io
 import os as _os
@@ -38,6 +42,7 @@ orig_get_native_id = _threading.get_native_id
 orig_main_thread = _threading.main_thread
 orig_enumerate = _threading.enumerate
 orig_active_count = _threading.active_count
+orig_local = _threading.local
 
 
 class RawEvent:
@@ -107,7 +112,11 @@ orig_cf_base_threading = concurrent.futures._base.threading
 orig_cf_global_shutdown_lock = concurrent.futures.thread._global_shutdown_lock
 orig_Future_init = concurrent.futures._base.Future.__init__
 orig_Future_hash = concurrent.futures._base.Future.__hash__
+orig_Future_invoke_callbacks = concurrent.futures._base.Future._invoke_callbacks
 orig_AcquireFutures_init = concurrent.futures._base._AcquireFutures.__init__
+orig_cf_yield_finished_futures = getattr(concurrent.futures._base, "_yield_finished_futures", None)
+orig_cf_wait = concurrent.futures.wait
+orig_cf_base_wait = concurrent.futures._base.wait
 
 # Original random
 orig_Random = _random.Random
@@ -151,11 +160,37 @@ orig_secrets_token_urlsafe = _secrets.token_urlsafe
 orig_secrets_randbelow = _secrets.randbelow
 orig_secrets_choice = _secrets.choice
 
-# Original asyncio BaseEventLoop / runners
+# Original asyncio BaseEventLoop / runners / locks / queues / taskgroups
 orig_BaseEventLoop_run_once = _asyncio.BaseEventLoop._run_once
 orig_BaseEventLoop_run_until_complete = _asyncio.BaseEventLoop.run_until_complete
 orig_BaseEventLoop_close = _asyncio.BaseEventLoop.close
+orig_BaseEventLoop_create_task = _asyncio.BaseEventLoop.create_task
 orig_asyncio_cancel_all_tasks = getattr(_asyncio_runners, "_cancel_all_tasks", None)
+orig_asyncio_wait_for = _asyncio.wait_for
+orig_asyncio_tasks_wait_for = _asyncio_tasks.wait_for
+orig_asyncio_Lock_wake_up_first = _asyncio_locks.Lock._wake_up_first
+orig_asyncio_Event_set = _asyncio_locks.Event.set
+orig_asyncio_Condition_notify = _asyncio_locks.Condition._notify
+orig_asyncio_Condition_wait = _asyncio_locks.Condition.wait
+orig_asyncio_Semaphore_wake_up_next = _asyncio_locks.Semaphore._wake_up_next
+orig_asyncio_Barrier_cls = getattr(_asyncio_locks, "Barrier", None)
+orig_asyncio_Barrier_release = (
+    getattr(orig_asyncio_Barrier_cls, "_release", None)
+    if orig_asyncio_Barrier_cls is not None
+    else None
+)
+orig_asyncio_Queue_wakeup_next = _asyncio_queues.Queue._wakeup_next
+orig_asyncio_TaskGroup_cls = getattr(_asyncio, "TaskGroup", None)
+orig_asyncio_TaskGroup_create_task = (
+    getattr(orig_asyncio_TaskGroup_cls, "create_task", None)
+    if orig_asyncio_TaskGroup_cls is not None
+    else None
+)
+orig_asyncio_TaskGroup_abort = (
+    getattr(orig_asyncio_TaskGroup_cls, "_abort", None)
+    if orig_asyncio_TaskGroup_cls is not None
+    else None
+)
 
 # Original socket / subprocess / os / select / selectors
 orig_select_select = _select.select

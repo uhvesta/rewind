@@ -567,6 +567,18 @@ public final class RewindRunner {
         Boolean detectRaces = boolVal(m.get("detectRaces"));
         if (detectRaces != null) cfg.detectRaces = detectRaces;
 
+        Boolean spuriousWakeups = boolVal(m.get("spuriousWakeups"));
+        if (spuriousWakeups != null) cfg.spuriousWakeups = spuriousWakeups;
+
+        Boolean staleReads = boolVal(m.get("staleReads"));
+        if (staleReads != null) cfg.staleReads = staleReads;
+
+        Boolean timeoutChaos = boolVal(m.get("timeoutChaos"));
+        if (timeoutChaos != null) cfg.timeoutChaos = timeoutChaos;
+
+        Boolean interruptChaos = boolVal(m.get("interruptChaos"));
+        if (interruptChaos != null) cfg.interruptChaos = interruptChaos;
+
         Boolean checkResourceLeaks = boolVal(m.get("checkResourceLeaks"));
         if (checkResourceLeaks != null) cfg.checkResourceLeaks = checkResourceLeaks;
 
@@ -633,6 +645,10 @@ public final class RewindRunner {
         }
         if (parseEnvBool("REWIND_DETECT_LOCK_CYCLES")) cfg.detectLockCycles = true;
         if (parseEnvBool("REWIND_DETECT_RACES")) cfg.detectRaces = true;
+        if (parseEnvBool("REWIND_SPURIOUS_WAKEUPS")) cfg.spuriousWakeups = true;
+        if (parseEnvBool("REWIND_STALE_READS")) cfg.staleReads = true;
+        if (parseEnvBool("REWIND_TIMEOUT_CHAOS")) cfg.timeoutChaos = true;
+        if (parseEnvBool("REWIND_INTERRUPT_CHAOS")) cfg.interruptChaos = true;
         if (parseEnvBool("REWIND_CHECK_RESOURCE_LEAKS")) cfg.checkResourceLeaks = true;
         if (parseEnvBool("REWIND_SEED_ENTROPY")) cfg.seedEntropy = true;
         String pctHorizonEnv = System.getenv("REWIND_PCT_HORIZON");

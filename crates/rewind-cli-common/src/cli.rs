@@ -12,6 +12,7 @@ pub enum CliStrategy {
     #[value(name = "pct-sync", alias = "pct_sync")]
     PctSync,
     Conflict,
+    Starve,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -37,6 +38,7 @@ impl From<CliStrategy> for StrategyKind {
             CliStrategy::Wakeup => StrategyKind::Wakeup,
             CliStrategy::PctSync => StrategyKind::PctSync,
             CliStrategy::Conflict => StrategyKind::Conflict,
+            CliStrategy::Starve => StrategyKind::Starve,
         }
     }
 }
@@ -125,6 +127,22 @@ pub struct PerturbationArgs {
     /// Perturb RNG / entropy sources deterministically across seeds.
     #[arg(long)]
     pub seed_entropy: bool,
+
+    /// Inject deterministic spurious wakeups on condition variables and wait/notify primitives.
+    #[arg(long)]
+    pub spurious_wakeups: bool,
+
+    /// Perturb unsynchronized or volatile memory reads to expose stale-read visibility bugs.
+    #[arg(long)]
+    pub stale_reads: bool,
+
+    /// Inject deterministic virtual-timeout expirations on timed waits, joins, and locks.
+    #[arg(long)]
+    pub timeout_chaos: bool,
+
+    /// Inject deterministic thread interruptions at interruptible blocking points.
+    #[arg(long)]
+    pub interrupt_chaos: bool,
 }
 
 impl PerturbationArgs {
@@ -146,6 +164,10 @@ impl PerturbationArgs {
             check_resource_leaks: self.check_resource_leaks,
             cancel_chaos: self.cancel_chaos,
             seed_entropy: self.seed_entropy,
+            spurious_wakeups: self.spurious_wakeups,
+            stale_reads: self.stale_reads,
+            timeout_chaos: self.timeout_chaos,
+            interrupt_chaos: self.interrupt_chaos,
         }
     }
 }
@@ -209,6 +231,22 @@ pub struct CommonPerturbationArgs {
     /// Perturb RNG / entropy sources deterministically across seeds.
     #[arg(long)]
     pub seed_entropy: bool,
+
+    /// Inject deterministic spurious wakeups on condition variables and wait/notify primitives.
+    #[arg(long)]
+    pub spurious_wakeups: bool,
+
+    /// Perturb unsynchronized or volatile memory reads to expose stale-read visibility bugs.
+    #[arg(long)]
+    pub stale_reads: bool,
+
+    /// Inject deterministic virtual-timeout expirations on timed waits, joins, and locks.
+    #[arg(long)]
+    pub timeout_chaos: bool,
+
+    /// Inject deterministic thread interruptions at interruptible blocking points.
+    #[arg(long)]
+    pub interrupt_chaos: bool,
 }
 
 impl CommonPerturbationArgs {
@@ -230,6 +268,10 @@ impl CommonPerturbationArgs {
             check_resource_leaks: self.check_resource_leaks,
             cancel_chaos: self.cancel_chaos,
             seed_entropy: self.seed_entropy,
+            spurious_wakeups: self.spurious_wakeups,
+            stale_reads: self.stale_reads,
+            timeout_chaos: self.timeout_chaos,
+            interrupt_chaos: self.interrupt_chaos,
         }
     }
 }
@@ -421,7 +463,7 @@ pub struct ForkSweepArgs {
     #[arg(long, default_value_t = 0, value_name = "S")]
     pub seed: u64,
 
-    /// Scheduling strategy (`wakeup`, `pct`, `pct-sync`, `conflict`, or `random`).
+    /// Scheduling strategy (`wakeup`, `pct`, `pct-sync`, `conflict`, `starve`, or `random`).
     #[arg(long, value_enum, default_value_t = CliStrategy::Wakeup)]
     pub strategy: CliStrategy,
 
@@ -733,6 +775,10 @@ mod tests {
             "--check-resource-leaks",
             "--cancel-chaos",
             "--seed-entropy",
+            "--spurious-wakeups",
+            "--stale-reads",
+            "--timeout-chaos",
+            "--interrupt-chaos",
             "--",
             "tests/test_p.py::test_fn",
         ])
@@ -759,8 +805,34 @@ mod tests {
                         check_resource_leaks: true,
                         cancel_chaos: true,
                         seed_entropy: true,
+                        spurious_wakeups: true,
+                        stale_reads: true,
+                        timeout_chaos: true,
+                        interrupt_chaos: true,
                     }
                 );
+
+                let common = CommonPerturbationArgs {
+                    clock_chaos: true,
+                    clock_epoch: Some(CliClockEpoch::LeapDay),
+                    listdir_shuffle: true,
+                    hermetic_fs: true,
+                    fail_on_unhermetic_fs: true,
+                    scrub_env: true,
+                    gc_chaos: true,
+                    check_state_leak: true,
+                    detect_subprocess: true,
+                    detect_lock_cycles: true,
+                    detect_races: true,
+                    check_resource_leaks: true,
+                    cancel_chaos: true,
+                    seed_entropy: true,
+                    spurious_wakeups: true,
+                    stale_reads: true,
+                    timeout_chaos: true,
+                    interrupt_chaos: true,
+                };
+                assert_eq!(common.to_perturbation_args(Some(12345)).to_config(), cfg);
             }
             _ => panic!("expected check"),
         }
@@ -927,6 +999,54 @@ mod tests {
                 assert_eq!(StrategyKind::from(c.strategy), StrategyKind::Conflict);
             }
             _ => panic!("expected check"),
+        }
+
+        let cli_starve_check = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--strategy",
+            "starve",
+            "--",
+            "SampleTest",
+        ])
+        .unwrap();
+        match cli_starve_check.command {
+            CliCommand::Check(c) => {
+                assert_eq!(c.strategy, CliStrategy::Starve);
+                assert_eq!(StrategyKind::from(c.strategy), StrategyKind::Starve);
+            }
+            _ => panic!("expected check"),
+        }
+
+        let cli_starve_fork = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "fork",
+            "abcd1234",
+            "10",
+            "--strategy",
+            "starve",
+        ])
+        .unwrap();
+        match cli_starve_fork.command {
+            CliCommand::Fork(f) => assert_eq!(f.strategy, Some(CliStrategy::Starve)),
+            _ => panic!("expected fork"),
+        }
+
+        let cli_starve_sweep = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindpy",
+            "fork-sweep",
+            "abcd1234",
+            "--from",
+            "1",
+            "--to",
+            "5",
+            "--strategy",
+            "starve",
+        ])
+        .unwrap();
+        match cli_starve_sweep.command {
+            CliCommand::ForkSweep(fs) => assert_eq!(fs.strategy, CliStrategy::Starve),
+            _ => panic!("expected fork-sweep"),
         }
     }
 }

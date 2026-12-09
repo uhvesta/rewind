@@ -130,6 +130,9 @@ public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> {
                     if (nanos <= 0L) {
                         return null;
                     }
+                    if (RewindScheduler.shouldInjectTimeoutChaosIfActive("queue.poll", "")) {
+                        return null;
+                    }
                     nanos = available.awaitNanos(nanos);
                 } else {
                     long delay = first.getDelay(TimeUnit.NANOSECONDS);
@@ -137,6 +140,9 @@ public class RewindDelayQueue<E extends Delayed> extends DelayQueue<E> {
                         return q.poll();
                     }
                     if (nanos <= 0L) {
+                        return null;
+                    }
+                    if (RewindScheduler.shouldInjectTimeoutChaosIfActive("queue.poll", "")) {
                         return null;
                     }
                     first = null;

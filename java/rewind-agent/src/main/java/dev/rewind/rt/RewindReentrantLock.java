@@ -241,7 +241,7 @@ public class RewindReentrantLock extends ReentrantLock {
                 fallback.awaitUninterruptibly();
                 return;
             }
-            sched.conditionAwait(this, false, -1L, callerLoc());
+            sched.conditionAwait(this, false, -1L, false, callerLoc());
         }
 
         @Override
@@ -256,8 +256,11 @@ public class RewindReentrantLock extends ReentrantLock {
                 return 0L;
             }
             long start = sched.nanoTime();
-            sched.conditionAwait(this, true, nanosTimeout, callerLoc());
+            boolean signaled = sched.conditionAwait(this, true, nanosTimeout, callerLoc());
             if (Thread.interrupted()) throw new InterruptedException();
+            if (!signaled) {
+                return 0L;
+            }
             long elapsed = sched.nanoTime() - start;
             return nanosTimeout - elapsed;
         }

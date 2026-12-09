@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import asyncio.base_events
+import asyncio.locks
+import asyncio.queues
 import asyncio.runners
+import asyncio.tasks
 import base64
 import builtins
 import collections
 import concurrent.futures
 import concurrent.futures._base
 import concurrent.futures.thread
+import contextvars
+import gc
 import heapq
 import inspect
 import io
@@ -29,6 +34,7 @@ import threading
 import time
 import types
 import uuid
+import weakref
 from typing import Any, Callable
 
 from . import _orig
@@ -84,6 +90,41 @@ _STDLIB_DIRS = tuple(
     for p in (sysconfig.get_path("stdlib"), sysconfig.get_path("platstdlib"))
     if p
 )
+_IGNORED_TLS_MOD_PREFIXES = (
+    "rewindpy",
+    "_pytest",
+    "pytest",
+    "pluggy",
+    "logging",
+    "decimal",
+    "fractions",
+    "warnings",
+    "asyncio",
+    "concurrent",
+)
+
+
+def _snapshot_contextvars() -> dict[Any, Any]:
+    ctx = contextvars.copy_context()
+    return {var: val for var, val in ctx.items()}
+
+
+def _snapshot_thread_locals() -> dict[int, tuple[Any, str, dict[str, Any]]]:
+    snap: dict[int, tuple[Any, str, dict[str, Any]]] = {}
+    for o in gc.get_objects():
+        if not isinstance(o, _orig.orig_local):
+            continue
+        cls = type(o)
+        mod = getattr(cls, "__module__", "") or ""
+        if any(mod == p or mod.startswith(p + ".") for p in _IGNORED_TLS_MOD_PREFIXES):
+            continue
+        try:
+            d = dict(o.__dict__)
+        except Exception:
+            continue
+        if d:
+            snap[id(o)] = (o, cls.__name__, d)
+    return snap
 
 
 def _caller_loc(sched: Any, depth: int = 2) -> str:
@@ -473,7 +514,8 @@ class RewindCondition:
                     waittime = endtime - time.monotonic()
                     if waittime <= 0:
                         break
-            self.wait(waittime)
+            if not self.wait(waittime):
+                return predicate()
             result = predicate()
         return result
 
@@ -763,7 +805,8 @@ class RewindQueue:
                         remaining = endtime - queue.time()
                         if remaining <= 0.0:
                             raise queue.Full
-                        self.not_full.wait(remaining)
+                        if not self.not_full.wait(remaining) and self._qsize() >= self.maxsize:
+                            raise queue.Full
             sched = get_active_scheduler()
             if sched is not None:
                 sched.hb_queue_put(self)
@@ -791,7 +834,8 @@ class RewindQueue:
                     remaining = endtime - queue.time()
                     if remaining <= 0.0:
                         raise queue.Empty
-                    self.not_empty.wait(remaining)
+                    if not self.not_empty.wait(remaining) and not self._qsize():
+                        raise queue.Empty
             item = self._get()
             sched = get_active_scheduler()
             if sched is not None:
@@ -865,7 +909,8 @@ class RewindSimpleQueue:
                     remaining = endtime - queue.time()
                     if remaining <= 0.0:
                         raise queue.Empty
-                    self._not_empty.wait(remaining)
+                    if not self._not_empty.wait(remaining) and not self._queue:
+                        raise queue.Empty
             item = self._queue.popleft()
             sched = get_active_scheduler()
             if sched is not None:
@@ -1152,6 +1197,44 @@ class RewindThreadPoolExecutor(_orig.orig_ThreadPoolExecutor):  # type: ignore[m
         if sched is not None and not sched._should_bypass_sync():
             sched.register_thread_pool(self, loc=_caller_loc(sched))
 
+    def submit(self, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+        sched = get_active_scheduler()
+        if sched is None or not sched.check_resource_leaks or sched._should_bypass_sync():
+            return super().submit(fn, *args, **kwargs)
+        submit_loc = _external_caller_loc(sched)
+
+        def _rewind_wrapped_fn(*w_args: Any, **w_kwargs: Any) -> Any:
+            if sched._should_bypass_sync() or not sched.check_resource_leaks:
+                return fn(*w_args, **w_kwargs)
+            worker_ident = _orig.orig_get_ident()
+            ctx_before = _snapshot_contextvars()
+            tls_before = _snapshot_thread_locals()
+            sched.check_worker_context_before(
+                worker_ident=worker_ident,
+                ctx_before=ctx_before,
+                tls_before=tls_before,
+                loc=submit_loc,
+            )
+
+            def _invoke_inner() -> Any:
+                return fn(*w_args, **w_kwargs)
+
+            try:
+                return _invoke_inner()
+            finally:
+                ctx_after = _snapshot_contextvars()
+                tls_after = _snapshot_thread_locals()
+                sched.record_worker_context_after(
+                    worker_ident=worker_ident,
+                    ctx_before=ctx_before,
+                    ctx_after=ctx_after,
+                    tls_before=tls_before,
+                    tls_after=tls_after,
+                    loc=submit_loc,
+                )
+
+        return super().submit(_rewind_wrapped_fn, *args, **kwargs)
+
 
 def _patched_Future_init(self: Any) -> None:
     _orig.orig_Future_init(self)
@@ -1168,6 +1251,61 @@ def _patched_Future_hash(self: Any) -> int:
 
 def _patched_AcquireFutures_init(self: Any, futures: Any) -> None:
     self.futures = sorted(futures, key=lambda f: getattr(f, "_rewind_id", id(f)))
+
+
+def _patched_Future_invoke_callbacks(self: Any) -> None:
+    sched = get_active_scheduler()
+    if sched is None or sched._should_bypass_sync() or len(self._done_callbacks) <= 1:
+        _orig.orig_Future_invoke_callbacks(self)
+        return
+    rid = getattr(self, "_rewind_id", None)
+    res_id = f"fut:{rid}" if rid is not None else "fut"
+    ordered = sched.permute_futures(
+        list(self._done_callbacks),
+        op="futures.callbacks",
+        res_id=res_id,
+        loc=_external_caller_loc(sched),
+    )
+    logger = getattr(concurrent.futures._base, "LOGGER", None)
+    for callback in ordered:
+        try:
+            callback(self)
+        except Exception:
+            if logger is not None:
+                logger.exception("exception calling callback for %r", self)
+
+
+def _patched_yield_finished_futures(fs: list[Any], waiter: Any, ref_collect: Any) -> Any:
+    sched = get_active_scheduler()
+    if sched is not None and not sched._should_bypass_sync() and len(fs) > 1:
+        fs.sort(key=lambda f: getattr(f, "_rewind_id", id(f)))
+        fs[:] = sched.permute_futures(
+            fs,
+            op="futures.as_completed",
+            res_id="as_completed",
+            loc=_external_caller_loc(sched),
+            label_fn=lambda f: f"fut:{getattr(f, '_rewind_id', id(f))}",
+        )
+    assert _orig.orig_cf_yield_finished_futures is not None
+    return _orig.orig_cf_yield_finished_futures(fs, waiter, ref_collect)  # type: ignore[misc]
+
+
+def _patched_cf_wait(
+    fs: Any,
+    timeout: float | None = None,
+    return_when: str = concurrent.futures._base.ALL_COMPLETED,
+) -> Any:
+    sched = get_active_scheduler()
+    if sched is None or sched._should_bypass_sync():
+        return _orig.orig_cf_base_wait(fs, timeout=timeout, return_when=return_when)
+    fs_list = sorted(fs, key=lambda f: getattr(f, "_rewind_id", id(f)))
+    res = _orig.orig_cf_base_wait(fs_list, timeout=timeout, return_when=return_when)
+    sched.emit_futures_wait_event(
+        done_count=len(res.done),
+        total_count=len(res.done) + len(res.not_done),
+        loc=_external_caller_loc(sched),
+    )
+    return res
 
 
 # ----------------------------------------------------------------------
@@ -1734,6 +1872,11 @@ def _patched_select_select(
 
 
 def _run_asyncio_handle(loop: Any, handle: Any) -> None:
+    sched = get_active_scheduler()
+    if sched is not None and sched.check_resource_leaks and not sched._should_bypass_sync():
+        cb_self = getattr(getattr(handle, "_callback", None), "__self__", None)
+        if isinstance(cb_self, asyncio.Task):
+            sched.on_asyncio_task_step_begin(cb_self, loc=_external_caller_loc(sched))
     if loop._debug:
         try:
             loop._current_handle = handle
@@ -1750,6 +1893,236 @@ def _run_asyncio_handle(loop: Any, handle: Any) -> None:
             loop._current_handle = None
     else:
         handle._run()
+
+
+def _patched_BaseEventLoop_create_task(
+    self: Any,
+    coro: Any,
+    *,
+    name: Any = None,
+    context: Any = None,
+    **kwargs: Any,
+) -> Any:
+    if context is not None:
+        kwargs["context"] = context
+    task = _orig.orig_BaseEventLoop_create_task(self, coro, name=name, **kwargs)
+    sched = get_active_scheduler()
+    if sched is not None and not sched._should_bypass_sync():
+        sched.on_asyncio_task_created(
+            task,
+            explicit_context=context,
+            loc=_external_caller_loc(sched),
+        )
+    return task
+
+
+def _patched_asyncio_Lock_wake_up_first(self: Any) -> None:
+    sched = get_active_scheduler()
+    if sched is None or sched._should_bypass_sync():
+        _orig.orig_asyncio_Lock_wake_up_first(self)
+        return
+    if not self._waiters:
+        return
+    if any(w.done() and not w.cancelled() for w in self._waiters):
+        return
+    pending = [w for w in self._waiters if not w.done()]
+    if not pending:
+        return
+    idx = sched.pick_asyncio_waiter_index(
+        len(pending),
+        op="asyncio.lock_wakeup",
+        res_obj=self,
+        prefix="alock",
+        loc=_external_caller_loc(sched),
+    )
+    fut = pending[idx]
+    if not fut.done():
+        fut.set_result(True)
+
+
+def _patched_asyncio_Event_set(self: Any) -> None:
+    sched = get_active_scheduler()
+    if sched is None or sched._should_bypass_sync():
+        _orig.orig_asyncio_Event_set(self)
+        return
+    if not self._value:
+        self._value = True
+        pending = [fut for fut in self._waiters if not fut.done()]
+        if pending:
+            ordered = sched.permute_asyncio_waiters(
+                pending,
+                op="asyncio.event_set",
+                res_obj=self,
+                prefix="aevent",
+                loc=_external_caller_loc(sched),
+            )
+            for fut in ordered:
+                if not fut.done():
+                    fut.set_result(True)
+        else:
+            sched.emit_asyncio_sync_event(
+                op="asyncio.event_set",
+                res_obj=self,
+                prefix="aevent",
+                loc=_external_caller_loc(sched),
+            )
+
+
+def _patched_asyncio_Condition_notify(self: Any, n: int) -> None:
+    sched = get_active_scheduler()
+    if sched is None or sched._should_bypass_sync():
+        _orig.orig_asyncio_Condition_notify(self, n)
+        return
+    if n <= 0:
+        return
+    pending = [fut for fut in self._waiters if not fut.done()]
+    if not pending:
+        return
+    ordered = sched.permute_asyncio_waiters(
+        pending,
+        op="asyncio.cond_notify",
+        res_obj=self,
+        prefix="acond",
+        loc=_external_caller_loc(sched),
+    )
+    woken = 0
+    for fut in ordered:
+        if woken >= n:
+            break
+        if not fut.done():
+            woken += 1
+            fut.set_result(False)
+
+
+async def _patched_asyncio_Condition_wait(self: Any) -> bool:
+    sched = get_active_scheduler()
+    if sched is not None and sched.spurious_wakeups and not sched._should_bypass_sync():
+        if not self.locked():
+            raise RuntimeError("cannot wait on un-acquired lock")
+        if sched.should_spurious_wakeup_asyncio(self, loc=_external_caller_loc(sched)):
+            self.release()
+            try:
+                await asyncio.sleep(0)
+            finally:
+                err = None
+                while True:
+                    try:
+                        await self.acquire()
+                        break
+                    except asyncio.CancelledError as e:
+                        err = e
+                if err is not None:
+                    try:
+                        raise err
+                    finally:
+                        err = None
+            return True
+    return await _orig.orig_asyncio_Condition_wait(self)
+
+
+def _patched_asyncio_Semaphore_wake_up_next(self: Any) -> bool:
+    sched = get_active_scheduler()
+    if sched is None or sched._should_bypass_sync():
+        return _orig.orig_asyncio_Semaphore_wake_up_next(self)
+    if not self._waiters:
+        return False
+    pending = [fut for fut in self._waiters if not fut.done()]
+    if not pending:
+        return False
+    idx = sched.pick_asyncio_waiter_index(
+        len(pending),
+        op="asyncio.sem_wakeup",
+        res_obj=self,
+        prefix="asem",
+        loc=_external_caller_loc(sched),
+    )
+    fut = pending[idx]
+    if not fut.done():
+        self._value -= 1
+        fut.set_result(True)
+        return True
+    return False
+
+
+async def _patched_asyncio_Barrier_release(self: Any) -> Any:
+    sched = get_active_scheduler()
+    if sched is not None and not sched._should_bypass_sync():
+        sched.emit_asyncio_sync_event(
+            op="asyncio.barrier_release",
+            res_obj=self,
+            prefix="abarrier",
+            loc=_external_caller_loc(sched),
+        )
+    assert _orig.orig_asyncio_Barrier_release is not None
+    return await _orig.orig_asyncio_Barrier_release(self)  # type: ignore[misc]
+
+
+def _patched_asyncio_Queue_wakeup_next(self: Any, waiters: Any) -> None:
+    sched = get_active_scheduler()
+    if sched is None or sched._should_bypass_sync():
+        _orig.orig_asyncio_Queue_wakeup_next(self, waiters)
+        return
+    pending: list[Any] = []
+    while waiters:
+        w = waiters.popleft()
+        if not w.done():
+            pending.append(w)
+    if not pending:
+        return
+    idx = sched.pick_asyncio_waiter_index(
+        len(pending),
+        op="asyncio.queue_wakeup",
+        res_obj=self,
+        prefix="aqueue",
+        loc=_external_caller_loc(sched),
+    )
+    chosen = pending.pop(idx)
+    waiters.extend(pending)
+    if not chosen.done():
+        chosen.set_result(None)
+
+
+def _patched_asyncio_TaskGroup_create_task(
+    self: Any,
+    coro: Any,
+    *,
+    name: Any = None,
+    context: Any = None,
+    **kwargs: Any,
+) -> Any:
+    assert _orig.orig_asyncio_TaskGroup_create_task is not None
+    if context is not None:
+        kwargs["context"] = context
+    task = _orig.orig_asyncio_TaskGroup_create_task(self, coro, name=name, **kwargs)  # type: ignore[misc]
+    sched = get_active_scheduler()
+    if sched is not None and not sched._should_bypass_sync():
+        sched.get_asyncio_task_label(task)
+    return task
+
+
+def _patched_asyncio_TaskGroup_abort(self: Any) -> None:
+    sched = get_active_scheduler()
+    if sched is None or sched._should_bypass_sync():
+        assert _orig.orig_asyncio_TaskGroup_abort is not None
+        _orig.orig_asyncio_TaskGroup_abort(self)  # type: ignore[misc]
+        return
+    self._aborting = True
+    pending = [t for t in self._tasks if not t.done()]
+    if not pending:
+        return
+    pending.sort(key=sched.get_asyncio_task_sort_key)
+    labels = [sched.get_asyncio_task_label(t) for t in pending]
+    ordered = sched.permute_asyncio_waiters(
+        pending,
+        op="asyncio.tg_abort",
+        res_obj=self,
+        prefix="atg",
+        loc=_external_caller_loc(sched),
+        labels=labels,
+    )
+    for t in ordered:
+        if not t.done():
+            t.cancel()
 
 
 def _is_task_suspended_at_await(task: Any) -> bool:
@@ -1789,6 +2162,18 @@ def _patched_asyncio_cancel_all_tasks(loop: Any) -> Any:
         sched.check_orphan_asyncio_tasks(loop, loc=_external_caller_loc(sched))
     assert _orig.orig_asyncio_cancel_all_tasks is not None
     return _orig.orig_asyncio_cancel_all_tasks(loop)
+
+
+async def _patched_asyncio_wait_for(fut: Any, timeout: float | None) -> Any:
+    sched = get_active_scheduler()
+    if (
+        sched is not None
+        and timeout is not None
+        and timeout > 0
+        and sched.should_timeout_chaos_asyncio(timeout, loc=_external_caller_loc(sched))
+    ):
+        return await _orig.orig_asyncio_wait_for(fut, 0)
+    return await _orig.orig_asyncio_wait_for(fut, timeout)
 
 
 def _patched_BaseEventLoop_close(self: Any) -> Any:
@@ -1944,7 +2329,12 @@ def install_patches(
     concurrent.futures._base.threading = threading  # type: ignore[attr-defined]
     concurrent.futures._base.Future.__init__ = _patched_Future_init  # type: ignore[method-assign]
     concurrent.futures._base.Future.__hash__ = _patched_Future_hash  # type: ignore[method-assign]
+    concurrent.futures._base.Future._invoke_callbacks = _patched_Future_invoke_callbacks  # type: ignore[method-assign]
     concurrent.futures._base._AcquireFutures.__init__ = _patched_AcquireFutures_init  # type: ignore[method-assign]
+    if _orig.orig_cf_yield_finished_futures is not None:
+        concurrent.futures._base._yield_finished_futures = _patched_yield_finished_futures  # type: ignore[attr-defined]
+    concurrent.futures.wait = _patched_cf_wait
+    concurrent.futures._base.wait = _patched_cf_wait
 
     # time
     time.sleep = _rewind_sleep
@@ -2010,8 +2400,24 @@ def install_patches(
     asyncio.BaseEventLoop._run_once = _patched_BaseEventLoop_run_once  # type: ignore[method-assign]
     asyncio.BaseEventLoop.run_until_complete = _patched_BaseEventLoop_run_until_complete  # type: ignore[method-assign]
     asyncio.BaseEventLoop.close = _patched_BaseEventLoop_close  # type: ignore[method-assign]
+    asyncio.BaseEventLoop.create_task = _patched_BaseEventLoop_create_task  # type: ignore[method-assign]
     if _orig.orig_asyncio_cancel_all_tasks is not None:
         asyncio.runners._cancel_all_tasks = _patched_asyncio_cancel_all_tasks  # type: ignore[attr-defined]
+    asyncio.wait_for = _patched_asyncio_wait_for  # type: ignore[assignment]
+    asyncio.tasks.wait_for = _patched_asyncio_wait_for  # type: ignore[assignment]
+    asyncio.locks.Lock._wake_up_first = _patched_asyncio_Lock_wake_up_first  # type: ignore[method-assign]
+    asyncio.locks.Event.set = _patched_asyncio_Event_set  # type: ignore[method-assign]
+    asyncio.locks.Condition._notify = _patched_asyncio_Condition_notify  # type: ignore[method-assign]
+    asyncio.locks.Condition.wait = _patched_asyncio_Condition_wait  # type: ignore[method-assign]
+    asyncio.locks.Semaphore._wake_up_next = _patched_asyncio_Semaphore_wake_up_next  # type: ignore[method-assign]
+    if _orig.orig_asyncio_Barrier_cls is not None and _orig.orig_asyncio_Barrier_release is not None:
+        _orig.orig_asyncio_Barrier_cls._release = _patched_asyncio_Barrier_release  # type: ignore[attr-defined]
+    asyncio.queues.Queue._wakeup_next = _patched_asyncio_Queue_wakeup_next  # type: ignore[method-assign]
+    if _orig.orig_asyncio_TaskGroup_cls is not None:
+        if _orig.orig_asyncio_TaskGroup_create_task is not None:
+            _orig.orig_asyncio_TaskGroup_cls.create_task = _patched_asyncio_TaskGroup_create_task  # type: ignore[attr-defined]
+        if _orig.orig_asyncio_TaskGroup_abort is not None:
+            _orig.orig_asyncio_TaskGroup_cls._abort = _patched_asyncio_TaskGroup_abort  # type: ignore[attr-defined]
 
 
 def uninstall_patches() -> None:
@@ -2048,7 +2454,12 @@ def uninstall_patches() -> None:
     concurrent.futures._base.threading = _orig.orig_cf_base_threading  # type: ignore[attr-defined]
     concurrent.futures._base.Future.__init__ = _orig.orig_Future_init  # type: ignore[method-assign]
     concurrent.futures._base.Future.__hash__ = _orig.orig_Future_hash  # type: ignore[method-assign]
+    concurrent.futures._base.Future._invoke_callbacks = _orig.orig_Future_invoke_callbacks  # type: ignore[method-assign]
     concurrent.futures._base._AcquireFutures.__init__ = _orig.orig_AcquireFutures_init  # type: ignore[method-assign]
+    if _orig.orig_cf_yield_finished_futures is not None:
+        concurrent.futures._base._yield_finished_futures = _orig.orig_cf_yield_finished_futures  # type: ignore[attr-defined]
+    concurrent.futures.wait = _orig.orig_cf_wait
+    concurrent.futures._base.wait = _orig.orig_cf_base_wait
 
     # time
     time.sleep = _orig.orig_sleep
@@ -2113,8 +2524,24 @@ def uninstall_patches() -> None:
     asyncio.BaseEventLoop._run_once = _orig.orig_BaseEventLoop_run_once  # type: ignore[method-assign]
     asyncio.BaseEventLoop.run_until_complete = _orig.orig_BaseEventLoop_run_until_complete  # type: ignore[method-assign]
     asyncio.BaseEventLoop.close = _orig.orig_BaseEventLoop_close  # type: ignore[method-assign]
+    asyncio.BaseEventLoop.create_task = _orig.orig_BaseEventLoop_create_task  # type: ignore[method-assign]
     if _orig.orig_asyncio_cancel_all_tasks is not None:
         asyncio.runners._cancel_all_tasks = _orig.orig_asyncio_cancel_all_tasks  # type: ignore[attr-defined]
+    asyncio.wait_for = _orig.orig_asyncio_wait_for  # type: ignore[assignment]
+    asyncio.tasks.wait_for = _orig.orig_asyncio_tasks_wait_for  # type: ignore[assignment]
+    asyncio.locks.Lock._wake_up_first = _orig.orig_asyncio_Lock_wake_up_first  # type: ignore[method-assign]
+    asyncio.locks.Event.set = _orig.orig_asyncio_Event_set  # type: ignore[method-assign]
+    asyncio.locks.Condition._notify = _orig.orig_asyncio_Condition_notify  # type: ignore[method-assign]
+    asyncio.locks.Condition.wait = _orig.orig_asyncio_Condition_wait  # type: ignore[method-assign]
+    asyncio.locks.Semaphore._wake_up_next = _orig.orig_asyncio_Semaphore_wake_up_next  # type: ignore[method-assign]
+    if _orig.orig_asyncio_Barrier_cls is not None and _orig.orig_asyncio_Barrier_release is not None:
+        _orig.orig_asyncio_Barrier_cls._release = _orig.orig_asyncio_Barrier_release  # type: ignore[attr-defined]
+    asyncio.queues.Queue._wakeup_next = _orig.orig_asyncio_Queue_wakeup_next  # type: ignore[method-assign]
+    if _orig.orig_asyncio_TaskGroup_cls is not None:
+        if _orig.orig_asyncio_TaskGroup_create_task is not None:
+            _orig.orig_asyncio_TaskGroup_cls.create_task = _orig.orig_asyncio_TaskGroup_create_task  # type: ignore[attr-defined]
+        if _orig.orig_asyncio_TaskGroup_abort is not None:
+            _orig.orig_asyncio_TaskGroup_cls._abort = _orig.orig_asyncio_TaskGroup_abort  # type: ignore[attr-defined]
 
 
 def is_patched() -> bool:

@@ -129,6 +129,9 @@ public class RewindLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> {
         try {
             while (items.isEmpty()) {
                 if (nanos <= 0L) return null;
+                if (RewindScheduler.shouldInjectTimeoutChaosIfActive("queue.poll", "")) {
+                    return null;
+                }
                 nanos = notEmpty.awaitNanos(nanos);
             }
             E v = items.pollFirst();

@@ -74,7 +74,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--rewind-strategy",
         choices=VALID_STRATEGIES,
         default="pct",
-        help="Scheduling strategy: pct, pct-sync, wakeup, random, or conflict (default: pct)",
+        help="Scheduling strategy: pct, pct-sync, wakeup, random, conflict, or starve (default: pct)",
     )
     group.addoption(
         "--rewind-depth",
@@ -214,6 +214,30 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=None,
         help="Conflict site location (file:line) for conflict scheduling strategy (repeatable or comma-separated)",
     )
+    group.addoption(
+        "--rewind-spurious-wakeups",
+        action="store_true",
+        default=False,
+        help="Deterministically inject spurious wakeups on Condition.wait()",
+    )
+    group.addoption(
+        "--rewind-timeout-chaos",
+        action="store_true",
+        default=False,
+        help="Deterministically inject early timeouts on timed blocking waits",
+    )
+    group.addoption(
+        "--rewind-stale-reads",
+        action="store_true",
+        default=False,
+        help="Accepted for cross-runtime compatibility (no-op in Python)",
+    )
+    group.addoption(
+        "--rewind-interrupt-chaos",
+        action="store_true",
+        default=False,
+        help="Accepted for cross-runtime compatibility (no-op in Python)",
+    )
 
 
 _PATCH_TRIGGER_PREFIXES = (
@@ -232,6 +256,8 @@ _PATCH_TRIGGER_PREFIXES = (
     "--rewind-check-resource-leaks",
     "--rewind-cancel-chaos",
     "--rewind-seed-entropy",
+    "--rewind-spurious-wakeups",
+    "--rewind-timeout-chaos",
 )
 
 
@@ -274,6 +300,8 @@ def pytest_configure(config: pytest.Config) -> None:
         or config.getoption("--rewind-check-resource-leaks")
         or config.getoption("--rewind-cancel-chaos")
         or config.getoption("--rewind-seed-entropy")
+        or config.getoption("--rewind-spurious-wakeups")
+        or config.getoption("--rewind-timeout-chaos")
     ):
         install_patches()
 
@@ -321,6 +349,10 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
     cli_seed_entropy = bool(config.getoption("--rewind-seed-entropy"))
     cli_pct_horizon = config.getoption("--rewind-pct-horizon")
     cli_conflict_sites = _parse_conflict_sites(config.getoption("--rewind-conflict-site"))
+    cli_spurious_wakeups = bool(config.getoption("--rewind-spurious-wakeups"))
+    cli_timeout_chaos = bool(config.getoption("--rewind-timeout-chaos"))
+    cli_stale_reads = bool(config.getoption("--rewind-stale-reads"))
+    cli_interrupt_chaos = bool(config.getoption("--rewind-interrupt-chaos"))
     cli_enabled = bool(
         config.getoption("--rewind")
         or cli_detect
@@ -338,6 +370,8 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
         or cli_check_resource_leaks
         or cli_cancel_chaos
         or cli_seed_entropy
+        or cli_spurious_wakeups
+        or cli_timeout_chaos
     )
     marker = item.get_closest_marker("rewind")
     dec_cfg = getattr(item.obj, "_rewind_config", None) if hasattr(item, "obj") else None
@@ -372,6 +406,10 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
         "seed_entropy": False,
         "pct_horizon": None,
         "conflict_sites": [],
+        "spurious_wakeups": False,
+        "stale_reads": False,
+        "timeout_chaos": False,
+        "interrupt_chaos": False,
     }
 
     opt_keys = (
@@ -401,6 +439,10 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
         "seed_entropy",
         "pct_horizon",
         "conflict_sites",
+        "spurious_wakeups",
+        "stale_reads",
+        "timeout_chaos",
+        "interrupt_chaos",
     )
 
     if isinstance(dec_cfg, dict):
@@ -460,6 +502,14 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
         opts["conflict_sites"] = cli_conflict_sites
     else:
         opts["conflict_sites"] = _parse_conflict_sites(opts["conflict_sites"])
+    if cli_spurious_wakeups:
+        opts["spurious_wakeups"] = True
+    if cli_timeout_chaos:
+        opts["timeout_chaos"] = True
+    if cli_stale_reads:
+        opts["stale_reads"] = True
+    if cli_interrupt_chaos:
+        opts["interrupt_chaos"] = True
 
     cli_seed = config.getoption("--rewind-seed")
     cli_seeds = config.getoption("--rewind-seeds")
@@ -613,6 +663,10 @@ def _run_single_seed(
         seed_entropy=bool(opts["seed_entropy"]),
         pct_horizon=opts["pct_horizon"],
         conflict_sites=list(opts["conflict_sites"]),
+        spurious_wakeups=bool(opts["spurious_wakeups"]),
+        stale_reads=bool(opts["stale_reads"]),
+        timeout_chaos=bool(opts["timeout_chaos"]),
+        interrupt_chaos=bool(opts["interrupt_chaos"]),
         _state_leak_threads_only=True,
     )
     res = session.run(_wrapped_runtest)

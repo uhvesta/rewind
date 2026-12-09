@@ -277,6 +277,10 @@ def main(argv: list[str] | None = None) -> int:
         seed_entropy=cfg.seed_entropy,
         pct_horizon=cfg.pct_horizon,
         conflict_sites=cfg.conflict_sites,
+        spurious_wakeups=cfg.spurious_wakeups,
+        stale_reads=cfg.stale_reads,
+        timeout_chaos=cfg.timeout_chaos,
+        interrupt_chaos=cfg.interrupt_chaos,
     )
     had_order_env = "REWIND_TEST_ORDER_SEED" in os.environ
     prev_order_env = os.environ.get("REWIND_TEST_ORDER_SEED")

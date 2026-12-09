@@ -133,6 +133,9 @@ public class RewindPriorityBlockingQueue<E> extends PriorityBlockingQueue<E> {
                 if (nanos <= 0L) {
                     return null;
                 }
+                if (RewindScheduler.shouldInjectTimeoutChaosIfActive("queue.poll", "")) {
+                    return null;
+                }
                 nanos = notEmpty.awaitNanos(nanos);
             }
             return q.poll();

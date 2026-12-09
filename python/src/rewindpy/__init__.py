@@ -48,6 +48,10 @@ def check(
     seed_entropy: bool = False,
     pct_horizon: int | None = None,
     conflict_sites: list[str] | tuple[str, ...] | None = None,
+    spurious_wakeups: bool = False,
+    stale_reads: bool = False,
+    timeout_chaos: bool = False,
+    interrupt_chaos: bool = False,
 ) -> Callable[[F], F]: ...
 
 
@@ -80,6 +84,10 @@ def check(
     seed_entropy: bool = False,
     pct_horizon: int | None = None,
     conflict_sites: list[str] | tuple[str, ...] | None = None,
+    spurious_wakeups: bool = False,
+    stale_reads: bool = False,
+    timeout_chaos: bool = False,
+    interrupt_chaos: bool = False,
 ) -> Any:
     """Decorator/marker configuring deterministic rewind exploration for a test function."""
     norm_strategy = str(strategy or "pct").strip().lower() or "pct"
@@ -116,6 +124,10 @@ def check(
         "seed_entropy": seed_entropy,
         "pct_horizon": int(pct_horizon) if pct_horizon is not None else None,
         "conflict_sites": list(conflict_sites) if conflict_sites else [],
+        "spurious_wakeups": spurious_wakeups,
+        "stale_reads": stale_reads,
+        "timeout_chaos": timeout_chaos,
+        "interrupt_chaos": interrupt_chaos,
     }
 
     def decorator(fn: F) -> F:

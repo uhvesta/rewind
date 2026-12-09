@@ -131,6 +131,21 @@ pub fn feed_perturbations(hasher: &mut Sha256, perturbations: &PerturbationConfi
         hasher.update([u8::from(perturbations.seed_entropy)]);
         hasher.update(b"\0");
     }
+    if perturbations.spurious_wakeups
+        || perturbations.stale_reads
+        || perturbations.timeout_chaos
+        || perturbations.interrupt_chaos
+    {
+        hasher.update(b"perturbations-v3\0");
+        hasher.update([u8::from(perturbations.spurious_wakeups)]);
+        hasher.update(b"\0");
+        hasher.update([u8::from(perturbations.stale_reads)]);
+        hasher.update(b"\0");
+        hasher.update([u8::from(perturbations.timeout_chaos)]);
+        hasher.update(b"\0");
+        hasher.update([u8::from(perturbations.interrupt_chaos)]);
+        hasher.update(b"\0");
+    }
 }
 
 fn is_excluded_py_dir(entry: &DirEntry) -> bool {
@@ -712,6 +727,34 @@ mod tests {
                     ..Default::default()
                 },
             ),
+            (
+                "spurious_wakeups",
+                PerturbationConfig {
+                    spurious_wakeups: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "stale_reads",
+                PerturbationConfig {
+                    stale_reads: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "timeout_chaos",
+                PerturbationConfig {
+                    timeout_chaos: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "interrupt_chaos",
+                PerturbationConfig {
+                    interrupt_chaos: true,
+                    ..Default::default()
+                },
+            ),
         ];
 
         let mut seen_py = std::collections::HashSet::from([py_default_cfg]);
@@ -755,5 +798,35 @@ mod tests {
                 "jvm inputsHash collision or unchanged for {label}"
             );
         }
+
+        // Verify v1-only and v2-only configs match direct perturbations-v1 / perturbations-v2
+        // hashing without appending perturbations-v3.
+        let v1_only = PerturbationConfig {
+            clock_chaos: true,
+            clock_epoch: Some(ClockEpoch::Midnight),
+            test_order_seed: Some(7),
+            ..Default::default()
+        };
+        let mut actual_v1 = Sha256::new();
+        feed_perturbations(&mut actual_v1, &v1_only);
+        let mut expected_v1 = Sha256::new();
+        expected_v1.update(b"perturbations-v1\0\x01\01:midnight\0\x00\0\x00\0\x00\0\x00\0\x00\01:");
+        expected_v1.update(7u64.to_le_bytes());
+        expected_v1.update(b"\0\x00\0\x00\0");
+        assert_eq!(actual_v1.finalize(), expected_v1.finalize());
+
+        let v2_only = PerturbationConfig {
+            detect_lock_cycles: true,
+            seed_entropy: true,
+            ..Default::default()
+        };
+        let mut actual_v2 = Sha256::new();
+        feed_perturbations(&mut actual_v2, &v2_only);
+        let mut expected_v2 = Sha256::new();
+        expected_v2.update(
+            b"perturbations-v1\0\x00\00\0\x00\0\x00\0\x00\0\x00\0\x00\00\0\x00\0\x00\0\
+              perturbations-v2\0\x01\0\x00\0\x00\0\x00\0\x01\0",
+        );
+        assert_eq!(actual_v2.finalize(), expected_v2.finalize());
     }
 }

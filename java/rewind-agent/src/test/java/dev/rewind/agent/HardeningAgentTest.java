@@ -3,14 +3,18 @@ package dev.rewind.agent;
 import dev.rewind.rt.RewindCountDownLatch;
 import dev.rewind.rt.RewindDate;
 import dev.rewind.rt.RewindDelayQueue;
+import dev.rewind.rt.RewindExchanger;
 import dev.rewind.rt.RewindExecutor;
 import dev.rewind.rt.RewindHooks;
 import dev.rewind.rt.RewindLinkedBlockingDeque;
 import dev.rewind.rt.RewindPhaser;
+import dev.rewind.rt.RewindPipedInputStream;
+import dev.rewind.rt.RewindPipedOutputStream;
 import dev.rewind.rt.RewindPriorityBlockingQueue;
 import dev.rewind.rt.RewindReentrantReadWriteLock;
 import dev.rewind.rt.RewindScheduledThreadPoolExecutor;
 import dev.rewind.rt.RewindScheduler;
+import dev.rewind.rt.RewindStampedLock;
 import dev.rewind.rt.RewindThread;
 import dev.rewind.rt.RewindThreadPoolExecutor;
 import dev.rewind.rt.RewindTimer;
@@ -35,6 +39,12 @@ import org.objectweb.asm.Type;
 
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
+import java.io.PipedInputStream;
+import java.io.PipedOutputStream;
+import java.lang.ref.Cleaner;
+import java.lang.ref.Reference;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -65,10 +75,14 @@ import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.Phaser;
 import java.util.concurrent.RecursiveTask;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.SubmissionPublisher;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.Exchanger;
+import java.util.concurrent.Flow;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.concurrent.locks.StampedLock;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntFunction;
@@ -2697,5 +2711,317 @@ class HardeningAgentTest {
         // Second endSession call returns cleanly or swallows any state error without throwing
         assertDoesNotThrow(() -> RewindRunner.endSessionSafely(sched, new AssertionError("fail")));
         assertEquals(1, RewindRunner.endSessionSafely(null, new AssertionError("fail")));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void rewritesStampedLockExchangerPipedStreamsAndSubmissionPublisherInBytecodeAndMethodRefs(@TempDir Path dir)
+            throws Exception {
+        String intName = "sample/Task2RewritesSample";
+        String binName = "sample.Task2RewritesSample";
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, intName, null, "java/lang/Object", null);
+
+        // Direct constructors
+        emitNoArgNew(cw, "newStampedLock", "Ljava/util/concurrent/locks/StampedLock;",
+                "java/util/concurrent/locks/StampedLock");
+        emitNoArgNew(cw, "newExchanger", "Ljava/util/concurrent/Exchanger;",
+                "java/util/concurrent/Exchanger");
+        emitNoArgNew(cw, "newPipedIn", "Ljava/io/PipedInputStream;",
+                "java/io/PipedInputStream");
+        emitNoArgNew(cw, "newPipedOut", "Ljava/io/PipedOutputStream;",
+                "java/io/PipedOutputStream");
+        emitNoArgNew(cw, "newSubmissionPublisher", "Ljava/util/concurrent/SubmissionPublisher;",
+                "java/util/concurrent/SubmissionPublisher");
+
+        // Method refs (H_NEWINVOKESPECIAL)
+        emitMethodRef(cw, "stampedLockCtorRef", "()Ljava/util/function/Supplier;", "get",
+                "()Ljava/util/function/Supplier;",
+                Type.getMethodType("()Ljava/lang/Object;"),
+                new Handle(Opcodes.H_NEWINVOKESPECIAL, "java/util/concurrent/locks/StampedLock", "<init>", "()V", false),
+                Type.getMethodType("()Ljava/util/concurrent/locks/StampedLock;"));
+        emitMethodRef(cw, "exchangerCtorRef", "()Ljava/util/function/Supplier;", "get",
+                "()Ljava/util/function/Supplier;",
+                Type.getMethodType("()Ljava/lang/Object;"),
+                new Handle(Opcodes.H_NEWINVOKESPECIAL, "java/util/concurrent/Exchanger", "<init>", "()V", false),
+                Type.getMethodType("()Ljava/util/concurrent/Exchanger;"));
+        emitMethodRef(cw, "pipedInCtorRef", "()Ljava/util/function/Supplier;", "get",
+                "()Ljava/util/function/Supplier;",
+                Type.getMethodType("()Ljava/lang/Object;"),
+                new Handle(Opcodes.H_NEWINVOKESPECIAL, "java/io/PipedInputStream", "<init>", "()V", false),
+                Type.getMethodType("()Ljava/io/PipedInputStream;"));
+        emitMethodRef(cw, "pipedOutCtorRef", "()Ljava/util/function/Supplier;", "get",
+                "()Ljava/util/function/Supplier;",
+                Type.getMethodType("()Ljava/lang/Object;"),
+                new Handle(Opcodes.H_NEWINVOKESPECIAL, "java/io/PipedOutputStream", "<init>", "()V", false),
+                Type.getMethodType("()Ljava/io/PipedOutputStream;"));
+        emitMethodRef(cw, "pubCtorRef", "()Ljava/util/function/Supplier;", "get",
+                "()Ljava/util/function/Supplier;",
+                Type.getMethodType("()Ljava/lang/Object;"),
+                new Handle(Opcodes.H_NEWINVOKESPECIAL, "java/util/concurrent/SubmissionPublisher", "<init>", "()V", false),
+                Type.getMethodType("()Ljava/util/concurrent/SubmissionPublisher;"));
+
+        cw.visitEnd();
+        byte[] transformed = new RewindClassTransformer().transform(
+                null, HardeningAgentTest.class.getClassLoader(), intName, null, null, cw.toByteArray());
+        assertNotNull(transformed);
+        Class<?> sample = defineClass(binName, transformed, HardeningAgentTest.class.getClassLoader());
+
+        assertInstanceOf(RewindStampedLock.class, sample.getMethod("newStampedLock").invoke(null));
+        assertInstanceOf(RewindExchanger.class, sample.getMethod("newExchanger").invoke(null));
+        assertInstanceOf(RewindPipedInputStream.class, sample.getMethod("newPipedIn").invoke(null));
+        assertInstanceOf(RewindPipedOutputStream.class, sample.getMethod("newPipedOut").invoke(null));
+
+        assertInstanceOf(RewindStampedLock.class, ((Supplier<StampedLock>) sample.getMethod("stampedLockCtorRef").invoke(null)).get());
+        assertInstanceOf(RewindExchanger.class, ((Supplier<Exchanger<?>>) sample.getMethod("exchangerCtorRef").invoke(null)).get());
+        assertInstanceOf(RewindPipedInputStream.class, ((Supplier<PipedInputStream>) sample.getMethod("pipedInCtorRef").invoke(null)).get());
+        assertInstanceOf(RewindPipedOutputStream.class, ((Supplier<PipedOutputStream>) sample.getMethod("pipedOutCtorRef").invoke(null)).get());
+
+        // SubmissionPublisher created via direct ctor and method ref delivers cooperatively on RewindThread
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("submission-publisher");
+        cfg.seed = 501L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            SubmissionPublisher<String> pub = (SubmissionPublisher<String>) sample.getMethod("newSubmissionPublisher").invoke(null);
+            SubmissionPublisher<String> pub2 = ((Supplier<SubmissionPublisher<String>>) sample.getMethod("pubCtorRef").invoke(null)).get();
+            List<String> received = java.util.Collections.synchronizedList(new ArrayList<>());
+            RewindCountDownLatch done = new RewindCountDownLatch(2);
+            Flow.Subscriber<String> sub = new Flow.Subscriber<>() {
+                @Override
+                public void onSubscribe(Flow.Subscription s) {
+                    s.request(Long.MAX_VALUE);
+                }
+
+                @Override
+                public void onNext(String item) {
+                    assertInstanceOf(RewindThread.class, Thread.currentThread());
+                    received.add(item);
+                }
+
+                @Override
+                public void onError(Throwable t) {
+                    done.countDown();
+                }
+
+                @Override
+                public void onComplete() {
+                    done.countDown();
+                }
+            };
+            pub.subscribe(sub);
+            pub2.subscribe(sub);
+            pub.submit("a");
+            pub2.submit("b");
+            pub.close();
+            pub2.close();
+            assertTrue(done.await(2L, TimeUnit.SECONDS));
+            assertEquals(2, received.size());
+            assertTrue(received.containsAll(List.of("a", "b")));
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
+    }
+
+    private static void emitNoArgNew(ClassWriter cw, String methodName, String retDesc, String owner) {
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                methodName, "()" + retDesc, null, null);
+        mv.visitCode();
+        mv.visitTypeInsn(Opcodes.NEW, owner);
+        mv.visitInsn(Opcodes.DUP);
+        mv.visitMethodInsn(Opcodes.INVOKESPECIAL, owner, "<init>", "()V", false);
+        mv.visitInsn(Opcodes.ARETURN);
+        mv.visitMaxs(2, 0);
+        mv.visitEnd();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void rewritesCleanerCreateReferenceQueueRemoveAndThreadBuilderMethodRefs(@TempDir Path dir) throws Exception {
+        String intName = "sample/CleanerRqBuilderSample";
+        String binName = "sample.CleanerRqBuilderSample";
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, intName, null, "java/lang/Object", null);
+
+        // callCleanerCreate(ThreadFactory) -> Cleaner
+        MethodVisitor cc = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "callCleanerCreate", "(Ljava/util/concurrent/ThreadFactory;)Ljava/lang/ref/Cleaner;", null, null);
+        cc.visitCode();
+        cc.visitVarInsn(Opcodes.ALOAD, 0);
+        cc.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/ref/Cleaner", "create",
+                "(Ljava/util/concurrent/ThreadFactory;)Ljava/lang/ref/Cleaner;", false);
+        cc.visitInsn(Opcodes.ARETURN);
+        cc.visitMaxs(1, 1);
+        cc.visitEnd();
+
+        // callRqRemove(ReferenceQueue) -> Reference
+        MethodVisitor rq0 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "callRqRemove", "(Ljava/lang/ref/ReferenceQueue;)Ljava/lang/ref/Reference;",
+                null, new String[]{"java/lang/InterruptedException"});
+        rq0.visitCode();
+        rq0.visitVarInsn(Opcodes.ALOAD, 0);
+        rq0.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/ref/ReferenceQueue", "remove",
+                "()Ljava/lang/ref/Reference;", false);
+        rq0.visitInsn(Opcodes.ARETURN);
+        rq0.visitMaxs(1, 1);
+        rq0.visitEnd();
+
+        // callRqRemoveTimed(ReferenceQueue, long) -> Reference
+        MethodVisitor rq1 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "callRqRemoveTimed", "(Ljava/lang/ref/ReferenceQueue;J)Ljava/lang/ref/Reference;",
+                null, new String[]{"java/lang/InterruptedException"});
+        rq1.visitCode();
+        rq1.visitVarInsn(Opcodes.ALOAD, 0);
+        rq1.visitVarInsn(Opcodes.LLOAD, 1);
+        rq1.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/ref/ReferenceQueue", "remove",
+                "(J)Ljava/lang/ref/Reference;", false);
+        rq1.visitInsn(Opcodes.ARETURN);
+        rq1.visitMaxs(3, 3);
+        rq1.visitEnd();
+
+        // ReferenceQueue::remove method ref
+        emitMethodRef(cw, "rqRemoveRef", "()Ljava/util/function/Function;", "apply",
+                "()Ljava/util/function/Function;",
+                Type.getMethodType("(Ljava/lang/Object;)Ljava/lang/Object;"),
+                new Handle(Opcodes.H_INVOKEVIRTUAL, "java/lang/ref/ReferenceQueue", "remove",
+                        "()Ljava/lang/ref/Reference;", false),
+                Type.getMethodType("(Ljava/lang/ref/ReferenceQueue;)Ljava/lang/ref/Reference;"));
+
+        // Thread.Builder method refs (H_INVOKEINTERFACE)
+        emitMethodRef(cw, "builderStartRef", "()Ljava/util/function/BiFunction;", "apply",
+                "()Ljava/util/function/BiFunction;",
+                Type.getMethodType("(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
+                new Handle(Opcodes.H_INVOKEINTERFACE, "java/lang/Thread$Builder$OfVirtual", "start",
+                        "(Ljava/lang/Runnable;)Ljava/lang/Thread;", true),
+                Type.getMethodType("(Ljava/lang/Thread$Builder$OfVirtual;Ljava/lang/Runnable;)Ljava/lang/Thread;"));
+        emitMethodRef(cw, "builderUnstartedRef", "()Ljava/util/function/BiFunction;", "apply",
+                "()Ljava/util/function/BiFunction;",
+                Type.getMethodType("(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
+                new Handle(Opcodes.H_INVOKEINTERFACE, "java/lang/Thread$Builder$OfPlatform", "unstarted",
+                        "(Ljava/lang/Runnable;)Ljava/lang/Thread;", true),
+                Type.getMethodType("(Ljava/lang/Thread$Builder$OfPlatform;Ljava/lang/Runnable;)Ljava/lang/Thread;"));
+        emitMethodRef(cw, "builderFactoryRef", "()Ljava/util/function/Function;", "apply",
+                "()Ljava/util/function/Function;",
+                Type.getMethodType("(Ljava/lang/Object;)Ljava/lang/Object;"),
+                new Handle(Opcodes.H_INVOKEINTERFACE, "java/lang/Thread$Builder", "factory",
+                        "()Ljava/util/concurrent/ThreadFactory;", true),
+                Type.getMethodType("(Ljava/lang/Thread$Builder;)Ljava/util/concurrent/ThreadFactory;"));
+
+        cw.visitEnd();
+        byte[] transformed = new RewindClassTransformer().transform(
+                null, HardeningAgentTest.class.getClassLoader(), intName, null, null, cw.toByteArray());
+        assertNotNull(transformed);
+
+        // Verify Thread$Builder* and ReferenceQueue::remove lambda handles were rewritten in bytecode
+        List<Handle> indyImplHandles = new ArrayList<>();
+        new ClassReader(transformed).accept(new ClassVisitor(Opcodes.ASM9) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                return new MethodVisitor(Opcodes.ASM9) {
+                    @Override
+                    public void visitInvokeDynamicInsn(String n, String d, Handle bsm, Object... bsmArgs) {
+                        for (Object arg : bsmArgs) {
+                            if (arg instanceof Handle) {
+                                indyImplHandles.add((Handle) arg);
+                            }
+                        }
+                    }
+                };
+            }
+        }, 0);
+        assertTrue(indyImplHandles.stream().anyMatch(h ->
+                "dev/rewind/rt/RewindHooks".equals(h.getOwner()) && "builderStart".equals(h.getName())));
+        assertTrue(indyImplHandles.stream().anyMatch(h ->
+                "dev/rewind/rt/RewindHooks".equals(h.getOwner()) && "builderUnstarted".equals(h.getName())));
+        assertTrue(indyImplHandles.stream().anyMatch(h ->
+                "dev/rewind/rt/RewindHooks".equals(h.getOwner()) && "builderFactory".equals(h.getName())));
+        assertTrue(indyImplHandles.stream().anyMatch(h ->
+                "dev/rewind/rt/RewindHooks".equals(h.getOwner()) && "referenceQueueRemove".equals(h.getName())));
+
+        // Verify ReferenceQueue subclass calling super.remove() is rewritten to referenceQueueRemoveSuper
+        String subIntName = "sample/SubReferenceQueueSample";
+        ClassWriter subCw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+        subCw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, subIntName, null, "java/lang/ref/ReferenceQueue", null);
+        MethodVisitor subInit = subCw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+        subInit.visitCode();
+        subInit.visitVarInsn(Opcodes.ALOAD, 0);
+        subInit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/ref/ReferenceQueue", "<init>", "()V", false);
+        subInit.visitInsn(Opcodes.RETURN);
+        subInit.visitMaxs(1, 1);
+        subInit.visitEnd();
+        MethodVisitor subRem = subCw.visitMethod(Opcodes.ACC_PUBLIC, "remove", "()Ljava/lang/ref/Reference;",
+                null, new String[]{"java/lang/InterruptedException"});
+        subRem.visitCode();
+        subRem.visitVarInsn(Opcodes.ALOAD, 0);
+        subRem.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/ref/ReferenceQueue", "remove",
+                "()Ljava/lang/ref/Reference;", false);
+        subRem.visitInsn(Opcodes.ARETURN);
+        subRem.visitMaxs(1, 1);
+        subRem.visitEnd();
+        subCw.visitEnd();
+        byte[] transformedSub = new RewindClassTransformer().transform(
+                null, HardeningAgentTest.class.getClassLoader(), subIntName, null, null, subCw.toByteArray());
+        assertNotNull(transformedSub);
+        AtomicBoolean sawSuperHook = new AtomicBoolean(false);
+        new ClassReader(transformedSub).accept(new ClassVisitor(Opcodes.ASM9) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                return new MethodVisitor(Opcodes.ASM9) {
+                    @Override
+                    public void visitMethodInsn(int op, String owner, String mName, String mDesc, boolean itf) {
+                        if ("dev/rewind/rt/RewindHooks".equals(owner)
+                                && "referenceQueueRemoveSuper".equals(mName)) {
+                            sawSuperHook.set(true);
+                        }
+                    }
+                };
+            }
+        }, 0);
+        assertTrue(sawSuperHook.get());
+
+        // Execute Cleaner.create and ReferenceQueue.remove in an active session
+        Class<?> sample = defineClass(binName, transformed, HardeningAgentTest.class.getClassLoader());
+        Class<?> subRqClass = defineClass("sample.SubReferenceQueueSample", transformedSub, HardeningAgentTest.class.getClassLoader());
+
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runDir = dir.resolve("cleaner-rq-agent");
+        cfg.seed = 502L;
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            AtomicReference<RewindThread> createdCleaner = new AtomicReference<>();
+            ThreadFactory tf = r -> {
+                RewindThread t = new RewindThread(r, "agent-cleaner");
+                createdCleaner.set(t);
+                return t;
+            };
+            Cleaner cleaner = (Cleaner) sample.getMethod("callCleanerCreate", ThreadFactory.class).invoke(null, tf);
+            assertNotNull(createdCleaner.get());
+            assertTrue(createdCleaner.get().isInternalJvmBypass());
+            RewindCountDownLatch cleanLatch = new RewindCountDownLatch(1);
+            cleaner.register(new Object(), cleanLatch::countDown).clean();
+            assertTrue(cleanLatch.await(1L, TimeUnit.SECONDS));
+
+            ReferenceQueue<Object> rq = new ReferenceQueue<>();
+            assertNull(sample.getMethod("callRqRemoveTimed", ReferenceQueue.class, long.class).invoke(null, rq, 20L));
+            Object obj = new Object();
+            WeakReference<Object> wr = new WeakReference<>(obj, rq);
+            wr.enqueue();
+            assertSame(wr, sample.getMethod("callRqRemove", ReferenceQueue.class).invoke(null, rq));
+
+            ReferenceQueue<Object> subRq = (ReferenceQueue<Object>) subRqClass.getDeclaredConstructor().newInstance();
+            WeakReference<Object> wrSub = new WeakReference<>(obj, subRq);
+            wrSub.enqueue();
+            assertSame(wrSub, sample.getMethod("callRqRemove", ReferenceQueue.class).invoke(null, subRq));
+        } catch (Throwable t) {
+            err = t;
+            throw t;
+        } finally {
+            assertEquals("pass", sched.endSession(err).status);
+        }
     }
 }

@@ -275,6 +275,10 @@ pub fn execute_single_run(
         check_resource_leaks: req.perturbations.check_resource_leaks,
         cancel_chaos: req.perturbations.cancel_chaos,
         seed_entropy: req.perturbations.seed_entropy,
+        spurious_wakeups: req.perturbations.spurious_wakeups,
+        stale_reads: req.perturbations.stale_reads,
+        timeout_chaos: req.perturbations.timeout_chaos,
+        interrupt_chaos: req.perturbations.interrupt_chaos,
         pct_horizon: req.pct_horizon,
         conflict_sites: req.conflict_sites.clone(),
     };
@@ -1217,6 +1221,10 @@ EOF
             check_resource_leaks: true,
             cancel_chaos: true,
             seed_entropy: true,
+            spurious_wakeups: true,
+            stale_reads: true,
+            timeout_chaos: true,
+            interrupt_chaos: true,
         };
 
         let rec = execute_single_run(&store, &EnvInspectAdapter, &req).unwrap();
@@ -1276,6 +1284,10 @@ EOF
         assert_eq!(cfg["checkResourceLeaks"], true);
         assert_eq!(cfg["cancelChaos"], true);
         assert_eq!(cfg["seedEntropy"], true);
+        assert_eq!(cfg["spuriousWakeups"], true);
+        assert_eq!(cfg["staleReads"], true);
+        assert_eq!(cfg["timeoutChaos"], true);
+        assert_eq!(cfg["interruptChaos"], true);
     }
 
     struct CalibrationInspectAdapter {

@@ -16,7 +16,7 @@ SCHEDULE_VERSION = 1
 SCHEDULE_HEADER_FMT = "<4sHHQ"
 SCHEDULE_HEADER_SIZE = struct.calcsize(SCHEDULE_HEADER_FMT)
 
-VALID_STRATEGIES = ("pct", "pct-sync", "wakeup", "random", "conflict")
+VALID_STRATEGIES = ("pct", "pct-sync", "wakeup", "random", "conflict", "starve")
 
 DECISION_YIELD = 0
 DECISION_CLOCK_JUMP = 1
@@ -281,6 +281,10 @@ class WorkerConfig:
     seed_entropy: bool = False
     pct_horizon: int | None = None
     conflict_sites: list[str] = field(default_factory=list)
+    spurious_wakeups: bool = False
+    stale_reads: bool = False
+    timeout_chaos: bool = False
+    interrupt_chaos: bool = False
 
 
 def read_worker_config(path: str | Path) -> WorkerConfig:
@@ -405,6 +409,10 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
         seed_entropy=bool(raw.get("seedEntropy", False)),
         pct_horizon=pct_horizon,
         conflict_sites=conflict_sites,
+        spurious_wakeups=bool(raw.get("spuriousWakeups", False)),
+        stale_reads=bool(raw.get("staleReads", False)),
+        timeout_chaos=bool(raw.get("timeoutChaos", False)),
+        interrupt_chaos=bool(raw.get("interruptChaos", False)),
     )
 
 

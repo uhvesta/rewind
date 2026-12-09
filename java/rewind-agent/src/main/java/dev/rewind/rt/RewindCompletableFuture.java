@@ -143,6 +143,11 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         if (!isDone() && RewindScheduler.isActive()) {
             ensureSignalAttached();
             long nanos = Math.max(0L, unit.toNanos(timeout));
+            RewindScheduler sched = RewindScheduler.current();
+            if (!isDone() && nanos > 0L && sched != null && sched.isTimeoutChaosEnabled()
+                    && sched.shouldInjectTimeoutChaos("cf.await", "cf", "")) {
+                throw new TimeoutException();
+            }
             boolean timedOut = false;
             lock.lockInterruptibly();
             try {

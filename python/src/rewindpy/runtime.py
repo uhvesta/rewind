@@ -190,6 +190,10 @@ class RewindSession:
         seed_entropy: bool = False,
         pct_horizon: int | None = None,
         conflict_sites: list[str] | tuple[str, ...] | None = None,
+        spurious_wakeups: bool = False,
+        stale_reads: bool = False,
+        timeout_chaos: bool = False,
+        interrupt_chaos: bool = False,
         _state_leak_threads_only: bool = False,
     ) -> None:
         ensure_supported_python()
@@ -258,6 +262,10 @@ class RewindSession:
         self.conflict_sites = tuple(
             dict.fromkeys(str(s).strip() for s in (conflict_sites or ()) if str(s).strip())
         )
+        self.spurious_wakeups = bool(spurious_wakeups)
+        self.stale_reads = bool(stale_reads)
+        self.timeout_chaos = bool(timeout_chaos)
+        self.interrupt_chaos = bool(interrupt_chaos)
         self._state_leak_threads_only = bool(_state_leak_threads_only)
 
         self._schedule_writer: ScheduleWriter | None = None
@@ -316,6 +324,10 @@ class RewindSession:
                 seed_entropy=self.seed_entropy,
                 pct_horizon=self.pct_horizon,
                 conflict_sites=self.conflict_sites,
+                spurious_wakeups=self.spurious_wakeups,
+                stale_reads=self.stale_reads,
+                timeout_chaos=self.timeout_chaos,
+                interrupt_chaos=self.interrupt_chaos,
             )
             self.monitor = RewindMonitor(
                 self.scheduler,

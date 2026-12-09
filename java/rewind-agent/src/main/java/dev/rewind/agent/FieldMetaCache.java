@@ -97,6 +97,10 @@ public final class FieldMetaCache {
         return isSubclassOf(loader, internalName, "java/security/SecureRandom");
     }
 
+    public boolean isReferenceQueueClass(ClassLoader loader, String internalName) {
+        return isSubclassOf(loader, internalName, "java/lang/ref/ReferenceQueue");
+    }
+
     private boolean isSubclassOf(ClassLoader loader, String internalName, String target1) {
         return isSubclassOf(loader, internalName, target1, null);
     }

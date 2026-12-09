@@ -160,6 +160,9 @@ public class RewindSynchronousQueue<E> extends SynchronousQueue<E> {
                 if (nanos <= 0L) {
                     return null;
                 }
+                if (RewindScheduler.shouldInjectTimeoutChaosIfActive("queue.poll", "")) {
+                    return null;
+                }
                 nanos = cond.awaitNanos(nanos);
             }
         } finally {

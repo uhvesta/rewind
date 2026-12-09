@@ -39,10 +39,12 @@ How It Works:
   (Goodlock via `--detect-lock-cycles`), unsynchronized memory conflicts (lockset
   via `--detect-races`), and resource/subprocess leaks without perturbing order.
   Layer 1 executes runs under a single cooperative scheduler token controlling
-  interleavings (`pct`, `pct-sync`, `wakeup`, `conflict`, `random` with PCT
-  auto-calibration), synchronization, virtual clocks, and PRNG/entropy seeds,
-  recording SHA-256-verified `events.jsonl` and `schedule.bin` traces for exact
-  replay, `decidingStep` localization, `ddmin` minimization/bisection, and diffing.";
+  interleavings (`pct`, `pct-sync`, `wakeup`, `conflict`, `starve`, `random`
+  with PCT auto-calibration), synchronization, virtual clocks, PRNG/entropy
+  seeds, and opt-in chaos modes (`--spurious-wakeups`, `--stale-reads`,
+  `--timeout-chaos`, `--interrupt-chaos`), recording SHA-256-verified
+  `events.jsonl` and `schedule.bin` traces for exact replay, `decidingStep`
+  localization, `ddmin` minimization/bisection, and diffing.";
 
 const TOP_LEVEL_AFTER_HELP: &str = "\
 Investigation Workflow (follow `next:` pointers emitted by every command):
@@ -107,7 +109,7 @@ Examples:
     )]
     Diagnose(DiagnoseArgs),
 
-    /// Search deterministic schedules (`pct`/`random`/`wakeup`/`pct-sync`/`conflict`) and localize decidingStep.
+    /// Search deterministic schedules (`pct`/`pct-sync`/`wakeup`/`conflict`/`starve`/`random`) and localize decidingStep.
     #[command(
         long_about = "\
 Intent & Outcome:
@@ -117,11 +119,12 @@ Intent & Outcome:
 
 How It Works:
   Runs threads under a single cooperative scheduler token using `pct`, `pct-sync`,
-  `wakeup`, `conflict`, or `random` scheduling, virtual clocks (`Thread.sleep` /
+  `wakeup`, `conflict`, `starve`, or `random` scheduling, virtual clocks (`Thread.sleep` /
   `time.sleep`), and optional Layer 0 passive detectors (`--detect-lock-cycles`
-  Goodlock, `--detect-races` lockset) plus chaos perturbations. Multi-seed `pct` /
-  `pct-sync` / `conflict` batches auto-calibrate `pctHorizon` from seed 0 and
-  binary-search `decidingStep` on the first failure.",
+  Goodlock, `--detect-races` lockset) plus chaos perturbations (`--spurious-wakeups`,
+  `--stale-reads`, `--timeout-chaos`, `--interrupt-chaos`, `--cancel-chaos`,
+  `--clock-chaos`). Multi-seed `pct` / `pct-sync` / `conflict` batches auto-calibrate
+  `pctHorizon` from seed 0 and binary-search `decidingStep` on the first failure.",
         after_help = "\
 Examples:
   rewind check --seeds 50 -- tests/test_counter.py::test_counter_buggy
@@ -191,7 +194,7 @@ Examples:
     )]
     Replay(UnifiedReplayArgs),
 
-    /// Replay through `<STEP>`, then explore a new schedule from `<STEP> + 1`.
+    /// Replay through `<STEP>`, then explore a new schedule (`pct`/`pct-sync`/`wakeup`/`conflict`/`starve`/`random`) from `<STEP> + 1`.
     #[command(
         long_about = "\
 Intent & Outcome:
@@ -201,8 +204,11 @@ Intent & Outcome:
 
 How It Works:
   Feeds the recorded prefix `[0..STEP]` from the parent's `schedule.bin` verbatim
-  into the cooperative scheduler, then switches to `--seed` and `--strategy` at
-  `<STEP> + 1` while preserving virtual clock and RNG continuity.",
+  into the cooperative scheduler, then switches to `--seed` and `--strategy`
+  (`pct`, `pct-sync`, `wakeup`, `conflict`, `starve`, or `random`) at `<STEP> + 1`
+  while preserving the parent run's virtual clock, RNG continuity, and opt-in chaos
+  modes (including `--spurious-wakeups`, `--stale-reads`, `--timeout-chaos`,
+  `--interrupt-chaos`).",
         after_help = "\
 Examples:
   rewind fork a1b2c3d4 14 --seed 1
@@ -211,7 +217,7 @@ Examples:
     )]
     Fork(UnifiedForkArgs),
 
-    /// Sweep fork steps across `[from, to]` to surface suffix failures.
+    /// Sweep fork steps across `[from, to]` using `wakeup`/`pct`/`pct-sync`/`conflict`/`starve`/`random` to surface suffix failures.
     #[command(
         long_about = "\
 Intent & Outcome:
@@ -222,7 +228,10 @@ Intent & Outcome:
 How It Works:
   Iterates steps from `--from` to `--to` by `--stride` (optionally in parallel
   via `--jobs`), replaying each prefix from `schedule.bin` and exploring `--seeds`
-  suffix schedules per step (default `--strategy wakeup`).",
+  suffix schedules per step using `--strategy` (`wakeup` by default, or `pct`,
+  `pct-sync`, `conflict`, `starve`, `random`) while inheriting the parent run's
+  opt-in chaos modes (including `--spurious-wakeups`, `--stale-reads`,
+  `--timeout-chaos`, `--interrupt-chaos`).",
         after_help = "\
 Examples:
   rewind fork-sweep a1b2c3d4 --from 10 --to 30
@@ -718,11 +727,80 @@ mod tests {
             "--check-resource-leaks",
             "--cancel-chaos",
             "--seed-entropy",
+            "--spurious-wakeups",
+            "--stale-reads",
+            "--timeout-chaos",
+            "--interrupt-chaos",
             "--",
             "tests/test_race.py::test_x",
         ])
         .unwrap();
         assert!(matches!(p13.command, RewindCommand::Check(_)));
+
+        let p14 = RewindUnifiedCli::try_parse_from([
+            "rewind",
+            "check",
+            "--strategy",
+            "starve",
+            "--spurious-wakeups",
+            "--stale-reads",
+            "--timeout-chaos",
+            "--interrupt-chaos",
+            "--",
+            "tests/test_starve.py::test_x",
+        ])
+        .unwrap();
+        match p14.command {
+            RewindCommand::Check(c) => {
+                assert_eq!(c.check.strategy, rewind_cli_common::cli::CliStrategy::Starve);
+                assert!(c.check.perturbations.spurious_wakeups);
+                assert!(c.check.perturbations.stale_reads);
+                assert!(c.check.perturbations.timeout_chaos);
+                assert!(c.check.perturbations.interrupt_chaos);
+            }
+            _ => panic!("expected check"),
+        }
+
+        let p15 = RewindUnifiedCli::try_parse_from([
+            "rewind",
+            "fork",
+            "abcd1234",
+            "10",
+            "--strategy",
+            "starve",
+        ])
+        .unwrap();
+        match p15.command {
+            RewindCommand::Fork(f) => {
+                assert_eq!(
+                    f.fork.strategy,
+                    Some(rewind_cli_common::cli::CliStrategy::Starve)
+                );
+            }
+            _ => panic!("expected fork"),
+        }
+
+        let p16 = RewindUnifiedCli::try_parse_from([
+            "rewind",
+            "fork-sweep",
+            "abcd1234",
+            "--from",
+            "0",
+            "--to",
+            "20",
+            "--strategy",
+            "starve",
+        ])
+        .unwrap();
+        match p16.command {
+            RewindCommand::ForkSweep(fs) => {
+                assert_eq!(
+                    fs.sweep.strategy,
+                    rewind_cli_common::cli::CliStrategy::Starve
+                );
+            }
+            _ => panic!("expected fork-sweep"),
+        }
     }
 
     #[test]
@@ -735,6 +813,18 @@ mod tests {
                 && top_help.contains("Examples:"),
             "top-level --help missing required sections:\n{top_help}"
         );
+        for needle in [
+            "starve",
+            "--spurious-wakeups",
+            "--stale-reads",
+            "--timeout-chaos",
+            "--interrupt-chaos",
+        ] {
+            assert!(
+                top_help.contains(needle),
+                "top-level --help missing {needle}:\n{top_help}"
+            );
+        }
 
         let expected_subcommands = [
             "diagnose",
@@ -775,6 +865,20 @@ mod tests {
                 help.contains("Examples"),
                 "`rewind {name} --help` missing `Examples`:\n{help}"
             );
+            if matches!(name, "check" | "fork" | "fork-sweep") {
+                for needle in [
+                    "starve",
+                    "--spurious-wakeups",
+                    "--stale-reads",
+                    "--timeout-chaos",
+                    "--interrupt-chaos",
+                ] {
+                    assert!(
+                        help.contains(needle),
+                        "`rewind {name} --help` missing `{needle}`:\n{help}"
+                    );
+                }
+            }
         }
     }
 }
