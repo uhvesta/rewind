@@ -69,6 +69,7 @@ abstract class RewindPlugin @Inject constructor(
         val enabled = isRewindEnabled(project)
         val propStrategy = localOrGradleProperty(project, "rewind.strategy")
         val propSeed = localOrGradleProperty(project, "rewind.seed")?.takeIf { it.isNotBlank() }
+        val propSeeds = localOrGradleProperty(project, "rewind.seeds")?.trim()?.takeIf { it.isNotBlank() }
         val propDepth = localOrGradleProperty(project, "rewind.depth")
 
         if (enabled) {
@@ -102,6 +103,20 @@ abstract class RewindPlugin @Inject constructor(
                     } else {
                         testTask.classpath = cp + project.files(junitFile)
                     }
+                    val opts = testTask.options
+                    if (opts is org.gradle.api.tasks.testing.testng.TestNGOptions) {
+                        if (!opts.listeners.contains("dev.rewind.testng.RewindTestNGListener")) {
+                            opts.listeners.add("dev.rewind.testng.RewindTestNGListener")
+                        }
+                        opts.parallel = "none"
+                        opts.threadCount = 1
+                        val testCp = testTask.classpath
+                        if (testCp is org.gradle.api.file.ConfigurableFileCollection) {
+                            testCp.from(agentFile)
+                        } else {
+                            testTask.classpath = testCp + project.files(agentFile)
+                        }
+                    }
                     if (testTask.systemProperties.containsKey("junit.jupiter.execution.parallel.enabled")) {
                         testTask.systemProperty("junit.jupiter.execution.parallel.enabled", "false")
                     }
@@ -112,12 +127,32 @@ abstract class RewindPlugin @Inject constructor(
                         "-Drewind.active=true",
                         "-Drewind.strategy=$strategy",
                         "-Drewind.seed=$effectiveSeed",
+                        "-Drewind.seeds=${propSeeds ?: "1"}",
                         "-Drewind.depth=$depth",
                         "-Drewind.maxSteps=$maxSteps",
                         "-Drewind.granularity=${settings.granularity}",
                         "-Drewind.recordEvents=${settings.recordEvents}",
                         "-Drewind.storeDir=${runsOutDir.absolutePath}"
                     )
+                    val optionalForwardedProps = listOf(
+                        "rewind.testOrderSeed",
+                        "rewind.clockChaos",
+                        "rewind.clockEpochPreset",
+                        "rewind.listdirShuffle",
+                        "rewind.hermeticFs",
+                        "rewind.failOnUnhermeticFs",
+                        "rewind.gcChaos",
+                        "rewind.checkStateLeak",
+                        "rewind.detectSubprocess",
+                        "rewind.testngGroups",
+                        "rewind.testngExcludedGroups"
+                    )
+                    for (propName in optionalForwardedProps) {
+                        val value = localOrGradleProperty(project, propName)?.trim()?.takeIf { it.isNotEmpty() }
+                        if (value != null) {
+                            testTask.jvmArgs("-D$propName=$value")
+                        }
+                    }
 
                     val recordedTests = mutableListOf<String>()
                     testTask.addTestListener(object : TestListener {

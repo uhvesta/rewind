@@ -114,6 +114,14 @@ public final class RewindRunner {
         if (trimmed.indexOf(' ') >= 0 || trimmed.indexOf('\t') >= 0) {
             String[] parts = trimmed.split("\\s+");
             if (parts.length > 1) {
+                if (!"junit".equals(targetKind) && !parts[0].contains("#")) {
+                    Class<?> mainClass = loadClassOrNull(parts[0]);
+                    Method mainMethod = findPublicStaticMain(mainClass);
+                    if (mainMethod != null) {
+                        invokeMainMethod(mainClass, mainMethod, Arrays.copyOfRange(parts, 1, parts.length));
+                        return;
+                    }
+                }
                 int firstHash = trimmed.indexOf('#');
                 String singleClassCandidate = firstHash >= 0 ? trimmed.substring(0, firstHash) : trimmed;
                 boolean singleClassWithSpaces = firstHash < 0 && canLoadClass(singleClassCandidate);
@@ -130,16 +138,63 @@ public final class RewindRunner {
         runSingleTarget(trimmed, targetKind);
     }
 
-    private static boolean canLoadClass(String name) {
+    private static Class<?> loadClassOrNull(String name) {
         try {
-            Class.forName(name, false, RewindRunner.class.getClassLoader());
-            return true;
+            return Class.forName(name, false, RewindRunner.class.getClassLoader());
         } catch (Throwable ignored) {
-            return false;
+            return null;
+        }
+    }
+
+    private static boolean canLoadClass(String name) {
+        return loadClassOrNull(name) != null;
+    }
+
+    private static Method findPublicStaticMain(Class<?> clazz) {
+        if (clazz == null) {
+            return null;
+        }
+        try {
+            Method m = clazz.getMethod("main", String[].class);
+            int mods = m.getModifiers();
+            if (Modifier.isPublic(mods) && Modifier.isStatic(mods)) {
+                return m;
+            }
+        } catch (NoSuchMethodException ignored) {
+        }
+        return null;
+    }
+
+    private static void invokeMainMethod(Class<?> clazz, Method mainMethod, String[] args) throws Throwable {
+        try {
+            if ("org.testng.TestNG".equals(clazz.getName())) {
+                Class<?> listenerCls = Class.forName("org.testng.ITestListener", false, clazz.getClassLoader());
+                Method privateMain = clazz.getMethod("privateMain", String[].class, listenerCls);
+                Object testng = privateMain.invoke(null, args, null);
+                int status = (Integer) clazz.getMethod("getStatus").invoke(testng);
+                if (status != 0) {
+                    throw new AssertionError("org.testng.TestNG exited with status " + status);
+                }
+                return;
+            }
+            mainMethod.invoke(null, (Object) args);
+        } catch (InvocationTargetException ite) {
+            throw unwrap(ite);
         }
     }
 
     private static void runSingleTarget(String target, String targetKind) throws Throwable {
+        if (target.endsWith(".xml")) {
+            RewindScheduler sched = RewindScheduler.current();
+            Long testOrderSeed = sched != null ? sched.getConfig().testOrderSeed : null;
+            boolean checkStateLeak = sched != null && sched.getConfig().checkStateLeak;
+            if (!isTestNGAvailable()) {
+                throw new IllegalStateException("TestNG is not available on classpath to run XML suite: " + target);
+            }
+            TestNGInvoker.tryRunSuiteXml(target, testOrderSeed, checkStateLeak);
+            return;
+        }
+
         int hashIdx = target.indexOf('#');
         String className = hashIdx >= 0 ? target.substring(0, hashIdx) : target;
         String methodName = hashIdx >= 0 ? target.substring(hashIdx + 1) : null;
@@ -148,11 +203,10 @@ public final class RewindRunner {
 
         boolean junitMode = "junit".equals(targetKind);
         if (methodName == null && !junitMode) {
-            try {
-                Method mainMethod = clazz.getMethod("main", String[].class);
-                mainMethod.invoke(null, (Object) new String[0]);
+            Method mainMethod = findPublicStaticMain(clazz);
+            if (mainMethod != null) {
+                invokeMainMethod(clazz, mainMethod, new String[0]);
                 return;
-            } catch (NoSuchMethodException ignored) {
             }
         }
 
@@ -430,8 +484,7 @@ public final class RewindRunner {
         else cfg.mode = Mode.RUN;
 
         String strategy = strVal(m.get("strategy"));
-        if ("random".equalsIgnoreCase(strategy)) cfg.strategy = Strategy.RANDOM;
-        else cfg.strategy = Strategy.PCT;
+        cfg.strategy = Strategy.parse(strategy);
 
         Long seed = longVal(m.get("seed"));
         if (seed != null) cfg.seed = seed;
@@ -520,9 +573,7 @@ public final class RewindRunner {
             cfg.seed = Long.parseUnsignedLong(seedEnv);
         }
         String stratEnv = System.getenv("REWIND_STRATEGY");
-        if ("random".equalsIgnoreCase(stratEnv)) {
-            cfg.strategy = Strategy.RANDOM;
-        }
+        cfg.strategy = Strategy.parse(stratEnv);
         String depthEnv = System.getenv("REWIND_DEPTH");
         if (depthEnv != null && !depthEnv.isBlank()) {
             cfg.depth = Integer.parseInt(depthEnv);

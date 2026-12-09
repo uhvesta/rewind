@@ -15,6 +15,8 @@ SCHEDULE_VERSION = 1
 SCHEDULE_HEADER_FMT = "<4sHHQ"
 SCHEDULE_HEADER_SIZE = struct.calcsize(SCHEDULE_HEADER_FMT)
 
+VALID_STRATEGIES = ("pct", "pct-sync", "wakeup", "random")
+
 DECISION_YIELD = 0
 DECISION_CLOCK_JUMP = 1
 DECISION_UNBLOCK = 2
@@ -216,7 +218,7 @@ class WorkerConfig:
     run_id: str
     run_dir: Path
     mode: str  # "run" | "check" | "replay" | "fork"
-    strategy: str  # "pct" | "random"
+    strategy: str  # "pct" | "pct-sync" | "wakeup" | "random"
     seed: int
     depth: int
     max_steps: int
@@ -298,11 +300,22 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
     raw_test_order_seed = raw.get("testOrderSeed")
     test_order_seed = int(raw_test_order_seed) if raw_test_order_seed is not None else None
 
+    raw_strategy = raw.get("strategy", "pct")
+    strategy = str(raw_strategy).strip().lower() if raw_strategy is not None else "pct"
+    if not strategy:
+        strategy = "pct"
+    if strategy == "pct_sync":
+        strategy = "pct-sync"
+    if strategy not in VALID_STRATEGIES and strategy != "replay":
+        raise ValueError(
+            f"Unsupported strategy {strategy!r}; expected one of {', '.join(VALID_STRATEGIES)}"
+        )
+
     return WorkerConfig(
         run_id=str(raw["runId"]),
         run_dir=run_dir,
         mode=str(raw.get("mode", "run")),
-        strategy=str(raw.get("strategy", "pct")),
+        strategy=strategy,
         seed=int(raw.get("seed", 0)),
         depth=int(raw.get("depth", 3)),
         max_steps=int(raw.get("maxSteps", 100_000)),

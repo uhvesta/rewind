@@ -1,11 +1,13 @@
 use crate::pointers::{attach_next_json, print_next_pointers, shell_quote_arg, store_flag};
 use anyhow::{bail, Result};
 use clap::{Args, Subcommand, ValueEnum};
-use rewind_cli_common::cli::{CheckArgs, EventsArgs, ForkArgs, LsArgs, ReplayArgs};
+use rewind_cli_common::cli::{
+    CheckArgs, EventsArgs, ForkArgs, ForkSweepArgs, LsArgs, ReplayArgs,
+};
 use rewind_cli_common::commands::{
-    execute_check_with_backend, execute_fork_with_backend, execute_replay_with_backend,
-    flush_ignoring_broken_pipe, write_line_ignoring_broken_pipe, CheckOutcome, CliBackend,
-    ForkOutcome, ReplayOutcome,
+    execute_check_with_backend, execute_fork_sweep_with_backend, execute_fork_with_backend,
+    execute_replay_with_backend, flush_ignoring_broken_pipe, write_line_ignoring_broken_pipe,
+    CheckOutcome, CliBackend, ForkOutcome, ForkSweepOutcome, ReplayOutcome,
 };
 use rewind_core::events::format_event_summary;
 use rewind_core::gradle::{
@@ -118,6 +120,22 @@ pub struct UnifiedForkArgs {
 }
 
 #[derive(Clone, Debug, Args)]
+pub struct UnifiedForkSweepArgs {
+    /// Override runtime (`auto` infers from parent `run.json`).
+    #[arg(long, value_enum, default_value_t = RuntimeChoice::Auto)]
+    pub runtime: RuntimeChoice,
+
+    #[command(flatten)]
+    pub sweep: ForkSweepArgs,
+
+    #[command(flatten)]
+    pub jvm: JvmCliExtra,
+
+    #[command(flatten)]
+    pub python: PythonCliExtra,
+}
+
+#[derive(Clone, Debug, Args)]
 pub struct CheckBuildArgs {
     /// Gradle project root containing `./gradlew` (defaults to `.`).
     #[arg(long, default_value = ".", value_name = "PATH")]
@@ -178,6 +196,8 @@ pub enum RuntimeSubcommand {
     Replay(ReplayArgs),
     /// Replay through a step, then explore a new schedule from there.
     Fork(ForkArgs),
+    /// Sweep fork steps across `[from, to]` to surface suffix failures.
+    ForkSweep(ForkSweepArgs),
     /// Reconstruct thread/lock/blocked/sleeping state at a step.
     Where(WhereArgs),
     /// Inspect canonical events recorded for a run.
@@ -954,6 +974,156 @@ fn finish_fork(outcome: &ForkOutcome, store_arg: Option<&Path>, json_mode: bool)
     })
 }
 
+pub fn handle_fork_sweep_unified(args: &UnifiedForkSweepArgs) -> Result<i32> {
+    let (store, parent, parent_dir, _) =
+        resolve_store_for_run(&args.sweep.run_id, args.sweep.store.as_deref(), None)?;
+    let runtime = match args.runtime {
+        RuntimeChoice::Auto => parent.runtime,
+        RuntimeChoice::Jvm => RuntimeKind::Jvm,
+        RuntimeChoice::Python => RuntimeKind::Python,
+    };
+
+    let outcome = match runtime {
+        RuntimeKind::Jvm => {
+            let backend = JvmBackend {
+                extra: args.jvm.clone(),
+            };
+            execute_fork_sweep_with_backend(&args.sweep, &backend, &store, &parent, parent_dir)?
+        }
+        RuntimeKind::Python => {
+            let backend = PythonBackend {
+                extra: args.python.clone(),
+            };
+            execute_fork_sweep_with_backend(&args.sweep, &backend, &store, &parent, parent_dir)?
+        }
+    };
+
+    finish_fork_sweep(&outcome, args.sweep.store.as_deref(), args.sweep.json)
+}
+
+pub fn handle_fork_sweep_with_backend(
+    args: &ForkSweepArgs,
+    backend: &dyn CliBackend,
+) -> Result<i32> {
+    let (store, parent, parent_dir, _) =
+        resolve_store_for_run(&args.run_id, args.store.as_deref(), None)?;
+    let outcome = execute_fork_sweep_with_backend(args, backend, &store, &parent, parent_dir)?;
+    finish_fork_sweep(&outcome, args.store.as_deref(), args.json)
+}
+
+fn finish_fork_sweep(
+    outcome: &ForkSweepOutcome,
+    store_arg: Option<&Path>,
+    json_mode: bool,
+) -> Result<i32> {
+    let res = &outcome.result;
+    let sflag = store_flag(store_arg);
+    let next = if let Some(fail_rec) = &res.first_failure {
+        let step = fail_rec
+            .failure
+            .as_ref()
+            .and_then(|f| f.step.or_else(|| f.divergence.as_ref().map(|d| d.step)))
+            .or(fail_rec.fork_from_step)
+            .unwrap_or(fail_rec.steps);
+        let from = step.saturating_sub(10);
+        let to = step.saturating_add(10);
+        vec![
+            format!("rewind where {} --step {step}{sflag}", fail_rec.run_id),
+            format!("rewind replay {}{sflag}", fail_rec.run_id),
+            format!(
+                "rewind events {} --from {from} --to {to}{sflag}",
+                fail_rec.run_id
+            ),
+        ]
+    } else {
+        vec![
+            format!("rewind where {}{sflag}", res.parent_run_id),
+            format!("rewind ls{sflag}"),
+        ]
+    };
+
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    if json_mode {
+        let mut val = serde_json::to_value(res)?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "storeDir".to_string(),
+                Value::String(outcome.store_dir.to_string_lossy().into_owned()),
+            );
+        }
+        let val = attach_next_json(val, next);
+        write_line_ignoring_broken_pipe(
+            &mut out,
+            format_args!("{}", serde_json::to_string_pretty(&val)?),
+        )?;
+    } else {
+        let first_suffix = res
+            .first_failure
+            .as_ref()
+            .map(|f| {
+                format!(
+                    " (first failure: run {} at step {} seed={})",
+                    f.run_id,
+                    f.fork_from_step.unwrap_or(0),
+                    f.seed
+                )
+            })
+            .unwrap_or_default();
+        let mut keep = write_line_ignoring_broken_pipe(
+            &mut out,
+            format_args!(
+                "fork-sweep {} [{}..={} stride={}]: {} executed, {} passed, {} failed{}",
+                res.parent_run_id,
+                res.from_step,
+                res.to_step,
+                res.stride,
+                res.total_executed,
+                res.passed,
+                res.failed_runs.len(),
+                first_suffix
+            ),
+        )?;
+        if keep {
+            if let Some(first) = &res.first_failure {
+                if let Some(failure) = &first.failure {
+                    keep = write_line_ignoring_broken_pipe(
+                        &mut out,
+                        format_args!("failure [{}]: {}", failure.kind, failure.message),
+                    )?;
+                }
+            }
+        }
+        if keep && res.failed_runs.len() > 1 {
+            keep = write_line_ignoring_broken_pipe(
+                &mut out,
+                format_args!("failing runs ({}):", res.failed_runs.len()),
+            )?;
+            for fail in res.failed_runs.iter().take(10) {
+                if !keep {
+                    break;
+                }
+                keep = write_line_ignoring_broken_pipe(
+                    &mut out,
+                    format_args!(
+                        "  {} step={} seed={} status={}",
+                        fail.run_id,
+                        fail.fork_from_step.unwrap_or(0),
+                        fail.seed,
+                        fail.status
+                    ),
+                )?;
+            }
+        }
+        if keep {
+            print_next_pointers(&mut out, &next)?;
+        }
+    }
+    flush_ignoring_broken_pipe(&mut out)?;
+
+    Ok(if res.failed_runs.is_empty() { 0 } else { 1 })
+}
+
 pub fn handle_check_build(args: &CheckBuildArgs) -> Result<i32> {
     let report = run_gradle_check_build(&GradleCheckBuildParams {
         project_dir: args.dir.to_string_lossy().into_owned(),
@@ -1140,6 +1310,7 @@ pub fn handle_jvm_namespace(ns: &JvmNamespaceArgs) -> Result<i32> {
         RuntimeSubcommand::Check(args) => run_check_and_print(args, &backend, RuntimeKind::Jvm),
         RuntimeSubcommand::Replay(args) => handle_replay_with_backend(args, &backend),
         RuntimeSubcommand::Fork(args) => handle_fork_with_backend(args, &backend),
+        RuntimeSubcommand::ForkSweep(args) => handle_fork_sweep_with_backend(args, &backend),
         RuntimeSubcommand::Where(args) => handle_where(args),
         RuntimeSubcommand::Events(args) => handle_events_unified(args),
         RuntimeSubcommand::Ls(args) => handle_ls_unified(args),
@@ -1154,6 +1325,7 @@ pub fn handle_py_namespace(ns: &PyNamespaceArgs) -> Result<i32> {
         RuntimeSubcommand::Check(args) => run_check_and_print(args, &backend, RuntimeKind::Python),
         RuntimeSubcommand::Replay(args) => handle_replay_with_backend(args, &backend),
         RuntimeSubcommand::Fork(args) => handle_fork_with_backend(args, &backend),
+        RuntimeSubcommand::ForkSweep(args) => handle_fork_sweep_with_backend(args, &backend),
         RuntimeSubcommand::Where(args) => handle_where(args),
         RuntimeSubcommand::Events(args) => handle_events_unified(args),
         RuntimeSubcommand::Ls(args) => handle_ls_unified(args),

@@ -14,7 +14,7 @@ from typing import Any, Callable
 from . import _orig
 from .monitor import RewindMonitor
 from .patch import apply_session_timezone, install_patches, restore_session_timezone
-from .protocol import EventWriter, ScheduleWriter, WorkerResult, write_worker_result
+from .protocol import VALID_STRATEGIES, EventWriter, ScheduleWriter, WorkerResult, write_worker_result
 from .scheduler import RewindAbortError, RewindScheduler, get_active_scheduler
 
 
@@ -192,7 +192,14 @@ class RewindSession:
         self.run_dir = Path(run_dir)
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.mode = mode
-        self.strategy = strategy
+        norm_strategy = str(strategy or "pct").strip().lower() or "pct"
+        if norm_strategy == "pct_sync":
+            norm_strategy = "pct-sync"
+        if norm_strategy not in VALID_STRATEGIES and norm_strategy != "replay":
+            raise ValueError(
+                f"Unsupported strategy {norm_strategy!r}; expected one of {', '.join(VALID_STRATEGIES)}"
+            )
+        self.strategy = norm_strategy
         self.seed = seed
         self.depth = depth
         self.max_steps = max_steps

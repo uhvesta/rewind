@@ -33,6 +33,7 @@ from .protocol import (
     DECISION_THREAD_EXIT,
     DECISION_UNBLOCK,
     DECISION_YIELD,
+    VALID_STRATEGIES,
     DeadlockEdge,
     DeadlockInfo,
     DivergenceInfo,
@@ -126,6 +127,7 @@ class ManagedThread:
     started_emitted: bool = False
     os_done_event: Any = None
     consecutive_steps: int = 0
+    consecutive_sync_steps: int = 0
     in_selector_yield: bool = False
     daemon: bool = False
 
@@ -245,7 +247,14 @@ class RewindScheduler:
         detect_subprocess: bool = False,
     ) -> None:
         self.mode = "run" if mode == "check" else mode
-        self.strategy = strategy
+        norm_strategy = str(strategy or "pct").strip().lower() or "pct"
+        if norm_strategy == "pct_sync":
+            norm_strategy = "pct-sync"
+        if norm_strategy not in VALID_STRATEGIES and norm_strategy != "replay":
+            raise ValueError(
+                f"Unsupported strategy {norm_strategy!r}; expected one of {', '.join(VALID_STRATEGIES)}"
+            )
+        self.strategy = norm_strategy
         self.seed = seed
         self.depth = max(1, depth)
         self.max_steps = max_steps
@@ -346,6 +355,7 @@ class RewindScheduler:
         self._next_thread_hash: int = 1
 
         self.current_step: int = 0
+        self.sync_step: int = 0
         self.virtual_time_ns: int = 0
         self._clock_read_offset_ns: int = 0
         self._consecutive_time_polls: int = 0
@@ -389,11 +399,13 @@ class RewindScheduler:
         self._fs_rng = SplitMix64(init_seed ^ FS_SEED_MASK)
         self._gc_rng = SplitMix64(init_seed ^ GC_SEED_MASK)
 
-        # PCT state
+        # PCT & Wakeup state
         self._pct_initialized: bool = False
         self._pct_change_points: list[int] = []
         self._pct_cursor: int = 0
         self._pct_lowest_band: int = 0
+        self._preferred_wakeup_tid: int | None = None
+        self._wakeup_skip_steps: int = 0
 
         # Logical resource registries (deterministic first-touch order)
         self._res_counters: dict[str, int] = {}
@@ -411,7 +423,11 @@ class RewindScheduler:
         self.watchdog_ident: int | None = None
 
         # Register T0 (the main caller thread)
-        t0_prio = (0, self._sched_rng.next_u64()) if (self.strategy == "pct" or self._in_prefix) else (0, 0)
+        t0_prio = (
+            (0, self._sched_rng.next_u64())
+            if (self.strategy in ("pct", "pct-sync", "wakeup") or self._in_prefix)
+            else (0, 0)
+        )
         t0 = ManagedThread(
             tid=0,
             name="T0",
@@ -766,7 +782,11 @@ class RewindScheduler:
 
             tid = self._next_tid
             self._next_tid += 1
-            prio = (0, self._sched_rng.next_u64()) if (self.strategy == "pct" or self._in_prefix) else (0, 0)
+            prio = (
+                (0, self._sched_rng.next_u64())
+                if (self.strategy in ("pct", "pct-sync", "wakeup") or self._in_prefix)
+                else (0, 0)
+            )
             mt = ManagedThread(
                 tid=tid,
                 name=f"T{tid}",
@@ -799,6 +819,7 @@ class RewindScheduler:
                 res=mt.name,
                 detail="",
             )
+            self._record_wakeup_locked([mt.tid])
             self._schedule_decision_locked(
                 caller=caller,
                 decision_kind=DECISION_YIELD,
@@ -908,12 +929,14 @@ class RewindScheduler:
             mt.state = "finished"
             self.live_thread_count = max(0, self.live_thread_count - 1)
             # Wake any join() waiters
+            woken_join_tids: list[int] = []
             for wtid in mt.join_waiters:
                 w = self._threads.get(wtid)
                 if w is not None and w.state == "blocked" and w.blocked_res == f"join:{mt.name}":
                     w.state = "runnable"
                     w.blocked_res = ""
                     w.deadline_ns = None
+                    woken_join_tids.append(wtid)
             mt.join_waiters.clear()
 
             self.event_writer.emit(
@@ -935,6 +958,8 @@ class RewindScheduler:
             if self._active_tid == mt.tid:
                 any_remaining = any(t.state != "finished" for t in self._threads.values())
                 if any_remaining:
+                    if woken_join_tids:
+                        self._record_wakeup_locked(woken_join_tids)
                     self._schedule_decision_locked(
                         caller=mt,
                         decision_kind=DECISION_THREAD_EXIT,
@@ -990,7 +1015,17 @@ class RewindScheduler:
     # Preemption & Virtual Clock
     # ------------------------------------------------------------------
 
-    def yield_point(self, op: str = "line", loc: str = "", kind: str = "STEP", res: str = "") -> None:
+    def yield_point(
+        self,
+        op: str = "line",
+        loc: str = "",
+        kind: str = "STEP",
+        res: str = "",
+        *,
+        is_sync: bool | None = None,
+    ) -> None:
+        if is_sync is None:
+            is_sync = not (kind == "STEP" and op in ("line", "instr"))
         with self._sched_lock:
             caller = self._require_caller_locked()
             if loc:
@@ -1001,6 +1036,7 @@ class RewindScheduler:
                 op=op,
                 loc=caller.loc,
                 res=res,
+                is_sync=is_sync,
             )
         self.maybe_run_gc_chaos(loc=loc)
 
@@ -1135,9 +1171,13 @@ class RewindScheduler:
 
             self.current_step += 1
             step = self.current_step
+            self.sync_step += 1
 
-            if not self._pct_initialized and self.strategy == "pct":
-                self._init_pct_locked(base_step=0)
+            if not self._pct_initialized:
+                if self.strategy in ("pct", "pct-sync"):
+                    self._init_pct_locked(base_step=0)
+                elif self.strategy == "wakeup" and self.seed > 0:
+                    self._init_pct_locked(base_step=0)
 
             if self._in_prefix:
                 idx = step - 1
@@ -1153,6 +1193,11 @@ class RewindScheduler:
                         f"asyncio_idx<{ready_len}",
                         f"idx={chosen_idx}",
                     )
+            elif self.strategy == "wakeup":
+                if self.seed == 0 or self._sched_rng.next_bound(2) == 0:
+                    chosen_idx = ready_len - 1
+                else:
+                    chosen_idx = self._sched_rng.next_bound(ready_len)
             else:
                 chosen_idx = self._sched_rng.next_bound(ready_len)
 
@@ -1913,6 +1958,8 @@ class RewindScheduler:
                 res=st.res_id,
                 detail=f"woke=T{woke_tid}" if woke_tid is not None else "",
             )
+            if woke_tid is not None:
+                self._record_wakeup_locked([woke_tid])
             did_yield = True
             self._schedule_decision_locked(
                 caller=caller,
@@ -1979,6 +2026,7 @@ class RewindScheduler:
             st.owner = None
             if st.res_id in caller.holds:
                 caller.holds.remove(st.res_id)
+            woke_tid: int | None = None
             while st.waiters:
                 cand_tid = st.waiters.popleft()
                 cand = self._threads.get(cand_tid)
@@ -1986,7 +2034,10 @@ class RewindScheduler:
                     cand.state = "runnable"
                     cand.blocked_res = ""
                     cand.deadline_ns = None
+                    woke_tid = cand_tid
                     break
+            if woke_tid is not None:
+                self._record_wakeup_locked([woke_tid])
             self.event_writer.emit(
                 step=self.current_step,
                 t=self.virtual_time_ns,
@@ -2062,6 +2113,8 @@ class RewindScheduler:
                             cand.deadline_ns = None
                             woke_tid = cand_tid
                             break
+                    if woke_tid is not None:
+                        self._record_wakeup_locked([woke_tid])
                     self.event_writer.emit(
                         step=self.current_step,
                         t=self.virtual_time_ns,
@@ -2119,6 +2172,7 @@ class RewindScheduler:
             caller = self._require_caller_locked()
             cst = self._get_cond_state(cond_obj)
             woke: list[str] = []
+            woken_tids: list[int] = []
             while n > 0 and cst.waiters:
                 wtid = cst.waiters.popleft()
                 w = self._threads.get(wtid)
@@ -2127,6 +2181,7 @@ class RewindScheduler:
                     w.blocked_res = ""
                     w.deadline_ns = None
                     woke.append(w.name)
+                    woken_tids.append(wtid)
                     n -= 1
             self.event_writer.emit(
                 step=self.current_step,
@@ -2139,6 +2194,7 @@ class RewindScheduler:
                 detail=f"woke={','.join(woke)}" if woke else "",
             )
             if woke:
+                self._record_wakeup_locked(woken_tids)
                 did_yield = True
                 self._schedule_decision_locked(
                     caller=caller,
@@ -2181,7 +2237,7 @@ class RewindScheduler:
             caller = self._require_caller_locked()
             est = self._get_event_state(event_obj)
             est.flag = True
-            woke = False
+            woken_tids: list[int] = []
             while est.waiters:
                 wtid = est.waiters.popleft()
                 w = self._threads.get(wtid)
@@ -2189,7 +2245,7 @@ class RewindScheduler:
                     w.state = "runnable"
                     w.blocked_res = ""
                     w.deadline_ns = None
-                    woke = True
+                    woken_tids.append(wtid)
             self.event_writer.emit(
                 step=self.current_step,
                 t=self.virtual_time_ns,
@@ -2200,9 +2256,11 @@ class RewindScheduler:
                 res=est.res_id,
                 detail="",
             )
+            if woken_tids:
+                self._record_wakeup_locked(woken_tids)
             self._schedule_decision_locked(
                 caller=caller,
-                decision_kind=DECISION_UNBLOCK if woke else DECISION_YIELD,
+                decision_kind=DECISION_UNBLOCK if woken_tids else DECISION_YIELD,
                 op="event.set",
                 loc=loc or caller.loc,
                 res=est.res_id,
@@ -2385,7 +2443,7 @@ class RewindScheduler:
             if sst.bounded and sst.value + n > sst.initial_value:
                 raise ValueError("Semaphore released too many times")
             sst.value += n
-            woke = False
+            woken_tids: list[int] = []
             to_wake = n
             while to_wake > 0 and sst.waiters:
                 wtid = sst.waiters.popleft()
@@ -2394,7 +2452,7 @@ class RewindScheduler:
                     w.state = "runnable"
                     w.blocked_res = ""
                     w.deadline_ns = None
-                    woke = True
+                    woken_tids.append(wtid)
                     to_wake -= 1
             self.event_writer.emit(
                 step=self.current_step,
@@ -2406,7 +2464,8 @@ class RewindScheduler:
                 res=sst.res_id,
                 detail=f"value={sst.value}",
             )
-            if woke:
+            if woken_tids:
+                self._record_wakeup_locked(woken_tids)
                 did_yield = True
                 self._schedule_decision_locked(
                     caller=caller,
@@ -2418,8 +2477,8 @@ class RewindScheduler:
         if did_yield:
             self.maybe_run_gc_chaos(loc=loc)
 
-    def _wake_barrier_waiters_locked(self, bst: BarrierState) -> bool:
-        woke = False
+    def _wake_barrier_waiters_locked(self, bst: BarrierState) -> list[int]:
+        woken: list[int] = []
         for q in (bst.waiters, bst.releasing_waiters):
             while q:
                 wtid = q.popleft()
@@ -2428,8 +2487,8 @@ class RewindScheduler:
                     w.state = "runnable"
                     w.blocked_res = ""
                     w.deadline_ns = None
-                    woke = True
-        return woke
+                    woken.append(wtid)
+        return woken
 
     def barrier_wait(
         self,
@@ -2507,7 +2566,9 @@ class RewindScheduler:
                 if bst.generation == gen:
                     bst.count = 0
                     bst.generation += 1
-                woke = self._wake_barrier_waiters_locked(bst)
+                woken_tids = self._wake_barrier_waiters_locked(bst)
+                if woken_tids:
+                    self._record_wakeup_locked(woken_tids)
                 self.event_writer.emit(
                     step=self.current_step,
                     t=self.virtual_time_ns,
@@ -2520,7 +2581,7 @@ class RewindScheduler:
                 )
                 self._schedule_decision_locked(
                     caller=caller,
-                    decision_kind=DECISION_UNBLOCK if woke else DECISION_YIELD,
+                    decision_kind=DECISION_UNBLOCK if woken_tids else DECISION_YIELD,
                     op="barrier.release",
                     loc=loc or caller.loc,
                     res=bst.res_id,
@@ -2585,7 +2646,7 @@ class RewindScheduler:
             bst.broken = False
             bst.count = 0
             bst.generation += 1
-            woke = self._wake_barrier_waiters_locked(bst)
+            woken_tids = self._wake_barrier_waiters_locked(bst)
             self.event_writer.emit(
                 step=self.current_step,
                 t=self.virtual_time_ns,
@@ -2596,7 +2657,8 @@ class RewindScheduler:
                 res=bst.res_id,
                 detail=f"gen={bst.generation}",
             )
-            if woke:
+            if woken_tids:
+                self._record_wakeup_locked(woken_tids)
                 self._schedule_decision_locked(
                     caller=caller,
                     decision_kind=DECISION_UNBLOCK,
@@ -2613,7 +2675,7 @@ class RewindScheduler:
             bst = self._get_barrier_state(barrier_obj, parties, action, timeout)
             bst.broken = True
             bst.broken_gens.add(bst.generation)
-            woke = self._wake_barrier_waiters_locked(bst)
+            woken_tids = self._wake_barrier_waiters_locked(bst)
             self.event_writer.emit(
                 step=self.current_step,
                 t=self.virtual_time_ns,
@@ -2624,7 +2686,8 @@ class RewindScheduler:
                 res=bst.res_id,
                 detail=f"gen={bst.generation}",
             )
-            if woke:
+            if woken_tids:
+                self._record_wakeup_locked(woken_tids)
                 self._schedule_decision_locked(
                     caller=caller,
                     decision_kind=DECISION_UNBLOCK,
@@ -2646,9 +2709,27 @@ class RewindScheduler:
         caller.in_selector_yield = False
         return caller
 
+    def _record_wakeup_locked(self, woken_tids: list[int]) -> None:
+        if self.strategy != "wakeup" or self._in_prefix or not woken_tids:
+            return
+        if len(woken_tids) == 1:
+            target_tid = woken_tids[0]
+        else:
+            idx = self._sched_rng.next_bound(len(woken_tids))
+            target_tid = woken_tids[idx]
+        self._preferred_wakeup_tid = target_tid
+        if self.seed == 0:
+            self._wakeup_skip_steps = 0
+        else:
+            roll = self._sched_rng.next_bound(4)
+            self._wakeup_skip_steps = 0 if roll == 0 else (1 + self._sched_rng.next_bound(8))
+
     def _init_pct_locked(self, base_step: int) -> None:
-        horizons = [64, 256, 1024, 4096, min(self.max_steps, 16384)]
-        idx = self._sched_rng.next_bound(5)
+        if self.strategy in ("pct-sync", "wakeup"):
+            horizons = [16, 32, 64, 128, min(self.max_steps, 512)]
+        else:
+            horizons = [64, 256, 1024, 4096, min(self.max_steps, 16384)]
+        idx = self._sched_rng.next_bound(len(horizons))
         h = min(self.max_steps, horizons[idx])
         if h < 4:
             h = 4
@@ -2668,12 +2749,20 @@ class RewindScheduler:
         self._wall_chaos_rng = SplitMix64(self.seed ^ WALL_CHAOS_SEED_MASK)
         self._fs_rng = SplitMix64(self.seed ^ FS_SEED_MASK)
         self._gc_rng = SplitMix64(self.seed ^ GC_SEED_MASK)
-        if self.strategy == "pct":
+        if self.strategy in ("pct", "pct-sync", "wakeup"):
             for tid in sorted(self._threads.keys()):
                 t = self._threads[tid]
                 if t.state != "finished":
                     t.prio = (0, self._sched_rng.next_u64())
-            self._init_pct_locked(base_step=k)
+            if self.strategy == "pct":
+                self._init_pct_locked(base_step=k)
+            elif self.strategy == "pct-sync":
+                self._init_pct_locked(base_step=self.sync_step)
+            else:
+                self._preferred_wakeup_tid = None
+                self._wakeup_skip_steps = 0
+                if self.seed > 0:
+                    self._init_pct_locked(base_step=self.sync_step)
 
     def _schedule_decision_locked(
         self,
@@ -2684,6 +2773,7 @@ class RewindScheduler:
         loc: str,
         res: str = "",
         wait_for_turn: bool = True,
+        is_sync: bool = True,
     ) -> None:
         if self._abort_requested or self._finished:
             raise RewindAbortError()
@@ -2693,15 +2783,21 @@ class RewindScheduler:
 
         self.current_step += 1
         step = self.current_step
+        if is_sync:
+            self.sync_step += 1
 
-        if not self._pct_initialized and self.strategy == "pct":
-            self._init_pct_locked(base_step=0)
+        if not self._pct_initialized:
+            if self.strategy in ("pct", "pct-sync"):
+                self._init_pct_locked(base_step=0)
+            elif self.strategy == "wakeup" and self.seed > 0:
+                self._init_pct_locked(base_step=0)
 
         if op != "selector.yield":
             caller.in_selector_yield = False
 
         if caller.state != "runnable":
             caller.consecutive_steps = 0
+            caller.consecutive_sync_steps = 0
             self._consecutive_time_polls = 0
 
         runnable = [t for t in sorted(self._threads.values(), key=lambda x: x.tid) if t.state == "runnable"]
@@ -2765,7 +2861,7 @@ class RewindScheduler:
                     ",".join(t.name for t in runnable),
                 )
         else:
-            chosen = self._select_thread_locked(step, runnable)
+            chosen = self._select_thread_locked(step, runnable, is_sync=is_sync)
 
         self.schedule_writer.write_decision(chosen.tid, actual_kind, clock_delta_ns)
 
@@ -2817,10 +2913,14 @@ class RewindScheduler:
             prev_t = self._threads.get(prev_active_tid)
             if prev_t is not None:
                 prev_t.consecutive_steps = 0
+                prev_t.consecutive_sync_steps = 0
         if chosen.tid == prev_active_tid:
             chosen.consecutive_steps += 1
+            if is_sync:
+                chosen.consecutive_sync_steps += 1
         else:
             chosen.consecutive_steps = 1
+            chosen.consecutive_sync_steps = 1 if is_sync else 0
         self._active_tid = chosen.tid
         self._last_step_wall_ns = _orig.orig_monotonic_ns()
 
@@ -2899,10 +2999,11 @@ class RewindScheduler:
         raise RewindAbortError()
 
     def _demote_pct_priority_locked(self, t: ManagedThread) -> None:
-        if self.strategy != "pct":
+        if self.strategy not in ("pct", "pct-sync", "wakeup"):
             return
         if not self._pct_initialized:
-            self._init_pct_locked(base_step=self.current_step)
+            base = self.sync_step if self.strategy in ("pct-sync", "wakeup") else self.current_step
+            self._init_pct_locked(base_step=base)
         min_band = min(
             (other.prio[0] for other in self._threads.values() if other.state != "finished"),
             default=0,
@@ -2913,11 +3014,103 @@ class RewindScheduler:
             self._pct_lowest_band -= 1
         t.prio = (self._pct_lowest_band, 0)
 
-    def _select_thread_locked(self, step: int, runnable: list[ManagedThread]) -> ManagedThread:
+    def _select_thread_locked(
+        self,
+        step: int,
+        runnable: list[ManagedThread],
+        *,
+        is_sync: bool = True,
+    ) -> ManagedThread:
         if self.strategy == "random":
             if len(runnable) == 1:
                 return runnable[0]
             return runnable[self._sched_rng.next_bound(len(runnable))]
+
+        if self.strategy == "wakeup":
+            if self._preferred_wakeup_tid is not None:
+                wake_t = next((t for t in runnable if t.tid == self._preferred_wakeup_tid), None)
+                if wake_t is None:
+                    self._preferred_wakeup_tid = None
+                    self._wakeup_skip_steps = 0
+                else:
+                    if self._wakeup_skip_steps > 0:
+                        active_t = (
+                            self._threads.get(self._active_tid)
+                            if self._active_tid is not None
+                            else None
+                        )
+                        if (
+                            active_t is not None
+                            and active_t.state == "runnable"
+                            and active_t.tid != wake_t.tid
+                        ):
+                            self._wakeup_skip_steps -= 1
+                            return active_t
+                        self._wakeup_skip_steps = 0
+                    if wake_t.consecutive_steps >= 64 and len(runnable) > 1:
+                        self._preferred_wakeup_tid = None
+                        self._demote_pct_priority_locked(wake_t)
+                        wake_t.consecutive_steps = 0
+                        wake_t.consecutive_sync_steps = 0
+                    else:
+                        return wake_t
+
+            if self.seed > 0 and is_sync:
+                while (
+                    self._pct_cursor < len(self._pct_change_points)
+                    and self._pct_change_points[self._pct_cursor] <= self.sync_step
+                ):
+                    t_top = max(runnable, key=lambda t: (t.prio, -t.tid))
+                    self._pct_lowest_band -= 1
+                    t_top.prio = (self._pct_lowest_band, 0)
+                    self._pct_cursor += 1
+
+            if self._active_tid is not None and len(runnable) > 1:
+                active_t = self._threads.get(self._active_tid)
+                if (
+                    active_t is not None
+                    and active_t.state == "runnable"
+                    and active_t.consecutive_steps >= 64
+                ):
+                    self._demote_pct_priority_locked(active_t)
+                    active_t.consecutive_steps = 0
+                    active_t.consecutive_sync_steps = 0
+
+            return max(runnable, key=lambda t: (t.prio, -t.tid))
+
+        if self.strategy == "pct-sync":
+            if is_sync:
+                while (
+                    self._pct_cursor < len(self._pct_change_points)
+                    and self._pct_change_points[self._pct_cursor] <= self.sync_step
+                ):
+                    t_top = max(runnable, key=lambda t: (t.prio, -t.tid))
+                    self._pct_lowest_band -= 1
+                    t_top.prio = (self._pct_lowest_band, 0)
+                    self._pct_cursor += 1
+
+                if self._active_tid is not None and len(runnable) > 1:
+                    active_t = self._threads.get(self._active_tid)
+                    if (
+                        active_t is not None
+                        and active_t.state == "runnable"
+                        and active_t.consecutive_sync_steps >= 64
+                    ):
+                        self._demote_pct_priority_locked(active_t)
+                        active_t.consecutive_steps = 0
+                        active_t.consecutive_sync_steps = 0
+            elif self._active_tid is not None and len(runnable) > 1:
+                active_t = self._threads.get(self._active_tid)
+                if (
+                    active_t is not None
+                    and active_t.state == "runnable"
+                    and active_t.consecutive_steps >= 2048
+                ):
+                    self._demote_pct_priority_locked(active_t)
+                    active_t.consecutive_steps = 0
+                    active_t.consecutive_sync_steps = 0
+
+            return max(runnable, key=lambda t: (t.prio, -t.tid))
 
         # PCT strategy (Section 2.7)
         while self._pct_cursor < len(self._pct_change_points) and self._pct_change_points[self._pct_cursor] == step:
@@ -2931,6 +3124,7 @@ class RewindScheduler:
             if active_t is not None and active_t.state == "runnable" and active_t.consecutive_steps >= 64:
                 self._demote_pct_priority_locked(active_t)
                 active_t.consecutive_steps = 0
+                active_t.consecutive_sync_steps = 0
 
         return max(runnable, key=lambda t: (t.prio, -t.tid))
 

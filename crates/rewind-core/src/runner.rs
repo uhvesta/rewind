@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
+pub use crate::fork_sweep::{execute_fork_sweep, ForkSweepConfig, ForkSweepResult};
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RunMode {
     Check,

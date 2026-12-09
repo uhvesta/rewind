@@ -1,34 +1,40 @@
 package dev.rewind.agent;
 
 import dev.rewind.rt.RewindScheduler;
-import dev.rewind.rt.SplitMix64;
 import dev.rewind.rt.StateSnapshot;
+import dev.rewind.testng.RewindTestNGListener;
 import org.testng.IConfigurationListener;
-import org.testng.IMethodInstance;
+import org.testng.IInvokedMethod;
+import org.testng.IInvokedMethodListener;
 import org.testng.IMethodInterceptor;
 import org.testng.ITestContext;
 import org.testng.ITestListener;
+import org.testng.ITestNGMethod;
 import org.testng.ITestResult;
 import org.testng.TestNG;
+import org.testng.annotations.Factory;
 import org.testng.annotations.Test;
 import org.testng.xml.XmlClass;
 import org.testng.xml.XmlInclude;
 import org.testng.xml.XmlSuite;
 import org.testng.xml.XmlTest;
+import org.testng.xml.internal.Parser;
 
+import java.io.FileNotFoundException;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
-import java.util.IdentityHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Executes TestNG targets (including @BeforeMethod/@AfterMethod, @BeforeClass/@AfterClass,
- * @Test, @Test(expectedExceptions=...), and single-method targeting) inside RewindRunner.
+ * @Factory, @DataProvider, @Test, @Test(expectedExceptions=...), XML suites, group filters,
+ * and single-method targeting) inside RewindRunner.
  */
 final class TestNGInvoker {
     private TestNGInvoker() {}
@@ -45,19 +51,17 @@ final class TestNGInvoker {
         if (methodName != null && !hasNamedMethod(clazz, methodName)) {
             throw new NoSuchMethodException("Method " + methodName + " not found on " + clazz.getName());
         }
-        if (testOrderSeed != null) {
-            RewindScheduler sched = RewindScheduler.current();
-            if (sched != null) {
-                sched.recordTestOrderShuffle(testOrderSeed);
-            }
-        }
 
         XmlSuite suite = new XmlSuite();
         suite.setName("rewind-testng-suite");
         suite.setParallel(XmlSuite.ParallelMode.NONE);
+        suite.setThreadCount(1);
+        suite.setDataProviderThreadCount(1);
 
         XmlTest test = new XmlTest(suite);
         test.setName("rewind-testng-test");
+        test.setParallel(XmlSuite.ParallelMode.NONE);
+        test.setThreadCount(1);
 
         XmlClass xmlClass = new XmlClass(clazz);
         if (methodName != null) {
@@ -66,24 +70,56 @@ final class TestNGInvoker {
         test.setXmlClasses(Collections.singletonList(xmlClass));
 
         TestNG testng = new TestNG();
+        testng.setXmlSuites(Collections.singletonList(suite));
+        return runTestNG(testng, testOrderSeed, checkStateLeak);
+    }
+
+    static boolean tryRunSuiteXml(String xmlPath, Long testOrderSeed, boolean checkStateLeak) throws Throwable {
+        if (xmlPath == null || xmlPath.isBlank()) {
+            throw new IllegalArgumentException("TestNG XML suite path must not be blank");
+        }
+        Path path = Path.of(xmlPath);
+        if (!Files.isRegularFile(path)) {
+            throw new FileNotFoundException("TestNG XML suite file not found: " + xmlPath);
+        }
+
+        List<XmlSuite> suites = new Parser(path.toString()).parseToList();
+        if (suites == null || suites.isEmpty()) {
+            return false;
+        }
+        for (XmlSuite suite : suites) {
+            forceSequentialSuite(suite);
+        }
+
+        TestNG testng = new TestNG();
+        testng.setXmlSuites(suites);
+        return runTestNG(testng, testOrderSeed, checkStateLeak);
+    }
+
+    private static boolean runTestNG(TestNG testng, Long testOrderSeed, boolean checkStateLeak) throws Throwable {
         testng.setUseDefaultListeners(false);
         testng.setVerbose(0);
-        testng.setXmlSuites(Collections.singletonList(suite));
+        testng.setParallel(XmlSuite.ParallelMode.NONE);
+        testng.setThreadCount(1);
+        testng.setDataProviderThreadCount(1);
+
+        String includedGroups = normalizeGroupList(System.getProperty("rewind.testngGroups"));
+        if (!includedGroups.isEmpty()) {
+            testng.setGroups(includedGroups);
+        }
+        String excludedGroups = normalizeGroupList(System.getProperty("rewind.testngExcludedGroups"));
+        if (!excludedGroups.isEmpty()) {
+            testng.setExcludedGroups(excludedGroups);
+        }
+
         if (testOrderSeed != null) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.recordTestOrderShuffle(testOrderSeed);
+            }
             final long seed = testOrderSeed;
-            testng.addListener((IMethodInterceptor) (methods, context) -> {
-                List<IMethodInstance> copy = new ArrayList<>(methods);
-                copy.sort(Comparator.comparing(m ->
-                        m.getMethod().getRealClass().getName() + "#" + m.getMethod().getMethodName()));
-                if (copy.size() > 1) {
-                    SplitMix64 rng = new SplitMix64(seed ^ 0x524557494E44544FL);
-                    for (int i = copy.size() - 1; i > 0; i--) {
-                        int j = rng.nextIntBound(i + 1);
-                        Collections.swap(copy, i, j);
-                    }
-                }
-                return copy;
-            });
+            testng.addListener((IMethodInterceptor) (methods, context) ->
+                    RewindTestNGListener.shuffleMethods(methods, seed));
         }
 
         AtomicInteger executedOrSkipped = new AtomicInteger(0);
@@ -100,14 +136,49 @@ final class TestNGInvoker {
         return executedOrSkipped.get() > 0;
     }
 
+    private static void forceSequentialSuite(XmlSuite suite) {
+        if (suite == null) {
+            return;
+        }
+        suite.setParallel(XmlSuite.ParallelMode.NONE);
+        suite.setThreadCount(1);
+        suite.setDataProviderThreadCount(1);
+        for (XmlTest xmlTest : suite.getTests()) {
+            xmlTest.setParallel(XmlSuite.ParallelMode.NONE);
+            xmlTest.setThreadCount(1);
+        }
+        for (XmlSuite child : suite.getChildSuites()) {
+            forceSequentialSuite(child);
+        }
+    }
+
+    private static String normalizeGroupList(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "";
+        }
+        List<String> parts = new ArrayList<>();
+        for (String part : raw.split(",")) {
+            String trimmed = part.trim();
+            if (!trimmed.isEmpty()) {
+                parts.add(trimmed);
+            }
+        }
+        return String.join(",", parts);
+    }
+
     private static boolean hasTestNGTests(Class<?> clazz) {
         Class<?> cur = clazz;
         while (cur != null && cur != Object.class) {
             if (cur.isAnnotationPresent(Test.class)) {
                 return true;
             }
+            for (Constructor<?> ctor : cur.getDeclaredConstructors()) {
+                if (ctor.isAnnotationPresent(Factory.class)) {
+                    return true;
+                }
+            }
             for (Method m : cur.getDeclaredMethods()) {
-                if (m.isAnnotationPresent(Test.class)) {
+                if (m.isAnnotationPresent(Test.class) || m.isAnnotationPresent(Factory.class)) {
                     return true;
                 }
             }
@@ -129,10 +200,24 @@ final class TestNGInvoker {
         return false;
     }
 
-    private static final class ResultCaptureListener implements ITestListener, IConfigurationListener {
+    private static final class PendingLeak {
+        final StateSnapshot baseline;
+        String testId;
+        int expectedAfterMethods;
+        boolean testInvoked;
+        boolean hadFailure;
+
+        PendingLeak(StateSnapshot baseline) {
+            this.baseline = baseline;
+        }
+    }
+
+    private static final class ResultCaptureListener
+            implements ITestListener, IConfigurationListener, IInvokedMethodListener {
         private final AtomicInteger executedOrSkipped;
         private final AtomicReference<Throwable> firstFailure;
-        private final Map<ITestResult, StateSnapshot> snapshots;
+        private final boolean checkStateLeak;
+        private final ThreadLocal<PendingLeak> pendingLeak = new ThreadLocal<>();
 
         ResultCaptureListener(
                 AtomicInteger executedOrSkipped,
@@ -140,77 +225,159 @@ final class TestNGInvoker {
                 boolean checkStateLeak) {
             this.executedOrSkipped = executedOrSkipped;
             this.firstFailure = firstFailure;
-            this.snapshots = checkStateLeak ? Collections.synchronizedMap(new IdentityHashMap<>()) : null;
+            this.checkStateLeak = checkStateLeak;
         }
 
         @Override
-        public void onTestStart(ITestResult result) {
-            if (snapshots != null) {
-                snapshots.put(result, StateSnapshot.capture());
+        public void beforeInvocation(IInvokedMethod method, ITestResult testResult) {
+            if (!checkStateLeak || method == null || testResult == null) {
+                return;
+            }
+            ITestNGMethod tm = method.getTestMethod();
+            if (tm.isBeforeMethodConfiguration()) {
+                PendingLeak existing = pendingLeak.get();
+                if (existing != null) {
+                    if (existing.testInvoked) {
+                        finalizeLeak(existing, null);
+                    }
+                    pendingLeak.remove();
+                }
+                pendingLeak.set(new PendingLeak(StateSnapshot.capture()));
+                return;
+            }
+            if (method.isTestMethod()) {
+                PendingLeak current = pendingLeak.get();
+                if (current != null && (current.testInvoked || current.hadFailure)) {
+                    if (current.testInvoked) {
+                        finalizeLeak(current, null);
+                    }
+                    pendingLeak.remove();
+                    current = null;
+                }
+                if (current == null) {
+                    current = new PendingLeak(StateSnapshot.capture());
+                    pendingLeak.set(current);
+                }
+                String className = (testResult.getTestClass() != null && testResult.getTestClass().getName() != null)
+                        ? testResult.getTestClass().getName()
+                        : tm.getRealClass().getName();
+                current.testId = className + "#" + tm.getMethodName();
+                current.expectedAfterMethods = RewindTestNGListener.countApplicableAfterMethods(
+                        testResult.getTestClass(), tm);
+                current.testInvoked = true;
+            }
+        }
+
+        @Override
+        public void afterInvocation(IInvokedMethod method, ITestResult testResult) {
+            if (!checkStateLeak || method == null || testResult == null) {
+                return;
+            }
+            PendingLeak current = pendingLeak.get();
+            if (current == null) {
+                return;
+            }
+            ITestNGMethod tm = method.getTestMethod();
+            boolean failed = testResult.getStatus() == ITestResult.FAILURE || testResult.getThrowable() != null;
+            if (failed) {
+                current.hadFailure = true;
+            }
+
+            if (tm.isBeforeMethodConfiguration()) {
+                return;
+            }
+            if (method.isTestMethod()) {
+                if (current.expectedAfterMethods == 0) {
+                    finalizeLeak(current, testResult);
+                    pendingLeak.remove();
+                }
+                return;
+            }
+            if (tm.isAfterMethodConfiguration()) {
+                current.expectedAfterMethods--;
+                if (current.expectedAfterMethods <= 0) {
+                    finalizeLeak(current, testResult);
+                    pendingLeak.remove();
+                }
             }
         }
 
         @Override
         public void onTestSuccess(ITestResult result) {
             executedOrSkipped.incrementAndGet();
-            checkLeak(result, false);
         }
 
         @Override
         public void onTestFailure(ITestResult result) {
             executedOrSkipped.incrementAndGet();
+            PendingLeak current = pendingLeak.get();
+            if (current != null) {
+                current.hadFailure = true;
+            }
             recordFailure(result, "Test failed: " + result.getName());
-            checkLeak(result, true);
         }
 
         @Override
         public void onTestSkipped(ITestResult result) {
-            if (snapshots != null) {
-                snapshots.remove(result);
-            }
             executedOrSkipped.incrementAndGet();
         }
 
         @Override
         public void onTestFailedButWithinSuccessPercentage(ITestResult result) {
             executedOrSkipped.incrementAndGet();
-            checkLeak(result, false);
         }
 
         @Override
         public void onTestFailedWithTimeout(ITestResult result) {
             executedOrSkipped.incrementAndGet();
+            PendingLeak current = pendingLeak.get();
+            if (current != null) {
+                current.hadFailure = true;
+            }
             recordFailure(result, "Test timed out: " + result.getName());
-            checkLeak(result, true);
         }
 
         @Override
         public void onConfigurationFailure(ITestResult itr) {
+            PendingLeak current = pendingLeak.get();
+            if (current != null) {
+                current.hadFailure = true;
+            }
             recordFailure(itr, "Configuration failed: " + itr.getName());
         }
 
         @Override
         public void onFinish(ITestContext context) {
+            if (checkStateLeak) {
+                PendingLeak current = pendingLeak.get();
+                if (current != null) {
+                    if (current.testInvoked) {
+                        finalizeLeak(current, null);
+                    }
+                    pendingLeak.remove();
+                }
+            }
         }
 
-        private void checkLeak(ITestResult result, boolean alreadyFailed) {
-            if (snapshots == null) {
+        private void finalizeLeak(PendingLeak state, ITestResult resultToMark) {
+            if (state == null || state.baseline == null) {
                 return;
             }
-            StateSnapshot before = snapshots.remove(result);
-            if (before == null) {
+            String diff = state.baseline.diff(StateSnapshot.capture());
+            if (diff == null) {
                 return;
             }
-            String diff = before.diff(StateSnapshot.capture());
-            if (diff != null) {
-                String testId = result.getTestClass().getName() + "#" + result.getName();
-                RewindScheduler sched = RewindScheduler.current();
-                if (sched != null) {
-                    sched.recordStateLeak(testId, diff);
-                }
-                if (!alreadyFailed) {
-                    firstFailure.compareAndSet(null, new AssertionError(
-                            "State leak detected after " + testId + ": " + diff));
+            String testId = state.testId != null ? state.testId : "unknown";
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.recordStateLeak(testId, diff);
+            }
+            if (!state.hadFailure) {
+                AssertionError err = new AssertionError("State leak detected after " + testId + ": " + diff);
+                firstFailure.compareAndSet(null, err);
+                if (resultToMark != null) {
+                    resultToMark.setStatus(ITestResult.FAILURE);
+                    resultToMark.setThrowable(err);
                 }
             }
         }

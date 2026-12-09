@@ -87,7 +87,9 @@ if (gradle.parent == null) {
                         val autoSeed = parseStrictBool(providers.gradleProperty("rewind.autoSeed").orNull) ?: defaultAutoSeed
                         val seed = providers.gradleProperty("rewind.seed").orNull?.takeIf { it.isNotBlank() }
                             ?: if (autoSeed) java.util.concurrent.ThreadLocalRandom.current().nextLong(0L, Long.MAX_VALUE).toString() else "0"
+                        val seeds = providers.gradleProperty("rewind.seeds").orNull?.trim()?.takeIf { it.isNotEmpty() } ?: "1"
 
+                        val agentFileObj = file(agentJar)
                         tasks.withType(org.gradle.api.tasks.testing.Test::class.java).configureEach {
                             val testTask = this
                             if (!reuseForks) {
@@ -102,16 +104,36 @@ if (gradle.parent == null) {
                                 systemProperty("junit.jupiter.execution.parallel.enabled", "false")
                             }
                             jvmArgs(
-                                "-javaagent:${file(agentJar).absolutePath}",
+                                "-javaagent:${agentFileObj.absolutePath}",
                                 "-Djunit.jupiter.extensions.autodetection.enabled=true",
                                 "-Djunit.jupiter.execution.parallel.enabled=false",
                                 "-Drewind.active=true",
                                 "-Drewind.strategy=${providers.gradleProperty("rewind.strategy").orNull ?: "pct"}",
                                 "-Drewind.seed=$seed",
+                                "-Drewind.seeds=$seeds",
                                 "-Drewind.depth=${providers.gradleProperty("rewind.depth").orNull ?: "3"}",
                                 "-Drewind.granularity=$granularity",
                                 "-Drewind.recordEvents=$recordEvents"
                             )
+                            val optionalForwardedProps = listOf(
+                                "rewind.testOrderSeed",
+                                "rewind.clockChaos",
+                                "rewind.clockEpochPreset",
+                                "rewind.listdirShuffle",
+                                "rewind.hermeticFs",
+                                "rewind.failOnUnhermeticFs",
+                                "rewind.gcChaos",
+                                "rewind.checkStateLeak",
+                                "rewind.detectSubprocess",
+                                "rewind.testngGroups",
+                                "rewind.testngExcludedGroups"
+                            )
+                            for (propName in optionalForwardedProps) {
+                                val value = providers.gradleProperty(propName).orNull?.trim()?.takeIf { it.isNotEmpty() }
+                                if (value != null) {
+                                    jvmArgs("-D$propName=$value")
+                                }
+                            }
                             if (autoSeed) {
                                 addTestListener(object : org.gradle.api.tasks.testing.TestListener {
                                     override fun beforeSuite(suite: org.gradle.api.tasks.testing.TestDescriptor) {}
@@ -128,6 +150,24 @@ if (gradle.parent == null) {
                                         }
                                     }
                                 })
+                            }
+                        }
+                        afterEvaluate {
+                            tasks.withType(org.gradle.api.tasks.testing.Test::class.java).configureEach {
+                                val opts = options
+                                if (opts is org.gradle.api.tasks.testing.testng.TestNGOptions) {
+                                    if (!opts.listeners.contains("dev.rewind.testng.RewindTestNGListener")) {
+                                        opts.listeners.add("dev.rewind.testng.RewindTestNGListener")
+                                    }
+                                    opts.parallel = "none"
+                                    opts.threadCount = 1
+                                    val testCp = classpath
+                                    if (testCp is org.gradle.api.file.ConfigurableFileCollection) {
+                                        testCp.from(agentFileObj)
+                                    } else {
+                                        classpath = testCp + files(agentFileObj)
+                                    }
+                                }
                             }
                         }
                     }

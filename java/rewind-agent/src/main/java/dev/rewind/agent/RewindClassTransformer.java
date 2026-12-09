@@ -104,6 +104,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             "dev/rewind/rt/",
             "dev/rewind/agent/",
             "dev/rewind/junit/",
+            "dev/rewind/testng/",
             "dev/rewind/shaded/",
             "dev/rewind/gradle/",
             "java/",

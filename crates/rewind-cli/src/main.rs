@@ -9,9 +9,10 @@ use bisect_diff::{
 use clap::{Parser, Subcommand};
 use commands::{
     handle_check_build, handle_check_unified, handle_diagnose, handle_events_unified,
-    handle_fork_unified, handle_jvm_namespace, handle_ls_unified, handle_py_namespace,
-    handle_replay_unified, handle_where, CheckBuildArgs, DiagnoseArgs, JvmNamespaceArgs,
-    PyNamespaceArgs, UnifiedCheckArgs, UnifiedForkArgs, UnifiedReplayArgs, WhereArgs,
+    handle_fork_sweep_unified, handle_fork_unified, handle_jvm_namespace, handle_ls_unified,
+    handle_py_namespace, handle_replay_unified, handle_where, CheckBuildArgs, DiagnoseArgs,
+    JvmNamespaceArgs, PyNamespaceArgs, UnifiedCheckArgs, UnifiedForkArgs, UnifiedForkSweepArgs,
+    UnifiedReplayArgs, WhereArgs,
 };
 use rewind_cli_common::cli::{EventsArgs, LsArgs};
 use skills::{
@@ -25,10 +26,11 @@ const TOP_LEVEL_AFTER_HELP: &str = "\
   2. check         Search deterministic schedules for a bug   (`rewind check -- <target>`)
   3. where         Inspect threads/locks/sleep at decidingStep (`rewind where <run_id>`)
   4. replay/fork   Verify SHA-256 eventHash or branch schedule (`rewind replay` / `rewind fork`)
+     fork-sweep    Sweep fork points across `[from, to]`      (`rewind fork-sweep <run_id> --from A --to B`)
 
 Explicit Runtime Namespaces:
-  rewind jvm <check|replay|fork|where|events|ls> ...
-  rewind py  <check|replay|fork|where|events|ls> ...
+  rewind jvm <check|replay|fork|fork-sweep|where|events|ls> ...
+  rewind py  <check|replay|fork|fork-sweep|where|events|ls> ...
 
 Gradle, Order Bisection & Artifact Diffs:
   rewind check-build -- <tasks...>            Detect flaky Gradle task-order dependencies
@@ -59,7 +61,7 @@ Examples:
   rewind diagnose --dir examples/jvm-gradle-project --json")]
     Diagnose(DiagnoseArgs),
 
-    /// Search deterministic schedules (`pct`/`random`) and localize decidingStep.
+    /// Search deterministic schedules (`pct`/`random`/`wakeup`/`pct-sync`) and localize decidingStep.
     #[command(after_help = "\
 Examples:
   rewind check --seeds 50 -- tests/test_counter.py::test_counter_buggy
@@ -93,6 +95,13 @@ Examples:
   rewind fork a1b2c3d4 14 --seed 1
   rewind fork a1b2c3d4 --from 14 --seed 2")]
     Fork(UnifiedForkArgs),
+
+    /// Sweep fork steps across `[from, to]` to surface suffix failures.
+    #[command(after_help = "\
+Examples:
+  rewind fork-sweep a1b2c3d4 --from 10 --to 30
+  rewind fork-sweep a1b2c3d4 --from 10 --to 30 --stride 2 --seeds 3 --strategy pct-sync --keep-going")]
+    ForkSweep(UnifiedForkSweepArgs),
 
     /// Run Level 2 Gradle task-order shuffling and pinpoint conflicting task pairs.
     #[command(after_help = "\
@@ -172,6 +181,7 @@ fn dispatch(cli: RewindUnifiedCli) -> anyhow::Result<i32> {
         RewindCommand::Events(args) => handle_events_unified(&args),
         RewindCommand::Replay(args) => handle_replay_unified(&args),
         RewindCommand::Fork(args) => handle_fork_unified(&args),
+        RewindCommand::ForkSweep(args) => handle_fork_sweep_unified(&args),
         RewindCommand::CheckBuild(args) => handle_check_build(&args),
         RewindCommand::BisectOrder(args) => handle_bisect_order(&args),
         RewindCommand::DiffArtifacts(args) => handle_diff_artifacts(&args),
@@ -308,5 +318,29 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(p8.command, RewindCommand::DiffArtifacts(_)));
+
+        let p9 = RewindUnifiedCli::try_parse_from([
+            "rewind",
+            "fork-sweep",
+            "a1b2c3d4",
+            "--from",
+            "10",
+            "--to",
+            "30",
+            "--stride",
+            "2",
+            "--seeds",
+            "3",
+            "--seed",
+            "5",
+            "--strategy",
+            "pct-sync",
+            "--keep-going",
+            "--jobs",
+            "2",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(p9.command, RewindCommand::ForkSweep(_)));
     }
 }

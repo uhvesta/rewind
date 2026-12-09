@@ -9,6 +9,7 @@ from typing import Any, Callable, TypeVar, overload
 
 from .patch import install_patches
 from .prng import SplitMix64
+from .protocol import VALID_STRATEGIES
 from .runtime import RewindSession, RewindUnsupportedPythonError, ensure_supported_python
 
 F = TypeVar("F", bound=Callable[..., Any])
@@ -67,10 +68,15 @@ def check(
     detect_subprocess: bool = False,
 ) -> Any:
     """Decorator/marker configuring deterministic rewind exploration for a test function."""
+    norm_strategy = str(strategy or "pct").strip().lower() or "pct"
+    if norm_strategy not in VALID_STRATEGIES:
+        raise ValueError(
+            f"Unsupported strategy {norm_strategy!r}; expected one of {', '.join(VALID_STRATEGIES)}"
+        )
     cfg = {
         "seeds": seeds,
         "seed": seed,
-        "strategy": strategy,
+        "strategy": norm_strategy,
         "depth": depth,
         "max_steps": max_steps,
         "timeout_virtual_ns": timeout_virtual_ns,

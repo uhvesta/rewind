@@ -43,7 +43,7 @@ public final class RewindExtension implements
         SessionConfig cfg = new SessionConfig();
         cfg.mode = Mode.RUN;
         String strat = System.getProperty("rewind.strategy", System.getenv().getOrDefault("REWIND_STRATEGY", "pct"));
-        cfg.strategy = "random".equalsIgnoreCase(strat) ? Strategy.RANDOM : Strategy.PCT;
+        cfg.strategy = Strategy.parse(strat);
         cfg.seed = Long.parseUnsignedLong(System.getProperty("rewind.seed", System.getenv().getOrDefault("REWIND_SEED", "0")));
         cfg.depth = Integer.parseInt(System.getProperty("rewind.depth", System.getenv().getOrDefault("REWIND_DEPTH", "3")));
         cfg.maxSteps = Long.parseLong(System.getProperty("rewind.maxSteps", "100000"));

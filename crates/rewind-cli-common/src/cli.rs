@@ -7,6 +7,10 @@ use std::path::PathBuf;
 pub enum CliStrategy {
     Pct,
     Random,
+    #[value(name = "wakeup")]
+    Wakeup,
+    #[value(name = "pct-sync", alias = "pct_sync")]
+    PctSync,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -29,6 +33,8 @@ impl From<CliStrategy> for StrategyKind {
         match v {
             CliStrategy::Pct => StrategyKind::Pct,
             CliStrategy::Random => StrategyKind::Random,
+            CliStrategy::Wakeup => StrategyKind::Wakeup,
+            CliStrategy::PctSync => StrategyKind::PctSync,
         }
     }
 }
@@ -194,6 +200,8 @@ pub enum CliCommand {
     Replay(ReplayArgs),
     /// Replay a recorded run up to a step, then explore a new schedule from there.
     Fork(ForkArgs),
+    /// Sweep fork steps across `[from, to]` to surface suffix failures.
+    ForkSweep(ForkSweepArgs),
     /// Inspect canonical events recorded for a run.
     Events(EventsArgs),
     /// List recorded runs in the store.
@@ -256,7 +264,7 @@ pub struct CheckArgs {
     #[command(flatten)]
     pub perturbations: PerturbationArgs,
 
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "TARGET")]
+    #[arg(trailing_var_arg = true, value_name = "TARGET")]
     pub target: Vec<String>,
 }
 
@@ -334,6 +342,76 @@ impl ForkArgs {
             (None, None) => bail!("fork requires <STEP> or --from <STEP>"),
         }
     }
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct ForkSweepArgs {
+    /// Parent run ID or unique prefix (>= 4 chars).
+    pub run_id: String,
+
+    /// Start of fork-step window (inclusive).
+    #[arg(long = "from", value_name = "STEP")]
+    pub from: u64,
+
+    /// End of fork-step window (inclusive, clamped to parent run steps).
+    #[arg(long = "to", value_name = "STEP")]
+    pub to: u64,
+
+    /// Step stride across `[from, to]` (must be >= 1).
+    #[arg(long, default_value_t = 1, value_name = "K")]
+    pub stride: u64,
+
+    /// Number of seeds to run at each fork step.
+    #[arg(long, default_value_t = 1, value_name = "N")]
+    pub seeds: u64,
+
+    /// Starting seed for each fork step.
+    #[arg(long, default_value_t = 0, value_name = "S")]
+    pub seed: u64,
+
+    /// Scheduling strategy (`wakeup`, `pct`, `pct-sync`, or `random`).
+    #[arg(long, value_enum, default_value_t = CliStrategy::Wakeup)]
+    pub strategy: CliStrategy,
+
+    /// Continue sweeping remaining steps/seeds even after a failure is found.
+    #[arg(long)]
+    pub keep_going: bool,
+
+    /// Parallel worker job count.
+    #[arg(long, value_name = "N")]
+    pub jobs: Option<usize>,
+
+    /// Override PCT preemption depth bound (defaults to parent run's depth).
+    #[arg(long, value_name = "U32")]
+    pub depth: Option<u32>,
+
+    /// Override maximum steps (defaults to parent run's maxSteps).
+    #[arg(long, value_name = "U64")]
+    pub max_steps: Option<u64>,
+
+    /// Override virtual timeout (defaults to parent run's timeoutVirtualNs).
+    #[arg(long, value_name = "DUR")]
+    pub timeout_virtual: Option<String>,
+
+    /// Override instrumentation granularity (`full` or `sync`).
+    #[arg(long, value_enum)]
+    pub granularity: Option<CliGranularity>,
+
+    /// Retain passing ephemeral fork runs in the store.
+    #[arg(long)]
+    pub keep_passing: bool,
+
+    /// Write debug schedule.txt artifacts.
+    #[arg(long)]
+    pub debug: bool,
+
+    /// Override run store directory.
+    #[arg(long, value_name = "PATH")]
+    pub store: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -639,6 +717,137 @@ mod tests {
                 assert_eq!(c.perturbations.clock_epoch, Some(CliClockEpoch::LeapDay));
             }
             _ => panic!("expected check"),
+        }
+    }
+
+    #[test]
+    fn check_rejects_unknown_flags_before_separator_and_forwards_args_after_separator() {
+        let err = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--definitely-unknown-flag",
+            "SampleTest",
+        ]);
+        assert!(
+            err.is_err(),
+            "unknown flag before `--` must be rejected instead of swallowed as target"
+        );
+
+        let cli = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--seeds",
+            "50",
+            "--",
+            "org.testng.TestNG",
+            "-testclass",
+            "com.example.MyTest",
+            "suite.xml",
+        ])
+        .unwrap();
+        match cli.command {
+            CliCommand::Check(c) => {
+                assert_eq!(c.seeds, 50);
+                assert_eq!(
+                    c.target,
+                    vec![
+                        "org.testng.TestNG",
+                        "-testclass",
+                        "com.example.MyTest",
+                        "suite.xml",
+                    ]
+                );
+            }
+            _ => panic!("expected check"),
+        }
+    }
+
+    #[test]
+    fn check_and_fork_parse_wakeup_and_pct_sync_strategies() {
+        let cli_wakeup = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--strategy",
+            "wakeup",
+            "--",
+            "SampleTest",
+        ])
+        .unwrap();
+        match cli_wakeup.command {
+            CliCommand::Check(c) => {
+                assert_eq!(c.strategy, CliStrategy::Wakeup);
+                assert_eq!(StrategyKind::from(c.strategy), StrategyKind::Wakeup);
+            }
+            _ => panic!("expected check"),
+        }
+
+        let cli_pct_sync = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindpy",
+            "check",
+            "--strategy",
+            "pct-sync",
+            "--",
+            "tests/test_a.py::test_fn",
+        ])
+        .unwrap();
+        match cli_pct_sync.command {
+            CliCommand::Check(c) => {
+                assert_eq!(c.strategy, CliStrategy::PctSync);
+                assert_eq!(StrategyKind::from(c.strategy), StrategyKind::PctSync);
+            }
+            _ => panic!("expected check"),
+        }
+
+        let cli_pct_sync_alias = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindpy",
+            "fork",
+            "abcd1234",
+            "10",
+            "--strategy",
+            "pct_sync",
+        ])
+        .unwrap();
+        match cli_pct_sync_alias.command {
+            CliCommand::Fork(f) => assert_eq!(f.strategy, Some(CliStrategy::PctSync)),
+            _ => panic!("expected fork"),
+        }
+
+        let cli_sweep = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "fork-sweep",
+            "abcd1234",
+            "--from",
+            "5",
+            "--to",
+            "25",
+            "--stride",
+            "2",
+            "--seeds",
+            "3",
+            "--seed",
+            "10",
+            "--strategy",
+            "pct-sync",
+            "--keep-going",
+            "--jobs",
+            "4",
+            "--json",
+        ])
+        .unwrap();
+        match cli_sweep.command {
+            CliCommand::ForkSweep(fs) => {
+                assert_eq!(fs.run_id, "abcd1234");
+                assert_eq!(fs.from, 5);
+                assert_eq!(fs.to, 25);
+                assert_eq!(fs.stride, 2);
+                assert_eq!(fs.seeds, 3);
+                assert_eq!(fs.seed, 10);
+                assert_eq!(fs.strategy, CliStrategy::PctSync);
+                assert!(fs.keep_going);
+                assert_eq!(fs.jobs, Some(4));
+                assert!(fs.json);
+            }
+            _ => panic!("expected fork-sweep"),
         }
     }
 }

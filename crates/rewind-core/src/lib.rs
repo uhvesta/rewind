@@ -2,6 +2,7 @@ pub mod analysis;
 pub mod artifact_diff;
 pub mod bisect;
 pub mod events;
+pub mod fork_sweep;
 pub mod gradle;
 pub mod hash;
 pub mod pct;

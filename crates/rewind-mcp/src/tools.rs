@@ -56,9 +56,9 @@ pub fn tool_definitions() -> Value {
                     },
                     "strategy": {
                         "type": "string",
-                        "enum": ["pct", "random"],
+                        "enum": ["pct", "random", "wakeup", "pct-sync"],
                         "default": "pct",
-                        "description": "Scheduling strategy (`pct` or `random`)."
+                        "description": "Scheduling strategy (`pct`, `random`, `wakeup`, or `pct-sync`)."
                     },
                     "depth": {
                         "type": "integer",
@@ -212,8 +212,8 @@ pub fn tool_definitions() -> Value {
                     },
                     "strategy": {
                         "type": "string",
-                        "enum": ["pct", "random"],
-                        "description": "Scheduling strategy for the forked suffix."
+                        "enum": ["pct", "random", "wakeup", "pct-sync"],
+                        "description": "Scheduling strategy for the forked suffix (`pct`, `random`, `wakeup`, or `pct-sync`)."
                     },
                     "working_dir": {
                         "type": "string",
@@ -1041,8 +1041,10 @@ fn run_rewind_ls(p: LsParams) -> Result<Value> {
 
 fn validate_strategy(s: &str) -> Result<()> {
     match s {
-        "pct" | "random" => Ok(()),
-        other => bail!("unsupported strategy '{other}' (expected 'pct' or 'random')"),
+        "pct" | "random" | "wakeup" | "pct-sync" => Ok(()),
+        other => bail!(
+            "unsupported strategy '{other}' (expected 'pct', 'random', 'wakeup', or 'pct-sync')"
+        ),
     }
 }
 
@@ -1294,5 +1296,34 @@ mod tests {
                 "tests/test_p.py::test_fn",
             ]
         );
+    }
+
+    #[test]
+    fn check_and_fork_schemas_and_validators_support_wakeup_and_pct_sync() {
+        let defs = tool_definitions();
+        let tools = defs.as_array().unwrap();
+        for tool_name in ["rewind_check", "rewind_fork"] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == tool_name)
+                .unwrap_or_else(|| panic!("missing tool {tool_name}"));
+            assert_eq!(
+                tool["inputSchema"]["properties"]["strategy"]["enum"],
+                json!(["pct", "random", "wakeup", "pct-sync"]),
+                "unexpected enum on {tool_name}"
+            );
+        }
+
+        for strat in ["pct", "random", "wakeup", "pct-sync"] {
+            assert!(validate_strategy(strat).is_ok(), "strategy {strat}");
+            let params: CheckParams = parse_params(json!({
+                "target": "tests/test_p.py::test_fn",
+                "strategy": strat
+            }))
+            .unwrap_or_else(|_| unreachable!());
+            let args = build_check_args(RuntimeKind::Python, params).unwrap();
+            assert!(args.windows(2).any(|w| w == ["--strategy", strat]));
+        }
+        assert!(validate_strategy("bogus").is_err());
     }
 }

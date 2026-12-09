@@ -2314,4 +2314,283 @@ class RewindPluginTest {
         val captured = argsFile.readLines()
         assertTrue(captured.contains("sample.KmpWithJavaTest"), "Expected KmpWithJavaTest in $captured")
     }
+
+    @Test
+    fun `useTestNG auto-wires RewindTestNGListener, forces sequential execution, and writes run artifacts`(
+        @TempDir projectDir: File
+    ) {
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"testng-project\"\n")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            import org.gradle.api.tasks.testing.testng.TestNGOptions
+
+            plugins {
+                java
+                id("dev.rewind.jvm")
+            }
+            repositories {
+                mavenCentral()
+            }
+            dependencies {
+                testImplementation("org.testng:testng:7.10.2")
+            }
+            tasks.test {
+                useTestNG {
+                    parallel = "methods"
+                    threadCount = 4
+                }
+            }
+            tasks.register("inspectTestNGConfig") {
+                val listenersProp = tasks.test.map { (it.options as TestNGOptions).listeners.toList() }
+                val parallelProp = tasks.test.map { (it.options as TestNGOptions).parallel }
+                val threadCountProp = tasks.test.map { (it.options as TestNGOptions).threadCount }
+                val jvmArgsProp = tasks.test.map { it.allJvmArgs.joinToString("|") }
+                doLast {
+                    println("TESTNG_LISTENERS=" + listenersProp.get())
+                    println("TESTNG_PARALLEL=" + parallelProp.get())
+                    println("TESTNG_THREAD_COUNT=" + threadCountProp.get())
+                    println("TESTNG_JVM_ARGS=" + jvmArgsProp.get())
+                }
+            }
+            """.trimIndent()
+        )
+        File(projectDir, "src/test/java/sample/ConcurrentTestNGTest.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package sample;
+
+                import org.testng.annotations.Test;
+                import java.util.concurrent.atomic.AtomicInteger;
+                import java.util.concurrent.locks.ReentrantLock;
+                import static org.testng.Assert.assertEquals;
+
+                public class ConcurrentTestNGTest {
+                    @Test(groups = "core")
+                    public void deterministicWork() throws InterruptedException {
+                        AtomicInteger total = new AtomicInteger(0);
+                        ReentrantLock lock = new ReentrantLock();
+                        Thread t1 = new Thread(() -> {
+                            lock.lock();
+                            try {
+                                total.addAndGet(15);
+                            } finally {
+                                lock.unlock();
+                            }
+                        });
+                        Thread t2 = new Thread(() -> {
+                            lock.lock();
+                            try {
+                                total.addAndGet(27);
+                            } finally {
+                                lock.unlock();
+                            }
+                        });
+                        t1.start();
+                        t2.start();
+                        t1.join();
+                        t2.join();
+                        assertEquals(total.get(), 42);
+                    }
+                }
+                """.trimIndent()
+            )
+        }
+
+        val result = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                "inspectTestNGConfig",
+                "test",
+                "-Prewind.enabled=true",
+                "-Prewind.seed=42",
+                "-Prewind.testOrderSeed=7",
+                "-Prewind.testngGroups=core",
+                "-Prewind.checkStateLeak=true"
+            )
+            .build()
+
+        assertTrue(result.output.contains("TESTNG_LISTENERS=[dev.rewind.testng.RewindTestNGListener]"), result.output)
+        assertTrue(result.output.contains("TESTNG_PARALLEL=none"), result.output)
+        assertTrue(result.output.contains("TESTNG_THREAD_COUNT=1"), result.output)
+        assertTrue(result.output.contains("-Drewind.seeds=1"), result.output)
+        assertTrue(result.output.contains("-Drewind.testOrderSeed=7"), result.output)
+        assertTrue(result.output.contains("-Drewind.testngGroups=core"), result.output)
+        assertTrue(result.output.contains("-Drewind.checkStateLeak=true"), result.output)
+
+        val runDir = File(projectDir, "build/reports/rewind/runs/sample.ConcurrentTestNGTest_deterministicWork_seed42")
+        val eventsFile = File(runDir, "events.jsonl")
+        val schedFile = File(runDir, "schedule.bin")
+        assertTrue(eventsFile.isFile && eventsFile.length() > 0L, "Expected non-empty events.jsonl at $eventsFile")
+        assertTrue(schedFile.isFile && schedFile.length() > 0L, "Expected non-empty schedule.bin at $schedFile")
+
+        val reportHtml = File(projectDir, "build/reports/rewind/index.html")
+        assertTrue(reportHtml.isFile, "Expected report HTML at $reportHtml")
+        val html = reportHtml.readText()
+        assertTrue(html.contains("sample.ConcurrentTestNGTest#deterministicWork"), html)
+    }
+
+    @Test
+    fun `useTestNG with -Prewind seeds explores multiple schedules and catches race`(@TempDir projectDir: File) {
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"testng-multiseed\"\n")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+                id("dev.rewind.jvm")
+            }
+            repositories {
+                mavenCentral()
+            }
+            dependencies {
+                testImplementation("org.testng:testng:7.10.2")
+            }
+            tasks.test {
+                useTestNG()
+                testLogging {
+                    showStandardStreams = true
+                }
+                providers.gradleProperty("assertOrderAB").orNull?.let {
+                    systemProperty("assertOrderAB", it)
+                }
+            }
+            """.trimIndent()
+        )
+        File(projectDir, "src/test/java/sample/RacyTestNGTest.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package sample;
+
+                import org.testng.annotations.Test;
+                import static org.testng.Assert.assertEquals;
+
+                public class RacyTestNGTest {
+                    private static StringBuilder shared;
+
+                    @Test
+                    public void observeOrder() throws InterruptedException {
+                        shared = new StringBuilder();
+                        Thread t1 = new Thread(() -> {
+                            Thread.yield();
+                            synchronized (RacyTestNGTest.class) {
+                                shared.append("A");
+                            }
+                        });
+                        Thread t2 = new Thread(() -> {
+                            Thread.yield();
+                            synchronized (RacyTestNGTest.class) {
+                                shared.append("B");
+                            }
+                        });
+                        t1.start();
+                        t2.start();
+                        t1.join();
+                        t2.join();
+                        if ("true".equals(System.getProperty("assertOrderAB"))) {
+                            assertEquals(shared.toString(), "AB");
+                        }
+                    }
+                }
+                """.trimIndent()
+            )
+        }
+
+        // 1) Passing run with -Prewind.seeds=5 creates all 5 seed run directories
+        val passResult = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                "test",
+                "-Prewind.enabled=true",
+                "-Prewind.seed=42",
+                "-Prewind.seeds=5",
+                "-Prewind.strategy=random"
+            )
+            .build()
+
+        for (i in 0 until 5) {
+            val seedDir = File(projectDir, "build/reports/rewind/runs/sample.RacyTestNGTest_observeOrder_seed${42 + i}")
+            assertTrue(File(seedDir, "events.jsonl").isFile, "Missing events.jsonl for seed ${42 + i}\n${passResult.output}")
+            assertTrue(File(seedDir, "schedule.bin").isFile, "Missing schedule.bin for seed ${42 + i}\n${passResult.output}")
+        }
+
+        // 2) Racy assertion fails under -Prewind.seeds=16
+        val failResult = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                "test",
+                "-PassertOrderAB=true",
+                "-Prewind.enabled=true",
+                "-Prewind.seed=42",
+                "-Prewind.seeds=16",
+                "-Prewind.strategy=random"
+            )
+            .buildAndFail()
+
+        assertTrue(failResult.output.contains("[rewind] FAIL sample.RacyTestNGTest#observeOrder"), failResult.output)
+    }
+
+    @Test
+    fun `init script fallback configures TestNGOptions when plugin jar is absent`(@TempDir tempDir: File) {
+        val initScriptText = checkNotNull(
+            javaClass.classLoader.getResource("rewind-init.gradle.kts")
+        ) { "rewind-init.gradle.kts resource missing" }.readText()
+        val fallbackInitFile = File(tempDir, "rewind-init-fallback.gradle.kts").apply {
+            writeText(
+                initScriptText.replace(
+                    "\"dev.rewind.gradle.RewindPlugin\"",
+                    "\"dev.rewind.gradle.NonExistentPlugin\""
+                )
+            )
+        }
+        val fakeAgent = File(tempDir, "fake-agent.jar").apply { writeText("stub") }
+        val projectDir = File(tempDir, "testng-fallback").apply { mkdirs() }
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"testng-fallback\"\n")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            import org.gradle.api.tasks.testing.testng.TestNGOptions
+
+            plugins {
+                java
+            }
+            tasks.test {
+                useTestNG {
+                    parallel = "methods"
+                    threadCount = 4
+                }
+            }
+            tasks.register("verifyFallbackTestNG") {
+                val listenersProp = tasks.test.map { (it.options as TestNGOptions).listeners.toList() }
+                val parallelProp = tasks.test.map { (it.options as TestNGOptions).parallel }
+                val threadCountProp = tasks.test.map { (it.options as TestNGOptions).threadCount }
+                val jvmArgsProp = tasks.test.map { it.allJvmArgs.joinToString("|") }
+                doLast {
+                    println("FB_LISTENERS=" + listenersProp.get())
+                    println("FB_PARALLEL=" + parallelProp.get())
+                    println("FB_THREAD_COUNT=" + threadCountProp.get())
+                    println("FB_JVM_ARGS=" + jvmArgsProp.get())
+                }
+            }
+            """.trimIndent()
+        )
+
+        val result = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withArguments(
+                "verifyFallbackTestNG",
+                "-I", fallbackInitFile.absolutePath,
+                "-Prewind.enabled=true",
+                "-Prewind.agentJar=${fakeAgent.absolutePath}",
+                "-Prewind.seeds=3"
+            )
+            .build()
+
+        assertTrue(result.output.contains("FB_LISTENERS=[dev.rewind.testng.RewindTestNGListener]"), result.output)
+        assertTrue(result.output.contains("FB_PARALLEL=none"), result.output)
+        assertTrue(result.output.contains("FB_THREAD_COUNT=1"), result.output)
+        assertTrue(result.output.contains("-Drewind.seeds=3"), result.output)
+    }
 }

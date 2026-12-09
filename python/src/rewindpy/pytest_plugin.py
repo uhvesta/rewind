@@ -14,6 +14,7 @@ import pytest
 
 from .patch import install_patches
 from .prng import TEST_ORDER_SEED_MASK, SplitMix64
+from .protocol import VALID_STRATEGIES
 from .runtime import RewindSession, capture_state_snapshot, diff_state_snapshots
 from .scheduler import VALID_FAULT_INJECT, get_active_scheduler, resolve_clock_epoch_preset
 
@@ -58,9 +59,9 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
     group.addoption(
         "--rewind-strategy",
-        choices=("pct", "random"),
+        choices=VALID_STRATEGIES,
         default="pct",
-        help="Scheduling strategy (default: pct)",
+        help="Scheduling strategy: pct, pct-sync, wakeup, or random (default: pct)",
     )
     group.addoption(
         "--rewind-depth",
@@ -354,6 +355,13 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
             opts["seeds"] = 1
     if cli_seeds is not None:
         opts["seeds"] = int(cli_seeds)
+
+    norm_strategy = str(opts["strategy"] or "pct").strip().lower() or "pct"
+    if norm_strategy not in VALID_STRATEGIES:
+        raise pytest.UsageError(
+            f"Invalid strategy {norm_strategy!r}; expected one of {', '.join(VALID_STRATEGIES)}"
+        )
+    opts["strategy"] = norm_strategy
 
     return opts
 

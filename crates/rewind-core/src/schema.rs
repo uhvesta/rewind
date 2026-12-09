@@ -22,6 +22,9 @@ impl fmt::Display for RuntimeKind {
 pub enum StrategyKind {
     Pct,
     Random,
+    Wakeup,
+    #[serde(rename = "pct-sync", alias = "pct_sync")]
+    PctSync,
     Replay,
     Fork,
 }
@@ -31,6 +34,8 @@ impl fmt::Display for StrategyKind {
         match self {
             StrategyKind::Pct => write!(f, "pct"),
             StrategyKind::Random => write!(f, "random"),
+            StrategyKind::Wakeup => write!(f, "wakeup"),
+            StrategyKind::PctSync => write!(f, "pct-sync"),
             StrategyKind::Replay => write!(f, "replay"),
             StrategyKind::Fork => write!(f, "fork"),
         }
@@ -676,5 +681,26 @@ mod tests {
         assert_eq!(val["testOrderSeed"], 7);
         assert_eq!(val["checkStateLeak"], false);
         assert_eq!(val["detectSubprocess"], false);
+    }
+
+    #[test]
+    fn strategy_kind_serde_and_display_roundtrip() {
+        let cases = [
+            (StrategyKind::Pct, "pct"),
+            (StrategyKind::Random, "random"),
+            (StrategyKind::Wakeup, "wakeup"),
+            (StrategyKind::PctSync, "pct-sync"),
+            (StrategyKind::Replay, "replay"),
+            (StrategyKind::Fork, "fork"),
+        ];
+        for (kind, wire) in cases {
+            assert_eq!(kind.to_string(), wire);
+            let encoded = serde_json::to_string(&kind).unwrap();
+            assert_eq!(encoded, format!("\"{wire}\""));
+            let decoded: StrategyKind = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, kind);
+        }
+        let alias: StrategyKind = serde_json::from_str("\"pct_sync\"").unwrap();
+        assert_eq!(alias, StrategyKind::PctSync);
     }
 }

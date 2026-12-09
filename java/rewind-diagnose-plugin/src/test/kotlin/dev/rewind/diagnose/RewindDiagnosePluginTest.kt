@@ -899,6 +899,74 @@ class RewindDiagnosePluginTest {
         assertFalse(hermeticityFile.exists(), "rewindAuditBuild must skip passive hermeticity-report.json")
     }
 
+    @Test
+    fun `failing testng test writes structured test failure report`(@TempDir projectDir: File) {
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"failing-testng-test\"\n")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+                id("dev.rewind.diagnose")
+            }
+            repositories {
+                mavenCentral()
+            }
+            dependencies {
+                testImplementation("org.testng:testng:7.10.2")
+            }
+            tasks.test {
+                useTestNG()
+            }
+            """.trimIndent()
+        )
+        File(projectDir, "src/test/java/sample/FailingTestNGTest.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package sample;
+                import org.testng.annotations.Test;
+                import static org.testng.Assert.assertEquals;
+                public class FailingTestNGTest {
+                    @Test
+                    public void shouldFailTestNG() {
+                        assertEquals(2, 1, "testng mismatch");
+                    }
+                }
+                """.trimIndent()
+            )
+        }
+
+        val result = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("test", "-Prewind.seed=42")
+            .buildAndFail()
+
+        val reportFile = File(projectDir, "build/reports/rewind/failure-report.json")
+        assertTrue(reportFile.isFile, "Expected failure-report.json to be written\n${result.output}")
+
+        val json = parseJsonObject(reportFile.readText())
+        assertEquals("rewind-diagnose/v1", json["schemaVersion"])
+        assertEquals("failed", json["status"])
+        assertEquals("test_failure", json["kind"])
+        assertEquals("42", json["rewindSeed"])
+
+        @Suppress("UNCHECKED_CAST")
+        val failedTests = json["failedTests"] as List<Map<String, Any?>>
+        assertEquals(1, failedTests.size)
+        val failedTest = failedTests[0]
+        assertEquals(":test", failedTest["taskPath"])
+        assertEquals("sample.FailingTestNGTest", failedTest["className"])
+        assertEquals("shouldFailTestNG", failedTest["methodName"])
+        assertEquals("java.lang.AssertionError", failedTest["exceptionClass"])
+        val msg = failedTest["message"] as? String ?: ""
+        assertTrue(msg.contains("testng mismatch"), "Unexpected message: $msg")
+
+        val xmlPath = failedTest["junitXmlPath"] as? String
+        assertNotNull(xmlPath, "Expected junitXmlPath to be populated")
+        assertTrue(File(xmlPath!!).isFile, "Expected junitXmlPath to exist: $xmlPath")
+    }
+
     @Suppress("UNCHECKED_CAST")
     private fun parseJsonObject(text: String): Map<String, Any?> = JsonParser(text).parseObject()
 

@@ -53,7 +53,28 @@ public final class RewindScheduler {
     }
 
     public enum Strategy {
-        PCT, RANDOM
+        PCT, RANDOM, WAKEUP, PCT_SYNC;
+
+        public static Strategy parse(String raw) {
+            if (raw == null || raw.isBlank()) {
+                return PCT;
+            }
+            String norm = raw.trim().toLowerCase(Locale.ROOT);
+            if ("random".equals(norm)) {
+                return RANDOM;
+            }
+            if ("wakeup".equals(norm)) {
+                return WAKEUP;
+            }
+            if ("pct-sync".equals(norm) || "pct_sync".equals(norm)) {
+                return PCT_SYNC;
+            }
+            return PCT;
+        }
+    }
+
+    public static Strategy parseStrategy(String raw) {
+        return Strategy.parse(raw);
     }
 
     public enum ThreadStatus {
@@ -148,6 +169,7 @@ public final class RewindScheduler {
         long pctSubprio = 0L;
         int clinitDepth = 0;
         int consecutiveSteps = 0;
+        int consecutiveSyncSteps = 0;
         int spinStepCount = 0;
         int nonSpinSteps = 0;
         volatile boolean waitingInScheduler = false;
@@ -380,12 +402,14 @@ public final class RewindScheduler {
     private int activeTid = 0;
     volatile int liveThreadCount = 1;
     private volatile long step = 0L;
+    private volatile long syncStep = 0L;
     private long virtualTimeNs = 0L;
     private long nanoReadOffset = 0L;
     private int spinSinceProgress = 0;
     private int consecutiveClockPolls = 0;
 
     private SplitMix64 schedRng;
+    private SplitMix64 strategyRng;
     private SplitMix64 userRng;
     private SplitMix64 clockRng;
     private SplitMix64 wallChaosRng;
@@ -402,6 +426,10 @@ public final class RewindScheduler {
     private long[] changePoints = new long[0];
     private int cpCursor = 0;
     private long lowestBand = 0L;
+    private long forkBaseSyncStep = 0L;
+    private final Deque<Integer> wakeupQueue = new ArrayDeque<>();
+    private int wakeupDeferRemaining = 0;
+    private boolean pendingWakeupHandoff = false;
 
     private ScheduleData parentSchedule = null;
     private ScheduleCodec.Writer scheduleWriter = null;
@@ -467,6 +495,14 @@ public final class RewindScheduler {
 
     public SessionConfig getConfig() {
         return config;
+    }
+
+    public long getStep() {
+        return step;
+    }
+
+    public long getSyncStep() {
+        return syncStep;
     }
 
     private static ZoneId parseZoneId(String tz) {
@@ -537,6 +573,7 @@ public final class RewindScheduler {
                 ? parentSchedule.seed
                 : config.seed;
         schedRng = new SplitMix64(initialSeed ^ SplitMix64.SCHED_XOR);
+        strategyRng = new SplitMix64(initialSeed ^ 0x524557494E445354L);
         userRng = new SplitMix64(initialSeed ^ SplitMix64.USER_XOR);
         clockRng = new SplitMix64(initialSeed ^ 0x524557494E44434CL);
         wallChaosRng = new SplitMix64(initialSeed ^ 0x524557494E445743L);
@@ -1157,14 +1194,20 @@ public final class RewindScheduler {
                 throw new IllegalMonitorStateException("Current thread is not owner of monitor");
             }
             mon.recursion--;
+            boolean released = false;
             if (mon.recursion == 0) {
                 mon.owner = null;
                 me.heldResources.remove(mon.id);
                 emitEventLocked(step, me.tid, EventKind.SYNC_RELEASE, "monitor.exit", loc, mon.id, "");
-                wakeAllMonitorEntryWaitersLocked(mon);
+                released = true;
+                List<ThreadState> woken = wakeAllMonitorEntryWaitersLocked(mon);
+                if (!woken.isEmpty()) {
+                    recordWakeupTargetsLocked(woken);
+                    pendingWakeupHandoff = true;
+                }
             }
             if (!aborted) {
-                yieldPointLocked(me, EventKind.STEP, "monitor.yield", loc, mon.id, "", ScheduleCodec.KIND_YIELD);
+                yieldPointLocked(me, EventKind.STEP, "monitor.yield", loc, mon.id, "", ScheduleCodec.KIND_YIELD, released);
             }
         } finally {
             schedLock.unlock();
@@ -1199,7 +1242,10 @@ public final class RewindScheduler {
             mon.recursion = 0;
             mon.owner = null;
             me.heldResources.remove(mon.id);
-            wakeAllMonitorEntryWaitersLocked(mon);
+            List<ThreadState> woken = wakeAllMonitorEntryWaitersLocked(mon);
+            if (!woken.isEmpty()) {
+                recordWakeupTargetsLocked(woken);
+            }
 
             me.status = ThreadStatus.BLOCKED;
             me.waitingForResource = mon.id + ".wait";
@@ -1259,18 +1305,30 @@ public final class RewindScheduler {
                 throw new IllegalMonitorStateException("Current thread is not owner of monitor");
             }
             if (all) {
+                List<ThreadState> woken = new ArrayList<>(mon.condWaiters.size());
                 for (ThreadState w : new ArrayList<>(mon.condWaiters)) {
                     w.status = ThreadStatus.RUNNABLE;
                     w.hasTimeout = false;
                     w.waitingForResource = null;
+                    if (!w.exited) {
+                        woken.add(w);
+                    }
                 }
                 mon.condWaiters.clear();
+                if (!woken.isEmpty()) {
+                    recordWakeupTargetsLocked(woken);
+                    pendingWakeupHandoff = true;
+                }
             } else if (!mon.condWaiters.isEmpty()) {
                 int idx = mon.condWaiters.size() == 1 ? 0 : schedRng.nextIntBound(mon.condWaiters.size());
                 ThreadState w = mon.condWaiters.remove(idx);
                 w.status = ThreadStatus.RUNNABLE;
                 w.hasTimeout = false;
                 w.waitingForResource = null;
+                if (!w.exited) {
+                    recordWakeupTargetLocked(w);
+                    pendingWakeupHandoff = true;
+                }
             }
             yieldPointLocked(me, EventKind.STEP, all ? "object.notifyAll" : "object.notify", loc, mon.id, "", ScheduleCodec.KIND_YIELD);
         } finally {
@@ -1278,13 +1336,20 @@ public final class RewindScheduler {
         }
     }
 
-    private void wakeAllMonitorEntryWaitersLocked(VirtualMonitor mon) {
+    private List<ThreadState> wakeAllMonitorEntryWaitersLocked(VirtualMonitor mon) {
+        List<ThreadState> woken = null;
         for (ThreadState w : mon.entryWaiters) {
             if (w.status != ThreadStatus.EXITED) {
+                boolean wasBlocked = (w.status == ThreadStatus.BLOCKED);
                 w.status = ThreadStatus.RUNNABLE;
                 w.waitingForResource = null;
+                if (wasBlocked) {
+                    if (woken == null) woken = new ArrayList<>(4);
+                    woken.add(w);
+                }
             }
         }
+        return woken != null ? woken : Collections.emptyList();
     }
 
     private static boolean canAcquireLockLocked(VirtualLock lock, ThreadState me) {
@@ -1297,25 +1362,37 @@ public final class RewindScheduler {
         return true;
     }
 
-    private static void wakeLockWaitersLocked(VirtualLock lock) {
+    private static List<ThreadState> wakeLockWaitersLocked(VirtualLock lock) {
+        List<ThreadState> woken = null;
         if (lock.fair) {
             for (ThreadState w : lock.waiters) {
                 if (w.status != ThreadStatus.EXITED) {
+                    boolean wasBlocked = (w.status == ThreadStatus.BLOCKED);
                     w.status = ThreadStatus.RUNNABLE;
                     w.hasTimeout = false;
                     w.waitingForResource = null;
+                    if (wasBlocked) {
+                        if (woken == null) woken = new ArrayList<>(1);
+                        woken.add(w);
+                    }
                     break;
                 }
             }
         } else {
             for (ThreadState w : lock.waiters) {
                 if (w.status != ThreadStatus.EXITED) {
+                    boolean wasBlocked = (w.status == ThreadStatus.BLOCKED);
                     w.status = ThreadStatus.RUNNABLE;
                     w.hasTimeout = false;
                     w.waitingForResource = null;
+                    if (wasBlocked) {
+                        if (woken == null) woken = new ArrayList<>(4);
+                        woken.add(w);
+                    }
                 }
             }
         }
+        return woken != null ? woken : Collections.emptyList();
     }
 
     private boolean acquireLockWaitLoopLocked(
@@ -1370,7 +1447,10 @@ public final class RewindScheduler {
             me.hasTimeout = false;
             me.waitingForResource = null;
             if (!acquired && lock.owner == null) {
-                wakeLockWaitersLocked(lock);
+                List<ThreadState> woken = wakeLockWaitersLocked(lock);
+                if (!woken.isEmpty()) {
+                    recordWakeupTargetsLocked(woken);
+                }
             }
         }
     }
@@ -1513,14 +1593,20 @@ public final class RewindScheduler {
                 throw new IllegalMonitorStateException("Current thread does not hold ReentrantLock");
             }
             lock.holdCount--;
+            boolean released = false;
             if (lock.holdCount == 0) {
                 lock.owner = null;
                 me.heldResources.remove(lock.id);
                 emitEventLocked(step, me.tid, EventKind.SYNC_RELEASE, "lock.unlock", loc, lock.id, "");
-                wakeLockWaitersLocked(lock);
+                released = true;
+                List<ThreadState> woken = wakeLockWaitersLocked(lock);
+                if (!woken.isEmpty()) {
+                    recordWakeupTargetsLocked(woken);
+                    pendingWakeupHandoff = true;
+                }
             }
             if (!aborted) {
-                yieldPointLocked(me, EventKind.STEP, "lock.yield", loc, lock.id, "", ScheduleCodec.KIND_YIELD);
+                yieldPointLocked(me, EventKind.STEP, "lock.yield", loc, lock.id, "", ScheduleCodec.KIND_YIELD, released);
             }
         } finally {
             schedLock.unlock();
@@ -1677,7 +1763,10 @@ public final class RewindScheduler {
             lock.holdCount = 0;
             lock.owner = null;
             me.heldResources.remove(lock.id);
-            wakeLockWaitersLocked(lock);
+            List<ThreadState> wokenOnAwait = wakeLockWaitersLocked(lock);
+            if (!wokenOnAwait.isEmpty()) {
+                recordWakeupTargetsLocked(wokenOnAwait);
+            }
 
             long deadline = timed ? satAdd(virtualTimeNs, timeoutNs) : Long.MAX_VALUE;
             me.status = ThreadStatus.BLOCKED;
@@ -1718,7 +1807,10 @@ public final class RewindScheduler {
                     lock.waiters.remove(me);
                     me.waitingForResource = null;
                     if (!acquired && lock.owner == null) {
-                        wakeLockWaitersLocked(lock);
+                        List<ThreadState> woken = wakeLockWaitersLocked(lock);
+                        if (!woken.isEmpty()) {
+                            recordWakeupTargetsLocked(woken);
+                        }
                     }
                 }
             }
@@ -1739,17 +1831,29 @@ public final class RewindScheduler {
                 throw new IllegalMonitorStateException("Current thread does not hold lock for Condition.signal");
             }
             if (all) {
+                List<ThreadState> woken = new ArrayList<>(vc.waiters.size());
                 for (ThreadState w : new ArrayList<>(vc.waiters)) {
                     w.status = ThreadStatus.RUNNABLE;
                     w.hasTimeout = false;
                     w.waitingForResource = null;
+                    if (!w.exited) {
+                        woken.add(w);
+                    }
                 }
                 vc.waiters.clear();
+                if (!woken.isEmpty()) {
+                    recordWakeupTargetsLocked(woken);
+                    pendingWakeupHandoff = true;
+                }
             } else if (!vc.waiters.isEmpty()) {
                 ThreadState w = vc.waiters.remove(0);
                 w.status = ThreadStatus.RUNNABLE;
                 w.hasTimeout = false;
                 w.waitingForResource = null;
+                if (!w.exited) {
+                    recordWakeupTargetLocked(w);
+                    pendingWakeupHandoff = true;
+                }
             }
             yieldPointLocked(me, EventKind.STEP, all ? "cond.signalAll" : "cond.signal", loc, vc.id, "", ScheduleCodec.KIND_YIELD);
         } finally {
@@ -1798,6 +1902,8 @@ public final class RewindScheduler {
                 }
             }
 
+            recordWakeupTargetLocked(childState);
+            pendingWakeupHandoff = true;
             yieldPointLocked(me, EventKind.THREAD_CREATE, "thread.start", "", childState.tid, "", ScheduleCodec.KIND_YIELD);
         } finally {
             schedLock.unlock();
@@ -1887,6 +1993,7 @@ public final class RewindScheduler {
             liveThreadCount--;
             me.waitingForResource = null;
             me.heldResources.clear();
+            wakeupQueue.remove(me.id);
 
             if (!aborted && !finished) {
                 emitEventLocked(step, me.tid, EventKind.THREAD_END, "thread.exit", "", me.tid, "");
@@ -1898,6 +2005,7 @@ public final class RewindScheduler {
                     other.status = ThreadStatus.RUNNABLE;
                     other.hasTimeout = false;
                     other.waitingForResource = null;
+                    recordWakeupTargetLocked(other);
                 }
             }
 
@@ -2027,6 +2135,7 @@ public final class RewindScheduler {
                 ts.status = ThreadStatus.RUNNABLE;
                 ts.hasTimeout = false;
                 ts.waitingForResource = null;
+                recordWakeupTargetLocked(ts);
                 if (activeTid == ts.id) {
                     ts.turnCond.signal();
                 }
@@ -2057,12 +2166,7 @@ public final class RewindScheduler {
                 me.nonSpinSteps = 0;
                 me.spinStepCount++;
                 spinSinceProgress++;
-                if (config.strategy == Strategy.PCT && me.clinitDepth == 0) {
-                    lowestBand -= 1L;
-                    me.pctBand = lowestBand;
-                    me.pctSubprio = 0L;
-                    me.consecutiveSteps = 0;
-                }
+                demoteThreadOnSpinLocked(me);
                 yieldPointLocked(me, EventKind.STEP, op, loc, "", "", ScheduleCodec.KIND_YIELD);
             } else {
                 long stepNs = 1_000_000L;
@@ -2099,14 +2203,8 @@ public final class RewindScheduler {
             me.nonSpinSteps = 0;
             me.spinStepCount++;
             spinSinceProgress++;
-            if (config.strategy == Strategy.PCT && me.clinitDepth == 0) {
-                List<ThreadState> runnable = collectRunnableLocked();
-                if (runnable.size() > 1) {
-                    lowestBand -= 1L;
-                    me.pctBand = lowestBand;
-                    me.pctSubprio = 0L;
-                    me.consecutiveSteps = 0;
-                }
+            if (me.clinitDepth == 0 && collectRunnableLocked().size() > 1) {
+                demoteThreadOnSpinLocked(me);
             }
             yieldPointLocked(me, EventKind.STEP, "thread.yield", loc, "", "", ScheduleCodec.KIND_YIELD);
         } finally {
@@ -2127,14 +2225,8 @@ public final class RewindScheduler {
             me.nonSpinSteps = 0;
             me.spinStepCount++;
             spinSinceProgress++;
-            if (config.strategy == Strategy.PCT && me.clinitDepth == 0) {
-                List<ThreadState> runnable = collectRunnableLocked();
-                if (runnable.size() > 1) {
-                    lowestBand -= 1L;
-                    me.pctBand = lowestBand;
-                    me.pctSubprio = 0L;
-                    me.consecutiveSteps = 0;
-                }
+            if (me.clinitDepth == 0 && collectRunnableLocked().size() > 1) {
+                demoteThreadOnSpinLocked(me);
             }
             yieldPointLocked(me, EventKind.STEP, "thread.onSpinWait", loc, "", "", ScheduleCodec.KIND_YIELD);
         } finally {
@@ -2207,6 +2299,10 @@ public final class RewindScheduler {
                     targetState.hasTimeout = false;
                     targetState.waitingForResource = null;
                 }
+                if (targetState != me && targetState.status == ThreadStatus.RUNNABLE) {
+                    recordWakeupTargetLocked(targetState);
+                    pendingWakeupHandoff = true;
+                }
             }
             yieldPointLocked(me, EventKind.STEP, "unpark", loc, targetState != null ? targetState.tid : "", "", ScheduleCodec.KIND_YIELD);
         } finally {
@@ -2224,12 +2320,7 @@ public final class RewindScheduler {
         if (consecutiveClockPolls >= 8
                 && (consecutiveClockPolls % 8 == 0)
                 && collectRunnableLocked().size() > 1) {
-            if (config.strategy == Strategy.PCT && me.clinitDepth == 0) {
-                lowestBand -= 1L;
-                me.pctBand = lowestBand;
-                me.pctSubprio = 0L;
-                me.consecutiveSteps = 0;
-            }
+            demoteThreadOnSpinLocked(me);
             yieldPointLocked(me, EventKind.STEP, "clock.poll.yield", "", "", "", ScheduleCodec.KIND_YIELD);
             if (aborted || finished) {
                 return;
@@ -2441,12 +2532,7 @@ public final class RewindScheduler {
                     me.nonSpinSteps = 0;
                     me.spinStepCount++;
                     spinSinceProgress++;
-                    if (config.strategy == Strategy.PCT && me.clinitDepth == 0) {
-                        lowestBand -= 1L;
-                        me.pctBand = lowestBand;
-                        me.pctSubprio = 0L;
-                        me.consecutiveSteps = 0;
-                    }
+                    demoteThreadOnSpinLocked(me);
                     yieldPointLocked(me, EventKind.STEP, "selector.yield", loc, "", "", ScheduleCodec.KIND_YIELD);
                     continue;
                 }
@@ -2542,6 +2628,7 @@ public final class RewindScheduler {
                 ts.status = ThreadStatus.RUNNABLE;
                 ts.hasTimeout = false;
                 ts.waitingForResource = null;
+                recordWakeupTargetLocked(ts);
                 if (activeTid == ts.id) {
                     ts.turnCond.signal();
                 }
@@ -2650,12 +2737,7 @@ public final class RewindScheduler {
                         me.spinStepCount++;
                         spinSinceProgress++;
                     }
-                    if (config.strategy == Strategy.PCT && me.clinitDepth == 0) {
-                        lowestBand -= 1L;
-                        me.pctBand = lowestBand;
-                        me.pctSubprio = 0L;
-                        me.consecutiveSteps = 0;
-                    }
+                    demoteThreadOnSpinLocked(me);
                     yieldPointLocked(me, EventKind.STEP, "future.await", loc, "", "", ScheduleCodec.KIND_YIELD);
                 } else if (timed || hasAnyTimedWaitersLocked()) {
                     long stepNs = timed ? Math.max(1L, deadline - virtualTimeNs) : Long.MAX_VALUE;
@@ -3169,6 +3251,92 @@ public final class RewindScheduler {
         }
     }
 
+    private void demoteThreadOnSpinLocked(ThreadState me) {
+        if ((config.strategy == Strategy.PCT
+                || config.strategy == Strategy.PCT_SYNC
+                || config.strategy == Strategy.WAKEUP)
+                && me.clinitDepth == 0) {
+            lowestBand -= 1L;
+            me.pctBand = lowestBand;
+            me.pctSubprio = 0L;
+            me.consecutiveSteps = 0;
+            me.consecutiveSyncSteps = 0;
+            wakeupQueue.remove(me.id);
+            wakeupDeferRemaining = 0;
+        }
+    }
+
+    private boolean isInReplayPrefixLocked() {
+        return config.mode == Mode.REPLAY
+                || (config.mode == Mode.FORK && config.forkFromStep != null && step <= config.forkFromStep);
+    }
+
+    private void recordWakeupTargetLocked(ThreadState target) {
+        if (target == null || target.exited || target.status != ThreadStatus.RUNNABLE) {
+            return;
+        }
+        wakeupQueue.remove(target.id);
+        wakeupQueue.addFirst(target.id);
+    }
+
+    private void recordWakeupTargetsLocked(List<ThreadState> targets) {
+        if (targets == null || targets.isEmpty()) {
+            return;
+        }
+        List<ThreadState> eligible = new ArrayList<>(targets.size());
+        for (ThreadState ts : targets) {
+            if (ts != null && !ts.exited && ts.status == ThreadStatus.RUNNABLE) {
+                eligible.add(ts);
+            }
+        }
+        if (eligible.isEmpty()) {
+            return;
+        }
+        if (eligible.size() == 1) {
+            recordWakeupTargetLocked(eligible.get(0));
+            return;
+        }
+        if (config.strategy == Strategy.WAKEUP && !isInReplayPrefixLocked() && strategyRng != null) {
+            for (int i = eligible.size() - 1; i > 0; i--) {
+                int j = strategyRng.nextIntBound(i + 1);
+                ThreadState tmp = eligible.get(i);
+                eligible.set(i, eligible.get(j));
+                eligible.set(j, tmp);
+            }
+        }
+        for (int i = eligible.size() - 1; i >= 0; i--) {
+            recordWakeupTargetLocked(eligible.get(i));
+        }
+    }
+
+    static boolean isSyncOrSharedMemYield(EventKind kind, String op) {
+        if (kind == EventKind.SYNC_TRY
+                || kind == EventKind.SYNC_BLOCK
+                || kind == EventKind.SYNC_ACQUIRE
+                || kind == EventKind.SYNC_RELEASE
+                || kind == EventKind.MEM_WRITE
+                || kind == EventKind.MEM_READ
+                || kind == EventKind.THREAD_CREATE) {
+            return true;
+        }
+        if (kind == EventKind.STEP && op != null) {
+            return "cond.signal".equals(op)
+                    || "cond.signalAll".equals(op)
+                    || "object.notify".equals(op)
+                    || "object.notifyAll".equals(op)
+                    || "unpark".equals(op)
+                    || "thread.join.external".equals(op)
+                    || "thread.join.unstarted".equals(op)
+                    || "park.permit".equals(op)
+                    || "park.expired".equals(op)
+                    || "park.interrupted".equals(op)
+                    || "cond.await.expired".equals(op)
+                    || "cf.await.expired".equals(op)
+                    || "future.await.expired".equals(op);
+        }
+        return false;
+    }
+
     private void yieldPointLocked(
             ThreadState me,
             EventKind kind,
@@ -3177,6 +3345,19 @@ public final class RewindScheduler {
             String res,
             String detail,
             byte defaultDecisionKind
+    ) {
+        yieldPointLocked(me, kind, op, loc, res, detail, defaultDecisionKind, false);
+    }
+
+    private void yieldPointLocked(
+            ThreadState me,
+            EventKind kind,
+            String op,
+            String loc,
+            String res,
+            String detail,
+            byte defaultDecisionKind,
+            boolean releasedSyncResource
     ) {
         step++;
         if (step > config.maxSteps) {
@@ -3188,6 +3369,12 @@ public final class RewindScheduler {
             emitEventLocked(step, me.tid, EventKind.TIMEOUT, "max_steps", loc, "", info.message);
             abortLocked("timeout", info);
             throw new RewindAbortError("timeout", info.message);
+        }
+
+        boolean syncStepEvent = isSyncOrSharedMemYield(kind, op);
+        boolean isSyncYield = syncStepEvent || releasedSyncResource;
+        if (syncStepEvent) {
+            syncStep++;
         }
 
         emitEventLocked(step, me.tid, kind, op, loc, res, detail);
@@ -3202,11 +3389,16 @@ public final class RewindScheduler {
         boolean isAtomicRead = kind == EventKind.MEM_READ && op != null && op.startsWith("atomic.");
         if (me.status == ThreadStatus.BLOCKED) {
             me.consecutiveSteps = 0;
+            me.consecutiveSyncSteps = 0;
             me.spinStepCount = 0;
             me.nonSpinSteps = 0;
             spinSinceProgress = 0;
             consecutiveClockPolls = 0;
+            wakeupQueue.remove(me.id);
         } else {
+            if (isSpinOp) {
+                wakeupQueue.remove(me.id);
+            }
             if (kind == EventKind.THREAD_CREATE
                     || kind == EventKind.SYNC_ACQUIRE
                     || kind == EventKind.SYNC_RELEASE
@@ -3228,6 +3420,9 @@ public final class RewindScheduler {
                 }
             }
             me.consecutiveSteps++;
+            if (isSyncYield) {
+                me.consecutiveSyncSteps++;
+            }
             if (config.strategy == Strategy.PCT
                     && me.clinitDepth == 0
                     && me.consecutiveSteps >= 64
@@ -3236,12 +3431,34 @@ public final class RewindScheduler {
                 lowestBand -= 1L;
                 me.pctBand = lowestBand;
                 me.pctSubprio = 0L;
+            } else if (config.strategy == Strategy.PCT_SYNC
+                    && isSyncYield
+                    && me.clinitDepth == 0
+                    && me.consecutiveSyncSteps >= 64
+                    && collectRunnableLocked().size() > 1) {
+                me.consecutiveSyncSteps = 0;
+                lowestBand -= 1L;
+                me.pctBand = lowestBand;
+                me.pctSubprio = 0L;
+            } else if (config.strategy == Strategy.WAKEUP
+                    && me.clinitDepth == 0
+                    && me.consecutiveSteps >= 64
+                    && collectRunnableLocked().size() > 1) {
+                me.consecutiveSteps = 0;
+                wakeupQueue.remove(me.id);
+                wakeupDeferRemaining = 0;
+                lowestBand -= 1L;
+                me.pctBand = lowestBand;
+                me.pctSubprio = 0L;
             }
         }
 
-        ThreadState chosen = selectAndRecordDecisionLocked(defaultDecisionKind);
+        boolean isHandoff = pendingWakeupHandoff;
+        pendingWakeupHandoff = false;
+        ThreadState chosen = selectAndRecordDecisionLocked(defaultDecisionKind, isSyncYield, isHandoff);
         if (chosen != me) {
             me.consecutiveSteps = 0;
+            me.consecutiveSyncSteps = 0;
         }
         activeTid = chosen.id;
         activeJavaThread = chosen.javaThread;
@@ -3288,7 +3505,9 @@ public final class RewindScheduler {
             return;
         }
         step++;
-        ThreadState chosen = selectAndRecordDecisionLocked(ScheduleCodec.KIND_THREAD_EXIT);
+        boolean isHandoff = pendingWakeupHandoff;
+        pendingWakeupHandoff = false;
+        ThreadState chosen = selectAndRecordDecisionLocked(ScheduleCodec.KIND_THREAD_EXIT, true, isHandoff);
         activeTid = chosen.id;
         activeJavaThread = chosen.javaThread;
         activeThreadState = chosen;
@@ -3296,17 +3515,21 @@ public final class RewindScheduler {
         chosen.turnCond.signal();
     }
 
-    private ThreadState selectAndRecordDecisionLocked(byte defaultDecisionKind) {
+    private ThreadState selectAndRecordDecisionLocked(byte defaultDecisionKind, boolean isSyncYield, boolean isHandoff) {
         // Handle FORK transition right before step K + 1
         if (config.mode == Mode.FORK && !forkSwitched && config.forkFromStep != null && step > config.forkFromStep) {
             forkSwitched = true;
             schedRng = new SplitMix64(config.seed ^ SplitMix64.SCHED_XOR);
+            strategyRng = new SplitMix64(config.seed ^ 0x524557494E445354L);
             userRng = new SplitMix64(config.seed ^ SplitMix64.USER_XOR);
             clockRng = new SplitMix64(config.seed ^ 0x524557494E44434CL);
             wallChaosRng = new SplitMix64(config.seed ^ 0x524557494E445743L);
             fsRng = new SplitMix64(config.seed ^ 0x524557494E444653L);
             gcRng = new SplitMix64(config.seed ^ 0x524557494E444743L);
             pctInitialized = false;
+            forkBaseSyncStep = isSyncYield ? Math.max(0L, syncStep - 1L) : syncStep;
+            wakeupQueue.clear();
+            wakeupDeferRemaining = 0;
             for (ThreadState ts : threadsById.values()) {
                 if (!ts.exited) {
                     ts.pctBand = 0L;
@@ -3406,6 +3629,10 @@ public final class RewindScheduler {
             } else {
                 chosen = runnable.get(schedRng.nextIntBound(runnable.size()));
             }
+        } else if (config.strategy == Strategy.WAKEUP) {
+            chosen = selectWakeupLocked(runnable, activeState, isHandoff);
+        } else if (config.strategy == Strategy.PCT_SYNC) {
+            chosen = selectPctSyncLocked(runnable, isSyncYield);
         } else {
             chosen = selectPctLocked(runnable);
         }
@@ -3414,25 +3641,32 @@ public final class RewindScheduler {
         return chosen;
     }
 
-    private ThreadState selectPctLocked(List<ThreadState> runnable) {
-        if (!pctInitialized) {
-            pctInitialized = true;
-            long baseStep = (config.mode == Mode.FORK && config.forkFromStep != null)
-                    ? config.forkFromStep
-                    : 0L;
-            long[] horizons = {64L, 256L, 1024L, 4096L, Math.min(config.maxSteps, 16384L)};
-            int hIdx = schedRng.nextIntBound(5);
-            long h = Math.min(config.maxSteps, horizons[hIdx]);
-            if (h < 4L) h = 4L;
-            int numCp = Math.max(0, config.depth - 1);
-            changePoints = new long[numCp];
-            for (int i = 0; i < numCp; i++) {
-                changePoints[i] = baseStep + 1L + schedRng.nextBound(h);
-            }
-            Arrays.sort(changePoints);
-            lowestBand = 0L;
-            cpCursor = 0;
+    private void initPctIfNeededLocked(boolean syncFocused) {
+        if (pctInitialized) {
+            return;
         }
+        pctInitialized = true;
+        long base = syncFocused
+                ? ((config.mode == Mode.FORK && config.forkFromStep != null) ? forkBaseSyncStep : 0L)
+                : ((config.mode == Mode.FORK && config.forkFromStep != null) ? config.forkFromStep : 0L);
+        long[] horizons = syncFocused
+                ? new long[]{16L, 32L, 64L, 128L, 256L, 512L}
+                : new long[]{64L, 256L, 1024L, 4096L, Math.min(config.maxSteps, 16384L)};
+        int hIdx = schedRng.nextIntBound(horizons.length);
+        long h = Math.min(config.maxSteps, horizons[hIdx]);
+        if (h < 4L) h = 4L;
+        int numCp = Math.max(0, config.depth - 1);
+        changePoints = new long[numCp];
+        for (int i = 0; i < numCp; i++) {
+            changePoints[i] = base + 1L + schedRng.nextBound(h);
+        }
+        Arrays.sort(changePoints);
+        lowestBand = 0L;
+        cpCursor = 0;
+    }
+
+    private ThreadState selectPctLocked(List<ThreadState> runnable) {
+        initPctIfNeededLocked(false);
 
         while (cpCursor < changePoints.length && changePoints[cpCursor] <= step) {
             ThreadState top = maxPctThread(runnable);
@@ -3440,6 +3674,111 @@ public final class RewindScheduler {
             top.pctBand = lowestBand;
             top.pctSubprio = 0L;
             cpCursor++;
+        }
+        return maxPctThread(runnable);
+    }
+
+    private ThreadState selectPctSyncLocked(List<ThreadState> runnable, boolean isSyncYield) {
+        initPctIfNeededLocked(true);
+
+        if (isSyncYield) {
+            while (cpCursor < changePoints.length && changePoints[cpCursor] <= syncStep) {
+                ThreadState top = maxPctThread(runnable);
+                lowestBand -= 1L;
+                top.pctBand = lowestBand;
+                top.pctSubprio = 0L;
+                cpCursor++;
+            }
+        }
+        return maxPctThread(runnable);
+    }
+
+    private void pruneWakeupQueueLocked() {
+        Iterator<Integer> it = wakeupQueue.iterator();
+        while (it.hasNext()) {
+            ThreadState ts = threadsById.get(it.next());
+            if (ts == null || ts.exited || ts.status != ThreadStatus.RUNNABLE) {
+                it.remove();
+            }
+        }
+    }
+
+    private ThreadState selectWakeupLocked(List<ThreadState> runnable, ThreadState activeState, boolean isHandoff) {
+        initPctIfNeededLocked(false);
+        while (cpCursor < changePoints.length && changePoints[cpCursor] <= step) {
+            ThreadState top = maxPctThread(runnable);
+            lowestBand -= 1L;
+            top.pctBand = lowestBand;
+            top.pctSubprio = 0L;
+            cpCursor++;
+        }
+
+        pruneWakeupQueueLocked();
+
+        if (runnable.size() == 1) {
+            ThreadState sole = runnable.get(0);
+            if (sole != activeState) {
+                wakeupDeferRemaining = 0;
+            }
+            return sole;
+        }
+
+        ThreadState preferred = null;
+        ThreadState preferredOther = null;
+        for (Integer id : wakeupQueue) {
+            ThreadState cand = threadsById.get(id);
+            if (cand != null && !cand.exited && cand.status == ThreadStatus.RUNNABLE) {
+                if (preferred == null) {
+                    preferred = cand;
+                }
+                if (cand != activeState && preferredOther == null) {
+                    preferredOther = cand;
+                }
+                if (preferred != null && preferredOther != null) {
+                    break;
+                }
+            }
+        }
+
+        if (isHandoff && preferredOther != null) {
+            if (activeState != null && !activeState.exited && activeState.status == ThreadStatus.RUNNABLE) {
+                if (config.seed == 0L) {
+                    wakeupDeferRemaining = 0;
+                    return preferredOther;
+                }
+                int roll = strategyRng.nextIntBound(100);
+                if (roll < 50) {
+                    wakeupDeferRemaining = 0;
+                    return preferredOther;
+                } else if (roll < 90) {
+                    wakeupDeferRemaining = 1 + strategyRng.nextIntBound(8);
+                    return activeState;
+                } else {
+                    wakeupDeferRemaining = 0;
+                    return runnable.get(strategyRng.nextIntBound(runnable.size()));
+                }
+            }
+            wakeupDeferRemaining = 0;
+            return preferredOther;
+        }
+
+        if (wakeupDeferRemaining > 0) {
+            if (activeState != null && !activeState.exited && activeState.status == ThreadStatus.RUNNABLE) {
+                wakeupDeferRemaining--;
+                if (wakeupDeferRemaining > 0) {
+                    return activeState;
+                }
+            } else {
+                wakeupDeferRemaining = 0;
+            }
+        }
+
+        if (preferred != null) {
+            return preferred;
+        }
+
+        if (config.seed != 0L && strategyRng.nextIntBound(16) == 0) {
+            return runnable.get(strategyRng.nextIntBound(runnable.size()));
         }
         return maxPctThread(runnable);
     }
@@ -3647,6 +3986,9 @@ public final class RewindScheduler {
             String res,
             String detail
     ) {
+        if (kind == EventKind.SYNC_ACQUIRE || kind == EventKind.SYNC_RELEASE) {
+            syncStep++;
+        }
         if (eventLog != null) {
             try {
                 eventLog.append(new CanonicalEvent(eventStep, virtualTimeNs, tid, kind, op, loc, res, detail));

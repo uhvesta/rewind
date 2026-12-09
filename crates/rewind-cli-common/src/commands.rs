@@ -1,8 +1,12 @@
-use crate::cli::{parse_duration_ns, CheckArgs, CliCommand, EventsArgs, ForkArgs, LsArgs, ReplayArgs, RewindCli};
+use crate::cli::{
+    parse_duration_ns, CheckArgs, CliCommand, EventsArgs, ForkArgs, ForkSweepArgs, LsArgs,
+    ReplayArgs, RewindCli,
+};
 use anyhow::Result;
 use clap::Args;
 use rewind_core::analysis::{analyze_failure, AnalysisResult};
 use rewind_core::events::format_event_summary;
+use rewind_core::fork_sweep::{execute_fork_sweep, ForkSweepConfig, ForkSweepResult};
 use rewind_core::runner::{
     execute_check_batch, execute_single_run, write_junit_xml, CheckBatchResult, RunMode,
     RunRequest, WorkerAdapter,
@@ -64,6 +68,7 @@ fn dispatch(cmd: CliCommand, backend: &dyn CliBackend) -> Result<i32> {
         CliCommand::Check(args) => handle_check(&args, backend),
         CliCommand::Replay(args) => handle_replay(&args, backend),
         CliCommand::Fork(args) => handle_fork(&args, backend),
+        CliCommand::ForkSweep(args) => handle_fork_sweep(&args, backend),
         CliCommand::Events(args) => handle_events(&args),
         CliCommand::Ls(args) => handle_ls(&args),
     }
@@ -107,6 +112,11 @@ pub struct ForkOutcome {
     pub parent_run_id: String,
     pub from_step: u64,
     pub run: RunRecord,
+    pub store_dir: PathBuf,
+}
+
+pub struct ForkSweepOutcome {
+    pub result: ForkSweepResult,
     pub store_dir: PathBuf,
 }
 
@@ -538,7 +548,10 @@ pub fn execute_fork_with_backend(
         .strategy
         .map(Into::into)
         .unwrap_or(match parent.strategy {
-            StrategyKind::Pct | StrategyKind::Random => parent.strategy,
+            StrategyKind::Pct
+            | StrategyKind::Random
+            | StrategyKind::Wakeup
+            | StrategyKind::PctSync => parent.strategy,
             _ => StrategyKind::Pct,
         });
     let seed = args.seed.unwrap_or_else(|| parent.seed.wrapping_add(1));
@@ -656,6 +669,104 @@ fn write_fork_output(
     }
 
     flush_ignoring_broken_pipe(out)
+}
+
+pub fn execute_fork_sweep_with_backend(
+    args: &ForkSweepArgs,
+    backend: &dyn CliBackend,
+    store: &RunStore,
+    parent: &RunRecord,
+    parent_dir: PathBuf,
+) -> Result<ForkSweepOutcome> {
+    let (adapter, target_kind, preempt_on) = backend.resolve_for_existing(parent)?;
+    let timeout_virtual_ns = match &args.timeout_virtual {
+        Some(dur) => Some(parse_duration_ns(dur)?),
+        None => None,
+    };
+    let granularity = args
+        .granularity
+        .map(|g| g.as_str().to_string())
+        .unwrap_or_else(|| {
+            if parent.granularity.is_empty() {
+                "full".to_string()
+            } else {
+                parent.granularity.clone()
+            }
+        });
+
+    let cfg = ForkSweepConfig {
+        from_step: args.from,
+        to_step: args.to,
+        stride: args.stride,
+        seeds_per_step: args.seeds,
+        base_seed: args.seed,
+        strategy: args.strategy.into(),
+        stop_on_fail: !args.keep_going,
+        keep_passing: args.keep_passing,
+        jobs: args.jobs,
+        target_kind,
+        preempt_on,
+        granularity,
+        max_steps: args.max_steps.unwrap_or(parent.max_steps),
+        depth: args.depth,
+        timeout_virtual_ns,
+        debug: args.debug,
+        unmanaged_block_ms: unmanaged_block_ms_from_env(),
+    };
+
+    let result = execute_fork_sweep(store, adapter.as_ref(), parent, &parent_dir, &cfg)?;
+    Ok(ForkSweepOutcome {
+        result,
+        store_dir: store.root().to_path_buf(),
+    })
+}
+
+fn handle_fork_sweep(args: &ForkSweepArgs, backend: &dyn CliBackend) -> Result<i32> {
+    let store = RunStore::new(resolve_store_dir(args.store.as_deref()));
+    let (parent, parent_dir) = store.read_run_record(&args.run_id)?;
+    let outcome = execute_fork_sweep_with_backend(args, backend, &store, &parent, parent_dir)?;
+    let res = &outcome.result;
+
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    if args.json {
+        write_line_ignoring_broken_pipe(
+            &mut out,
+            format_args!("{}", serde_json::to_string_pretty(res)?),
+        )?;
+    } else if write_line_ignoring_broken_pipe(
+        &mut out,
+        format_args!(
+            "fork-sweep {} [{}..={} stride={}]: {} executed, {} passed, {} failed",
+            res.parent_run_id,
+            res.from_step,
+            res.to_step,
+            res.stride,
+            res.total_executed,
+            res.passed,
+            res.failed_runs.len()
+        ),
+    )? {
+        if let Some(fail) = &res.first_failure {
+            let msg = fail
+                .failure
+                .as_ref()
+                .map(|f| format!("{} [{}]: {}", fail.run_id, f.kind, f.message))
+                .unwrap_or_else(|| fail.run_id.clone());
+            let _ = write_line_ignoring_broken_pipe(
+                &mut out,
+                format_args!(
+                    "first failure at step {} seed={}: {}",
+                    fail.fork_from_step.unwrap_or(0),
+                    fail.seed,
+                    msg
+                ),
+            )?;
+        }
+    }
+    flush_ignoring_broken_pipe(&mut out)?;
+
+    Ok(if res.failed_runs.is_empty() { 0 } else { 1 })
 }
 
 pub fn write_line_ignoring_broken_pipe(
