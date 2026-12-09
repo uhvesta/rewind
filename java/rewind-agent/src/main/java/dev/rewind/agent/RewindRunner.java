@@ -110,6 +110,36 @@ public final class RewindRunner {
     }
 
     static void runTarget(String target, String targetKind) throws Throwable {
+        String trimmed = target == null ? "" : target.trim();
+        if (trimmed.indexOf(' ') >= 0 || trimmed.indexOf('\t') >= 0) {
+            String[] parts = trimmed.split("\\s+");
+            if (parts.length > 1) {
+                int firstHash = trimmed.indexOf('#');
+                String singleClassCandidate = firstHash >= 0 ? trimmed.substring(0, firstHash) : trimmed;
+                boolean singleClassWithSpaces = firstHash < 0 && canLoadClass(singleClassCandidate);
+                if (!singleClassWithSpaces) {
+                    for (String part : parts) {
+                        if (!part.isEmpty()) {
+                            runSingleTarget(part, targetKind);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        runSingleTarget(trimmed, targetKind);
+    }
+
+    private static boolean canLoadClass(String name) {
+        try {
+            Class.forName(name, false, RewindRunner.class.getClassLoader());
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void runSingleTarget(String target, String targetKind) throws Throwable {
         int hashIdx = target.indexOf('#');
         String className = hashIdx >= 0 ? target.substring(0, hashIdx) : target;
         String methodName = hashIdx >= 0 ? target.substring(hashIdx + 1) : null;
