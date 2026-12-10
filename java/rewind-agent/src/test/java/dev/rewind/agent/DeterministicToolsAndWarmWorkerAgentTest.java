@@ -1394,13 +1394,16 @@ public class DeterministicToolsAndWarmWorkerAgentTest {
         Path agentJar = resolveAgentJar(dir, isShadow);
         String cp = buildSubprocessClasspath(classesDir, isShadow[0], false);
 
-        List<Path> candidates = List.of(
-                Path.of("/Library/Java/JavaVirtualMachines/jdk-17.0.5.jdk/Contents/Home/bin/java"),
-                Path.of("/Library/Java/JavaVirtualMachines/openjdk-21.jdk/Contents/Home/bin/java"),
-                Path.of("/Library/Java/JavaVirtualMachines/openjdk.jdk/Contents/Home/bin/java")
-        );
-        List<Path> installedJdks = candidates.stream().filter(Files::isExecutable).toList();
-        assertFalse(installedJdks.isEmpty(), "Expected at least one installed JDK in " + candidates);
+        java.util.LinkedHashSet<Path> candidateSet = new java.util.LinkedHashSet<>();
+        String currentJavaHome = System.getProperty("java.home");
+        if (currentJavaHome != null && !currentJavaHome.isBlank()) {
+            candidateSet.add(Path.of(currentJavaHome, "bin", "java"));
+        }
+        candidateSet.add(Path.of("/Library/Java/JavaVirtualMachines/jdk-17.0.5.jdk/Contents/Home/bin/java"));
+        candidateSet.add(Path.of("/Library/Java/JavaVirtualMachines/openjdk-21.jdk/Contents/Home/bin/java"));
+        candidateSet.add(Path.of("/Library/Java/JavaVirtualMachines/openjdk.jdk/Contents/Home/bin/java"));
+        List<Path> installedJdks = candidateSet.stream().filter(Files::isExecutable).toList();
+        assertFalse(installedJdks.isEmpty(), "Expected at least one installed JDK in " + candidateSet);
 
         for (int i = 0; i < installedJdks.size(); i++) {
             Path javaBin = installedJdks.get(i);
