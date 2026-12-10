@@ -182,6 +182,7 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
         "org.gradle.",
         "org.jetbrains.kotlin.",
         "org.codehaus.groovy.",
+        "org.codehaus.",
         "groovy.",
         "dev.rewind.",
         "java.",
@@ -191,6 +192,10 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
         "com.sun.",
         "worker.org.gradle.",
         "org.apache.",
+        "org.slf4j.",
+        "ch.qos.logback.",
+        "com.google.common.",
+        "org.objectweb.asm.",
         "net.rubygrapefruit.",
         "io.netty.",
         "org.junit.",
@@ -1882,6 +1887,12 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
         if (matchedKind == "system_property" && isSafeBuildScriptSysPropMention(lower)) {
             return null
         }
+        if (matchedKind == "environment_variable" && isSafeBuildScriptEnvVarMention(lower)) {
+            return null
+        }
+        if (matchedKind == "external_file" && isSafeBuildScriptExternalFileMention(lower)) {
+            return null
+        }
         return ConfigIoFinding(
             kind = "cc_report_host_input",
             severity = "warning",
@@ -1905,6 +1916,28 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
             "init.gradle"
         )
         return allowedMarkers.any { lowerText.contains(it) }
+    }
+
+    private fun isSafeBuildScriptEnvVarMention(lowerText: String): Boolean {
+        val safeExact = listOf(
+            "'java_home'", "\"java_home\"", "java_home",
+            "'gradle_user_home'", "'gradle_home'", "'gradle_opts'",
+            "'path'", "'home'", "'user'", "'tmpdir'", "'temp'", "'tmp'",
+            "'term'", "'lang'", "'lc_all'", "'ci'", "'tz'",
+            "'org_gradle_", "'rewind_", "'github_", "'runner_", "'java_home_"
+        )
+        return safeExact.any { lowerText.contains(it) }
+    }
+
+    private fun isSafeBuildScriptExternalFileMention(lowerText: String): Boolean {
+        val safeMarkers = listOf(
+            "/hostedtoolcache/",
+            "/library/java/",
+            "/usr/lib/jvm/",
+            "/.gradle/",
+            "\\hostedtoolcache\\"
+        )
+        return safeMarkers.any { lowerText.contains(it) }
     }
 
     private fun isSafeBuildScriptSysPropMention(lowerText: String): Boolean {
