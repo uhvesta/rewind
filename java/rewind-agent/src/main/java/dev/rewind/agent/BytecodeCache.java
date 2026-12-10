@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -47,14 +48,26 @@ public final class BytecodeCache {
 
     public static Path resolveCacheDir() {
         String prop = System.getProperty("rewind.bytecodeCacheDir");
-        if (prop != null && !prop.isBlank()) {
-            return Path.of(prop.trim());
+        if (!isBlank(prop)) {
+            return Paths.get(prop.trim());
         }
         String rewindHome = System.getenv("REWIND_HOME");
-        if (rewindHome != null && !rewindHome.isBlank()) {
-            return Path.of(rewindHome.trim(), "cache", "bytecode");
+        if (!isBlank(rewindHome)) {
+            return Paths.get(rewindHome.trim(), "cache", "bytecode");
         }
-        return Path.of(System.getProperty("user.home", "."), ".rewind", "cache", "bytecode");
+        return Paths.get(System.getProperty("user.home", "."), ".rewind", "cache", "bytecode");
+    }
+
+    private static boolean isBlank(String s) {
+        if (s == null || s.isEmpty()) {
+            return true;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            if (!Character.isWhitespace(s.charAt(i))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public static String computeKey(byte[] rawClassBytes, String agentVersion, String transformFlags) {

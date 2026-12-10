@@ -15,6 +15,9 @@ import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.util.Enumeration;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Set;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
@@ -82,10 +85,11 @@ public final class RewindAgent {
     static File extractRtBootstrapJar(File agentFile) throws Exception {
         String rewindHome = System.getenv("REWIND_HOME");
         String home = System.getenv("HOME");
-        if (home == null || home.isBlank()) {
+        if (isBlank(home)) {
             home = System.getProperty("user.home");
         }
-        return extractRtBootstrapJar(agentFile, resolveSecureCacheDir(rewindHome, home));
+        Path baseCacheDir = resolveSecureCacheDir(rewindHome, home);
+        return extractRtBootstrapJar(agentFile, resolveVersionedCacheDir(baseCacheDir));
     }
 
     static File extractRtBootstrapJar(File agentFile, Path cacheDir) throws Exception {
@@ -95,6 +99,7 @@ public final class RewindAgent {
             return cachedJar.toFile();
         }
 
+        int runtimeVersion = getRuntimeJavaFeatureVersion();
         Path tempFile = POSIX_SUPPORTED
                 ? Files.createTempFile(cacheDir, "rewind-rt-boot-tmp-", ".jar",
                         PosixFilePermissions.asFileAttribute(FILE_PERMS))
@@ -103,21 +108,57 @@ public final class RewindAgent {
         try {
             try (JarFile src = new JarFile(agentFile);
                  JarOutputStream out = new JarOutputStream(Files.newOutputStream(tempFile))) {
+                Map<String, JarEntry> selectedEntries = new LinkedHashMap<>();
+                Map<String, Integer> selectedVersions = new HashMap<>();
                 Enumeration<JarEntry> entries = src.entries();
                 while (entries.hasMoreElements()) {
                     JarEntry entry = entries.nextElement();
+                    if (entry.isDirectory()) {
+                        continue;
+                    }
                     String name = entry.getName();
-                    if (!entry.isDirectory() && name.startsWith("dev/rewind/rt/") && name.endsWith(".class")) {
-                        JarEntry outEntry = new JarEntry(name);
-                        out.putNextEntry(outEntry);
-                        try (InputStream in = src.getInputStream(entry)) {
-                            int n;
-                            while ((n = in.read(buf)) >= 0) {
-                                out.write(buf, 0, n);
+                    if (!name.endsWith(".class")) {
+                        continue;
+                    }
+                    if (name.startsWith("dev/rewind/rt/")) {
+                        Integer curVer = selectedVersions.get(name);
+                        if (curVer == null || 8 > curVer) {
+                            selectedEntries.put(name, entry);
+                            selectedVersions.put(name, 8);
+                        }
+                    } else if (name.startsWith("META-INF/versions/")) {
+                        int verStart = "META-INF/versions/".length();
+                        int slash = name.indexOf('/', verStart);
+                        if (slash > verStart) {
+                            int ver;
+                            try {
+                                ver = Integer.parseInt(name.substring(verStart, slash));
+                            } catch (NumberFormatException ignored) {
+                                continue;
+                            }
+                            if (ver >= 9 && ver <= runtimeVersion) {
+                                String normalized = name.substring(slash + 1);
+                                if (normalized.startsWith("dev/rewind/rt/")) {
+                                    Integer curVer = selectedVersions.get(normalized);
+                                    if (curVer == null || ver > curVer) {
+                                        selectedEntries.put(normalized, entry);
+                                        selectedVersions.put(normalized, ver);
+                                    }
+                                }
                             }
                         }
-                        out.closeEntry();
                     }
+                }
+                for (Map.Entry<String, JarEntry> sel : selectedEntries.entrySet()) {
+                    JarEntry outEntry = new JarEntry(sel.getKey());
+                    out.putNextEntry(outEntry);
+                    try (InputStream in = src.getInputStream(sel.getValue())) {
+                        int n;
+                        while ((n = in.read(buf)) >= 0) {
+                            out.write(buf, 0, n);
+                        }
+                    }
+                    out.closeEntry();
                 }
             }
             if (POSIX_SUPPORTED) {
@@ -142,11 +183,58 @@ public final class RewindAgent {
         return cachedJar.toFile();
     }
 
+    static int getRuntimeJavaFeatureVersion() {
+        String spec = System.getProperty("java.specification.version");
+        if (isBlank(spec)) {
+            return 8;
+        }
+        String trimmed = spec.trim();
+        if (trimmed.startsWith("1.")) {
+            trimmed = trimmed.substring(2);
+        }
+        int dot = trimmed.indexOf('.');
+        if (dot >= 0) {
+            trimmed = trimmed.substring(0, dot);
+        }
+        try {
+            int parsed = Integer.parseInt(trimmed);
+            return parsed > 0 ? parsed : 8;
+        } catch (NumberFormatException ignored) {
+            return 8;
+        }
+    }
+
+    static Path resolveVersionedCacheDir(Path baseCacheDir) throws IOException {
+        Path versioned = baseCacheDir.resolve("j" + getRuntimeJavaFeatureVersion());
+        if (POSIX_SUPPORTED) {
+            Files.createDirectories(versioned, PosixFilePermissions.asFileAttribute(DIR_PERMS));
+            try {
+                Files.setPosixFilePermissions(versioned, DIR_PERMS);
+            } catch (UnsupportedOperationException | IOException ignored) {
+            }
+        } else {
+            Files.createDirectories(versioned);
+        }
+        return versioned;
+    }
+
+    private static boolean isBlank(String s) {
+        if (s == null || s.isEmpty()) {
+            return true;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            if (!Character.isWhitespace(s.charAt(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     static Path resolveSecureCacheDir(String rewindHome, String userHome) throws IOException {
         Path preferred = null;
-        if (rewindHome != null && !rewindHome.isBlank()) {
+        if (!isBlank(rewindHome)) {
             preferred = Paths.get(rewindHome, "cache");
-        } else if (userHome != null && !userHome.isBlank()) {
+        } else if (!isBlank(userHome)) {
             preferred = Paths.get(userHome, ".rewind", "cache");
         }
         if (preferred != null) {

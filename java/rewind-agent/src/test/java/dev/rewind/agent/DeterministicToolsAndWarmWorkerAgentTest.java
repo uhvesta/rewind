@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
+import java.lang.instrument.IllegalClassFormatException;
 import java.lang.reflect.InvocationTargetException;
 import java.net.ServerSocket;
 import java.net.URI;
@@ -122,7 +123,8 @@ public class DeterministicToolsAndWarmWorkerAgentTest {
             }
         }
 
-        private byte[] transformWithProps(String internalName, byte[] raw) {
+        private byte[] transformWithProps(String internalName, byte[] raw)
+                throws IllegalClassFormatException {
             String prevGran = System.getProperty("rewind.granularity");
             String prevStale = System.getProperty("rewind.staleReads");
             try {
@@ -239,13 +241,29 @@ public class DeterministicToolsAndWarmWorkerAgentTest {
         attrs.put(new Attributes.Name("Premain-Class"), "dev.rewind.agent.RewindAgent");
         attrs.put(new Attributes.Name("Can-Redefine-Classes"), "false");
         attrs.put(new Attributes.Name("Can-Retransform-Classes"), "false");
-        try (JarOutputStream jos = new JarOutputStream(Files.newOutputStream(jarPath), manifest);
-             Stream<Path> walk = Files.walk(classesDir)) {
-            for (Path file : walk.filter(Files::isRegularFile).sorted().toList()) {
-                String entryName = classesDir.relativize(file).toString().replace('\\', '/');
-                jos.putNextEntry(new JarEntry(entryName));
-                jos.write(Files.readAllBytes(file));
-                jos.closeEntry();
+        attrs.put(new Attributes.Name("Multi-Release"), "true");
+        try (JarOutputStream jos = new JarOutputStream(Files.newOutputStream(jarPath), manifest)) {
+            try (Stream<Path> walk = Files.walk(classesDir)) {
+                for (Path file : walk.filter(Files::isRegularFile).sorted().toList()) {
+                    String entryName = classesDir.relativize(file).toString().replace('\\', '/');
+                    jos.putNextEntry(new JarEntry(entryName));
+                    jos.write(Files.readAllBytes(file));
+                    jos.closeEntry();
+                }
+            }
+            for (String ver : new String[]{"9", "11"}) {
+                Path verDir = classesDir.resolveSibling("java" + ver);
+                if (Files.isDirectory(verDir)) {
+                    try (Stream<Path> walkVer = Files.walk(verDir)) {
+                        for (Path file : walkVer.filter(Files::isRegularFile).sorted().toList()) {
+                            String entryName = "META-INF/versions/" + ver + "/"
+                                    + verDir.relativize(file).toString().replace('\\', '/');
+                            jos.putNextEntry(new JarEntry(entryName));
+                            jos.write(Files.readAllBytes(file));
+                            jos.closeEntry();
+                        }
+                    }
+                }
             }
         }
         return jarPath;

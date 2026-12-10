@@ -473,7 +473,7 @@ class ShimsAndRunnerTest {
         return res;
     }
 
-    private static Class<?> defineTransformedCompletableFutureCaller() {
+    private static Class<?> defineTransformedCompletableFutureCaller() throws Exception {
         String internalName = "sample/CfCaller";
         ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
         cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
@@ -785,7 +785,7 @@ class ShimsAndRunnerTest {
         return res;
     }
 
-    private static Class<?> defineTransformedCyclicBarrierCaller() throws ClassNotFoundException {
+    private static Class<?> defineTransformedCyclicBarrierCaller() throws Exception {
         String internalName = "sample/CbCaller";
         ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
         cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
@@ -820,7 +820,7 @@ class ShimsAndRunnerTest {
         return defineSingleClass("sample.CbCaller", transformed);
     }
 
-    private static Class<?> defineTransformedCyclicBarrierSubclass() throws ClassNotFoundException {
+    private static Class<?> defineTransformedCyclicBarrierSubclass() throws Exception {
         String internalName = "sample/CbSubclass";
         ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
         cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/util/concurrent/CyclicBarrier", null);
@@ -952,7 +952,7 @@ class ShimsAndRunnerTest {
         return res;
     }
 
-    private static Class<?> defineTransformedNewCompletableFutureFactory() throws ClassNotFoundException {
+    private static Class<?> defineTransformedNewCompletableFutureFactory() throws Exception {
         String internalName = "sample/NewCfFactory";
         ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
         cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);

@@ -86,7 +86,7 @@ final class JUnitPlatformInvoker {
                 throw new NoSuchMethodException("Method " + methodName + " not found on " + clazz.getName());
             }
             boolean nestedInner = isNestedInnerClass(clazz);
-            List<Class<?>> enclosing = nestedInner ? enclosingClassesFor(clazz) : List.of();
+            List<Class<?>> enclosing = nestedInner ? enclosingClassesFor(clazz) : Collections.emptyList();
             for (Method m : matches) {
                 if (nestedInner) {
                     selectors.add(DiscoverySelectors.selectNestedMethod(enclosing, clazz, m));

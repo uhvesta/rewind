@@ -405,7 +405,7 @@ public final class RewindExecutor extends AbstractExecutorService {
         lock.lock();
         try {
             shutdown = true;
-            var it = queue.iterator();
+            Iterator<QueueEntry> it = queue.iterator();
             while (it.hasNext()) {
                 QueueEntry entry = it.next();
                 if (entry.task instanceof RewindScheduledFuture<?>) {

@@ -218,7 +218,7 @@ public class RewindScheduledThreadPoolExecutor extends ScheduledThreadPoolExecut
         @Override
         public Iterator<Runnable> iterator() {
             List<Runnable> snapshot = delegate.snapshotQueue();
-            return new Iterator<>() {
+            return new Iterator<Runnable>() {
                 private int idx = 0;
                 private Runnable last = null;
 

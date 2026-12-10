@@ -1639,7 +1639,7 @@ class HardeningAgentTest {
     }
 
     @Test
-    void mockitoTimerAndVerificationOverTimeImplAreNotExcludedFromTransformation() {
+    void mockitoTimerAndVerificationOverTimeImplAreNotExcludedFromTransformation() throws Exception {
         RewindClassTransformer transformer = new RewindClassTransformer();
         for (String intName : List.of(
                 "org/mockito/internal/util/Timer",
@@ -2548,7 +2548,7 @@ class HardeningAgentTest {
     }
 
     @Test
-    void groovyReferenceManagerExcludedAndAssertTimeoutPreemptivelyExempted() {
+    void groovyReferenceManagerExcludedAndAssertTimeoutPreemptivelyExempted() throws Exception {
         assertTrue(RewindClassTransformer.isExcluded("org/codehaus/groovy/util/ReferenceManager"));
         assertTrue(RewindClassTransformer.isExcluded("org/codehaus/groovy/util/ReferenceManager$ThreadedReferenceManager"));
         assertFalse(RewindClassTransformer.isExcluded("org/codehaus/groovy/runtime/DefaultGroovyMethods"));

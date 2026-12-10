@@ -1,6 +1,7 @@
 package dev.rewind.rt;
 
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -52,7 +53,7 @@ public final class StateSnapshot {
 
         String tzId = TimeZone.getDefault().getID();
         String locTag = Locale.getDefault().toLanguageTag();
-        String workDir = Path.of("").toAbsolutePath().normalize().toString();
+        String workDir = Paths.get("").toAbsolutePath().normalize().toString();
 
         Map<Long, String> threads = new LinkedHashMap<>();
         for (Thread t : Thread.getAllStackTraces().keySet()) {

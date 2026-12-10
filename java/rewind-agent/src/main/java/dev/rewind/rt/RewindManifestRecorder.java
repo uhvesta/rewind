@@ -5,10 +5,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -206,7 +206,7 @@ public final class RewindManifestRecorder {
 
     public SubprocessEntry recordSubprocess(List<String> argv, String cwd, Integer exitCode) {
         List<String> argvCopy = argv == null ? Collections.emptyList() : new ArrayList<>(argv);
-        Path cwdPath = (cwd == null || cwd.isEmpty()) ? Path.of("") : Path.of(cwd);
+        Path cwdPath = (cwd == null || cwd.isEmpty()) ? Paths.get("") : Paths.get(cwd);
         String normCwd = normalizeManifestPath(resolveRealPath(cwdPath));
         SubprocessEntry entry = new SubprocessEntry(argvCopy, normCwd, exitCode);
         synchronized (lock) {
@@ -272,12 +272,12 @@ public final class RewindManifestRecorder {
             Files.createDirectories(parent);
         }
         Path tmp = Files.createTempFile(
-                parent != null ? parent : Path.of("."),
+                parent != null ? parent : Paths.get("."),
                 absOut.getFileName().toString() + ".",
                 ".tmp"
         );
         try {
-            Files.writeString(tmp, json, StandardCharsets.UTF_8);
+            RewindCompat.writeUtf8(tmp, json);
             try {
                 Files.move(tmp, absOut, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
             } catch (AtomicMoveNotSupportedException ignored) {
@@ -457,13 +457,13 @@ public final class RewindManifestRecorder {
         List<String> tokens = new ArrayList<>();
         Path specPath = null;
         try {
-            specPath = Path.of(spec);
+            specPath = Paths.get(spec);
         } catch (Exception ignored) {
             // Treat invalid path syntax as inline delimiter-separated list.
         }
         if (specPath != null && Files.isRegularFile(specPath)) {
             try {
-                String content = Files.readString(specPath, StandardCharsets.UTF_8).trim();
+                String content = RewindCompat.readUtf8(specPath).trim();
                 if (content.startsWith("[")) {
                     tokens.addAll(parseJsonStringArray(content));
                 } else {
@@ -489,7 +489,7 @@ public final class RewindManifestRecorder {
         List<Path> resolved = new ArrayList<>(tokens.size());
         for (String tok : tokens) {
             try {
-                Path p = Path.of(tok);
+                Path p = Paths.get(tok);
                 if (!p.isAbsolute() && projectRoot != null) {
                     p = projectRoot.resolve(p);
                 }
@@ -603,7 +603,7 @@ public final class RewindManifestRecorder {
         if (raw == null || raw.trim().isEmpty()) {
             return null;
         }
-        Path resolved = resolveRealPath(Path.of(raw));
+        Path resolved = resolveRealPath(Paths.get(raw));
         if ("/".equals(resolved.toString())) {
             return null;
         }
@@ -664,12 +664,12 @@ public final class RewindManifestRecorder {
         List<Path> roots = new ArrayList<>(6);
         String sysTmp = System.getProperty("java.io.tmpdir");
         if (sysTmp != null && !sysTmp.trim().isEmpty()) {
-            addUniquePath(roots, Path.of(sysTmp));
+            addUniquePath(roots, Paths.get(sysTmp));
         }
-        addUniquePath(roots, Path.of("/tmp"));
-        addUniquePath(roots, Path.of("/private/tmp"));
-        addUniquePath(roots, Path.of("/var/tmp"));
-        addUniquePath(roots, Path.of("/private/var/tmp"));
+        addUniquePath(roots, Paths.get("/tmp"));
+        addUniquePath(roots, Paths.get("/private/tmp"));
+        addUniquePath(roots, Paths.get("/var/tmp"));
+        addUniquePath(roots, Paths.get("/private/var/tmp"));
         return roots;
     }
 
@@ -694,7 +694,7 @@ public final class RewindManifestRecorder {
     }
 
     private static boolean isTempOrDevPath(Path realPath) {
-        if (isSubpath(realPath, Path.of("/dev"))) {
+        if (isSubpath(realPath, Paths.get("/dev"))) {
             return true;
         }
         return isTempPath(realPath);

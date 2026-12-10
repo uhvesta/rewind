@@ -1,0 +1,77 @@
+name: Multi-JDK Verification
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Agent & Tracer JARs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Build and test rewind-agent + tracerJar
+        run: |
+          set -euo pipefail
+          (cd java && ./gradlew --no-daemon --max-workers=2 :rewind-agent:build :rewind-agent:shadowJar :rewind-agent:test :rewind-gradle-plugin:tracerJar)
+
+      - name: Upload rewind-agent-all.jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: rewind-agent-jar
+          path: java/rewind-agent/build/libs/rewind-agent-all.jar
+
+      - name: Upload rewind-io-tracer.jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: rewind-io-tracer-jar
+          path: java/rewind-gradle-plugin/build/libs/rewind-io-tracer.jar
+
+  smoke:
+    name: Smoke Test (JDK ${{ matrix.java }})
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ["8", "11", "17", "21", "25"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java ${{ matrix.java }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+
+      - name: Download rewind-agent-all.jar
+        uses: actions/download-artifact@v4
+        with:
+          name: rewind-agent-jar
+          path: java/rewind-agent/build/libs
+
+      - name: Download rewind-io-tracer.jar
+        uses: actions/download-artifact@v4
+        with:
+          name: rewind-io-tracer-jar
+          path: java/rewind-gradle-plugin/build/libs
+
+      - name: Run multi-JDK smoke test
+        run: bash .github/workflows/multi-jdk-smoke.sh

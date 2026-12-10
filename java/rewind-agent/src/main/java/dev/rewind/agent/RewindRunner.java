@@ -18,6 +18,7 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.lang.annotation.Annotation;
+import java.lang.reflect.AccessibleObject;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -27,6 +28,7 @@ import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -141,7 +143,7 @@ public final class RewindRunner {
         }
 
         String configPathEnv = System.getenv("REWIND_CONFIG");
-        boolean hasEnvConfig = configPathEnv != null && !configPathEnv.isBlank();
+        boolean hasEnvConfig = !isBlank(configPathEnv);
         if (serverFlag || (!hasOneShotArg && !hasEnvConfig
                 && (parseEnvBool("REWIND_WARM_WORKER") || parseEnvBool("REWIND_JVM_WARM_WORKER")))) {
             int code = runWarmWorkerLoop();
@@ -153,11 +155,11 @@ public final class RewindRunner {
         String target;
         String targetKind = forceJunit ? "junit" : (cliTargetKind != null ? cliTargetKind : "auto");
         try {
-            String effectiveConfigPath = cliConfigPath != null && !cliConfigPath.isBlank()
+            String effectiveConfigPath = !isBlank(cliConfigPath)
                     ? cliConfigPath
                     : (hasEnvConfig ? configPathEnv : null);
             if (effectiveConfigPath != null) {
-                String json = Files.readString(Path.of(effectiveConfigPath), StandardCharsets.UTF_8);
+                String json = readUtf8(Paths.get(effectiveConfigPath));
                 Map<String, Object> map = parseJsonObject(json);
                 config = buildConfig(map);
                 target = strVal(map.get("target"));
@@ -180,7 +182,7 @@ public final class RewindRunner {
             if (cliPassFast) config.passFast = true;
             if (cliFirstConcurrentStep != null) config.firstConcurrentStep = cliFirstConcurrentStep;
             if (cliLastConcurrentStep != null) config.lastConcurrentStep = cliLastConcurrentStep;
-            if (cliStrategy != null && !cliStrategy.isBlank()) config.strategy = Strategy.parse(cliStrategy);
+            if (!isBlank(cliStrategy)) config.strategy = Strategy.parse(cliStrategy);
         } catch (Throwable t) {
             System.err.println("[rewind-runner] Configuration error: " + t.getMessage());
             t.printStackTrace(System.err);
@@ -188,7 +190,7 @@ public final class RewindRunner {
             return;
         }
 
-        if (target == null || target.isBlank()) {
+        if (isBlank(target)) {
             System.err.println("[rewind-runner] Missing target");
             System.exit(1);
             return;
@@ -271,8 +273,8 @@ public final class RewindRunner {
                 configMap = (Map<String, Object>) cfgObj;
             } else {
                 String cfgPath = strVal(req.get("configPath"));
-                if (cfgPath != null && !cfgPath.isBlank()) {
-                    String json = Files.readString(Path.of(cfgPath), StandardCharsets.UTF_8);
+                if (!isBlank(cfgPath)) {
+                    String json = readUtf8(Paths.get(cfgPath));
                     configMap = parseJsonObject(json);
                 } else {
                     configMap = req;
@@ -289,41 +291,48 @@ public final class RewindRunner {
             if (envMap != null) {
                 if (configMap.get("unmanagedBlockMs") == null) {
                     String uBlock = strVal(envMap.get("REWIND_UNMANAGED_BLOCK_MS"));
-                    if (uBlock != null && !uBlock.isBlank()) {
+                    if (!isBlank(uBlock)) {
                         config.unmanagedBlockMs = Long.parseLong(uBlock.trim());
                     }
                 }
                 if (configMap.get("timezone") == null) {
                     String tz = strVal(envMap.get("TZ"));
-                    if (tz != null && !tz.isBlank()) {
+                    if (!isBlank(tz)) {
                         config.timezone = tz.trim();
                     }
                 }
                 String granEnv = strVal(envMap.get("REWIND_GRANULARITY"));
-                if (granEnv != null && !granEnv.isBlank() && configMap.get("granularity") == null) {
+                if (!isBlank(granEnv) && configMap.get("granularity") == null) {
                     System.setProperty("rewind.granularity", granEnv.trim());
                 }
             }
 
             String gran = strVal(configMap.get("granularity"));
-            if (gran != null && !gran.isBlank()) {
+            if (!isBlank(gran)) {
                 System.setProperty("rewind.granularity", gran.trim());
             }
             System.setProperty("rewind.staleReads", Boolean.toString(config.staleReads));
 
             String target = strVal(configMap.get("target"));
-            if (target == null || target.isBlank()) {
+            if (isBlank(target)) {
                 throw new IllegalArgumentException("Missing target in warm run request");
             }
             String tk = strVal(configMap.get("targetKind"));
-            String targetKind = (tk != null && !tk.isBlank()) ? tk : "auto";
+            String targetKind = !isBlank(tk) ? tk : "auto";
 
             boolean shuffleCp = Boolean.TRUE.equals(boolVal(configMap.get("shuffleClasspath")));
             runLoader = new ParentLastUserClassLoader(
                     RewindRunner.class.getClassLoader(),
                     shuffleCp ? config.seed : null);
 
-            PrintStream sink = new PrintStream(OutputStream.nullOutputStream(), false, StandardCharsets.UTF_8);
+            OutputStream nullOut = new OutputStream() {
+                @Override
+                public void write(int b) {}
+
+                @Override
+                public void write(byte[] b, int off, int len) {}
+            };
+            PrintStream sink = new PrintStream(nullOut, false, StandardCharsets.UTF_8.name());
             System.setOut(sink);
             System.setErr(sink);
             Thread.currentThread().setContextClassLoader(runLoader);
@@ -407,7 +416,7 @@ public final class RewindRunner {
                     continue;
                 }
                 try {
-                    Path p = Path.of(entry);
+                    Path p = Paths.get(entry);
                     URL url = p.toUri().toURL();
                     String fileName = p.getFileName() != null ? p.getFileName().toString() : "";
                     boolean agent = fileName.startsWith("rewind-agent") && fileName.endsWith(".jar");
@@ -747,22 +756,30 @@ public final class RewindRunner {
         return ranAny;
     }
 
+    private static void tryMakeAccessible(AccessibleObject member) {
+        try {
+            member.setAccessible(true);
+        } catch (RuntimeException ignored) {
+            // Preserve access to public exported members when JDK 9+ module encapsulation blocks setAccessible.
+        }
+    }
+
     private static Object instantiateTestClass(Class<?> clazz) throws Exception {
         Class<?> enclosing = clazz.getEnclosingClass();
         if (enclosing != null && !Modifier.isStatic(clazz.getModifiers())) {
             Object enclosingInstance = instantiateTestClass(enclosing);
             Constructor<?> ctor = clazz.getDeclaredConstructor(enclosing);
-            ctor.setAccessible(true);
+            tryMakeAccessible(ctor);
             return ctor.newInstance(enclosingInstance);
         }
         Constructor<?> ctor = clazz.getDeclaredConstructor();
-        ctor.setAccessible(true);
+        tryMakeAccessible(ctor);
         return ctor.newInstance();
     }
 
     private static void invokeLifecycleAndTest(Class<?> clazz, Method testMethod, boolean checkStateLeak)
             throws Throwable {
-        testMethod.setAccessible(true);
+        tryMakeAccessible(testMethod);
         boolean isStatic = Modifier.isStatic(testMethod.getModifiers());
         Object instance = isStatic ? null : instantiateTestClass(clazz);
 
@@ -785,7 +802,7 @@ public final class RewindRunner {
         Throwable primaryFailure = null;
         try {
             for (Method bm : beforeEach) {
-                bm.setAccessible(true);
+                tryMakeAccessible(bm);
                 bm.invoke(Modifier.isStatic(bm.getModifiers()) ? null : instance);
             }
             testMethod.invoke(instance);
@@ -795,7 +812,7 @@ public final class RewindRunner {
             for (int i = afterEach.size() - 1; i >= 0; i--) {
                 Method am = afterEach.get(i);
                 try {
-                    am.setAccessible(true);
+                    tryMakeAccessible(am);
                     am.invoke(Modifier.isStatic(am.getModifiers()) ? null : instance);
                 } catch (Throwable t) {
                     Throwable unwrapped = unwrap(t);
@@ -907,7 +924,7 @@ public final class RewindRunner {
 
         String runDir = strVal(m.get("runDir"));
         if (runDir != null) {
-            cfg.runDir = Path.of(runDir);
+            cfg.runDir = Paths.get(runDir);
             cfg.workerResultPath = cfg.runDir.resolve(".worker_result.json");
         }
 
@@ -934,10 +951,10 @@ public final class RewindRunner {
         cfg.forkFromStep = longVal(m.get("forkFromStep"));
 
         String pSched = strVal(m.get("parentSchedulePath"));
-        if (pSched != null) cfg.parentSchedulePath = Path.of(pSched);
+        if (pSched != null) cfg.parentSchedulePath = Paths.get(pSched);
 
         String pEvents = strVal(m.get("parentEventsPath"));
-        if (pEvents != null) cfg.parentEventsPath = Path.of(pEvents);
+        if (pEvents != null) cfg.parentEventsPath = Paths.get(pEvents);
 
         Long uBlock = longVal(m.get("unmanagedBlockMs"));
         if (uBlock != null) cfg.unmanagedBlockMs = uBlock;
@@ -958,19 +975,19 @@ public final class RewindRunner {
         if (vCpus != null && vCpus > 0) cfg.virtualCpus = vCpus.intValue();
 
         String tz = strVal(m.get("timezone"));
-        if (tz != null && !tz.isBlank()) cfg.timezone = tz.trim();
+        if (!isBlank(tz)) cfg.timezone = tz.trim();
 
         String loc = strVal(m.get("locale"));
-        if (loc != null && !loc.isBlank()) cfg.locale = loc.trim();
+        if (!isBlank(loc)) cfg.locale = loc.trim();
 
         Boolean clockChaos = boolVal(m.get("clockChaos"));
         if (clockChaos != null) cfg.clockChaos = clockChaos;
 
         String clockPreset = strVal(m.get("clockEpochPreset"));
-        if (clockPreset == null || clockPreset.isBlank()) {
+        if (isBlank(clockPreset)) {
             clockPreset = strVal(m.get("clockEpoch"));
         }
-        if (clockPreset != null && !clockPreset.isBlank()) cfg.clockEpochPreset = clockPreset.trim();
+        if (!isBlank(clockPreset)) cfg.clockEpochPreset = clockPreset.trim();
 
         Boolean listdirShuffle = boolVal(m.get("listdirShuffle"));
         if (listdirShuffle != null) cfg.listdirShuffle = listdirShuffle;
@@ -993,7 +1010,7 @@ public final class RewindRunner {
         if (detectSubprocess != null) cfg.detectSubprocess = detectSubprocess;
 
         String projectRoot = strVal(m.get("projectRoot"));
-        if (projectRoot != null && !projectRoot.isBlank()) cfg.projectRoot = Path.of(projectRoot);
+        if (!isBlank(projectRoot)) cfg.projectRoot = Paths.get(projectRoot);
 
         Boolean detectLockCycles = boolVal(m.get("detectLockCycles"));
         if (detectLockCycles != null) cfg.detectLockCycles = detectLockCycles;
@@ -1056,54 +1073,70 @@ public final class RewindRunner {
         return v != null && ("true".equalsIgnoreCase(v.trim()) || "1".equals(v.trim()));
     }
 
+    private static boolean isBlank(String s) {
+        if (s == null || s.isEmpty()) {
+            return true;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            if (!Character.isWhitespace(s.charAt(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String readUtf8(Path path) throws IOException {
+        return new String(Files.readAllBytes(path), StandardCharsets.UTF_8);
+    }
+
     private static SessionConfig buildEnvConfig() {
         SessionConfig cfg = new SessionConfig();
         String seedEnv = System.getenv("REWIND_SEED");
-        if (seedEnv != null && !seedEnv.isBlank()) {
+        if (!isBlank(seedEnv)) {
             cfg.seed = Long.parseUnsignedLong(seedEnv);
         }
         String stratEnv = System.getenv("REWIND_STRATEGY");
         cfg.strategy = Strategy.parse(stratEnv);
         String depthEnv = System.getenv("REWIND_DEPTH");
-        if (depthEnv != null && !depthEnv.isBlank()) {
+        if (!isBlank(depthEnv)) {
             cfg.depth = Integer.parseInt(depthEnv);
         }
         String blockEnv = System.getenv("REWIND_UNMANAGED_BLOCK_MS");
-        if (blockEnv != null && !blockEnv.isBlank()) {
+        if (!isBlank(blockEnv)) {
             cfg.unmanagedBlockMs = Long.parseLong(blockEnv);
         }
         String vCpuEnv = System.getenv("REWIND_VIRTUAL_CPUS");
-        if (vCpuEnv != null && !vCpuEnv.isBlank()) {
+        if (!isBlank(vCpuEnv)) {
             int parsed = Integer.parseInt(vCpuEnv.trim());
             if (parsed > 0) cfg.virtualCpus = parsed;
         }
         String tzEnv = System.getenv("REWIND_TIMEZONE");
-        if (tzEnv != null && !tzEnv.isBlank()) {
+        if (!isBlank(tzEnv)) {
             cfg.timezone = tzEnv.trim();
         }
         String locEnv = System.getenv("REWIND_LOCALE");
-        if (locEnv != null && !locEnv.isBlank()) {
+        if (!isBlank(locEnv)) {
             cfg.locale = locEnv.trim();
         }
         if (parseEnvBool("REWIND_CLOCK_CHAOS")) cfg.clockChaos = true;
         String presetEnv = System.getenv("REWIND_CLOCK_EPOCH_PRESET");
-        if (presetEnv == null || presetEnv.isBlank()) {
+        if (isBlank(presetEnv)) {
             presetEnv = System.getenv("REWIND_CLOCK_EPOCH");
         }
-        if (presetEnv != null && !presetEnv.isBlank()) cfg.clockEpochPreset = presetEnv.trim();
+        if (!isBlank(presetEnv)) cfg.clockEpochPreset = presetEnv.trim();
         if (parseEnvBool("REWIND_LISTDIR_SHUFFLE")) cfg.listdirShuffle = true;
         if (parseEnvBool("REWIND_HERMETIC_FS")) cfg.hermeticFs = true;
         if (parseEnvBool("REWIND_FAIL_ON_UNHERMETIC_FS")) cfg.failOnUnhermeticFs = true;
         if (parseEnvBool("REWIND_GC_CHAOS")) cfg.gcChaos = true;
         String testOrderEnv = System.getenv("REWIND_TEST_ORDER_SEED");
-        if (testOrderEnv != null && !testOrderEnv.isBlank()) {
+        if (!isBlank(testOrderEnv)) {
             cfg.testOrderSeed = Long.parseUnsignedLong(testOrderEnv.trim());
         }
         if (parseEnvBool("REWIND_CHECK_STATE_LEAK")) cfg.checkStateLeak = true;
         if (parseEnvBool("REWIND_DETECT_SUBPROCESS")) cfg.detectSubprocess = true;
         String projectRootEnv = System.getenv("REWIND_PROJECT_ROOT");
-        if (projectRootEnv != null && !projectRootEnv.isBlank()) {
-            cfg.projectRoot = Path.of(projectRootEnv.trim());
+        if (!isBlank(projectRootEnv)) {
+            cfg.projectRoot = Paths.get(projectRootEnv.trim());
         }
         if (parseEnvBool("REWIND_DETECT_LOCK_CYCLES")) cfg.detectLockCycles = true;
         if (parseEnvBool("REWIND_DETECT_RACES")) cfg.detectRaces = true;
@@ -1120,19 +1153,19 @@ public final class RewindRunner {
         if (parseEnvBool("REWIND_DETECT_FRAGILE_ASSERTS")) cfg.detectFragileAsserts = true;
         if (parseEnvBool("REWIND_PASS_FAST")) cfg.passFast = true;
         String firstConcEnv = System.getenv("REWIND_FIRST_CONCURRENT_STEP");
-        if (firstConcEnv != null && !firstConcEnv.isBlank()) {
+        if (!isBlank(firstConcEnv)) {
             cfg.firstConcurrentStep = Long.parseLong(firstConcEnv.trim());
         }
         String lastConcEnv = System.getenv("REWIND_LAST_CONCURRENT_STEP");
-        if (lastConcEnv != null && !lastConcEnv.isBlank()) {
+        if (!isBlank(lastConcEnv)) {
             cfg.lastConcurrentStep = Long.parseLong(lastConcEnv.trim());
         }
         String pctHorizonEnv = System.getenv("REWIND_PCT_HORIZON");
-        if (pctHorizonEnv != null && !pctHorizonEnv.isBlank()) {
+        if (!isBlank(pctHorizonEnv)) {
             cfg.pctHorizon = Long.parseLong(pctHorizonEnv.trim());
         }
         String conflictSitesEnv = System.getenv("REWIND_CONFLICT_SITES");
-        if (conflictSitesEnv != null && !conflictSitesEnv.isBlank()) {
+        if (!isBlank(conflictSitesEnv)) {
             Set<String> sites = new LinkedHashSet<>();
             for (String site : conflictSitesEnv.split(",")) {
                 String trimmed = site.trim();
@@ -1163,7 +1196,7 @@ public final class RewindRunner {
 
     private static List<String> strListVal(Object o) {
         if (!(o instanceof List<?>)) {
-            return List.of();
+            return Collections.emptyList();
         }
         List<String> out = new ArrayList<>();
         for (Object item : (List<?>) o) {

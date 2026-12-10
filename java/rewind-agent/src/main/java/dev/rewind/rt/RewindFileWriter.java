@@ -4,7 +4,6 @@ import java.io.File;
 import java.io.FileDescriptor;
 import java.io.FileWriter;
 import java.io.IOException;
-import java.nio.charset.Charset;
 
 /**
  * FileWriter subclass that audits filesystem writes under hermeticFs.
@@ -29,21 +28,5 @@ public class RewindFileWriter extends FileWriter {
 
     public RewindFileWriter(FileDescriptor fd) {
         super(fd);
-    }
-
-    public RewindFileWriter(String fileName, Charset charset) throws IOException {
-        super(RewindHooks.auditFsWritePath(fileName), charset);
-    }
-
-    public RewindFileWriter(String fileName, Charset charset, boolean append) throws IOException {
-        super(RewindHooks.auditFsWritePath(fileName), charset, append);
-    }
-
-    public RewindFileWriter(File file, Charset charset) throws IOException {
-        super(RewindHooks.auditFsWriteFile(file), charset);
-    }
-
-    public RewindFileWriter(File file, Charset charset, boolean append) throws IOException {
-        super(RewindHooks.auditFsWriteFile(file), charset, append);
     }
 }

@@ -20,6 +20,7 @@ import org.objectweb.asm.Type;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.InputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
@@ -35,9 +36,11 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
+import java.util.jar.Attributes;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.jar.JarOutputStream;
+import java.util.jar.Manifest;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -217,6 +220,44 @@ class RewindAgentTest {
             }
         } finally {
             Files.deleteIfExists(fallbackDir);
+        }
+    }
+
+    @Test
+    void extractRtBootstrapJarSelectsHighestApplicableMrjarVersion(@TempDir Path dir) throws Exception {
+        byte[] baseBytes = new byte[]{0x01, 0x02, 0x03, 0x04};
+        byte[] v9Bytes = new byte[]{(byte) 0xCA, (byte) 0xFE, (byte) 0xBA, (byte) 0xBE, 0x09};
+        byte[] v999Bytes = new byte[]{(byte) 0xCA, (byte) 0xFE, (byte) 0xBA, (byte) 0xBE, 0x7F};
+
+        Manifest manifest = new Manifest();
+        manifest.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
+        manifest.getMainAttributes().put(new Attributes.Name("Multi-Release"), "true");
+
+        Path fakeAgentJar = dir.resolve("mrjar-agent.jar");
+        try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(fakeAgentJar), manifest)) {
+            out.putNextEntry(new JarEntry("dev/rewind/rt/Dummy.class"));
+            out.write(baseBytes);
+            out.closeEntry();
+            out.putNextEntry(new JarEntry("META-INF/versions/9/dev/rewind/rt/Dummy.class"));
+            out.write(v9Bytes);
+            out.closeEntry();
+            out.putNextEntry(new JarEntry("META-INF/versions/999/dev/rewind/rt/Dummy.class"));
+            out.write(v999Bytes);
+            out.closeEntry();
+        }
+
+        Path cacheDir = RewindAgent.resolveSecureCacheDir(dir.resolve("rewind-home").toString(), null);
+        File bootJar = RewindAgent.extractRtBootstrapJar(fakeAgentJar.toFile(), cacheDir);
+        assertTrue(bootJar.isFile());
+
+        try (JarFile jf = new JarFile(bootJar)) {
+            JarEntry entry = jf.getJarEntry("dev/rewind/rt/Dummy.class");
+            assertNotNull(entry);
+            assertNull(jf.getJarEntry("META-INF/versions/9/dev/rewind/rt/Dummy.class"));
+            assertNull(jf.getJarEntry("META-INF/versions/999/dev/rewind/rt/Dummy.class"));
+            try (InputStream is = jf.getInputStream(entry)) {
+                assertArrayEquals(v9Bytes, is.readAllBytes());
+            }
         }
     }
 
@@ -563,7 +604,7 @@ class RewindAgentTest {
     }
 
     @Test
-    void loaderAwareClassWriterResolvesBootstrapCommonSuperClassWithNullOrIsolatedLoader() {
+    void loaderAwareClassWriterResolvesBootstrapCommonSuperClassWithNullOrIsolatedLoader() throws Exception {
         ClassLoader isolated = new ClassLoader(null) {
             @Override
             public java.io.InputStream getResourceAsStream(String name) {

@@ -1,0 +1,107 @@
+package dev.rewind.rt;
+
+/**
+ * Java 9+ MRJAR {@link Thread} subclass adding the 5-argument {@code inheritThreadLocals} constructor.
+ */
+public class RewindThread extends Thread {
+
+    private volatile boolean virtualThread = false;
+    private volatile boolean internalJvmBypass = false;
+    private String callLoc = "";
+
+    public RewindThread() {
+        super();
+    }
+
+    public RewindThread(Runnable target) {
+        super(target);
+    }
+
+    public RewindThread(String name) {
+        super(name);
+    }
+
+    public RewindThread(Runnable target, String name) {
+        super(target, name);
+    }
+
+    public RewindThread(ThreadGroup group, Runnable target) {
+        super(group, target);
+    }
+
+    public RewindThread(ThreadGroup group, String name) {
+        super(group, name);
+    }
+
+    public RewindThread(ThreadGroup group, Runnable target, String name) {
+        super(group, target, name);
+    }
+
+    public RewindThread(ThreadGroup group, Runnable target, String name, long stackSize) {
+        super(group, target, name, stackSize);
+    }
+
+    public RewindThread(ThreadGroup group, Runnable target, String name, long stackSize, boolean inheritThreadLocals) {
+        super(group, target, name, stackSize, inheritThreadLocals);
+    }
+
+    public boolean isVirtualFlag() {
+        return virtualThread;
+    }
+
+    public void setVirtualFlag(boolean virtualThread) {
+        this.virtualThread = virtualThread;
+    }
+
+    public boolean isInternalJvmBypass() {
+        return internalJvmBypass;
+    }
+
+    public void setInternalJvmBypass(boolean internalJvmBypass) {
+        this.internalJvmBypass = internalJvmBypass;
+    }
+
+    public String getCallLoc() {
+        return callLoc;
+    }
+
+    public void setCallLoc(String callLoc) {
+        this.callLoc = callLoc == null ? "" : callLoc;
+    }
+
+    @Override
+    public void start() {
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null && RewindScheduler.isActive()) {
+            sched.startThread(this, super::start);
+        } else {
+            super.start();
+        }
+    }
+
+    @Override
+    public void interrupt() {
+        super.interrupt();
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null && RewindScheduler.isActive()) {
+            sched.onThreadInterrupted(this);
+        }
+    }
+
+    @Override
+    public void run() {
+        boolean active = RewindScheduler.isActive();
+        if (active) {
+            RewindHooks.onThreadBodyEnter();
+        }
+        try {
+            super.run();
+        } catch (RewindAbortError ignored) {
+            // Unwound cleanly on abort/deadlock/timeout
+        } finally {
+            if (active || RewindScheduler.isActive()) {
+                RewindHooks.onThreadBodyExit();
+            }
+        }
+    }
+}

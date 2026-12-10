@@ -12,6 +12,11 @@ import org.objectweb.asm.commons.AdviceAdapter;
 
 import java.lang.instrument.ClassFileTransformer;
 import java.security.ProtectionDomain;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -19,6 +24,7 @@ import java.util.Set;
  */
 public final class RewindClassTransformer implements ClassFileTransformer {
     private static final String HOOKS = "dev/rewind/rt/RewindHooks";
+    private static final String JAVA9_HOOKS = "dev/rewind/rt/RewindJava9Hooks";
     private static final String REWIND_LOC = "dev/rewind/rt/RewindLoc";
     private static final String REWIND_THREAD = "dev/rewind/rt/RewindThread";
     private static final String REWIND_LOCK = "dev/rewind/rt/RewindReentrantLock";
@@ -50,68 +56,79 @@ public final class RewindClassTransformer implements ClassFileTransformer {
     private static final String REWIND_PIPED_IS = "dev/rewind/rt/RewindPipedInputStream";
     private static final String REWIND_PIPED_OS = "dev/rewind/rt/RewindPipedOutputStream";
 
-    private static final java.util.Map<String, String> TYPE_REWRITES = java.util.Map.ofEntries(
-            java.util.Map.entry("java/lang/Thread", REWIND_THREAD),
-            java.util.Map.entry("java/util/concurrent/locks/ReentrantLock", REWIND_LOCK),
-            java.util.Map.entry("java/util/concurrent/locks/ReentrantReadWriteLock", REWIND_RW_LOCK),
-            java.util.Map.entry("java/util/concurrent/Semaphore", REWIND_SEMAPHORE),
-            java.util.Map.entry("java/util/concurrent/CountDownLatch", REWIND_LATCH),
-            java.util.Map.entry("java/util/concurrent/CyclicBarrier", REWIND_CYCLIC_BARRIER),
-            java.util.Map.entry("java/util/concurrent/Phaser", REWIND_PHASER),
-            java.util.Map.entry("java/util/concurrent/ThreadPoolExecutor", REWIND_TPE),
-            java.util.Map.entry("java/util/concurrent/ScheduledThreadPoolExecutor", REWIND_STPE),
-            java.util.Map.entry("java/util/concurrent/ForkJoinPool", REWIND_FJP),
-            java.util.Map.entry("java/util/concurrent/ArrayBlockingQueue", REWIND_ABQ),
-            java.util.Map.entry("java/util/concurrent/LinkedBlockingQueue", REWIND_LBQ),
-            java.util.Map.entry("java/util/concurrent/LinkedBlockingDeque", REWIND_LBD),
-            java.util.Map.entry("java/util/concurrent/SynchronousQueue", REWIND_SQ),
-            java.util.Map.entry("java/util/concurrent/DelayQueue", REWIND_DELAY_QUEUE),
-            java.util.Map.entry("java/util/concurrent/PriorityBlockingQueue", REWIND_PBQ),
-            java.util.Map.entry("java/util/Timer", REWIND_TIMER),
-            java.util.Map.entry("java/util/concurrent/CompletableFuture", REWIND_COMPLETABLE_FUTURE),
-            java.util.Map.entry("java/io/FileInputStream", REWIND_FIS),
-            java.util.Map.entry("java/io/FileOutputStream", REWIND_FOS),
-            java.util.Map.entry("java/io/FileReader", REWIND_FR),
-            java.util.Map.entry("java/io/FileWriter", REWIND_FW),
-            java.util.Map.entry("java/io/RandomAccessFile", REWIND_RAF),
-            java.util.Map.entry("java/net/ServerSocket", REWIND_SERVER_SOCKET),
-            java.util.Map.entry("java/util/concurrent/locks/StampedLock", REWIND_STAMPED_LOCK),
-            java.util.Map.entry("java/util/concurrent/Exchanger", REWIND_EXCHANGER),
-            java.util.Map.entry("java/io/PipedInputStream", REWIND_PIPED_IS),
-            java.util.Map.entry("java/io/PipedOutputStream", REWIND_PIPED_OS)
-    );
+    private static final Map<String, String> TYPE_REWRITES = buildTypeRewrites();
+    private static final Map<String, String> REVERSE_TYPE_REWRITES = buildReverseTypeRewrites();
 
-    private static final java.util.Map<String, String> REVERSE_TYPE_REWRITES = java.util.Map.ofEntries(
-            java.util.Map.entry(REWIND_THREAD, "java/lang/Thread"),
-            java.util.Map.entry(REWIND_LOCK, "java/util/concurrent/locks/ReentrantLock"),
-            java.util.Map.entry(REWIND_RW_LOCK, "java/util/concurrent/locks/ReentrantReadWriteLock"),
-            java.util.Map.entry(REWIND_RANDOM, "java/util/Random"),
-            java.util.Map.entry(REWIND_SEMAPHORE, "java/util/concurrent/Semaphore"),
-            java.util.Map.entry(REWIND_LATCH, "java/util/concurrent/CountDownLatch"),
-            java.util.Map.entry(REWIND_CYCLIC_BARRIER, "java/util/concurrent/CyclicBarrier"),
-            java.util.Map.entry(REWIND_PHASER, "java/util/concurrent/Phaser"),
-            java.util.Map.entry(REWIND_TPE, "java/util/concurrent/ThreadPoolExecutor"),
-            java.util.Map.entry(REWIND_STPE, "java/util/concurrent/ScheduledThreadPoolExecutor"),
-            java.util.Map.entry(REWIND_FJP, "java/util/concurrent/ForkJoinPool"),
-            java.util.Map.entry(REWIND_ABQ, "java/util/concurrent/ArrayBlockingQueue"),
-            java.util.Map.entry(REWIND_LBQ, "java/util/concurrent/LinkedBlockingQueue"),
-            java.util.Map.entry(REWIND_LBD, "java/util/concurrent/LinkedBlockingDeque"),
-            java.util.Map.entry(REWIND_SQ, "java/util/concurrent/SynchronousQueue"),
-            java.util.Map.entry(REWIND_DELAY_QUEUE, "java/util/concurrent/DelayQueue"),
-            java.util.Map.entry(REWIND_PBQ, "java/util/concurrent/PriorityBlockingQueue"),
-            java.util.Map.entry(REWIND_TIMER, "java/util/Timer"),
-            java.util.Map.entry(REWIND_COMPLETABLE_FUTURE, "java/util/concurrent/CompletableFuture"),
-            java.util.Map.entry(REWIND_FIS, "java/io/FileInputStream"),
-            java.util.Map.entry(REWIND_FOS, "java/io/FileOutputStream"),
-            java.util.Map.entry(REWIND_FR, "java/io/FileReader"),
-            java.util.Map.entry(REWIND_FW, "java/io/FileWriter"),
-            java.util.Map.entry(REWIND_RAF, "java/io/RandomAccessFile"),
-            java.util.Map.entry(REWIND_SERVER_SOCKET, "java/net/ServerSocket"),
-            java.util.Map.entry(REWIND_STAMPED_LOCK, "java/util/concurrent/locks/StampedLock"),
-            java.util.Map.entry(REWIND_EXCHANGER, "java/util/concurrent/Exchanger"),
-            java.util.Map.entry(REWIND_PIPED_IS, "java/io/PipedInputStream"),
-            java.util.Map.entry(REWIND_PIPED_OS, "java/io/PipedOutputStream")
-    );
+    private static Map<String, String> buildTypeRewrites() {
+        Map<String, String> m = new HashMap<>();
+        m.put("java/lang/Thread", REWIND_THREAD);
+        m.put("java/util/concurrent/locks/ReentrantLock", REWIND_LOCK);
+        m.put("java/util/concurrent/locks/ReentrantReadWriteLock", REWIND_RW_LOCK);
+        m.put("java/util/concurrent/Semaphore", REWIND_SEMAPHORE);
+        m.put("java/util/concurrent/CountDownLatch", REWIND_LATCH);
+        m.put("java/util/concurrent/CyclicBarrier", REWIND_CYCLIC_BARRIER);
+        m.put("java/util/concurrent/Phaser", REWIND_PHASER);
+        m.put("java/util/concurrent/ThreadPoolExecutor", REWIND_TPE);
+        m.put("java/util/concurrent/ScheduledThreadPoolExecutor", REWIND_STPE);
+        m.put("java/util/concurrent/ForkJoinPool", REWIND_FJP);
+        m.put("java/util/concurrent/ArrayBlockingQueue", REWIND_ABQ);
+        m.put("java/util/concurrent/LinkedBlockingQueue", REWIND_LBQ);
+        m.put("java/util/concurrent/LinkedBlockingDeque", REWIND_LBD);
+        m.put("java/util/concurrent/SynchronousQueue", REWIND_SQ);
+        m.put("java/util/concurrent/DelayQueue", REWIND_DELAY_QUEUE);
+        m.put("java/util/concurrent/PriorityBlockingQueue", REWIND_PBQ);
+        m.put("java/util/Timer", REWIND_TIMER);
+        m.put("java/util/concurrent/CompletableFuture", REWIND_COMPLETABLE_FUTURE);
+        m.put("java/io/FileInputStream", REWIND_FIS);
+        m.put("java/io/FileOutputStream", REWIND_FOS);
+        m.put("java/io/FileReader", REWIND_FR);
+        m.put("java/io/FileWriter", REWIND_FW);
+        m.put("java/io/RandomAccessFile", REWIND_RAF);
+        m.put("java/net/ServerSocket", REWIND_SERVER_SOCKET);
+        m.put("java/util/concurrent/locks/StampedLock", REWIND_STAMPED_LOCK);
+        m.put("java/util/concurrent/Exchanger", REWIND_EXCHANGER);
+        m.put("java/io/PipedInputStream", REWIND_PIPED_IS);
+        m.put("java/io/PipedOutputStream", REWIND_PIPED_OS);
+        return Collections.unmodifiableMap(m);
+    }
+
+    private static Map<String, String> buildReverseTypeRewrites() {
+        Map<String, String> m = new HashMap<>();
+        m.put(REWIND_THREAD, "java/lang/Thread");
+        m.put(REWIND_LOCK, "java/util/concurrent/locks/ReentrantLock");
+        m.put(REWIND_RW_LOCK, "java/util/concurrent/locks/ReentrantReadWriteLock");
+        m.put(REWIND_RANDOM, "java/util/Random");
+        m.put(REWIND_SEMAPHORE, "java/util/concurrent/Semaphore");
+        m.put(REWIND_LATCH, "java/util/concurrent/CountDownLatch");
+        m.put(REWIND_CYCLIC_BARRIER, "java/util/concurrent/CyclicBarrier");
+        m.put(REWIND_PHASER, "java/util/concurrent/Phaser");
+        m.put(REWIND_TPE, "java/util/concurrent/ThreadPoolExecutor");
+        m.put(REWIND_STPE, "java/util/concurrent/ScheduledThreadPoolExecutor");
+        m.put(REWIND_FJP, "java/util/concurrent/ForkJoinPool");
+        m.put(REWIND_ABQ, "java/util/concurrent/ArrayBlockingQueue");
+        m.put(REWIND_LBQ, "java/util/concurrent/LinkedBlockingQueue");
+        m.put(REWIND_LBD, "java/util/concurrent/LinkedBlockingDeque");
+        m.put(REWIND_SQ, "java/util/concurrent/SynchronousQueue");
+        m.put(REWIND_DELAY_QUEUE, "java/util/concurrent/DelayQueue");
+        m.put(REWIND_PBQ, "java/util/concurrent/PriorityBlockingQueue");
+        m.put(REWIND_TIMER, "java/util/Timer");
+        m.put(REWIND_COMPLETABLE_FUTURE, "java/util/concurrent/CompletableFuture");
+        m.put(REWIND_FIS, "java/io/FileInputStream");
+        m.put(REWIND_FOS, "java/io/FileOutputStream");
+        m.put(REWIND_FR, "java/io/FileReader");
+        m.put(REWIND_FW, "java/io/FileWriter");
+        m.put(REWIND_RAF, "java/io/RandomAccessFile");
+        m.put(REWIND_SERVER_SOCKET, "java/net/ServerSocket");
+        m.put(REWIND_STAMPED_LOCK, "java/util/concurrent/locks/StampedLock");
+        m.put(REWIND_EXCHANGER, "java/util/concurrent/Exchanger");
+        m.put(REWIND_PIPED_IS, "java/io/PipedInputStream");
+        m.put(REWIND_PIPED_OS, "java/io/PipedOutputStream");
+        return Collections.unmodifiableMap(m);
+    }
+
+    private static Set<String> unmodifiableSet(String... values) {
+        return Collections.unmodifiableSet(new HashSet<>(Arrays.asList(values)));
+    }
 
     private static final String[] EXCLUDED_PREFIXES = {
             "dev/rewind/rt/",
@@ -142,21 +159,21 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             "com/intellij/rt/coverage/"
     };
 
-    private static final Set<String> FUTURE_INTERFACE_OWNERS = Set.of(
+    private static final Set<String> FUTURE_INTERFACE_OWNERS = unmodifiableSet(
             "java/util/concurrent/Future",
             "java/util/concurrent/ScheduledFuture",
             "java/util/concurrent/RunnableFuture",
             "java/util/concurrent/RunnableScheduledFuture"
     );
 
-    private static final Set<String> FORK_JOIN_TASK_OWNERS = Set.of(
+    private static final Set<String> FORK_JOIN_TASK_OWNERS = unmodifiableSet(
             "java/util/concurrent/ForkJoinTask",
             "java/util/concurrent/RecursiveTask",
             "java/util/concurrent/RecursiveAction",
             "java/util/concurrent/CountedCompleter"
     );
 
-    private static final Set<String> FUTURE_CONCRETE_OWNERS = Set.of(
+    private static final Set<String> FUTURE_CONCRETE_OWNERS = unmodifiableSet(
             "java/util/concurrent/FutureTask",
             "java/util/concurrent/ForkJoinTask",
             "java/util/concurrent/RecursiveTask",
@@ -164,7 +181,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             "java/util/concurrent/CountedCompleter"
     );
 
-    private static final Set<String> ATOMIC_OWNERS = Set.of(
+    private static final Set<String> ATOMIC_OWNERS = unmodifiableSet(
             "java/util/concurrent/atomic/AtomicInteger",
             "java/util/concurrent/atomic/AtomicLong",
             "java/util/concurrent/atomic/AtomicBoolean",
@@ -179,7 +196,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             "java/util/concurrent/atomic/AtomicMarkableReference"
     );
 
-    private static final Set<String> ATOMIC_METHODS = Set.of(
+    private static final Set<String> ATOMIC_METHODS = unmodifiableSet(
             "get", "getAcquire", "getOpaque", "getPlain",
             "set", "lazySet", "setRelease", "setOpaque", "setPlain",
             "getAndSet",
@@ -196,7 +213,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
 
     private static final String VARHANDLE_OWNER = "java/lang/invoke/VarHandle";
 
-    private static final Set<String> VARHANDLE_METHODS = Set.of(
+    private static final Set<String> VARHANDLE_METHODS = unmodifiableSet(
             "get", "getVolatile", "getAcquire", "getOpaque", "getPlain",
             "set", "setVolatile", "setRelease", "setOpaque", "setPlain",
             "compareAndSet", "weakCompareAndSet",
@@ -209,7 +226,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             "getAndBitwiseXor", "getAndBitwiseXorAcquire", "getAndBitwiseXorRelease"
     );
 
-    private static final Set<String> MAP_SHUFFLE_OWNERS = Set.of(
+    private static final Set<String> MAP_SHUFFLE_OWNERS = unmodifiableSet(
             "java/util/Map",
             "java/util/HashMap",
             "java/util/concurrent/ConcurrentHashMap",
@@ -220,14 +237,14 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             "java/util/AbstractMap"
     );
 
-    private static final Set<String> MAP_CTA_OWNERS = Set.of(
+    private static final Set<String> MAP_CTA_OWNERS = unmodifiableSet(
             "java/util/Map",
             "java/util/concurrent/ConcurrentMap",
             "java/util/concurrent/ConcurrentHashMap",
             "java/util/HashMap"
     );
 
-    private static final Set<String> COLLECTION_ITERATOR_SHUFFLE_OWNERS = Set.of(
+    private static final Set<String> COLLECTION_ITERATOR_SHUFFLE_OWNERS = unmodifiableSet(
             "java/lang/Iterable",
             "java/util/Collection",
             "java/util/Set",
@@ -235,13 +252,13 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             "java/util/concurrent/ConcurrentHashMap$KeySetView"
     );
 
-    private static final Set<String> COLLECTION_STREAM_SHUFFLE_OWNERS = Set.of(
+    private static final Set<String> COLLECTION_STREAM_SHUFFLE_OWNERS = unmodifiableSet(
             "java/util/Collection",
             "java/util/Set",
             "java/util/HashSet"
     );
 
-    private static final Set<String> PARALLEL_STREAM_COLLECTION_OWNERS = Set.of(
+    private static final Set<String> PARALLEL_STREAM_COLLECTION_OWNERS = unmodifiableSet(
             "java/util/Collection",
             "java/util/List",
             "java/util/Set",
@@ -266,14 +283,14 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             "java/util/AbstractSet"
     );
 
-    private static final Set<String> LOCK_LOC_OWNERS = Set.of(
+    private static final Set<String> LOCK_LOC_OWNERS = unmodifiableSet(
             "java/util/concurrent/locks/Lock",
             "java/util/concurrent/locks/ReentrantLock",
             REWIND_LOCK,
             "java/util/concurrent/locks/Condition"
     );
 
-    private static final Set<String> LOCK_LOC_METHODS = Set.of(
+    private static final Set<String> LOCK_LOC_METHODS = unmodifiableSet(
             "lock",
             "lockInterruptibly",
             "tryLock",
@@ -352,7 +369,6 @@ public final class RewindClassTransformer implements ClassFileTransformer {
 
     @Override
     public byte[] transform(
-            Module module,
             ClassLoader loader,
             String className,
             Class<?> classBeingRedefined,
@@ -1473,7 +1489,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     }
                 }
                 if ("java/util/concurrent/SubmissionPublisher".equals(owner) && "()V".equals(desc)) {
-                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "newSubmissionPublisher",
+                    return new Handle(Opcodes.H_INVOKESTATIC, JAVA9_HOOKS, "newSubmissionPublisher",
                             "()Ljava/util/concurrent/SubmissionPublisher;", false);
                 }
                 String mappedCtor = TYPE_REWRITES.get(owner);
@@ -1601,7 +1617,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         && "create".equals(name)
                         && ("()Ljava/lang/ref/Cleaner;".equals(desc)
                         || "(Ljava/util/concurrent/ThreadFactory;)Ljava/lang/ref/Cleaner;".equals(desc))) {
-                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "cleanerCreate", desc, false);
+                    return new Handle(Opcodes.H_INVOKESTATIC, JAVA9_HOOKS, "cleanerCreate", desc, false);
                 }
                 if ("java/nio/file/Files".equals(owner)) {
                     String fsHook = filesStaticHook(name, desc);
@@ -1917,12 +1933,12 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 if (opcode == Opcodes.INVOKESTATIC && "create".equals(name)
                         && ("()Ljava/lang/ref/Cleaner;".equals(descriptor)
                         || "(Ljava/util/concurrent/ThreadFactory;)Ljava/lang/ref/Cleaner;".equals(descriptor))) {
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "cleanerCreate", descriptor, false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, JAVA9_HOOKS, "cleanerCreate", descriptor, false);
                     return;
                 }
                 if (opcode == Opcodes.INVOKEVIRTUAL && "register".equals(name)
                         && "(Ljava/lang/Object;Ljava/lang/Runnable;)Ljava/lang/ref/Cleaner$Cleanable;".equals(descriptor)) {
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "cleanerRegister",
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, JAVA9_HOOKS, "cleanerRegister",
                             "(Ljava/lang/ref/Cleaner;Ljava/lang/Object;Ljava/lang/Runnable;)Ljava/lang/ref/Cleaner$Cleanable;",
                             false);
                     return;
@@ -3204,7 +3220,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     return true;
                 }
                 if ("stream".equals(name) && "()Ljava/util/stream/Stream;".equals(descriptor)) {
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "serviceLoaderStream",
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, JAVA9_HOOKS, "serviceLoaderStream",
                             "(Ljava/util/ServiceLoader;)Ljava/util/stream/Stream;", false);
                     return true;
                 }

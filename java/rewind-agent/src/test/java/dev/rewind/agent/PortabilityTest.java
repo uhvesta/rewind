@@ -53,7 +53,7 @@ class PortabilityTest {
         }.define();
     }
 
-    private static Class<?> defineTransformedHostEnvSample() {
+    private static Class<?> defineTransformedHostEnvSample() throws Exception {
         String internalName = "sample/HostEnvSample";
         ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS);
         cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER, internalName, null, "java/lang/Object", null);
@@ -329,15 +329,32 @@ class PortabilityTest {
         attrs.put(new Attributes.Name("Premain-Class"), "dev.rewind.agent.RewindAgent");
         attrs.put(new Attributes.Name("Can-Redefine-Classes"), "false");
         attrs.put(new Attributes.Name("Can-Retransform-Classes"), "false");
+        attrs.put(new Attributes.Name("Multi-Release"), "true");
 
-        try (JarOutputStream jos = new JarOutputStream(Files.newOutputStream(jarPath), manifest);
-             Stream<Path> walk = Files.walk(classesDir)) {
-            List<Path> files = walk.filter(Files::isRegularFile).sorted().toList();
-            for (Path file : files) {
-                String entryName = classesDir.relativize(file).toString().replace('\\', '/');
-                jos.putNextEntry(new JarEntry(entryName));
-                jos.write(Files.readAllBytes(file));
-                jos.closeEntry();
+        try (JarOutputStream jos = new JarOutputStream(Files.newOutputStream(jarPath), manifest)) {
+            try (Stream<Path> walk = Files.walk(classesDir)) {
+                List<Path> files = walk.filter(Files::isRegularFile).sorted().toList();
+                for (Path file : files) {
+                    String entryName = classesDir.relativize(file).toString().replace('\\', '/');
+                    jos.putNextEntry(new JarEntry(entryName));
+                    jos.write(Files.readAllBytes(file));
+                    jos.closeEntry();
+                }
+            }
+            for (String ver : new String[]{"9", "11"}) {
+                Path verDir = classesDir.resolveSibling("java" + ver);
+                if (Files.isDirectory(verDir)) {
+                    try (Stream<Path> walkVer = Files.walk(verDir)) {
+                        List<Path> filesVer = walkVer.filter(Files::isRegularFile).sorted().toList();
+                        for (Path file : filesVer) {
+                            String entryName = "META-INF/versions/" + ver + "/"
+                                    + verDir.relativize(file).toString().replace('\\', '/');
+                            jos.putNextEntry(new JarEntry(entryName));
+                            jos.write(Files.readAllBytes(file));
+                            jos.closeEntry();
+                        }
+                    }
+                }
             }
         }
         return jarPath;

@@ -13,9 +13,10 @@ import org.junit.jupiter.api.extension.ReflectiveInvocationContext;
 import org.junit.jupiter.api.extension.TestExecutionExceptionHandler;
 import org.opentest4j.TestAbortedException;
 
+import java.lang.reflect.AccessibleObject;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
-import java.nio.file.Path;
+import java.nio.file.Paths;
 
 /**
  * JUnit 5 auto-discovered Extension (via META-INF/services) that wraps each test
@@ -71,10 +72,10 @@ public final class RewindExtension implements
         cfg.seed = seed;
 
         String storeDir = System.getProperty("rewind.storeDir", System.getenv("REWIND_STORE_DIR"));
-        if (storeDir != null && !storeDir.isBlank()) {
+        if (!isBlank(storeDir)) {
             String testSlug = context.getRequiredTestClass().getName() + "_" + context.getRequiredTestMethod().getName()
                     + "_seed" + Long.toUnsignedString(cfg.seed);
-            cfg.runDir = Path.of(storeDir).resolve(testSlug).toAbsolutePath();
+            cfg.runDir = Paths.get(storeDir).resolve(testSlug).toAbsolutePath();
             cfg.runId = testSlug;
         }
         return cfg;
@@ -164,9 +165,17 @@ public final class RewindExtension implements
         System.out.println("[rewind] " + testId + " status=pass seeds=" + executedSeeds + "/" + seeds);
     }
 
+    private static void tryMakeAccessible(AccessibleObject member) {
+        try {
+            member.setAccessible(true);
+        } catch (RuntimeException ignored) {
+            // Preserve access to public exported members when JDK 9+ module encapsulation blocks setAccessible.
+        }
+    }
+
     private static void invokeReflectively(ReflectiveInvocationContext<Method> invocationContext) throws Throwable {
         Method exec = invocationContext.getExecutable();
-        exec.setAccessible(true);
+        tryMakeAccessible(exec);
         Object target = invocationContext.getTarget().orElse(null);
         Object[] args = invocationContext.getArguments().toArray();
         try {
@@ -223,7 +232,7 @@ public final class RewindExtension implements
     private static AssertionError buildSessionFailureThrowable(SessionResult result, Long failingSeed) {
         String seedSuffix = failingSeed != null ? (" (seed=" + Long.toUnsignedString(failingSeed) + ")") : "";
         if (result.failure != null) {
-            String detail = result.failure.message != null && !result.failure.message.isBlank()
+            String detail = !isBlank(result.failure.message)
                     ? result.failure.message
                     : result.status;
             return new AssertionError("[rewind:" + result.failure.kind + "]" + seedSuffix + " " + detail);
@@ -248,6 +257,18 @@ public final class RewindExtension implements
                 .append(" steps=").append(result.steps);
         appendRunDirLinks(msg, result);
         System.out.println(msg);
+    }
+
+    private static boolean isBlank(String s) {
+        if (s == null || s.isEmpty()) {
+            return true;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            if (!Character.isWhitespace(s.charAt(i))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static void appendRunDirLinks(StringBuilder msg, SessionResult result) {

@@ -9,7 +9,6 @@ import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.lang.ref.Cleaner;
 import java.lang.ref.Reference;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
@@ -34,6 +33,7 @@ import java.nio.channels.Selector;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.CopyOption;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
@@ -41,6 +41,7 @@ import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
 import java.nio.file.OpenOption;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.FileAttribute;
 import java.nio.file.attribute.FileTime;
@@ -88,13 +89,11 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Flow;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinTask;
 import java.util.concurrent.Future;
 import java.util.concurrent.Phaser;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.SubmissionPublisher;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
@@ -181,7 +180,6 @@ public final class RewindHooks {
     private static final RewindForkJoinPool FORK_JOIN_COMMON_POOL = new RewindForkJoinPool(true);
     private static final ThreadLocal<RewindExecutor> CURRENT_FJ_EXECUTOR = new ThreadLocal<>();
     private static final ThreadLocal<IdentityHashMap<ThreadLocal<?>, String>> WORKER_TASK_TLS = new ThreadLocal<>();
-    private static final StackWalker USER_CALLER_WALKER = StackWalker.getInstance();
 
     private static boolean isMockitoMock(Object obj) {
         if (obj == null) {
@@ -849,7 +847,7 @@ public final class RewindHooks {
 
     public static void onSpinWait(String sourceFile, int line) {
         if (!RewindScheduler.isActive()) {
-            Thread.onSpinWait();
+            RewindSpinWait.onSpinWait();
             return;
         }
         RewindScheduler sched = RewindScheduler.current();
@@ -1798,23 +1796,7 @@ public final class RewindHooks {
         return FORK_JOIN_COMMON_POOL;
     }
 
-    public static SubmissionPublisher<?> newSubmissionPublisher() {
-        return new SubmissionPublisher<>(forkJoinCommonPool(), Flow.defaultBufferSize());
-    }
-
-    public static Cleaner cleanerCreate() {
-        return RewindCleaner.create();
-    }
-
-    public static Cleaner cleanerCreate(ThreadFactory threadFactory) {
-        return RewindCleaner.create(threadFactory);
-    }
-
-    public static Cleaner.Cleanable cleanerRegister(Cleaner cleaner, Object obj, Runnable action) {
-        return RewindCleaner.register(cleaner, obj, action);
-    }
-
-    private static final ClassValue<Boolean> OVERRIDES_RQ_REMOVE = new ClassValue<>() {
+    private static final ClassValue<Boolean> OVERRIDES_RQ_REMOVE = new ClassValue<Boolean>() {
         @Override
         protected Boolean computeValue(Class<?> cls) {
             if (cls == ReferenceQueue.class) {
@@ -2001,7 +1983,7 @@ public final class RewindHooks {
     public static Executor delayedExecutor(long delay, TimeUnit unit) {
         Objects.requireNonNull(unit);
         if (!RewindScheduler.isActive()) {
-            return CompletableFuture.delayedExecutor(delay, unit);
+            return RewindJava9Support.delayedExecutor(delay, unit);
         }
         return createCooperativeDelayedExecutor(delay, unit, null);
     }
@@ -2010,7 +1992,7 @@ public final class RewindHooks {
         Objects.requireNonNull(unit);
         Objects.requireNonNull(executor);
         if (!RewindScheduler.isActive()) {
-            return CompletableFuture.delayedExecutor(delay, unit, executor);
+            return RewindJava9Support.delayedExecutor(delay, unit, executor);
         }
         return createCooperativeDelayedExecutor(delay, unit, executor);
     }
@@ -2024,8 +2006,8 @@ public final class RewindHooks {
             RewindScheduler sched = RewindScheduler.current();
             if (sched == null || !RewindScheduler.isActive()) {
                 Executor fallback = targetExecutor != null
-                        ? CompletableFuture.delayedExecutor(delay, unit, targetExecutor)
-                        : CompletableFuture.delayedExecutor(delay, unit);
+                        ? RewindJava9Support.delayedExecutor(delay, unit, targetExecutor)
+                        : RewindJava9Support.delayedExecutor(delay, unit);
                 fallback.execute(command);
                 return;
             }
@@ -2193,7 +2175,7 @@ public final class RewindHooks {
         return cf.join();
     }
 
-    private static final ClassValue<Boolean> CUSTOM_NON_JDK_FUTURE = new ClassValue<>() {
+    private static final ClassValue<Boolean> CUSTOM_NON_JDK_FUTURE = new ClassValue<Boolean>() {
         @Override
         protected Boolean computeValue(Class<?> cls) {
             if (CompletableFuture.class.isAssignableFrom(cls)
@@ -2878,7 +2860,7 @@ public final class RewindHooks {
                 return sched.cooperativeSelect(sel, action, 0L, fileLoc(sourceFile, line));
             }
         }
-        return sel.select(action);
+        return RewindCompat.selectorSelect(sel, action);
     }
 
     public static int selectorSelect(
@@ -2896,7 +2878,7 @@ public final class RewindHooks {
                 return sched.cooperativeSelect(sel, action, timeout, fileLoc(sourceFile, line));
             }
         }
-        return sel.select(action, timeout);
+        return RewindCompat.selectorSelect(sel, action, timeout);
     }
 
     public static int selectorSelectNow(Selector sel, String sourceFile, int line) throws java.io.IOException {
@@ -2917,7 +2899,7 @@ public final class RewindHooks {
                 sched.onNetworkIo("selector.selectNow", fileLoc(sourceFile, line), "");
             }
         }
-        return sel.selectNow(action);
+        return RewindCompat.selectorSelectNow(sel, action);
     }
 
     private static RewindScheduler beforeSubprocessStart(String cmd, String sourceFile, int line)
@@ -3166,7 +3148,7 @@ public final class RewindHooks {
             sched.shuffleWithFsRng(list, dir.toString(), loc);
         }
         List<Path> immutable = Collections.unmodifiableList(list);
-        return new DirectoryStream<>() {
+        return new DirectoryStream<Path>() {
             private boolean iteratorReturned = false;
             private boolean closed = false;
 
@@ -3241,7 +3223,7 @@ public final class RewindHooks {
         if (name != null && RewindScheduler.isActive()
                 && (RewindScheduler.isHermeticFsActive() || RewindScheduler.MANIFEST_ACTIVE)) {
             try {
-                auditFs("fs.read", Path.of(name), "", 0);
+                auditFs("fs.read", Paths.get(name), "", 0);
             } catch (InvalidPathException ignored) {
             }
         } else {
@@ -3264,7 +3246,7 @@ public final class RewindHooks {
         if (name != null && RewindScheduler.isActive()
                 && (RewindScheduler.isHermeticFsActive() || RewindScheduler.MANIFEST_ACTIVE)) {
             try {
-                auditFs("fs.write", Path.of(name), "", 0);
+                auditFs("fs.write", Paths.get(name), "", 0);
             } catch (InvalidPathException ignored) {
             }
         } else {
@@ -3288,7 +3270,7 @@ public final class RewindHooks {
                 && (RewindScheduler.isHermeticFsActive() || RewindScheduler.MANIFEST_ACTIVE)) {
             String op = (mode != null && mode.contains("w")) ? "fs.write" : "fs.read";
             try {
-                auditFs(op, Path.of(name), "", 0);
+                auditFs(op, Paths.get(name), "", 0);
             } catch (InvalidPathException ignored) {
             }
         } else {
@@ -3438,7 +3420,7 @@ public final class RewindHooks {
 
     public static String filesReadString(Path path, String sourceFile, int line) throws IOException {
         auditFs("fs.read", path, sourceFile, line);
-        return Files.readString(path);
+        return RewindCompat.readUtf8(path);
     }
 
     public static String filesReadString(Path path, Charset cs) throws IOException {
@@ -3447,7 +3429,7 @@ public final class RewindHooks {
 
     public static String filesReadString(Path path, Charset cs, String sourceFile, int line) throws IOException {
         auditFs("fs.read", path, sourceFile, line);
-        return Files.readString(path, cs);
+        return RewindCompat.readString(path, cs);
     }
 
     public static byte[] filesReadAllBytes(Path path) throws IOException {
@@ -3554,7 +3536,7 @@ public final class RewindHooks {
     public static Path filesWriteString(
             Path path, CharSequence csq, OpenOption[] options, String sourceFile, int line) throws IOException {
         auditFs("fs.write", path, sourceFile, line);
-        return Files.writeString(path, csq, options);
+        return RewindCompat.writeString(path, csq, StandardCharsets.UTF_8, options);
     }
 
     public static Path filesWriteString(Path path, CharSequence csq, Charset cs, OpenOption[] options)
@@ -3566,7 +3548,7 @@ public final class RewindHooks {
             Path path, CharSequence csq, Charset cs, OpenOption[] options, String sourceFile, int line)
             throws IOException {
         auditFs("fs.write", path, sourceFile, line);
-        return Files.writeString(path, csq, cs, options);
+        return RewindCompat.writeString(path, csq, cs, options);
     }
 
     public static Path filesWrite(Path path, byte[] bytes, OpenOption[] options) throws IOException {
@@ -3820,24 +3802,7 @@ public final class RewindHooks {
     }
 
     private static String walkUserCallerLoc() {
-        return USER_CALLER_WALKER.walk(frames -> frames
-                .filter(f -> {
-                    String cls = f.getClassName();
-                    return (!cls.startsWith("dev.rewind.rt.") || cls.endsWith("Test") || cls.contains("Test$"))
-                            && !cls.startsWith("java.")
-                            && !cls.startsWith("jdk.")
-                            && !cls.startsWith("sun.");
-                })
-                .findFirst()
-                .map(f -> {
-                    String file = f.getFileName();
-                    int line = f.getLineNumber();
-                    if (file != null && !file.isEmpty()) {
-                        return line > 0 ? file + ":" + line : file;
-                    }
-                    return f.getClassName() + (line > 0 ? ":" + line : "");
-                })
-                .orElse(""));
+        return RewindStackWalker.findUserCallerLoc();
     }
 
     static String captureUserCallerLoc() {
@@ -4432,21 +4397,6 @@ public final class RewindHooks {
             }
         }
         return items.iterator();
-    }
-
-    public static <S> Stream<ServiceLoader.Provider<S>> serviceLoaderStream(ServiceLoader<S> loader) {
-        if (!RewindScheduler.isCollectionShuffleActive()) {
-            return loader.stream();
-        }
-        List<ServiceLoader.Provider<S>> items = loader.stream().collect(Collectors.toList());
-        if (items.size() > 1) {
-            items.sort(Comparator.comparing(p -> p.type().getName()));
-            RewindScheduler sched = RewindScheduler.current();
-            if (sched != null) {
-                sched.shuffleCollection(items, "ServiceLoader.stream", RewindLoc.consume());
-            }
-        }
-        return items.stream();
     }
 
     // ---- Deterministic parallel streams ----

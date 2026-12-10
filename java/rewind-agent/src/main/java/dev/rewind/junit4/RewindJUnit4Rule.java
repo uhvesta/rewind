@@ -9,7 +9,7 @@ import org.junit.rules.TestRule;
 import org.junit.runner.Description;
 import org.junit.runners.model.Statement;
 
-import java.nio.file.Path;
+import java.nio.file.Paths;
 
 /**
  * JUnit 4 {@link TestRule} that wraps each test method in one or more deterministic
@@ -135,9 +135,9 @@ public final class RewindJUnit4Rule implements TestRule {
         cfg.seed = seed;
 
         String storeDir = System.getProperty("rewind.storeDir", System.getenv("REWIND_STORE_DIR"));
-        if (storeDir != null && !storeDir.isBlank()) {
+        if (!isBlank(storeDir)) {
             String testSlug = className + "_" + methodName + "_seed" + Long.toUnsignedString(cfg.seed);
-            cfg.runDir = Path.of(storeDir).resolve(testSlug).toAbsolutePath();
+            cfg.runDir = Paths.get(storeDir).resolve(testSlug).toAbsolutePath();
             cfg.runId = testSlug;
         }
         return cfg;
@@ -145,7 +145,7 @@ public final class RewindJUnit4Rule implements TestRule {
 
     private static String resolveClassName(Description description) {
         if (description != null) {
-            if (description.getClassName() != null && !description.getClassName().isBlank()) {
+            if (!isBlank(description.getClassName())) {
                 return description.getClassName();
             }
             if (description.getTestClass() != null) {
@@ -156,7 +156,7 @@ public final class RewindJUnit4Rule implements TestRule {
     }
 
     private static String resolveMethodName(Description description) {
-        if (description != null && description.getMethodName() != null && !description.getMethodName().isBlank()) {
+        if (description != null && !isBlank(description.getMethodName())) {
             return description.getMethodName();
         }
         return "class";
@@ -165,12 +165,24 @@ public final class RewindJUnit4Rule implements TestRule {
     private static Throwable buildSessionFailureThrowable(SessionResult result, Long failingSeed) {
         String seedSuffix = failingSeed != null ? (" (seed=" + Long.toUnsignedString(failingSeed) + ")") : "";
         if (result.failure != null) {
-            String detail = result.failure.message != null && !result.failure.message.isBlank()
+            String detail = !isBlank(result.failure.message)
                     ? result.failure.message
                     : result.status;
             return new AssertionError("[rewind:" + result.failure.kind + "]" + seedSuffix + " " + detail);
         }
         return new AssertionError("[rewind] Session failed with status=" + result.status + seedSuffix);
+    }
+
+    private static boolean isBlank(String s) {
+        if (s == null || s.isEmpty()) {
+            return true;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            if (!Character.isWhitespace(s.charAt(i))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static void printSummary(String testId, SessionResult result) {

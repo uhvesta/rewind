@@ -26,6 +26,7 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -76,10 +77,10 @@ final class TestNGInvoker {
     }
 
     static boolean tryRunSuiteXml(String xmlPath, Long testOrderSeed, boolean checkStateLeak) throws Throwable {
-        if (xmlPath == null || xmlPath.isBlank()) {
+        if (isBlank(xmlPath)) {
             throw new IllegalArgumentException("TestNG XML suite path must not be blank");
         }
-        Path path = Path.of(xmlPath);
+        Path path = Paths.get(xmlPath);
         if (!Files.isRegularFile(path)) {
             throw new FileNotFoundException("TestNG XML suite file not found: " + xmlPath);
         }
@@ -154,7 +155,7 @@ final class TestNGInvoker {
     }
 
     private static String normalizeGroupList(String raw) {
-        if (raw == null || raw.isBlank()) {
+        if (isBlank(raw)) {
             return "";
         }
         List<String> parts = new ArrayList<>();
@@ -165,6 +166,18 @@ final class TestNGInvoker {
             }
         }
         return String.join(",", parts);
+    }
+
+    private static boolean isBlank(String s) {
+        if (s == null || s.isEmpty()) {
+            return true;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            if (!Character.isWhitespace(s.charAt(i))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean hasTestNGTests(Class<?> clazz) {

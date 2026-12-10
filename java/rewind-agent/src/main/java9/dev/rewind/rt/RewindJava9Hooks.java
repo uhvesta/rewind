@@ -1,0 +1,51 @@
+package dev.rewind.rt;
+
+import java.lang.ref.Cleaner;
+import java.util.Comparator;
+import java.util.List;
+import java.util.ServiceLoader;
+import java.util.concurrent.Flow;
+import java.util.concurrent.SubmissionPublisher;
+import java.util.concurrent.ThreadFactory;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+
+/**
+ * Java 9+ MRJAR hook entry points whose signatures reference Java 9+ JDK types.
+ */
+public final class RewindJava9Hooks {
+
+    private RewindJava9Hooks() {
+    }
+
+    public static SubmissionPublisher<?> newSubmissionPublisher() {
+        return new SubmissionPublisher<>(RewindHooks.forkJoinCommonPool(), Flow.defaultBufferSize());
+    }
+
+    public static Cleaner cleanerCreate() {
+        return RewindCleaner.create();
+    }
+
+    public static Cleaner cleanerCreate(ThreadFactory threadFactory) {
+        return RewindCleaner.create(threadFactory);
+    }
+
+    public static Cleaner.Cleanable cleanerRegister(Cleaner cleaner, Object obj, Runnable action) {
+        return RewindCleaner.register(cleaner, obj, action);
+    }
+
+    public static <S> Stream<ServiceLoader.Provider<S>> serviceLoaderStream(ServiceLoader<S> loader) {
+        if (!RewindScheduler.isCollectionShuffleActive()) {
+            return loader.stream();
+        }
+        List<ServiceLoader.Provider<S>> items = loader.stream().collect(Collectors.toList());
+        if (items.size() > 1) {
+            items.sort(Comparator.comparing(p -> p.type().getName()));
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.shuffleCollection(items, "ServiceLoader.stream", RewindLoc.consume());
+            }
+        }
+        return items.stream();
+    }
+}

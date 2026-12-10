@@ -41,10 +41,6 @@ public class RewindThread extends Thread {
         super(group, target, name, stackSize);
     }
 
-    public RewindThread(ThreadGroup group, Runnable target, String name, long stackSize, boolean inheritThreadLocals) {
-        super(group, target, name, stackSize, inheritThreadLocals);
-    }
-
     public boolean isVirtualFlag() {
         return virtualThread;
     }

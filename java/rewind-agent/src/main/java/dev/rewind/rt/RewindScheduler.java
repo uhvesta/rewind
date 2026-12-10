@@ -18,6 +18,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.ArrayDeque;
@@ -28,6 +29,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -36,7 +38,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
@@ -44,7 +45,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
-import java.util.stream.Stream;
 
 /**
  * Single-token cooperative deterministic scheduler for JVM concurrency testing.
@@ -60,7 +60,7 @@ public final class RewindScheduler {
         PCT, RANDOM, WAKEUP, PCT_SYNC, CONFLICT, STARVE, EXHAUSTIVE, GUIDED;
 
         public static Strategy parse(String raw) {
-            if (raw == null || raw.isBlank()) {
+            if (RewindCompat.isBlank(raw)) {
                 return PCT;
             }
             String norm = raw.trim().toLowerCase(Locale.ROOT);
@@ -153,11 +153,11 @@ public final class RewindScheduler {
 
     private static String propOrEnv(String prop, String env) {
         String p = System.getProperty(prop);
-        if (p != null && !p.isBlank()) {
+        if (!RewindCompat.isBlank(p)) {
             return p.trim();
         }
         String e = System.getenv(env);
-        if (e != null && !e.isBlank()) {
+        if (!RewindCompat.isBlank(e)) {
             return e.trim();
         }
         return null;
@@ -173,7 +173,7 @@ public final class RewindScheduler {
 
     private static List<String> splitCsvTokens(String raw) {
         List<String> out = new ArrayList<>();
-        if (raw == null || raw.isBlank()) {
+        if (RewindCompat.isBlank(raw)) {
             return out;
         }
         for (String part : raw.split(",")) {
@@ -256,7 +256,7 @@ public final class RewindScheduler {
         if (testOrderSeed != null) cfg.testOrderSeed = Long.parseUnsignedLong(testOrderSeed);
 
         String projectRoot = propOrEnv("rewind.projectRoot", "REWIND_PROJECT_ROOT");
-        if (projectRoot != null) cfg.projectRoot = Path.of(projectRoot);
+        if (projectRoot != null) cfg.projectRoot = Paths.get(projectRoot);
 
         Boolean detectLockCycles = propOrEnvBool("rewind.detectLockCycles", "REWIND_DETECT_LOCK_CYCLES");
         if (detectLockCycles != null) cfg.detectLockCycles = detectLockCycles;
@@ -453,7 +453,7 @@ public final class RewindScheduler {
 
     private static final long BASE_EPOCH_MS = 1_770_000_000_000L;
 
-    private static final Set<String> INTERNAL_THREAD_NAMES = Set.of(
+    private static final Set<String> INTERNAL_THREAD_NAMES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "Finalizer",
             "Reference Handler",
             "Signal Dispatcher",
@@ -463,7 +463,7 @@ public final class RewindScheduler {
             "rewind-watchdog",
             "DestroyJavaVM",
             "Coroutines Debugger Cleaner"
-    );
+    )));
 
     static boolean isJvmInternalThread(String name) {
         if (name == null) {
@@ -828,7 +828,7 @@ public final class RewindScheduler {
 
     private final ReferenceQueue<Object> raceFieldQueue = new ReferenceQueue<>();
     private final Map<FieldKey, FieldAccessEntry> raceFieldAccesses =
-            new LinkedHashMap<>(1024, 0.75f, false) {
+            new LinkedHashMap<FieldKey, FieldAccessEntry>(1024, 0.75f, false) {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<FieldKey, FieldAccessEntry> eldest) {
                     return size() > MAX_RACE_FIELD_ENTRIES;
@@ -838,7 +838,7 @@ public final class RewindScheduler {
 
     private final ReferenceQueue<Object> volatileHbQueue = new ReferenceQueue<>();
     private final Map<FieldKey, long[]> volatileHb =
-            new LinkedHashMap<>(1024, 0.75f, false) {
+            new LinkedHashMap<FieldKey, long[]>(1024, 0.75f, false) {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<FieldKey, long[]> eldest) {
                     return size() > MAX_RACE_FIELD_ENTRIES;
@@ -906,7 +906,7 @@ public final class RewindScheduler {
 
     private final ReferenceQueue<Object> ctaFieldQueue = new ReferenceQueue<>();
     private final Map<FieldKey, CheckThenActEntry> ctaFieldAccesses =
-            new LinkedHashMap<>(512, 0.75f, false) {
+            new LinkedHashMap<FieldKey, CheckThenActEntry>(512, 0.75f, false) {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<FieldKey, CheckThenActEntry> eldest) {
                     return size() > MAX_CTA_ENTRIES;
@@ -914,7 +914,7 @@ public final class RewindScheduler {
             };
     private final ReferenceQueue<Object> ctaMapQueue = new ReferenceQueue<>();
     private final Map<MapKey, CheckThenActEntry> ctaMapAccesses =
-            new LinkedHashMap<>(512, 0.75f, false) {
+            new LinkedHashMap<MapKey, CheckThenActEntry>(512, 0.75f, false) {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<MapKey, CheckThenActEntry> eldest) {
                     return size() > MAX_CTA_ENTRIES;
@@ -939,7 +939,7 @@ public final class RewindScheduler {
     }
     private final ReferenceQueue<Object> staleFieldQueue = new ReferenceQueue<>();
     private final Map<FieldKey, ArrayDeque<WriteRecord>> staleFieldWrites =
-            new LinkedHashMap<>(1024, 0.75f, false) {
+            new LinkedHashMap<FieldKey, ArrayDeque<WriteRecord>>(1024, 0.75f, false) {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<FieldKey, ArrayDeque<WriteRecord>> eldest) {
                     return size() > MAX_STALE_FIELD_ENTRIES;
@@ -1049,7 +1049,7 @@ public final class RewindScheduler {
     }
 
     private static long resolveBaseEpochMs(String preset) {
-        if (preset == null || preset.isBlank()) {
+        if (RewindCompat.isBlank(preset)) {
             return BASE_EPOCH_MS;
         }
         String norm = preset.trim().toLowerCase(Locale.ROOT);
@@ -1082,14 +1082,14 @@ public final class RewindScheduler {
     }
 
     private static ZoneId parseZoneId(String tz) {
-        if (tz == null || tz.isBlank() || "UTC".equalsIgnoreCase(tz.trim())) {
+        if (RewindCompat.isBlank(tz) || "UTC".equalsIgnoreCase(tz.trim())) {
             return ZoneId.of("UTC");
         }
         return ZoneId.of(tz.trim());
     }
 
     private static Locale parseLocale(String loc) {
-        if (loc == null || loc.isBlank()
+        if (RewindCompat.isBlank(loc)
                 || "ROOT".equalsIgnoreCase(loc.trim())
                 || "C".equals(loc.trim())
                 || "POSIX".equals(loc.trim())) {
@@ -1187,7 +1187,7 @@ public final class RewindScheduler {
         Set<String> faults = new LinkedHashSet<>();
         if (config.faultInject != null) {
             for (String f : config.faultInject) {
-                if (f != null && !f.isBlank()) {
+                if (!RewindCompat.isBlank(f)) {
                     faults.add(f.trim().toLowerCase(java.util.Locale.ROOT));
                 }
             }
@@ -1229,7 +1229,7 @@ public final class RewindScheduler {
 
         if (config.conflictSites != null) {
             for (String site : config.conflictSites) {
-                if (site != null && !site.isBlank()) {
+                if (!RewindCompat.isBlank(site)) {
                     normalizedConflictSites.add(normalizeConflictKey(site.trim()));
                 }
             }
@@ -4035,7 +4035,7 @@ public final class RewindScheduler {
 
     public void onSpinWait(String loc) {
         if (!active) {
-            Thread.onSpinWait();
+            RewindSpinWait.onSpinWait();
             return;
         }
         schedLock.lock();
@@ -4324,17 +4324,17 @@ public final class RewindScheduler {
             throw new IllegalArgumentException("Negative timeout");
         }
         if (RewindHooks.consumeSelectorWakeup(sel)) {
-            return action != null ? sel.selectNow(action) : sel.selectNow();
+            return action != null ? RewindCompat.selectorSelectNow(sel, action) : sel.selectNow();
         }
-        int ready = action != null ? sel.selectNow(action) : sel.selectNow();
+        int ready = action != null ? RewindCompat.selectorSelectNow(sel, action) : sel.selectNow();
         if (ready > 0 || !sel.isOpen()) {
             return ready;
         }
         if (!active) {
             if (timeoutMs == 0L) {
-                return action != null ? sel.select(action) : sel.select();
+                return action != null ? RewindCompat.selectorSelect(sel, action) : sel.select();
             }
-            return action != null ? sel.select(action, timeoutMs) : sel.select(timeoutMs);
+            return action != null ? RewindCompat.selectorSelect(sel, action, timeoutMs) : sel.select(timeoutMs);
         }
         schedLock.lock();
         try {
@@ -4343,9 +4343,9 @@ public final class RewindScheduler {
                 schedLock.unlock();
                 try {
                     if (timeoutMs == 0L) {
-                        return action != null ? sel.select(action) : sel.select();
+                        return action != null ? RewindCompat.selectorSelect(sel, action) : sel.select();
                     }
-                    return action != null ? sel.select(action, timeoutMs) : sel.select(timeoutMs);
+                    return action != null ? RewindCompat.selectorSelect(sel, action, timeoutMs) : sel.select(timeoutMs);
                 } finally {
                     schedLock.lock();
                 }
@@ -4361,7 +4361,7 @@ public final class RewindScheduler {
                 if (RewindHooks.consumeSelectorWakeup(sel)) {
                     schedLock.unlock();
                     try {
-                        return action != null ? sel.selectNow(action) : sel.selectNow();
+                        return action != null ? RewindCompat.selectorSelectNow(sel, action) : sel.selectNow();
                     } finally {
                         schedLock.lock();
                         if (me.yieldedByWatchdog && !aborted && !finished) {
@@ -4371,7 +4371,7 @@ public final class RewindScheduler {
                         lastStepWallNs = System.nanoTime();
                     }
                 }
-                ready = action != null ? sel.selectNow(action) : sel.selectNow();
+                ready = action != null ? RewindCompat.selectorSelectNow(sel, action) : sel.selectNow();
                 if (ready > 0 || !sel.isOpen()) {
                     return ready;
                 }
@@ -4390,7 +4390,7 @@ public final class RewindScheduler {
                 lastStepWallNs = System.nanoTime();
                 schedLock.unlock();
                 try {
-                    ready = action != null ? sel.select(action, 1L) : sel.select(1L);
+                    ready = action != null ? RewindCompat.selectorSelect(sel, action, 1L) : sel.select(1L);
                 } finally {
                     schedLock.lock();
                     lastStepWallNs = System.nanoTime();
@@ -4783,18 +4783,18 @@ public final class RewindScheduler {
         hermeticAllowedRoots.clear();
         Path projectRoot = config.projectRoot != null
                 ? config.projectRoot
-                : Path.of("").toAbsolutePath();
+                : Paths.get("").toAbsolutePath();
         addAllowedRoot(projectRoot);
-        addAllowedRoot(Path.of("").toAbsolutePath());
+        addAllowedRoot(Paths.get("").toAbsolutePath());
         if (config.runDir != null) {
             addAllowedRoot(config.runDir);
         }
         String tmpDir = System.getProperty("java.io.tmpdir");
-        if (tmpDir != null && !tmpDir.isBlank()) {
-            addAllowedRoot(Path.of(tmpDir));
+        if (!RewindCompat.isBlank(tmpDir)) {
+            addAllowedRoot(Paths.get(tmpDir));
         }
-        addAllowedRoot(Path.of("/tmp"));
-        addAllowedRoot(Path.of("/private/tmp"));
+        addAllowedRoot(Paths.get("/tmp"));
+        addAllowedRoot(Paths.get("/private/tmp"));
     }
 
     private void addAllowedRoot(Path root) {
@@ -4833,7 +4833,7 @@ public final class RewindScheduler {
                 resolvedBase = cur;
             }
         } else {
-            resolvedBase = abs.getRoot() != null ? abs.getRoot() : Path.of("/");
+            resolvedBase = abs.getRoot() != null ? abs.getRoot() : Paths.get("/");
         }
         Path out = resolvedBase;
         for (Path part : remainder) {
@@ -5137,7 +5137,7 @@ public final class RewindScheduler {
             return false;
         }
         Set<Long> childPids = new LinkedHashSet<>();
-        long selfPid = ProcessHandle.current().pid();
+        long selfPid = RewindProcessSupport.currentPid();
         schedLock.lock();
         try {
             for (TrackedServerSocket ts : trackedServerSockets) {
@@ -5166,33 +5166,13 @@ public final class RewindScheduler {
                 return cached;
             }
             for (TrackedProcess tp : trackedProcesses) {
-                try {
-                    ProcessHandle h = tp.process.toHandle();
-                    if (h.isAlive()) {
-                        childPids.add(h.pid());
-                        try (Stream<ProcessHandle> desc = h.descendants()) {
-                            desc.forEach(dh -> {
-                                if (dh.isAlive()) {
-                                    childPids.add(dh.pid());
-                                }
-                            });
-                        }
-                    }
-                } catch (Throwable ignored) {
-                }
+                RewindProcessSupport.collectAliveDescendantPids(tp.process, childPids);
             }
         } finally {
             schedLock.unlock();
         }
 
-        try (Stream<ProcessHandle> desc = ProcessHandle.current().descendants()) {
-            desc.forEach(dh -> {
-                if (dh.isAlive()) {
-                    childPids.add(dh.pid());
-                }
-            });
-        } catch (Throwable ignored) {
-        }
+        RewindProcessSupport.collectCurrentAliveDescendantPids(childPids);
 
         boolean owned = false;
         if (!childPids.isEmpty() || selfPid > 0L) {
@@ -5711,7 +5691,7 @@ public final class RewindScheduler {
             if (preSpawnSnapshotTaken) {
                 return;
             }
-            long selfPid = ProcessHandle.current().pid();
+            long selfPid = RewindProcessSupport.currentPid();
             List<PsEntry> entries = queryPsEntries();
             long detectedPgid = -1L;
             for (PsEntry e : entries) {
@@ -5737,7 +5717,7 @@ public final class RewindScheduler {
         if (!preSpawnSnapshotTaken || ourPgid <= 0L) {
             return Collections.emptyMap();
         }
-        long selfPid = ProcessHandle.current().pid();
+        long selfPid = RewindProcessSupport.currentPid();
         List<PsEntry> entries = queryPsEntries();
         Map<Long, String> found = new LinkedHashMap<>();
         for (PsEntry e : entries) {
@@ -7145,7 +7125,7 @@ public final class RewindScheduler {
     public SessionResult endSession(Throwable testFailure) {
         List<Thread> threadsToInterrupt = new ArrayList<>();
         List<Process> processesToDestroy = new ArrayList<>();
-        List<ProcessHandle> orphanHandlesToDestroy = new ArrayList<>();
+        List<Runnable> orphanDestroyers = new ArrayList<>();
         List<ServerSocket> serverSocketsToClose = new ArrayList<>();
         List<ServerSocketChannel> serverSocketChannelsToClose = new ArrayList<>();
         RewindExecutor poolToShutdown = null;
@@ -7193,30 +7173,15 @@ public final class RewindScheduler {
                     int orphanCount = 0;
                     String firstLeakedLoc = "";
                     String firstLeakedCmd = "";
-                    long selfPid = ProcessHandle.current().pid();
+                    long selfPid = RewindProcessSupport.currentPid();
                     Set<Long> directPids = new LinkedHashSet<>();
-                    Map<Long, ProcessHandle> orphanMap = new LinkedHashMap<>();
+                    Map<Long, Runnable> orphanMap = new LinkedHashMap<>();
                     Map<Long, String> orphanDetails = new LinkedHashMap<>();
 
                     for (TrackedProcess tp : trackedProcesses) {
-                        long childPid = -1L;
-                        try {
-                            ProcessHandle handle = tp.process.toHandle();
-                            childPid = handle.pid();
-                            directPids.add(childPid);
-                            if (config.detectSubprocess) {
-                                try (Stream<ProcessHandle> desc = handle.descendants()) {
-                                    desc.forEach(dh -> {
-                                        long dpid = dh.pid();
-                                        if (dpid != selfPid && dh.isAlive()) {
-                                            orphanMap.putIfAbsent(dpid, dh);
-                                            orphanDetails.putIfAbsent(dpid,
-                                                    dh.info().commandLine().orElse(tp.cmd != null ? tp.cmd : ""));
-                                        }
-                                    });
-                                }
-                            }
-                        } catch (Throwable ignored) {
+                        if (config.detectSubprocess) {
+                            RewindProcessSupport.collectTrackedProcessOrphans(
+                                    tp.process, selfPid, tp.cmd, directPids, orphanDetails, orphanMap);
                         }
                         if (tp.process.isAlive()) {
                             leakedCount++;
@@ -7231,20 +7196,11 @@ public final class RewindScheduler {
                     }
 
                     if (config.detectSubprocess) {
-                        for (Map.Entry<Long, String> entry : pgidNewPids.entrySet()) {
+                        RewindProcessSupport.collectPgidOrphans(
+                                pgidNewPids, selfPid, directPids, orphanDetails, orphanMap);
+                        for (Map.Entry<Long, Runnable> entry : orphanMap.entrySet()) {
                             long pid = entry.getKey();
-                            if (pid == selfPid || directPids.contains(pid) || orphanMap.containsKey(pid)) {
-                                continue;
-                            }
-                            Optional<ProcessHandle> ph = ProcessHandle.of(pid);
-                            if (ph.isPresent() && ph.get().isAlive()) {
-                                orphanMap.put(pid, ph.get());
-                                orphanDetails.put(pid, entry.getValue());
-                            }
-                        }
-                        for (Map.Entry<Long, ProcessHandle> entry : orphanMap.entrySet()) {
-                            long pid = entry.getKey();
-                            if (directPids.contains(pid) || !entry.getValue().isAlive()) {
+                            if (directPids.contains(pid)) {
                                 continue;
                             }
                             orphanCount++;
@@ -7254,7 +7210,7 @@ public final class RewindScheduler {
                             }
                             emitEventLocked(step, "T0", EventKind.EXTERNAL_IO, "subprocess.orphan",
                                     "", "pid=" + pid, detail);
-                            orphanHandlesToDestroy.add(entry.getValue());
+                            orphanDestroyers.add(entry.getValue());
                         }
                     }
 
@@ -7522,18 +7478,9 @@ public final class RewindScheduler {
                 }
             }
 
-            for (ProcessHandle ph : orphanHandlesToDestroy) {
+            for (Runnable destroyer : orphanDestroyers) {
                 try {
-                    if (ph.isAlive()) {
-                        ph.destroy();
-                        try {
-                            ph.onExit().get(200L, java.util.concurrent.TimeUnit.MILLISECONDS);
-                        } catch (Throwable ignored) {
-                            if (ph.isAlive()) {
-                                ph.destroyForcibly();
-                            }
-                        }
-                    }
+                    destroyer.run();
                 } catch (Throwable ignored) {
                 }
             }
@@ -7682,7 +7629,7 @@ public final class RewindScheduler {
             String json = formatWorkerResultJson(result);
             Path parent = path.getParent();
             if (parent != null) Files.createDirectories(parent);
-            Files.writeString(path, json, StandardCharsets.UTF_8);
+            RewindCompat.writeUtf8(path, json);
         } catch (IOException ignored) {
         }
     }

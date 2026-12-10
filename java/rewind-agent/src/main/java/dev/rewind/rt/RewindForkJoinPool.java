@@ -10,7 +10,6 @@ import java.util.concurrent.ForkJoinTask;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.function.Predicate;
 
 /**
  * Cooperative ForkJoinPool subclass backed by RewindExecutor so tasks execute
@@ -18,22 +17,16 @@ import java.util.function.Predicate;
  * while delegating to standard ForkJoinPool behavior when no session is active.
  */
 public class RewindForkJoinPool extends ForkJoinPool {
-    private final int parallelism;
-    private final boolean isCommonPool;
-    private volatile RewindExecutor delegate;
-    private volatile RewindScheduler delegateSession;
-    private volatile boolean userShutdown = false;
+    private final RewindForkJoinPoolSupport support;
 
     public RewindForkJoinPool() {
         super(Math.max(1, RewindHooks.availableProcessors()));
-        this.parallelism = Math.max(1, super.getParallelism());
-        this.isCommonPool = false;
+        this.support = new RewindForkJoinPoolSupport(super.getParallelism(), false);
     }
 
     public RewindForkJoinPool(int parallelism) {
         super(parallelism);
-        this.parallelism = Math.max(1, parallelism);
-        this.isCommonPool = false;
+        this.support = new RewindForkJoinPoolSupport(parallelism, false);
     }
 
     public RewindForkJoinPool(
@@ -42,359 +35,227 @@ public class RewindForkJoinPool extends ForkJoinPool {
             Thread.UncaughtExceptionHandler handler,
             boolean asyncMode) {
         super(parallelism, factory, handler, asyncMode);
-        this.parallelism = Math.max(1, parallelism);
-        this.isCommonPool = false;
-    }
-
-    public RewindForkJoinPool(
-            int parallelism,
-            ForkJoinWorkerThreadFactory factory,
-            Thread.UncaughtExceptionHandler handler,
-            boolean asyncMode,
-            int corePoolSize,
-            int maximumPoolSize,
-            int minimumRunnable,
-            Predicate<? super ForkJoinPool> saturate,
-            long keepAliveTime,
-            TimeUnit unit) {
-        super(parallelism, factory, handler, asyncMode,
-                corePoolSize, maximumPoolSize, minimumRunnable, saturate, keepAliveTime, unit);
-        this.parallelism = Math.max(1, parallelism);
-        this.isCommonPool = false;
+        this.support = new RewindForkJoinPoolSupport(parallelism, false);
     }
 
     RewindForkJoinPool(boolean isCommonPool) {
         super(Math.max(1, RewindHooks.availableProcessors() - 1));
-        this.parallelism = Math.max(1, super.getParallelism());
-        this.isCommonPool = isCommonPool;
+        this.support = new RewindForkJoinPoolSupport(super.getParallelism(), isCommonPool);
     }
 
     @Override
     public int getParallelism() {
         if (RewindScheduler.isActive()) {
-            return isCommonPool
+            return support.isCommonPool
                     ? Math.max(1, RewindHooks.availableProcessors() - 1)
-                    : parallelism;
+                    : support.parallelism;
         }
-        return isCommonPool ? ForkJoinPool.commonPool().getParallelism() : super.getParallelism();
-    }
-
-    private RewindExecutor activeDelegate() {
-        if (!RewindScheduler.isActive()) {
-            return null;
-        }
-        if (isCommonPool) {
-            return RewindHooks.commonPool();
-        }
-        RewindScheduler sched = RewindScheduler.current();
-        if (sched == null) {
-            return null;
-        }
-        RewindExecutor exec = this.delegate;
-        if (exec == null || (this.delegateSession != sched && !userShutdown)) {
-            synchronized (this) {
-                exec = this.delegate;
-                if (exec == null || (this.delegateSession != sched && !userShutdown)) {
-                    exec = new RewindExecutor(parallelism, null);
-                    this.delegate = exec;
-                    this.delegateSession = sched;
-                }
-            }
-        }
-        return exec;
-    }
-
-    private static void runForkJoinTask(RewindExecutor exec, ForkJoinTask<?> task) {
-        RewindExecutor prev = RewindHooks.pushForkJoinExecutor(exec);
-        try {
-            if (task instanceof Runnable) {
-                ((Runnable) task).run();
-            } else {
-                task.invoke();
-            }
-        } catch (RewindAbortError err) {
-            throw err;
-        } catch (Throwable ignored) {
-            Throwable recorded = task.getException();
-            if (recorded instanceof RewindAbortError) {
-                throw (RewindAbortError) recorded;
-            }
-        } finally {
-            RewindHooks.popForkJoinExecutor(prev);
-        }
-    }
-
-    private static Runnable wrapRunnable(RewindExecutor exec, Runnable task) {
-        return () -> {
-            RewindExecutor prev = RewindHooks.pushForkJoinExecutor(exec);
-            try {
-                task.run();
-            } finally {
-                RewindHooks.popForkJoinExecutor(prev);
-            }
-        };
-    }
-
-    private static void awaitCooperativeFuture(Future<?> f) {
-        boolean interrupted = false;
-        while (true) {
-            try {
-                f.get();
-                break;
-            } catch (InterruptedException e) {
-                interrupted = true;
-            } catch (ExecutionException e) {
-                if (e.getCause() instanceof RewindAbortError) {
-                    throw (RewindAbortError) e.getCause();
-                }
-                break;
-            }
-        }
-        if (interrupted) {
-            Thread.currentThread().interrupt();
-        }
+        return support.isCommonPool ? ForkJoinPool.commonPool().getParallelism() : super.getParallelism();
     }
 
     @Override
     public void execute(Runnable task) {
-        RewindExecutor exec = activeDelegate();
+        RewindExecutor exec = support.activeDelegate();
         if (exec == null) {
-            if (isCommonPool) {
+            if (support.isCommonPool) {
                 ForkJoinPool.commonPool().execute(task);
             } else {
                 super.execute(task);
             }
             return;
         }
-        if (task == null) {
-            throw new NullPointerException();
-        }
-        exec.execute(wrapRunnable(exec, task));
+        support.execute(exec, task);
     }
 
     @Override
     public void execute(ForkJoinTask<?> task) {
-        RewindExecutor exec = activeDelegate();
+        RewindExecutor exec = support.activeDelegate();
         if (exec == null) {
-            if (isCommonPool) {
+            if (support.isCommonPool) {
                 ForkJoinPool.commonPool().execute(task);
             } else {
                 super.execute(task);
             }
             return;
         }
-        if (task == null) {
-            throw new NullPointerException();
-        }
-        exec.execute(() -> runForkJoinTask(exec, task));
+        support.execute(exec, task);
     }
 
     @Override
     public <T> ForkJoinTask<T> submit(ForkJoinTask<T> task) {
-        RewindExecutor exec = activeDelegate();
+        RewindExecutor exec = support.activeDelegate();
         if (exec == null) {
-            return isCommonPool ? ForkJoinPool.commonPool().submit(task) : super.submit(task);
+            return support.isCommonPool ? ForkJoinPool.commonPool().submit(task) : super.submit(task);
         }
-        if (task == null) {
-            throw new NullPointerException();
-        }
-        exec.execute(() -> runForkJoinTask(exec, task));
-        return task;
+        return support.submit(exec, task);
     }
 
     @Override
     public <T> ForkJoinTask<T> submit(Callable<T> task) {
-        RewindExecutor exec = activeDelegate();
+        RewindExecutor exec = support.activeDelegate();
         if (exec == null) {
-            return isCommonPool ? ForkJoinPool.commonPool().submit(task) : super.submit(task);
+            return support.isCommonPool ? ForkJoinPool.commonPool().submit(task) : super.submit(task);
         }
-        if (task == null) {
-            throw new NullPointerException();
-        }
-        ForkJoinTask<T> fjTask = ForkJoinTask.adapt(task);
-        exec.execute(() -> runForkJoinTask(exec, fjTask));
-        return fjTask;
+        return support.submit(exec, task);
     }
 
     @Override
     public <T> ForkJoinTask<T> submit(Runnable task, T result) {
-        RewindExecutor exec = activeDelegate();
+        RewindExecutor exec = support.activeDelegate();
         if (exec == null) {
-            return isCommonPool ? ForkJoinPool.commonPool().submit(task, result) : super.submit(task, result);
+            return support.isCommonPool ? ForkJoinPool.commonPool().submit(task, result) : super.submit(task, result);
         }
-        if (task == null) {
-            throw new NullPointerException();
-        }
-        ForkJoinTask<T> fjTask = ForkJoinTask.adapt(task, result);
-        exec.execute(() -> runForkJoinTask(exec, fjTask));
-        return fjTask;
+        return support.submit(exec, task, result);
     }
 
     @Override
     public ForkJoinTask<?> submit(Runnable task) {
-        RewindExecutor exec = activeDelegate();
+        RewindExecutor exec = support.activeDelegate();
         if (exec == null) {
-            return isCommonPool ? ForkJoinPool.commonPool().submit(task) : super.submit(task);
+            return support.isCommonPool ? ForkJoinPool.commonPool().submit(task) : super.submit(task);
         }
-        if (task == null) {
-            throw new NullPointerException();
-        }
-        ForkJoinTask<?> fjTask = ForkJoinTask.adapt(task);
-        exec.execute(() -> runForkJoinTask(exec, fjTask));
-        return fjTask;
+        return support.submitRunnable(exec, task);
     }
 
     @Override
     public <T> T invoke(ForkJoinTask<T> task) {
-        RewindExecutor exec = activeDelegate();
+        RewindExecutor exec = support.activeDelegate();
         if (exec == null) {
-            return isCommonPool ? ForkJoinPool.commonPool().invoke(task) : super.invoke(task);
+            return support.isCommonPool ? ForkJoinPool.commonPool().invoke(task) : super.invoke(task);
         }
-        if (task == null) {
-            throw new NullPointerException();
-        }
-        Future<?> f = exec.submit(() -> runForkJoinTask(exec, task));
-        awaitCooperativeFuture(f);
-        return task.join();
+        return support.invoke(exec, task);
     }
 
     @Override
     public <T> List<Future<T>> invokeAll(Collection<? extends Callable<T>> tasks) {
-        RewindExecutor exec = activeDelegate();
+        RewindExecutor exec = support.activeDelegate();
         if (exec == null) {
-            return isCommonPool ? ForkJoinPool.commonPool().invokeAll(tasks) : super.invokeAll(tasks);
+            return support.isCommonPool ? ForkJoinPool.commonPool().invokeAll(tasks) : super.invokeAll(tasks);
         }
-        try {
-            return exec.invokeAll(tasks);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new RuntimeException(e);
-        }
+        return support.invokeAll(exec, tasks);
     }
 
     @Override
     public <T> List<Future<T>> invokeAll(Collection<? extends Callable<T>> tasks, long timeout, TimeUnit unit)
             throws InterruptedException {
-        RewindExecutor exec = activeDelegate();
+        RewindExecutor exec = support.activeDelegate();
         if (exec == null) {
-            return isCommonPool
+            return support.isCommonPool
                     ? ForkJoinPool.commonPool().invokeAll(tasks, timeout, unit)
                     : super.invokeAll(tasks, timeout, unit);
         }
-        return exec.invokeAll(tasks, timeout, unit);
+        return support.invokeAll(exec, tasks, timeout, unit);
     }
 
     @Override
     public <T> T invokeAny(Collection<? extends Callable<T>> tasks)
             throws InterruptedException, ExecutionException {
-        RewindExecutor exec = activeDelegate();
+        RewindExecutor exec = support.activeDelegate();
         if (exec == null) {
-            return isCommonPool ? ForkJoinPool.commonPool().invokeAny(tasks) : super.invokeAny(tasks);
+            return support.isCommonPool ? ForkJoinPool.commonPool().invokeAny(tasks) : super.invokeAny(tasks);
         }
-        return exec.invokeAny(tasks);
+        return support.invokeAny(exec, tasks);
     }
 
     @Override
     public <T> T invokeAny(Collection<? extends Callable<T>> tasks, long timeout, TimeUnit unit)
             throws InterruptedException, ExecutionException, TimeoutException {
-        RewindExecutor exec = activeDelegate();
+        RewindExecutor exec = support.activeDelegate();
         if (exec == null) {
-            return isCommonPool
+            return support.isCommonPool
                     ? ForkJoinPool.commonPool().invokeAny(tasks, timeout, unit)
                     : super.invokeAny(tasks, timeout, unit);
         }
-        return exec.invokeAny(tasks, timeout, unit);
+        return support.invokeAny(exec, tasks, timeout, unit);
     }
 
     @Override
     public void shutdown() {
-        if (isCommonPool) {
+        if (support.isCommonPool) {
             return;
         }
-        RewindExecutor exec = activeDelegate();
+        RewindExecutor exec = support.activeDelegate();
         if (exec == null) {
             super.shutdown();
             return;
         }
-        userShutdown = true;
-        exec.shutdown();
+        support.shutdown(exec);
     }
 
     @Override
     public List<Runnable> shutdownNow() {
-        if (isCommonPool) {
+        if (support.isCommonPool) {
             return Collections.emptyList();
         }
-        RewindExecutor exec = activeDelegate();
+        RewindExecutor exec = support.activeDelegate();
         if (exec == null) {
             return super.shutdownNow();
         }
-        userShutdown = true;
-        return exec.shutdownNow();
+        return support.shutdownNow(exec);
     }
 
     @Override
     public boolean isShutdown() {
-        if (isCommonPool) {
+        if (support.isCommonPool) {
             return false;
         }
-        RewindExecutor exec = activeDelegate();
+        RewindExecutor exec = support.activeDelegate();
         if (exec == null) {
             return super.isShutdown();
         }
-        return userShutdown || exec.isShutdown();
+        return support.isShutdown(exec);
     }
 
     @Override
     public boolean isTerminating() {
-        if (isCommonPool) {
+        if (support.isCommonPool) {
             return false;
         }
-        RewindExecutor exec = activeDelegate();
+        RewindExecutor exec = support.activeDelegate();
         if (exec == null) {
             return super.isTerminating();
         }
-        return exec.isShutdown() && !exec.isTerminated();
+        return support.isTerminating(exec);
     }
 
     @Override
     public boolean isTerminated() {
-        if (isCommonPool) {
+        if (support.isCommonPool) {
             return false;
         }
-        RewindExecutor exec = activeDelegate();
+        RewindExecutor exec = support.activeDelegate();
         if (exec == null) {
             return super.isTerminated();
         }
-        return exec.isTerminated();
+        return support.isTerminated(exec);
     }
 
     @Override
     public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
-        if (isCommonPool) {
+        if (support.isCommonPool) {
             return false;
         }
-        RewindExecutor exec = activeDelegate();
+        RewindExecutor exec = support.activeDelegate();
         if (exec == null) {
             return super.awaitTermination(timeout, unit);
         }
-        return exec.awaitTermination(timeout, unit);
+        return support.awaitTermination(exec, timeout, unit);
     }
 
     @Override
     public int getPoolSize() {
-        RewindExecutor exec = activeDelegate();
+        RewindExecutor exec = support.activeDelegate();
         if (exec == null) {
-            return isCommonPool ? ForkJoinPool.commonPool().getPoolSize() : super.getPoolSize();
+            return support.isCommonPool ? ForkJoinPool.commonPool().getPoolSize() : super.getPoolSize();
         }
         return exec.getPoolSize();
     }
 
     @Override
     public int getQueuedSubmissionCount() {
-        RewindExecutor exec = activeDelegate();
+        RewindExecutor exec = support.activeDelegate();
         if (exec == null) {
-            return isCommonPool
+            return support.isCommonPool
                     ? ForkJoinPool.commonPool().getQueuedSubmissionCount()
                     : super.getQueuedSubmissionCount();
         }
@@ -403,9 +264,9 @@ public class RewindForkJoinPool extends ForkJoinPool {
 
     @Override
     public boolean hasQueuedSubmissions() {
-        RewindExecutor exec = activeDelegate();
+        RewindExecutor exec = support.activeDelegate();
         if (exec == null) {
-            return isCommonPool
+            return support.isCommonPool
                     ? ForkJoinPool.commonPool().hasQueuedSubmissions()
                     : super.hasQueuedSubmissions();
         }

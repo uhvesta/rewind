@@ -181,8 +181,6 @@ public class RewindReentrantLock extends ReentrantLock {
         return super.getWaitingThreads(rc.fallback);
     }
 
-    private static final StackWalker STACK_WALKER = StackWalker.getInstance();
-
     private static String callerLoc() {
         if (!RewindScheduler.isActive()) {
             return "";
@@ -191,21 +189,7 @@ public class RewindReentrantLock extends ReentrantLock {
         if (compiledLoc != null && !compiledLoc.isEmpty()) {
             return compiledLoc;
         }
-        return STACK_WALKER.walk(frames -> frames
-                .filter(f -> {
-                    String cls = f.getClassName();
-                    return !cls.startsWith("dev.rewind.rt.") || cls.endsWith("Test") || cls.contains("Test$");
-                })
-                .findFirst()
-                .map(f -> {
-                    String file = f.getFileName();
-                    int line = f.getLineNumber();
-                    if (file != null && !file.isEmpty()) {
-                        return line > 0 ? file + ":" + line : file;
-                    }
-                    return f.getClassName() + (line > 0 ? ":" + line : "");
-                })
-                .orElse(""));
+        return RewindStackWalker.findLockCallerLoc();
     }
 
     private static final class RewindCondition implements Condition {

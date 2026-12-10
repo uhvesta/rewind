@@ -41,8 +41,12 @@ public final class FieldMetaCache {
                 boolean hasClinit
         ) {
             this.superName = superName;
-            this.skipFields = Set.copyOf(skipFields);
-            this.volatileFields = Set.copyOf(volatileFields);
+            this.skipFields = skipFields == null || skipFields.isEmpty()
+                    ? Collections.emptySet()
+                    : Collections.unmodifiableSet(new HashSet<>(skipFields));
+            this.volatileFields = volatileFields == null || volatileFields.isEmpty()
+                    ? Collections.emptySet()
+                    : Collections.unmodifiableSet(new HashSet<>(volatileFields));
             this.hasMutableStaticFields = hasMutableStaticFields;
             this.hasClinit = hasClinit;
             this.flagsSummary = buildFlagsSummary(superName, this.skipFields, this.volatileFields, hasMutableStaticFields);
@@ -284,12 +288,12 @@ public final class FieldMetaCache {
             in = ClassLoader.getSystemResourceAsStream(resource);
         }
         if (in == null) {
-            return new ClassFieldInfo(null, Set.of(), Set.of(), false, false);
+            return new ClassFieldInfo(null, Collections.emptySet(), Collections.emptySet(), false, false);
         }
         try (InputStream stream = in) {
             return parseMeta(new ClassReader(stream));
         } catch (IOException e) {
-            return new ClassFieldInfo(null, Set.of(), Set.of(), false, false);
+            return new ClassFieldInfo(null, Collections.emptySet(), Collections.emptySet(), false, false);
         }
     }
 

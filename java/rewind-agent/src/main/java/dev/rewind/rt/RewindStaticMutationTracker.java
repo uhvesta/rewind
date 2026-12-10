@@ -3,7 +3,6 @@ package dev.rewind.rt;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
-import java.lang.reflect.InaccessibleObjectException;
 import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -227,7 +226,9 @@ public final class RewindStaticMutationTracker {
             Object val = field.get(null);
             IdentityHashMap<Object, Boolean> seen = new IdentityHashMap<>();
             return describeValue(val, seen, 0);
-        } catch (InaccessibleObjectException | SecurityException ignored) {
+        } catch (SecurityException ignored) {
+            return null;
+        } catch (RuntimeException ignored) {
             return null;
         } catch (Throwable ignored) {
             return null;

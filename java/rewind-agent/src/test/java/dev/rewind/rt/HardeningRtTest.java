@@ -2470,7 +2470,7 @@ class HardeningRtTest {
         try {
             // Cleaner.create(ThreadFactory) marks created RewindThread with internalJvmBypass
             AtomicReference<RewindThread> cleanerThreadRef = new AtomicReference<>();
-            Cleaner cleaner = RewindHooks.cleanerCreate(r -> {
+            Cleaner cleaner = RewindCleaner.create(r -> {
                 RewindThread rt = new RewindThread(r, "custom-cleaner-worker");
                 cleanerThreadRef.set(rt);
                 return rt;

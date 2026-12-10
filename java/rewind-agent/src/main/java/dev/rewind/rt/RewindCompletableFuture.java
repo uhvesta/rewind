@@ -102,7 +102,6 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         }
     }
 
-    @Override
     @SuppressWarnings("unchecked")
     public <U> CompletableFuture<U> newIncompleteFuture() {
         if (attaching) {
@@ -111,10 +110,9 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         return new RewindCompletableFuture<>();
     }
 
-    @Override
     public Executor defaultExecutor() {
         RewindExecutor pool = RewindHooks.commonPool();
-        return pool != null ? pool : super.defaultExecutor();
+        return pool != null ? pool : RewindJava9Support.cfDefaultExecutor();
     }
 
     @Override
