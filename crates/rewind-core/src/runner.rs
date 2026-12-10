@@ -73,6 +73,9 @@ pub struct RunRequest {
     pub pass_fast: bool,
     pub no_cache: bool,
     pub wall_timeout_ms: u64,
+    pub forced_step: Option<u64>,
+    pub forced_tid: Option<u32>,
+    pub record_branch_points: bool,
 }
 
 /// Parse a wall-clock timeout string as milliseconds (`"5000"`) or duration (`ns`/`us`/`ms`/`s`/`m`/`h`).
@@ -358,7 +361,7 @@ fn normalize_run_env_defaults(req: &RunRequest) -> (u32, String, String) {
 }
 
 fn base_run_id_for_req(req: &RunRequest) -> String {
-    let fork_tag = match &req.mode {
+    let mut fork_tag = match &req.mode {
         RunMode::Check => String::new(),
         RunMode::Replay { parent_run_id, .. } => format!("replay:{parent_run_id}"),
         RunMode::Fork {
@@ -367,6 +370,15 @@ fn base_run_id_for_req(req: &RunRequest) -> String {
             ..
         } => format!("fork:{parent_run_id}@{from_step}"),
     };
+    if let Some(fs) = req.forced_step {
+        fork_tag.push_str(&format!(":force@{fs}"));
+    }
+    if let Some(ft) = req.forced_tid {
+        fork_tag.push_str(&format!(":tid={ft}"));
+    }
+    if req.record_branch_points {
+        fork_tag.push_str(":bp");
+    }
     RunStore::compute_base_run_id(
         req.runtime,
         &req.target,
@@ -420,7 +432,14 @@ pub(crate) fn check_result_cache(
     store: &RunStore,
     req: &RunRequest,
 ) -> Result<(Option<(ResultCache, String)>, Option<SingleRunOutcome>)> {
-    if req.mode != RunMode::Check || req.debug || req.no_cache || is_no_cache_env() {
+    if req.mode != RunMode::Check
+        || req.debug
+        || req.no_cache
+        || is_no_cache_env()
+        || req.forced_step.is_some()
+        || req.forced_tid.is_some()
+        || req.record_branch_points
+    {
         return Ok((None, None));
     }
 
@@ -603,6 +622,9 @@ pub(crate) fn prepare_run(store: &RunStore, req: &RunRequest) -> Result<Prepared
         last_concurrent_step: req.last_concurrent_step,
         pct_horizon: req.pct_horizon,
         conflict_sites: req.conflict_sites.clone(),
+        forced_step: req.forced_step,
+        forced_tid: req.forced_tid,
+        record_branch_points: req.record_branch_points,
     };
 
     Ok(PreparedRun {
@@ -797,11 +819,17 @@ pub(crate) fn finalize_worker_run(
             parent_dir,
             from_step,
         } => {
-            if status != RunStatus::Error && *from_step > 0 {
+            let effective_prefix_end = match req.forced_step {
+                Some(fs) => (*from_step).min(fs.saturating_sub(1)),
+                None => *from_step,
+            };
+            if status != RunStatus::Error && effective_prefix_end > 0 {
                 let parent_events_file = parent_dir.join("events.jsonl");
                 if parent_events_file.is_file() {
                     let (parent_events, _) = read_and_validate_events(&parent_events_file)?;
-                    if let Some(div) = verify_fork_prefix(&parent_events, &events, *from_step) {
+                    if let Some(div) =
+                        verify_fork_prefix(&parent_events, &events, effective_prefix_end)
+                    {
                         status = RunStatus::Divergence;
                         exit_code = 2;
                         failure = Some(FailureInfo {
@@ -1671,6 +1699,9 @@ fi
             pass_fast: false,
             no_cache: false,
             wall_timeout_ms: DEFAULT_WALL_TIMEOUT_MS,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
         }
     }
 
@@ -3148,6 +3179,204 @@ EOF
         assert_eq!(
             plain_rec.failure.as_ref().map(|f| f.kind.as_str()),
             Some("assertion")
+        );
+    }
+
+    #[test]
+    fn forced_worker_config_serializes_and_bypasses_result_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingPassAdapter {
+            calls: AtomicUsize,
+        }
+        impl WorkerAdapter for CountingPassAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cp "$cfg" "$run_dir/captured_cfg.json"
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}
+EOF
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = CountingPassAdapter {
+            calls: AtomicUsize::new(0),
+        };
+
+        // Warm up the cache with an ordinary Check run.
+        let base_req = test_req(RunMode::Check, 0);
+        let first = execute_single_run_detailed(&store, &adapter, &base_req).unwrap();
+        assert!(!first.cache_hit);
+        let second = execute_single_run_detailed(&store, &adapter, &base_req).unwrap();
+        assert!(second.cache_hit);
+        assert_eq!(adapter.calls.load(Ordering::Relaxed), 1);
+
+        // Forced step / forced tid / record_branch_points each bypass ResultCache,
+        // get distinct base run IDs, and forward fields into WorkerConfig JSON.
+        let mut forced_req = base_req.clone();
+        forced_req.forced_step = Some(14);
+        forced_req.forced_tid = Some(1);
+        forced_req.record_branch_points = true;
+
+        assert_ne!(
+            base_run_id_for_req(&base_req),
+            base_run_id_for_req(&forced_req)
+        );
+        let (cache_info, cached_outcome) = check_result_cache(&store, &forced_req).unwrap();
+        assert!(cache_info.is_none());
+        assert!(cached_outcome.is_none());
+
+        let out = execute_single_run_detailed(&store, &adapter, &forced_req).unwrap();
+        assert!(!out.cache_hit);
+        assert_eq!(adapter.calls.load(Ordering::Relaxed), 2);
+
+        let (_, out_dir) = store.resolve_run(&out.record.run_id).unwrap();
+        let cfg_text = fs::read_to_string(out_dir.join("captured_cfg.json")).unwrap();
+        let cfg_val: serde_json::Value = serde_json::from_str(&cfg_text).unwrap();
+        assert_eq!(cfg_val["forcedStep"], 14);
+        assert_eq!(cfg_val["forcedTid"], 1);
+        assert_eq!(cfg_val["recordBranchPoints"], true);
+
+        // Also verify individual flags alone bypass ResultCache.
+        for mutate in [
+            Box::new(|r: &mut RunRequest| r.forced_step = Some(5)) as Box<dyn FnOnce(&mut RunRequest)>,
+            Box::new(|r: &mut RunRequest| r.forced_tid = Some(2)),
+            Box::new(|r: &mut RunRequest| r.record_branch_points = true),
+        ] {
+            let mut r = base_req.clone();
+            mutate(&mut r);
+            assert_ne!(base_run_id_for_req(&base_req), base_run_id_for_req(&r));
+            let (ci, co) = check_result_cache(&store, &r).unwrap();
+            assert!(ci.is_none());
+            assert!(co.is_none());
+        }
+    }
+
+    #[test]
+    fn forced_fork_prefix_allows_forced_step_switch_while_catching_earlier_divergence() {
+        struct ForcedForkAdapter {
+            diverge_step_1: bool,
+        }
+        impl WorkerAdapter for ForcedForkAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let step1_tid = if self.diverge_step_1 { "T1" } else { "T0" };
+                let step1_loc = if self.diverge_step_1 {
+                    "x.py:77"
+                } else {
+                    "x.py:1"
+                };
+                let script = format!(
+                    r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+mode=$(sed -n 's/.*"mode": *"\([^"]*\)".*/\1/p' "$cfg")
+
+if [ "$mode" = "fork" ]; then
+  cat > "$run_dir/events.jsonl" <<EOF
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}}
+{{"step":1,"t":0,"tid":"{step1_tid}","kind":"STEP","op":"line","loc":"{step1_loc}","res":"","detail":""}}
+{{"step":2,"t":0,"tid":"T1","kind":"STEP","op":"line","loc":"x.py:2","res":"","detail":""}}
+EOF
+else
+  cat > "$run_dir/events.jsonl" <<EOF
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}}
+{{"step":1,"t":0,"tid":"T0","kind":"STEP","op":"line","loc":"x.py:1","res":"","detail":""}}
+{{"step":2,"t":0,"tid":"T0","kind":"STEP","op":"line","loc":"x.py:2","res":"","detail":""}}
+EOF
+fi
+
+cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"pass","exitCode":0,"steps":2,"virtualTimeNs":0,"failure":null}}
+EOF
+"#
+                );
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let parent_adapter = ForcedForkAdapter {
+            diverge_step_1: false,
+        };
+        let parent_req = test_req(RunMode::Check, 0);
+        let parent = execute_single_run(&store, &parent_adapter, &parent_req).unwrap();
+        assert_eq!(parent.status, RunStatus::Pass);
+
+        let (_, parent_dir) = store.resolve_run(&parent.run_id).unwrap();
+
+        // Unforced fork from_step=2 where step 2 switches to T1 -> Divergence at step 2
+        let mut unforced_fork = test_req(
+            RunMode::Fork {
+                parent_run_id: parent.run_id.clone(),
+                parent_dir: parent_dir.clone(),
+                from_step: 2,
+            },
+            1,
+        );
+        unforced_fork.no_cache = true;
+        let unforced_rec = execute_single_run(&store, &parent_adapter, &unforced_fork).unwrap();
+        assert_eq!(unforced_rec.status, RunStatus::Divergence);
+        assert_eq!(
+            unforced_rec
+                .failure
+                .as_ref()
+                .and_then(|f| f.divergence.as_ref())
+                .map(|d| d.step),
+            Some(2)
+        );
+
+        // Forced fork from_step=2, forced_step=Some(2), forced_tid=Some(1) where step 1 matches
+        // parent and step 2 switches to T1 -> Pass!
+        let mut forced_fork = unforced_fork.clone();
+        forced_fork.forced_step = Some(2);
+        forced_fork.forced_tid = Some(1);
+        let forced_rec = execute_single_run(&store, &parent_adapter, &forced_fork).unwrap();
+        assert_eq!(forced_rec.status, RunStatus::Pass);
+
+        // Forced fork where step 1 differs from parent -> Divergence at step 1!
+        let diverging_adapter = ForcedForkAdapter {
+            diverge_step_1: true,
+        };
+        let diverged_rec = execute_single_run(&store, &diverging_adapter, &forced_fork).unwrap();
+        assert_eq!(diverged_rec.status, RunStatus::Divergence);
+        assert_eq!(
+            diverged_rec
+                .failure
+                .as_ref()
+                .and_then(|f| f.divergence.as_ref())
+                .map(|d| d.step),
+            Some(1)
         );
     }
 }

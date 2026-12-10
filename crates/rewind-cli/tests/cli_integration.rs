@@ -1,8 +1,8 @@
 use rewind_core::events::{compute_event_hash, serialize_events};
 use rewind_core::schedule::{DecisionKind, Schedule, ScheduleStep};
 use rewind_core::schema::{
-    CanonicalEvent, EventKind, FailureInfo, RunRecord, RunStatus, RuntimeKind, StrategyKind,
-    DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+    CanonicalEvent, EventKind, FailureInfo, PerturbationConfig, RunRecord, RunStatus, RuntimeKind,
+    StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
 };
 use rewind_core::store::RunStore;
 use serde_json::{json, Value};
@@ -60,6 +60,8 @@ fn help_displays_four_step_workflow_and_subcommands() {
         "suggest-task-annotations",
         "bisect-change",
         "check-history",
+        "prove",
+        "prove-build",
     ] {
         assert!(
             stdout.contains(sub),
@@ -2316,4 +2318,558 @@ fi
         .unwrap()
         .iter()
         .any(|f| f["value"] == "tr_TR.UTF-8"));
+}
+
+fn seed_python_fail_run(
+    store: &RunStore,
+    tag: &str,
+    python_path: &std::path::Path,
+    target: &str,
+    steps: u64,
+    events: &[CanonicalEvent],
+    schedule: Option<&Schedule>,
+    replayable: Option<bool>,
+    perturbations: PerturbationConfig,
+    failure_msg: &str,
+) -> String {
+    let (run_id, run_dir) = store.allocate_run_dir(tag).unwrap();
+    if let Some(sched) = schedule {
+        sched.write_to_file(&run_dir.join("schedule.bin")).unwrap();
+    }
+    let ev_bytes = serialize_events(events).unwrap();
+    fs::write(run_dir.join("events.jsonl"), &ev_bytes).unwrap();
+    store
+        .write_run_record(
+            &run_dir,
+            &RunRecord {
+                format_version: 1,
+                run_id: run_id.clone(),
+                runtime: RuntimeKind::Python,
+                runtime_version: "3.12.0".to_string(),
+                target: target.to_string(),
+                command: vec![python_path.to_string_lossy().into_owned()],
+                inputs_hash: "sha256:00".to_string(),
+                strategy: StrategyKind::Pct,
+                seed: 0,
+                depth: 3,
+                max_steps: 100,
+                timeout_virtual_ns: 1_000_000_000,
+                parent_run_id: None,
+                fork_from_step: None,
+                status: RunStatus::Fail,
+                exit_code: 1,
+                steps,
+                virtual_time_ns: steps * 10,
+                event_count: events.len() as u64,
+                event_hash: compute_event_hash(&ev_bytes),
+                failure: Some(FailureInfo {
+                    kind: "assertion_error".to_string(),
+                    message: failure_msg.to_string(),
+                    step: Some(steps),
+                    thread: Some("T0".to_string()),
+                    location: None,
+                    deadlock: None,
+                    divergence: None,
+                }),
+                started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+                duration_ms: 1,
+                detect_external_io: false,
+                fail_on_external_io: false,
+                fault_inject: Vec::new(),
+                granularity: "full".to_string(),
+                virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                timezone: DEFAULT_TIMEZONE.to_string(),
+                locale: DEFAULT_LOCALE.to_string(),
+                replayable,
+                perturbations,
+            },
+        )
+        .unwrap();
+    run_id
+}
+
+#[cfg(unix)]
+#[test]
+fn prove_schedule_knife_edge_and_verify_fixed_cli_e2e() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let proj = tempdir().unwrap();
+    let fixed_marker = proj.path().join("fixed_marker");
+    let mock_py = proj.path().join("mock_py.sh");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "-c" ]; then
+  echo "3.12.0"
+  echo "1"
+  exit 0
+fi
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+mode=$(sed -n 's/.*"mode": *"\([^"]*\)".*/\1/p' "$cfg")
+forced_step=$(sed -n 's/.*"forcedStep": *\([0-9]*\).*/\1/p' "$cfg")
+forced_tid=$(sed -n 's/.*"forcedTid": *\([0-9]*\).*/\1/p' "$cfg")
+record_bp=$(sed -n 's/.*"recordBranchPoints": *\([a-z]*\).*/\1/p' "$cfg")
+parent_events=$(sed -n 's/.*"parentEventsPath": *"\([^"]*\)".*/\1/p' "$cfg")
+parent_sched=$(sed -n 's/.*"parentSchedulePath": *"\([^"]*\)".*/\1/p' "$cfg")
+
+write_pass_events() {{
+  cat > "$run_dir/events.jsonl" <<'EOF'
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}}
+{{"step":1,"t":10,"tid":"T0","kind":"THREAD_CREATE","op":"thread.start","loc":"race.py:5","res":"T1","detail":""}}
+{{"step":2,"t":20,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"race.py:10","res":"counter","detail":""}}
+{{"step":3,"t":30,"tid":"T0","kind":"MEM_READ","op":"read","loc":"race.py:20","res":"counter","detail":""}}
+{{"step":4,"t":40,"tid":"T0","kind":"STEP","op":"assert","loc":"race.py:30","res":"","detail":""}}
+EOF
+}}
+
+write_fail_events() {{
+  cat > "$run_dir/events.jsonl" <<'EOF'
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}}
+{{"step":1,"t":10,"tid":"T0","kind":"THREAD_CREATE","op":"thread.start","loc":"race.py:5","res":"T1","detail":""}}
+{{"step":2,"t":20,"tid":"T0","kind":"MEM_READ","op":"read","loc":"race.py:20","res":"counter","detail":""}}
+{{"step":3,"t":30,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"race.py:10","res":"counter","detail":""}}
+{{"step":4,"t":40,"tid":"T0","kind":"STEP","op":"assert","loc":"race.py:30","res":"","detail":""}}
+EOF
+}}
+
+if [ -n "$parent_sched" ] && [ -f "$parent_sched" ]; then
+  cp "$parent_sched" "$run_dir/schedule.bin"
+else
+  printf "RWND\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\001\000\000\000" > "$run_dir/schedule.bin"
+fi
+
+if [ -f "{marker}" ]; then
+  write_pass_events
+  cat > "$run_dir/.worker_result.json" <<'EOF'
+{{"status":"pass","exitCode":0,"steps":4,"virtualTimeNs":40,"failure":null}}
+EOF
+  exit 0
+fi
+
+if [ "$mode" = "replay" ] && [ -n "$parent_events" ] && [ -f "$parent_events" ]; then
+  cp "$parent_events" "$run_dir/events.jsonl"
+  if [ "$record_bp" = "true" ]; then
+    cat > "$run_dir/branch_points.json" <<'EOF'
+{{"schemaVersion":"rewind-branch-points/v1","points":[{{"step":2,"chosenTid":0,"alternatives":[1],"loc":"race.py:20","op":"read"}}]}}
+EOF
+  fi
+  if grep -q '"step":2,"t":20,"tid":"T1"' "$parent_events"; then
+    cat > "$run_dir/.worker_result.json" <<'EOF'
+{{"status":"pass","exitCode":0,"steps":4,"virtualTimeNs":40,"failure":null}}
+EOF
+    exit 0
+  else
+    cat > "$run_dir/.worker_result.json" <<'EOF'
+{{"status":"fail","exitCode":1,"steps":4,"virtualTimeNs":40,"failure":{{"kind":"assertion_error","message":"AssertionError: race failed","step":4,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}
+EOF
+    exit 1
+  fi
+fi
+
+if [ "$forced_step" = "2" ] && [ "$forced_tid" = "1" ]; then
+  write_pass_events
+  cat > "$run_dir/.worker_result.json" <<'EOF'
+{{"status":"pass","exitCode":0,"steps":4,"virtualTimeNs":40,"failure":null}}
+EOF
+  exit 0
+else
+  write_fail_events
+  cat > "$run_dir/.worker_result.json" <<'EOF'
+{{"status":"fail","exitCode":1,"steps":4,"virtualTimeNs":40,"failure":{{"kind":"assertion_error","message":"AssertionError: race failed","step":4,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}
+EOF
+  exit 1
+fi
+"#,
+        marker = fixed_marker.display()
+    );
+    fs::write(&mock_py, script).unwrap();
+    let mut perms = fs::metadata(&mock_py).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&mock_py, perms).unwrap();
+
+    let store = RunStore::new(proj.path().join(".rewind-rt/runs"));
+    let fail_events = vec![
+        CanonicalEvent {
+            step: 0,
+            t: 0,
+            tid: "T0".into(),
+            kind: EventKind::RunStart,
+            op: "start".into(),
+            loc: String::new(),
+            res: String::new(),
+            detail: String::new(),
+        },
+        CanonicalEvent {
+            step: 1,
+            t: 10,
+            tid: "T0".into(),
+            kind: EventKind::ThreadCreate,
+            op: "thread.start".into(),
+            loc: "race.py:5".into(),
+            res: "T1".into(),
+            detail: String::new(),
+        },
+        CanonicalEvent {
+            step: 2,
+            t: 20,
+            tid: "T0".into(),
+            kind: EventKind::MemRead,
+            op: "read".into(),
+            loc: "race.py:20".into(),
+            res: "counter".into(),
+            detail: String::new(),
+        },
+        CanonicalEvent {
+            step: 3,
+            t: 30,
+            tid: "T1".into(),
+            kind: EventKind::MemWrite,
+            op: "write".into(),
+            loc: "race.py:10".into(),
+            res: "counter".into(),
+            detail: String::new(),
+        },
+        CanonicalEvent {
+            step: 4,
+            t: 40,
+            tid: "T0".into(),
+            kind: EventKind::Step,
+            op: "assert".into(),
+            loc: "race.py:30".into(),
+            res: String::new(),
+            detail: String::new(),
+        },
+    ];
+    let fail_sched = Schedule::new(
+        0,
+        vec![
+            ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+            ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+            ScheduleStep { thread_id: 1, kind: DecisionKind::Run, clock_advance_ns: None },
+            ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+        ],
+    );
+    let fail_run_id = seed_python_fail_run(
+        &store,
+        "schedfail",
+        &mock_py,
+        "race.py::test_race",
+        4,
+        &fail_events,
+        Some(&fail_sched),
+        Some(true),
+        PerturbationConfig::default(),
+        "AssertionError: race failed",
+    );
+
+    let out_json = Command::new(rewind_bin())
+        .args(["prove", &fail_run_id, "--runtime", "python", "--python"])
+        .arg(&mock_py)
+        .arg("--json")
+        .current_dir(proj.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_json.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out_json.stderr)
+    );
+    let proof_json: Value = serde_json::from_slice(&out_json.stdout).unwrap();
+    assert_eq!(proof_json["verdict"], "PROVEN_CAUSAL");
+    assert_eq!(proof_json["schemaVersion"], "rewind-proof/v1");
+    assert_eq!(proof_json["minimalDiffSize"], 1);
+    assert_eq!(proof_json["commonPrefixSteps"], 2);
+    assert_eq!(proof_json["necessityProven"], true);
+    assert_eq!(proof_json["sufficiencyProven"], true);
+    assert_eq!(proof_json["verification"]["passReplayedIdentical"], true);
+    assert_eq!(proof_json["verification"]["failReplayedIdentical"], true);
+    assert_eq!(proof_json["verification"]["prefixIdentical"], true);
+    assert!(proof_json["flippedOrder"].is_object());
+    assert!(!proof_json["next"].as_array().unwrap().is_empty());
+
+    let proof_file = store.root().join(&fail_run_id).join("proof.json");
+    assert!(proof_file.is_file());
+
+    // Human output check
+    let out_human = Command::new(rewind_bin())
+        .args(["prove", &fail_run_id, "--runtime", "python", "--python"])
+        .arg(&mock_py)
+        .current_dir(proj.path())
+        .output()
+        .unwrap();
+    assert_eq!(out_human.status.code(), Some(0));
+    let human_txt = String::from_utf8_lossy(&out_human.stdout);
+    assert!(human_txt.contains("PROVEN_CAUSAL"), "human_txt={human_txt}");
+    assert!(human_txt.contains("next:"), "human_txt={human_txt}");
+
+    // Verify before fix -> exit 1, PROVEN_CAUSAL
+    let verify_before = Command::new(rewind_bin())
+        .args(["prove", "--verify"])
+        .arg(&proof_file)
+        .args(["--runtime", "python", "--python"])
+        .arg(&mock_py)
+        .arg("--json")
+        .current_dir(proj.path())
+        .output()
+        .unwrap();
+    assert_eq!(verify_before.status.code(), Some(1));
+    let vb_json: Value = serde_json::from_slice(&verify_before.stdout).unwrap();
+    assert_eq!(vb_json["verdict"], "PROVEN_CAUSAL");
+
+    // Apply fix marker and verify -> exit 0, FIXED
+    fs::write(&fixed_marker, b"fixed\n").unwrap();
+    let verify_after = Command::new(rewind_bin())
+        .args(["prove", "--verify"])
+        .arg(&proof_file)
+        .args(["--runtime", "python", "--python"])
+        .arg(&mock_py)
+        .arg("--json")
+        .current_dir(proj.path())
+        .output()
+        .unwrap();
+    assert_eq!(verify_after.status.code(), Some(0));
+    let va_json: Value = serde_json::from_slice(&verify_after.stdout).unwrap();
+    assert_eq!(va_json["verdict"], "FIXED");
+}
+
+#[cfg(unix)]
+#[test]
+fn prove_inconclusive_on_non_replayable_and_perturbation_cli_e2e() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let proj = tempdir().unwrap();
+    let mock_pert = proj.path().join("mock_pert.sh");
+    fs::write(
+        &mock_pert,
+        r#"#!/bin/sh
+if [ "$1" = "-c" ]; then
+  echo "3.12.0"
+  echo "1"
+  exit 0
+fi
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+mode=$(sed -n 's/.*"mode": *"\([^"]*\)".*/\1/p' "$cfg")
+clock_chaos=$(sed -n 's/.*"clockChaos": *\([a-z]*\).*/\1/p' "$cfg")
+parent_events=$(sed -n 's/.*"parentEventsPath": *"\([^"]*\)".*/\1/p' "$cfg")
+parent_sched=$(sed -n 's/.*"parentSchedulePath": *"\([^"]*\)".*/\1/p' "$cfg")
+
+if [ -n "$parent_sched" ] && [ -f "$parent_sched" ]; then
+  cp "$parent_sched" "$run_dir/schedule.bin"
+else
+  printf "RWND\001\000\000\000\000\000\000\000\000\000\000\000\000\000" > "$run_dir/schedule.bin"
+fi
+
+if [ "$mode" = "replay" ] && [ -n "$parent_events" ] && [ -f "$parent_events" ]; then
+  cp "$parent_events" "$run_dir/events.jsonl"
+else
+  if [ "$clock_chaos" = "true" ]; then
+    cat > "$run_dir/events.jsonl" <<'EOF'
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":99,"tid":"T0","kind":"STEP","op":"clock.skew","loc":"timer.py:10","res":"","detail":"chaos=true"}
+EOF
+  else
+    cat > "$run_dir/events.jsonl" <<'EOF'
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":10,"tid":"T0","kind":"STEP","op":"clock.ok","loc":"timer.py:10","res":"","detail":"chaos=false"}
+EOF
+  fi
+fi
+
+if [ "$clock_chaos" = "true" ]; then
+  cat > "$run_dir/.worker_result.json" <<'EOF'
+{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":99,"failure":{"kind":"assertion_error","message":"clock chaos failure","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+  exit 1
+else
+  cat > "$run_dir/.worker_result.json" <<'EOF'
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":10,"failure":null}
+EOF
+  exit 0
+fi
+"#,
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&mock_pert).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&mock_pert, perms).unwrap();
+
+    let store = RunStore::new(proj.path().join(".rewind-rt/runs"));
+    let base_events = vec![
+        CanonicalEvent {
+            step: 0,
+            t: 0,
+            tid: "T0".into(),
+            kind: EventKind::RunStart,
+            op: "start".into(),
+            loc: String::new(),
+            res: String::new(),
+            detail: String::new(),
+        },
+        CanonicalEvent {
+            step: 1,
+            t: 99,
+            tid: "T0".into(),
+            kind: EventKind::Step,
+            op: "clock.skew".into(),
+            loc: "timer.py:10".into(),
+            res: String::new(),
+            detail: "chaos=true".into(),
+        },
+    ];
+    let sched = Schedule::new(
+        0,
+        vec![ScheduleStep {
+            thread_id: 0,
+            kind: DecisionKind::Run,
+            clock_advance_ns: None,
+        }],
+    );
+
+    let non_rep_id = seed_python_fail_run(
+        &store,
+        "nonrep",
+        &mock_pert,
+        "timer.py::test_clock",
+        1,
+        &base_events,
+        Some(&sched),
+        Some(false),
+        PerturbationConfig::default(),
+        "unmanaged error",
+    );
+    let inc_out = Command::new(rewind_bin())
+        .args(["prove", &non_rep_id, "--runtime", "python", "--python"])
+        .arg(&mock_pert)
+        .arg("--json")
+        .current_dir(proj.path())
+        .output()
+        .unwrap();
+    assert_eq!(inc_out.status.code(), Some(1));
+    let inc_json: Value = serde_json::from_slice(&inc_out.stdout).unwrap();
+    assert_eq!(inc_json["verdict"], "INCONCLUSIVE");
+
+    let pert_id = seed_python_fail_run(
+        &store,
+        "pertfail",
+        &mock_pert,
+        "timer.py::test_clock",
+        1,
+        &base_events,
+        Some(&sched),
+        Some(true),
+        PerturbationConfig {
+            clock_chaos: true,
+            listdir_shuffle: true,
+            ..Default::default()
+        },
+        "clock chaos failure",
+    );
+    let pert_out = Command::new(rewind_bin())
+        .args([
+            "prove",
+            &pert_id,
+            "--mode",
+            "perturbation",
+            "--runtime",
+            "python",
+            "--python",
+        ])
+        .arg(&mock_pert)
+        .arg("--json")
+        .current_dir(proj.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        pert_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&pert_out.stderr)
+    );
+    let pert_json: Value = serde_json::from_slice(&pert_out.stdout).unwrap();
+    assert_eq!(pert_json["verdict"], "PROVEN_PERTURBATION_CAUSAL");
+    assert_eq!(pert_json["minimalDiffSize"], 1);
+    assert_eq!(pert_json["factor"]["name"], "clockChaos");
+}
+
+#[cfg(unix)]
+#[test]
+fn prove_build_adjacent_swap_and_verify_fixed_cli_e2e() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let proj = tempdir().unwrap();
+    fs::create_dir_all(proj.path().join("build")).unwrap();
+    let fixed_marker = proj.path().join("fixed_marker");
+    let gradlew = proj.path().join("gradlew");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+if [ -f "{marker}" ]; then
+  exit 0
+fi
+order=""
+for arg in "$@"; do
+  case "$arg" in
+    -Prewind.taskOrder=*) order="${{arg#-Prewind.taskOrder=}}" ;;
+  esac
+done
+if [[ "$order" == *":b"*":a"* ]]; then
+  echo "Task :b missing output of :a" >&2
+  exit 1
+fi
+exit 0
+"#,
+        marker = fixed_marker.display()
+    );
+    fs::write(&gradlew, script).unwrap();
+    let mut perms = fs::metadata(&gradlew).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&gradlew, perms).unwrap();
+
+    let pb_out = Command::new(rewind_bin())
+        .args(["prove-build", "--dir"])
+        .arg(proj.path())
+        .args([
+            "--passing-order",
+            ":a,:b,:c",
+            "--failing-order",
+            ":c,:b,:a",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        pb_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&pb_out.stderr)
+    );
+    let pb_json: Value = serde_json::from_slice(&pb_out.stdout).unwrap();
+    assert_eq!(pb_json["verdict"], "PROVEN_BUILD_CAUSAL");
+    assert_eq!(pb_json["minimalDiffSize"], 1);
+    assert_eq!(pb_json["buildEvidence"]["swappedPair"], json!([":a", ":b"]));
+    assert!(pb_json["buildEvidence"]["kotlinFix"]
+        .as_str()
+        .unwrap()
+        .contains("mustRunAfter"));
+
+    let proof_path = proj.path().join("build/reports/rewind/proof.json");
+    assert!(proof_path.is_file());
+
+    fs::write(&fixed_marker, b"fixed\n").unwrap();
+    let verify_out = Command::new(rewind_bin())
+        .args(["prove", "--verify"])
+        .arg(&proof_path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(
+        verify_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    let v_json: Value = serde_json::from_slice(&verify_out.stdout).unwrap();
+    assert_eq!(v_json["verdict"], "FIXED");
 }

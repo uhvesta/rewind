@@ -241,6 +241,9 @@ pub fn execute_bisect_order_with_backend(
             pass_fast: false,
             no_cache: false,
             wall_timeout_ms: rewind_cli_common::cli::resolve_wall_timeout_ms(None)?,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
         };
 
         let rec = execute_single_run(&store, ctx.adapter.as_ref(), &req)?;

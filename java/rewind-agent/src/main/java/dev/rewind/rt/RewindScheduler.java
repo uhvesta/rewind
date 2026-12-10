@@ -155,6 +155,9 @@ public final class RewindScheduler {
         public boolean failOnUnmanaged = false;
         public String sleepScaleSite = null;
         public String sleepScaleFactor = null;
+        public Long forcedStep = null;
+        public Integer forcedTid = null;
+        public boolean recordBranchPoints = false;
     }
 
     private static String propOrEnv(String prop, String env) {
@@ -175,6 +178,14 @@ public final class RewindScheduler {
             return null;
         }
         return "true".equalsIgnoreCase(v) || "1".equals(v);
+    }
+
+    private static int parseTidInt(String raw) {
+        String s = raw.trim();
+        if ((s.startsWith("T") || s.startsWith("t")) && s.length() > 1) {
+            s = s.substring(1).trim();
+        }
+        return Integer.parseInt(s);
     }
 
     private static List<String> splitCsvTokens(String raw) {
@@ -357,6 +368,15 @@ public final class RewindScheduler {
             sleepScaleFactor = propOrEnv("rewind.sleepScale", "REWIND_SLEEP_SCALE");
         }
         if (sleepScaleFactor != null) cfg.sleepScaleFactor = sleepScaleFactor;
+
+        String forcedStep = propOrEnv("rewind.forcedStep", "REWIND_FORCED_STEP");
+        if (forcedStep != null) cfg.forcedStep = Long.parseLong(forcedStep);
+
+        String forcedTid = propOrEnv("rewind.forcedTid", "REWIND_FORCED_TID");
+        if (forcedTid != null) cfg.forcedTid = parseTidInt(forcedTid);
+
+        Boolean recordBranchPoints = propOrEnvBool("rewind.recordBranchPoints", "REWIND_RECORD_BRANCH_POINTS");
+        if (recordBranchPoints != null) cfg.recordBranchPoints = recordBranchPoints;
     }
 
     public static final class DeadlockEdge {
@@ -797,6 +817,7 @@ public final class RewindScheduler {
     private static final ThreadLocal<Boolean> IN_GC_CHAOS = new ThreadLocal<>();
 
     private boolean pctInitialized = false;
+    private int forcedBoostTid = -1;
     private long[] changePoints = new long[0];
     private int cpCursor = 0;
     private long lowestBand = 0L;
@@ -1062,6 +1083,27 @@ public final class RewindScheduler {
     private ScheduleData parentSchedule = null;
     private ScheduleCodec.Writer scheduleWriter = null;
     private EventLog eventLog = null;
+
+    private static final int MAX_BRANCH_POINTS = 5000;
+
+    public static final class BranchPointEntry {
+        public final long step;
+        public final int chosenTid;
+        public final int[] alternatives;
+        public final String loc;
+        public final String op;
+
+        public BranchPointEntry(long step, int chosenTid, int[] alternatives, String loc, String op) {
+            this.step = step;
+            this.chosenTid = chosenTid;
+            this.alternatives = alternatives;
+            this.loc = loc != null ? loc : "";
+            this.op = op != null ? op : "";
+        }
+    }
+
+    private ArrayDeque<BranchPointEntry> branchPoints = null;
+    private long totalBranchPoints = 0L;
 
     private volatile boolean aborted = false;
     private volatile boolean finished = false;
@@ -6530,7 +6572,7 @@ public final class RewindScheduler {
                 && !hasAnyTimedWaitersLocked()) {
             chosen = selectSingleRunnableFastLocked(me, defaultDecisionKind, isSyncYield);
         } else {
-            chosen = selectAndRecordDecisionLocked(defaultDecisionKind, isSyncYield, isHandoff, loc, res);
+            chosen = selectAndRecordDecisionLocked(defaultDecisionKind, isSyncYield, isHandoff, loc, res, op);
         }
         if (chosen != me) {
             me.consecutiveSteps = 0;
@@ -6638,7 +6680,8 @@ public final class RewindScheduler {
         step++;
         boolean isHandoff = pendingWakeupHandoff;
         pendingWakeupHandoff = false;
-        ThreadState chosen = selectAndRecordDecisionLocked(ScheduleCodec.KIND_THREAD_EXIT, true, isHandoff);
+        ThreadState chosen = selectAndRecordDecisionLocked(
+                ScheduleCodec.KIND_THREAD_EXIT, true, isHandoff, "", "", "thread.exit");
         activeTid = chosen.id;
         activeJavaThread = chosen.javaThread;
         activeThreadState = chosen;
@@ -6647,7 +6690,7 @@ public final class RewindScheduler {
     }
 
     private ThreadState selectAndRecordDecisionLocked(byte defaultDecisionKind, boolean isSyncYield, boolean isHandoff) {
-        return selectAndRecordDecisionLocked(defaultDecisionKind, isSyncYield, isHandoff, "", "");
+        return selectAndRecordDecisionLocked(defaultDecisionKind, isSyncYield, isHandoff, "", "", "");
     }
 
     private ThreadState selectAndRecordDecisionLocked(
@@ -6655,7 +6698,8 @@ public final class RewindScheduler {
             boolean isSyncYield,
             boolean isHandoff,
             String eventLoc,
-            String eventRes
+            String eventRes,
+            String eventOp
     ) {
         // Handle FORK transition right before step K + 1
         if (config.mode == Mode.FORK && !forkSwitched && config.forkFromStep != null && step > config.forkFromStep) {
@@ -6692,6 +6736,13 @@ public final class RewindScheduler {
 
         boolean inReplayPrefix = config.mode == Mode.REPLAY
                 || (config.mode == Mode.FORK && config.forkFromStep != null && step <= config.forkFromStep);
+        boolean isForcedStep = config.forcedStep != null
+                && config.forcedTid != null
+                && step == config.forcedStep.longValue();
+        ThreadState activeState = threadsById.get(activeTid);
+        boolean clinitLocked = activeState != null
+                && activeState.clinitDepth > 0
+                && activeState.status == ThreadStatus.RUNNABLE;
 
         if (inReplayPrefix) {
             int idx = (int) (step - 1);
@@ -6718,7 +6769,32 @@ public final class RewindScheduler {
                 emitEventLocked(step, "T" + activeTid, EventKind.CLOCK_JUMP, "advance", "",
                         "delta_ns=" + deltaNs, "vtime_ns=" + virtualTimeNs);
             }
-            ThreadState target = threadsById.get(rec.threadId);
+            List<ThreadState> runnable = (isForcedStep || (config.runDir != null && countRunnableLocked() > 1))
+                    ? collectRunnableLocked()
+                    : null;
+            ThreadState target = null;
+            if (isForcedStep && !clinitLocked) {
+                ThreadState forced = threadsById.get(config.forcedTid);
+                if (forced != null && !forced.exited && forced.status == ThreadStatus.RUNNABLE) {
+                    target = forced;
+                    forcedBoostTid = forced.id;
+                    initPctIfNeededLocked(false);
+                    while (cpCursor < changePoints.length && changePoints[cpCursor] <= step) {
+                        cpCursor++;
+                    }
+                    long maxBand = forced.pctBand;
+                    for (ThreadState ts : threadsById.values()) {
+                        if (ts.pctBand > maxBand) {
+                            maxBand = ts.pctBand;
+                        }
+                    }
+                    forced.pctBand = maxBand + 1L;
+                    forced.pctSubprio = Long.MAX_VALUE;
+                }
+            }
+            if (target == null) {
+                target = threadsById.get(rec.threadId);
+            }
             if (target == null || target.status != ThreadStatus.RUNNABLE) {
                 FailureInfo info = new FailureInfo();
                 info.kind = "divergence";
@@ -6729,6 +6805,9 @@ public final class RewindScheduler {
                 info.divActual = target == null ? "missing" : target.status.name();
                 abortLocked("divergence", info);
                 throw new RewindAbortError("divergence", info.message);
+            }
+            if (!clinitLocked && runnable != null && runnable.size() >= 2 && config.runDir != null) {
+                recordBranchPointLocked(step, target.id, runnable, eventLoc, eventOp);
             }
             writeScheduleRecord(target.id, rec.decisionKind, deltaNs);
             return target;
@@ -6771,30 +6850,97 @@ public final class RewindScheduler {
             throw new RewindAbortError("deadlock", abortFailure.message);
         }
 
-        ThreadState activeState = threadsById.get(activeTid);
-        ThreadState chosen;
-        if (activeState != null && activeState.clinitDepth > 0 && activeState.status == ThreadStatus.RUNNABLE) {
+        activeState = threadsById.get(activeTid);
+        clinitLocked = activeState != null
+                && activeState.clinitDepth > 0
+                && activeState.status == ThreadStatus.RUNNABLE;
+        ThreadState chosen = null;
+        if (clinitLocked) {
             chosen = activeState;
-        } else if (config.strategy == Strategy.RANDOM) {
-            if (runnable.size() == 1) {
-                chosen = runnable.get(0);
-            } else {
-                chosen = runnable.get(schedRng.nextIntBound(runnable.size()));
+        } else if (isForcedStep) {
+            int targetId = config.forcedTid.intValue();
+            for (int i = 0; i < runnable.size(); i++) {
+                ThreadState ts = runnable.get(i);
+                if (ts.id == targetId) {
+                    chosen = ts;
+                    break;
+                }
             }
-        } else if (config.strategy == Strategy.WAKEUP) {
-            chosen = selectWakeupLocked(runnable, activeState, isHandoff);
-        } else if (config.strategy == Strategy.PCT_SYNC) {
-            chosen = selectPctSyncLocked(runnable, isSyncYield);
-        } else if (config.strategy == Strategy.CONFLICT) {
-            chosen = selectConflictLocked(runnable, eventLoc, eventRes);
-        } else if (config.strategy == Strategy.STARVE) {
-            chosen = selectStarveLocked(runnable);
-        } else {
-            chosen = selectPctLocked(runnable);
+            if (chosen != null) {
+                initPctIfNeededLocked(false);
+                while (cpCursor < changePoints.length && changePoints[cpCursor] <= step) {
+                    cpCursor++;
+                }
+                long maxBand = chosen.pctBand;
+                for (ThreadState ts : threadsById.values()) {
+                    if (ts.pctBand > maxBand) {
+                        maxBand = ts.pctBand;
+                    }
+                }
+                chosen.pctBand = maxBand + 1L;
+                chosen.pctSubprio = Long.MAX_VALUE;
+            }
+        }
+        if (chosen == null) {
+            if (config.strategy == Strategy.RANDOM) {
+                if (runnable.size() == 1) {
+                    chosen = runnable.get(0);
+                } else {
+                    chosen = runnable.get(schedRng.nextIntBound(runnable.size()));
+                }
+            } else if (config.strategy == Strategy.WAKEUP) {
+                chosen = selectWakeupLocked(runnable, activeState, isHandoff);
+            } else if (config.strategy == Strategy.PCT_SYNC) {
+                chosen = selectPctSyncLocked(runnable, isSyncYield);
+            } else if (config.strategy == Strategy.CONFLICT) {
+                chosen = selectConflictLocked(runnable, eventLoc, eventRes);
+            } else if (config.strategy == Strategy.STARVE) {
+                chosen = selectStarveLocked(runnable);
+            } else {
+                chosen = selectPctLocked(runnable);
+            }
+        }
+
+        if (!clinitLocked && runnable.size() >= 2 && config.runDir != null) {
+            recordBranchPointLocked(step, chosen.id, runnable, eventLoc, eventOp);
         }
 
         writeScheduleRecord(chosen.id, decisionKind, deltaNs);
         return chosen;
+    }
+
+    private void recordBranchPointLocked(
+            long bpStep,
+            int chosenTid,
+            List<ThreadState> runnable,
+            String loc,
+            String op
+    ) {
+        int altCount = 0;
+        for (int i = 0; i < runnable.size(); i++) {
+            if (runnable.get(i).id != chosenTid) {
+                altCount++;
+            }
+        }
+        if (altCount == 0) {
+            return;
+        }
+        int[] alternatives = new int[altCount];
+        int pos = 0;
+        for (int i = 0; i < runnable.size(); i++) {
+            int tid = runnable.get(i).id;
+            if (tid != chosenTid) {
+                alternatives[pos++] = tid;
+            }
+        }
+        if (branchPoints == null) {
+            branchPoints = new ArrayDeque<>();
+        }
+        if (branchPoints.size() >= MAX_BRANCH_POINTS) {
+            branchPoints.removeFirst();
+        }
+        branchPoints.addLast(new BranchPointEntry(bpStep, chosenTid, alternatives, loc, op));
+        totalBranchPoints++;
     }
 
     private void initPctIfNeededLocked(boolean syncFocused) {
@@ -6845,6 +6991,20 @@ public final class RewindScheduler {
         Arrays.sort(changePoints);
         lowestBand = 0L;
         cpCursor = 0;
+        if (forcedBoostTid >= 0) {
+            ThreadState boosted = threadsById.get(forcedBoostTid);
+            if (boosted != null) {
+                long maxBand = boosted.pctBand;
+                for (ThreadState ts : threadsById.values()) {
+                    if (ts.pctBand > maxBand) {
+                        maxBand = ts.pctBand;
+                    }
+                }
+                boosted.pctBand = maxBand + 1L;
+                boosted.pctSubprio = Long.MAX_VALUE;
+            }
+            forcedBoostTid = -1;
+        }
     }
 
     private static String normalizeConflictKey(String s) {
@@ -7512,6 +7672,8 @@ public final class RewindScheduler {
         RewindExecutor delayPoolToShutdown = null;
         RewindManifestRecorder manifestToWrite = null;
         List<ManifestSubprocessLink> subprocLinks = null;
+        List<BranchPointEntry> branchPointsToWrite = null;
+        long branchPointsTotal = 0L;
 
         StateSnapshot endSnapshot = (config.checkStateLeak && sessionStartSnapshot != null)
                 ? StateSnapshot.capture(this)
@@ -7803,6 +7965,12 @@ public final class RewindScheduler {
                 }
                 flushLogsQuietly();
                 closeLogsQuietly();
+                if (config.runDir != null && (!"pass".equals(result.status) || config.recordBranchPoints)) {
+                    branchPointsToWrite = this.branchPoints != null
+                            ? new ArrayList<>(this.branchPoints)
+                            : Collections.<BranchPointEntry>emptyList();
+                    branchPointsTotal = this.totalBranchPoints;
+                }
                 manifestToWrite = this.manifest;
                 if (manifestToWrite != null) {
                     subprocLinks = new ArrayList<>(this.manifestSubprocesses);
@@ -7818,6 +7986,13 @@ public final class RewindScheduler {
         }
 
         try {
+            if (branchPointsToWrite != null && config.runDir != null) {
+                writeBranchPointsQuietly(
+                        config.runDir.resolve("branch_points.json"),
+                        config.runId,
+                        branchPointsTotal,
+                        branchPointsToWrite);
+            }
             if (config.workerResultPath != null) {
                 writeWorkerResultQuietly(config.workerResultPath, result);
             }
@@ -8026,6 +8201,55 @@ public final class RewindScheduler {
             RewindCompat.writeUtf8(path, json);
         } catch (IOException ignored) {
         }
+    }
+
+    private static void writeBranchPointsQuietly(
+            Path path,
+            String runId,
+            long totalBranchPoints,
+            List<BranchPointEntry> entries
+    ) {
+        try {
+            String json = formatBranchPointsJson(runId, totalBranchPoints, entries);
+            Path parent = path.getParent();
+            if (parent != null) Files.createDirectories(parent);
+            RewindCompat.writeUtf8(path, json);
+        } catch (IOException ignored) {
+        }
+    }
+
+    public static String formatBranchPointsJson(
+            String runId,
+            long totalBranchPoints,
+            List<BranchPointEntry> entries
+    ) {
+        List<BranchPointEntry> list = entries != null ? entries : Collections.<BranchPointEntry>emptyList();
+        boolean truncated = totalBranchPoints > list.size();
+        StringBuilder sb = new StringBuilder(Math.max(128, list.size() * 96));
+        sb.append("{\"schemaVersion\":\"rewind-branch-points/v1\"");
+        sb.append(",\"runId\":");
+        EventLog.appendJsonString(sb, runId != null ? runId : "");
+        sb.append(",\"totalBranchPoints\":").append(Long.toUnsignedString(totalBranchPoints));
+        sb.append(",\"truncated\":").append(truncated);
+        sb.append(",\"branchPoints\":[");
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) sb.append(",");
+            BranchPointEntry bp = list.get(i);
+            sb.append("{\"step\":").append(Long.toUnsignedString(bp.step));
+            sb.append(",\"chosenTid\":").append(bp.chosenTid);
+            sb.append(",\"alternatives\":[");
+            for (int j = 0; j < bp.alternatives.length; j++) {
+                if (j > 0) sb.append(",");
+                sb.append(bp.alternatives[j]);
+            }
+            sb.append("],\"loc\":");
+            EventLog.appendJsonString(sb, bp.loc);
+            sb.append(",\"op\":");
+            EventLog.appendJsonString(sb, bp.op);
+            sb.append("}");
+        }
+        sb.append("]}\n");
+        return sb.toString();
     }
 
     public static String formatWorkerResultJson(SessionResult r) {

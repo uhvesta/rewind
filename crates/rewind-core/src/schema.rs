@@ -552,6 +552,12 @@ pub struct WorkerConfig {
     pub pct_horizon: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflict_sites: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forced_step: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forced_tid: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub record_branch_points: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -890,6 +896,9 @@ mod tests {
         assert_eq!(cfg.last_concurrent_step, None);
         assert_eq!(cfg.pct_horizon, None);
         assert!(cfg.conflict_sites.is_empty());
+        assert_eq!(cfg.forced_step, None);
+        assert_eq!(cfg.forced_tid, None);
+        assert!(!cfg.record_branch_points);
 
         let default_json = serde_json::to_string(&cfg).unwrap();
         assert!(!default_json.contains("stepCostNs"));
@@ -899,6 +908,9 @@ mod tests {
         assert!(!default_json.contains("lastConcurrentStep"));
         assert!(!default_json.contains("pctHorizon"));
         assert!(!default_json.contains("conflictSites"));
+        assert!(!default_json.contains("forcedStep"));
+        assert!(!default_json.contains("forcedTid"));
+        assert!(!default_json.contains("recordBranchPoints"));
 
         cfg.clock_chaos = true;
         cfg.clock_epoch = Some(ClockEpoch::Dst);
@@ -927,6 +939,9 @@ mod tests {
         cfg.last_concurrent_step = Some(42);
         cfg.pct_horizon = Some(64);
         cfg.conflict_sites = vec!["L1".to_string(), "app.py:12".to_string()];
+        cfg.forced_step = Some(14);
+        cfg.forced_tid = Some(1);
+        cfg.record_branch_points = true;
         let val: serde_json::Value = serde_json::to_value(&cfg).unwrap();
         assert_eq!(val["clockChaos"], true);
         assert_eq!(val["clockEpoch"], "dst");
@@ -962,8 +977,14 @@ mod tests {
         assert_eq!(val["lastConcurrentStep"], 42);
         assert_eq!(val["pctHorizon"], 64);
         assert_eq!(val["conflictSites"], serde_json::json!(["L1", "app.py:12"]));
+        assert_eq!(val["forcedStep"], 14);
+        assert_eq!(val["forcedTid"], 1);
+        assert_eq!(val["recordBranchPoints"], true);
 
         let decoded: WorkerConfig = serde_json::from_value(val).unwrap();
+        assert_eq!(decoded.forced_step, Some(14));
+        assert_eq!(decoded.forced_tid, Some(1));
+        assert!(decoded.record_branch_points);
         assert_eq!(decoded.pct_horizon, Some(64));
         assert_eq!(
             decoded.conflict_sites,

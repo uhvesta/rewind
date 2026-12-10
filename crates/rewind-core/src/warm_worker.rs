@@ -667,6 +667,9 @@ mod tests {
             pass_fast: false,
             no_cache: false,
             wall_timeout_ms: DEFAULT_WALL_TIMEOUT_MS,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
         }
     }
 
@@ -807,6 +810,9 @@ h = "sha256:" + hashlib.sha256(ev.encode("utf-8")).hexdigest()
             last_concurrent_step: Some(8),
             pct_horizon: Some(10),
             conflict_sites: vec!["L1".to_string()],
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
         };
         let run_req = WarmWorkerRequest::Run { config: cfg, env };
         let val = serde_json::to_value(&run_req).unwrap();

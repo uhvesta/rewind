@@ -87,6 +87,10 @@ pub struct BisectTasksReport {
     pub interpolation_steps: usize,
     pub transition_index: Option<usize>,
     pub minimal_subset: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub critical_pass_order: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub critical_fail_order: Vec<String>,
     pub critical_pair: Option<CriticalTaskPair>,
     pub runs_executed: usize,
     pub cache_hits: usize,
@@ -237,9 +241,34 @@ fn build_critical_pair(producer: String, consumer: String) -> CriticalTaskPair {
 }
 
 enum SubsetCheck {
-    Reproduces(Option<String>),
+    Reproduces(Option<String>, Vec<String>, Vec<String>),
     No,
     BudgetExhausted,
+}
+
+/// Return `Some((idx, a, b))` iff `pass_order` and `fail_order` have equal length >= 2,
+/// are identical everywhere except `idx` and `idx + 1`, where `pass_order[idx] == fail_order[idx + 1]`,
+/// `pass_order[idx + 1] == fail_order[idx]`, and `a != b`.
+pub fn find_single_adjacent_swap(
+    pass_order: &[String],
+    fail_order: &[String],
+) -> Option<(usize, String, String)> {
+    if pass_order.len() != fail_order.len() || pass_order.len() < 2 {
+        return None;
+    }
+    let idx = (0..pass_order.len()).find(|&i| pass_order[i] != fail_order[i])?;
+    if idx + 1 >= pass_order.len() {
+        return None;
+    }
+    let a = &pass_order[idx];
+    let b = &pass_order[idx + 1];
+    if a == b || a != &fail_order[idx + 1] || b != &fail_order[idx] {
+        return None;
+    }
+    if (idx + 2..pass_order.len()).any(|j| pass_order[j] != fail_order[j]) {
+        return None;
+    }
+    Some((idx, a.clone(), b.clone()))
 }
 
 /// Bisect a passing vs failing task ordering into the exact critical adjacent pair `(a, b)`
@@ -274,6 +303,8 @@ where
             interpolation_steps: m,
             transition_index: None,
             minimal_subset: Vec::new(),
+            critical_pass_order: Vec::new(),
+            critical_fail_order: Vec::new(),
             critical_pair: None,
             runs_executed: runner.runs_executed,
             cache_hits: runner.cache_hits,
@@ -293,6 +324,8 @@ where
             interpolation_steps: m,
             transition_index: None,
             minimal_subset: Vec::new(),
+            critical_pass_order: Vec::new(),
+            critical_fail_order: Vec::new(),
             critical_pair: None,
             runs_executed: runner.runs_executed,
             cache_hits: runner.cache_hits,
@@ -312,6 +345,8 @@ where
             interpolation_steps: 0,
             transition_index: None,
             minimal_subset: Vec::new(),
+            critical_pass_order: Vec::new(),
+            critical_fail_order: Vec::new(),
             critical_pair: None,
             runs_executed: runner.runs_executed,
             cache_hits: runner.cache_hits,
@@ -330,6 +365,8 @@ where
             interpolation_steps: m,
             transition_index: None,
             minimal_subset: Vec::new(),
+            critical_pass_order: Vec::new(),
+            critical_fail_order: Vec::new(),
             critical_pair: None,
             runs_executed: runner.runs_executed,
             cache_hits: runner.cache_hits,
@@ -348,6 +385,8 @@ where
             interpolation_steps: m,
             transition_index: None,
             minimal_subset: Vec::new(),
+            critical_pass_order: Vec::new(),
+            critical_fail_order: Vec::new(),
             critical_pair: None,
             runs_executed: runner.runs_executed,
             cache_hits: runner.cache_hits,
@@ -394,6 +433,8 @@ where
             interpolation_steps: m,
             transition_index: None,
             minimal_subset: states[hi].clone(),
+            critical_pass_order: Vec::new(),
+            critical_fail_order: Vec::new(),
             critical_pair: None,
             runs_executed: runner.runs_executed,
             cache_hits: runner.cache_hits,
@@ -439,22 +480,30 @@ where
         let diverges = !f_eval.passed
             || (!p_eval.output_hashes.is_empty() && f_eval.output_hashes != p_eval.output_hashes);
         if diverges {
-            Ok(SubsetCheck::Reproduces(non_empty_string(&f_eval.excerpt)))
+            Ok(SubsetCheck::Reproduces(
+                non_empty_string(&f_eval.excerpt),
+                sub_pass,
+                sub_fail,
+            ))
         } else {
             Ok(SubsetCheck::No)
         }
     };
 
     let mut minimal_unrelated = unrelated.clone();
+    let mut critical_pass_order = pass_k.clone();
+    let mut critical_fail_order = fail_k1.clone();
     if !unrelated.is_empty() {
         match test_unrelated(&[])? {
             SubsetCheck::BudgetExhausted => {
                 truncated_by_budget = true;
             }
-            SubsetCheck::Reproduces(ex) => {
+            SubsetCheck::Reproduces(ex, sub_pass, sub_fail) => {
                 if ex.is_some() {
                     last_failure_excerpt = ex;
                 }
+                critical_pass_order = sub_pass;
+                critical_fail_order = sub_fail;
                 minimal_unrelated.clear();
             }
             SubsetCheck::No => {
@@ -477,10 +526,12 @@ where
                                 truncated_by_budget = true;
                                 break;
                             }
-                            SubsetCheck::Reproduces(ex) => {
+                            SubsetCheck::Reproduces(ex, sub_pass, sub_fail) => {
                                 if ex.is_some() {
                                     last_failure_excerpt = ex;
                                 }
+                                critical_pass_order = sub_pass;
+                                critical_fail_order = sub_fail;
                                 current = complement;
                                 n = (n_clamped - 1).max(2);
                                 reduced = true;
@@ -529,6 +580,8 @@ where
         interpolation_steps: m,
         transition_index: Some(lo),
         minimal_subset,
+        critical_pass_order,
+        critical_fail_order,
         critical_pair: Some(critical_pair),
         runs_executed: runner.runs_executed,
         cache_hits: runner.cache_hits,
@@ -548,36 +601,54 @@ fn non_empty_string(s: &str) -> Option<String> {
     }
 }
 
-fn execute_gradle_task_order(
+/// Format the `-Prewind.swapTaskPair=TaskA,TaskB` Gradle property argument.
+pub fn swap_task_pair(task_a: &str, task_b: &str) -> String {
+    format!("-Prewind.swapTaskPair={task_a},{task_b}")
+}
+
+/// Execute Gradle with either an explicit `-Prewind.taskOrder=...` or a seed-based
+/// `-Prewind.taskOrderSeed=...` (with optional `-Prewind.swapTaskPair=TaskA,TaskB`).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_gradle_with_task_control(
     project_dir: &Path,
     gradlew: &Path,
-    cfg: &BisectTasksConfig,
-    order: &[String],
+    tasks: &[String],
+    gradle_args: &[String],
+    output_files: &[String],
+    explicit_order: Option<&[String]>,
+    task_order_seed: Option<u64>,
+    swap_pair: Option<(&str, &str)>,
 ) -> Result<TaskOrderEval> {
     let mut cmd = Command::new(gradlew);
     cmd.current_dir(project_dir);
-    if !order.is_empty() {
+    if let Some(order) = explicit_order.filter(|o| !o.is_empty()) {
         cmd.args(order);
+        cmd.arg(format!("-Prewind.taskOrder={}", order.join(",")));
     } else {
-        cmd.args(&cfg.tasks);
+        cmd.args(tasks);
     }
-    cmd.arg(format!("-Prewind.taskOrder={}", order.join(",")));
+    if let Some(seed) = task_order_seed {
+        cmd.arg(format!("-Prewind.taskOrderSeed={seed}"));
+    }
+    if let Some((a, b)) = swap_pair {
+        cmd.arg(swap_task_pair(a, b));
+    }
     cmd.arg("--rerun-tasks");
     cmd.arg("--no-build-cache");
     cmd.arg("--no-daemon");
     cmd.arg("--max-workers=2");
-    cmd.args(&cfg.gradle_args);
+    cmd.args(gradle_args);
 
     let output = cmd.output().with_context(|| {
         format!(
-            "failed to execute {} with -Prewind.taskOrder={}",
+            "failed to execute {} in {}",
             gradlew.display(),
-            order.join(",")
+            project_dir.display()
         )
     })?;
 
     let passed = output.status.success();
-    let output_hashes = hash_output_files(project_dir, &cfg.output_files)?;
+    let output_hashes = hash_output_files(project_dir, output_files)?;
     let excerpt = if !passed {
         build_error_excerpt(&output.stdout, &output.stderr)
     } else {
@@ -589,6 +660,25 @@ fn execute_gradle_task_order(
         output_hashes,
         excerpt,
     })
+}
+
+/// Execute Gradle with an explicit `-Prewind.taskOrder=...` task sequence.
+pub fn execute_gradle_task_order(
+    project_dir: &Path,
+    gradlew: &Path,
+    cfg: &BisectTasksConfig,
+    order: &[String],
+) -> Result<TaskOrderEval> {
+    execute_gradle_with_task_control(
+        project_dir,
+        gradlew,
+        &cfg.tasks,
+        &cfg.gradle_args,
+        &cfg.output_files,
+        Some(order),
+        None,
+        None,
+    )
 }
 
 fn flip_pair_in_order(order: &[String], earlier: &str, later: &str) -> Option<Vec<String>> {
@@ -668,6 +758,8 @@ pub fn run_bisect_tasks(cfg: &BisectTasksConfig) -> Result<BisectTasksReport> {
                         interpolation_steps: 0,
                         transition_index: None,
                         minimal_subset: Vec::new(),
+                        critical_pass_order: Vec::new(),
+                        critical_fail_order: Vec::new(),
                         critical_pair: None,
                         runs_executed: 0,
                         cache_hits: 0,
@@ -746,6 +838,18 @@ mod tests {
             report.minimal_subset,
             s(&[":sub-a:gen", ":sub-b:use"])
         );
+        assert_eq!(
+            report.critical_pass_order,
+            s(&[":sub-a:gen", ":sub-b:use"])
+        );
+        assert_eq!(
+            report.critical_fail_order,
+            s(&[":sub-b:use", ":sub-a:gen"])
+        );
+        assert_eq!(
+            find_single_adjacent_swap(&report.critical_pass_order, &report.critical_fail_order),
+            Some((0, ":sub-a:gen".to_string(), ":sub-b:use".to_string()))
+        );
         let pair = report.critical_pair.expect("expected critical_pair");
         assert_eq!(pair.producer_before_in_pass, ":sub-a:gen");
         assert_eq!(pair.consumer_after_in_pass, ":sub-b:use");
@@ -804,6 +908,18 @@ mod tests {
         assert_eq!(
             report.minimal_subset,
             s(&[":sub-a:gen", ":sub-b:use"])
+        );
+        assert_eq!(
+            report.critical_pass_order,
+            s(&[":sub-a:gen", ":sub-b:use"])
+        );
+        assert_eq!(
+            report.critical_fail_order,
+            s(&[":sub-b:use", ":sub-a:gen"])
+        );
+        assert_eq!(
+            find_single_adjacent_swap(&report.critical_pass_order, &report.critical_fail_order),
+            Some((0, ":sub-a:gen".to_string(), ":sub-b:use".to_string()))
         );
         let pair = report.critical_pair.expect("expected critical_pair");
         assert_eq!(pair.producer_before_in_pass, ":sub-a:gen");
@@ -905,5 +1021,26 @@ exit 0
         assert!(logged.contains("--no-build-cache"));
         assert!(logged.contains("--no-daemon"));
         assert!(logged.contains("--max-workers=2"));
+    }
+
+    #[test]
+    fn find_single_adjacent_swap_validates_exact_adjacent_transposition() {
+        assert_eq!(
+            find_single_adjacent_swap(&s(&[":a", ":b", ":c"]), &s(&[":a", ":c", ":b"])),
+            Some((1, ":b".to_string(), ":c".to_string()))
+        );
+        assert_eq!(
+            find_single_adjacent_swap(&s(&[":a", ":b"]), &s(&[":b", ":a"])),
+            Some((0, ":a".to_string(), ":b".to_string()))
+        );
+        assert_eq!(find_single_adjacent_swap(&s(&[":a"]), &s(&[":a"])), None);
+        assert_eq!(
+            find_single_adjacent_swap(&s(&[":a", ":b", ":c"]), &s(&[":c", ":b", ":a"])),
+            None
+        );
+        assert_eq!(
+            find_single_adjacent_swap(&s(&[":a", ":a"]), &s(&[":a", ":a"])),
+            None
+        );
     }
 }

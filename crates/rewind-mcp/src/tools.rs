@@ -2,6 +2,9 @@ use anyhow::{bail, Context, Result};
 use rewind_core::gradle::{
     run_gradle_check_build, run_gradle_diagnose, GradleCheckBuildParams, GradleDiagnoseParams,
 };
+use rewind_core::prove::{
+    prove_build_causation, verify_proof, CausalProof, ProofVerdict, ProveBuildConfig,
+};
 use rewind_core::schema::{CanonicalEvent, ClockEpoch, EventKind, RunRecord, RunStatus, RuntimeKind};
 use rewind_core::store::{
     env_store_dir, list_runs_across_stores, resolve_store_for_run as core_resolve_store_for_run,
@@ -18,6 +21,7 @@ const SUPPORTED_STRATEGIES: &[&str] =
 const SUPPORTED_CHECK_STRATEGIES: &[&str] =
     &["pct", "pct-sync", "wakeup", "conflict", "starve", "exhaustive", "guided", "random", "all"];
 
+#[derive(Debug)]
 pub enum ToolDispatchError {
     UnknownTool(String),
     InvalidParams(String),
@@ -433,6 +437,103 @@ pub fn tool_definitions() -> Value {
                 },
                 "additionalProperties": false
             }
+        }),
+        json!({
+            "name": "rewind_prove",
+            "description": "Construct or re-verify a machine-verifiable counterfactual causal proof (`rewind-proof/v1`) by finding a minimal twin pair differing by 1 atomic intervention (`|Δ|=1`) for concurrency schedules (`PROVEN_CAUSAL`), deterministic baseline failures (`PROVEN_DETERMINISTIC`), perturbations (`PROVEN_PERTURBATION_CAUSAL`), env/input factors (`PROVEN_INPUT_CAUSAL`), or Gradle task orders (`PROVEN_BUILD_CAUSAL`), and re-verify existing proofs after fixes (`verify` -> `FIXED`).\nWhen to call: After `rewind_check` captures a failing `runId` (or when isolating flaky Gradle task orders with `mode=\"build\"`), and after applying a fix with `verify` pointing to `proof.json` to prove the bug is `FIXED`.\nReturns: `CausalProof` (`schemaVersion`, `verdict`, `causeKind`, `commonPrefixSteps`, `minimalDiffSize`, `pivot`, `flippedOrder`, `minimalEventsDiff`, `passTwin`, `failTwin`, `factor`, `buildEvidence`, `explanation`).\nWhat to do next: Inspect `pivot`, `flippedOrder`, `factor`, or `buildEvidence` (`kotlinFix`/`groovyFix`/`inputsFix`), apply the fix, then re-run `rewind_prove(verify=<proof.json>)` to confirm `verdict=\"FIXED\"`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": {
+                        "type": "string",
+                        "description": "Failing run ID or unique prefix (>= 4 chars) to prove (required unless `mode=\"build\"` or `verify` is set)."
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["auto", "schedule", "perturbation", "env", "build"],
+                        "default": "auto",
+                        "description": "Counterfactual proof mode (`auto`, `schedule`, `perturbation`, `env`, or `build`)."
+                    },
+                    "verify": {
+                        "type": "string",
+                        "description": "Path to an existing `proof.json` to re-verify against the current codebase or build (`FIXED` when patch eliminates the failure)."
+                    },
+                    "out": {
+                        "type": "string",
+                        "description": "Optional output path for `proof.json`."
+                    },
+                    "max_probes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 64,
+                        "description": "Maximum counterfactual probe runs to execute (default: 64)."
+                    },
+                    "runtime": {
+                        "type": "string",
+                        "enum": ["auto", "python", "jvm"],
+                        "default": "auto",
+                        "description": "Target runtime (`auto`, `python`, or `jvm`)."
+                    },
+                    "working_dir": {
+                        "type": "string",
+                        "description": "Project directory (used for store lookup, runtime binary execution, and `mode=\"build\"`)."
+                    },
+                    "store": {
+                        "type": "string",
+                        "description": "Override run store directory."
+                    },
+                    "cp": {
+                        "type": "string",
+                        "description": "JVM only: explicit classpath passed via `--cp`."
+                    },
+                    "junit": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "JVM only: pass `--junit` when resolving JVM worker."
+                    },
+                    "python": {
+                        "type": "string",
+                        "description": "Python only: explicit python executable path (`--python`)."
+                    },
+                    "tasks": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Build mode only: Gradle tasks to check/prove."
+                    },
+                    "passing_order": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Build mode only: known passing task order."
+                    },
+                    "failing_order": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Build mode only: known failing task order."
+                    },
+                    "task_order_seed": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Build mode only: starting task-order seed."
+                    },
+                    "output_files": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Build mode only: relative artifact paths to hash/compare."
+                    },
+                    "seeds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 10,
+                        "description": "Build mode only: seed budget if orders omitted (default: 10)."
+                    },
+                    "gradle_args": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Build mode only: extra Gradle arguments."
+                    }
+                },
+                "additionalProperties": false
+            }
         })
     ])
 }
@@ -479,6 +580,10 @@ pub fn call_tool(name: &str, raw_args: Value) -> std::result::Result<Value, Tool
             let report = run_gradle_diagnose(&p).map_err(err_exec)?;
             serde_json::to_value(report).map_err(err_exec)
         }
+        "rewind_prove" => {
+            let p: ProveParams = parse_params(args)?;
+            run_rewind_prove(p).map_err(err_exec)
+        }
         other => Err(ToolDispatchError::UnknownTool(other.to_string())),
     }
 }
@@ -498,6 +603,39 @@ enum RuntimeParam {
     Auto,
     Python,
     Jvm,
+}
+
+impl RuntimeParam {
+    fn as_str(self) -> &'static str {
+        match self {
+            RuntimeParam::Auto => "auto",
+            RuntimeParam::Python => "python",
+            RuntimeParam::Jvm => "jvm",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum ProveModeParam {
+    #[default]
+    Auto,
+    Schedule,
+    Perturbation,
+    Env,
+    Build,
+}
+
+impl ProveModeParam {
+    fn as_str(self) -> &'static str {
+        match self {
+            ProveModeParam::Auto => "auto",
+            ProveModeParam::Schedule => "schedule",
+            ProveModeParam::Perturbation => "perturbation",
+            ProveModeParam::Env => "env",
+            ProveModeParam::Build => "build",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -619,12 +757,44 @@ fn default_ls_limit() -> usize {
     50
 }
 
-pub fn resolve_runtime_bin(runtime: RuntimeKind) -> Result<PathBuf> {
-    let (env_key, bin_name) = match runtime {
-        RuntimeKind::Python => ("REWIND_PY_BIN", "rewindpy"),
-        RuntimeKind::Jvm => ("REWIND_JVM_BIN", "rewindjvm"),
-    };
+#[derive(Deserialize)]
+struct ProveParams {
+    run_id: Option<String>,
+    #[serde(default)]
+    mode: ProveModeParam,
+    verify: Option<String>,
+    out: Option<String>,
+    #[serde(default = "default_prove_max_probes")]
+    max_probes: usize,
+    #[serde(default)]
+    runtime: RuntimeParam,
+    working_dir: Option<String>,
+    store: Option<String>,
+    cp: Option<String>,
+    junit: Option<bool>,
+    python: Option<String>,
+    #[serde(default)]
+    tasks: Vec<String>,
+    passing_order: Option<Vec<String>>,
+    failing_order: Option<Vec<String>>,
+    task_order_seed: Option<u64>,
+    #[serde(default)]
+    output_files: Vec<String>,
+    #[serde(default = "default_prove_seeds")]
+    seeds: u64,
+    #[serde(default)]
+    gradle_args: Vec<String>,
+}
 
+fn default_prove_max_probes() -> usize {
+    64
+}
+
+fn default_prove_seeds() -> u64 {
+    10
+}
+
+fn resolve_bin(env_key: &str, bin_name: &str) -> Result<PathBuf> {
     if let Ok(env_val) = std::env::var(env_key) {
         let trimmed = env_val.trim();
         if !trimmed.is_empty() {
@@ -667,6 +837,19 @@ pub fn resolve_runtime_bin(runtime: RuntimeKind) -> Result<PathBuf> {
     bail!(
         "could not locate '{bin_name}' binary (checked {env_key}, sibling of current_exe, and PATH)"
     )
+}
+
+pub fn resolve_runtime_bin(runtime: RuntimeKind) -> Result<PathBuf> {
+    let (env_key, bin_name) = match runtime {
+        RuntimeKind::Python => ("REWIND_PY_BIN", "rewindpy"),
+        RuntimeKind::Jvm => ("REWIND_JVM_BIN", "rewindjvm"),
+    };
+    resolve_bin(env_key, bin_name)
+}
+
+/// Locate the unified `rewind` CLI binary (`REWIND_BIN`, sibling executable, or `PATH`).
+pub fn resolve_rewind_bin() -> Result<PathBuf> {
+    resolve_bin("REWIND_BIN", "rewind")
 }
 
 fn infer_check_runtime(
@@ -1169,6 +1352,141 @@ fn validate_check_strategy(s: &str) -> Result<()> {
     validate_strategy_in(s, SUPPORTED_CHECK_STRATEGIES)
 }
 
+fn non_empty(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn resolve_path_with_working_dir(raw: &str, working_dir: Option<&str>) -> PathBuf {
+    let path = Path::new(raw);
+    if path.is_relative() {
+        if let Some(wd) = non_empty(working_dir) {
+            return Path::new(wd).join(path);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn append_prove_common_cli_args(args: &mut Vec<String>, p: &ProveParams) {
+    if p.runtime != RuntimeParam::Auto {
+        args.push("--runtime".to_string());
+        args.push(p.runtime.as_str().to_string());
+    }
+    if let Some(store) = non_empty(p.store.as_deref()) {
+        args.push("--store".to_string());
+        args.push(store.to_string());
+    }
+    if let Some(out) = non_empty(p.out.as_deref()) {
+        args.push("--out".to_string());
+        args.push(out.to_string());
+    }
+    if let Some(cp) = non_empty(p.cp.as_deref()) {
+        args.push("--cp".to_string());
+        args.push(cp.to_string());
+    }
+    if p.junit.unwrap_or(false) {
+        args.push("--junit".to_string());
+    }
+    if let Some(py) = non_empty(p.python.as_deref()) {
+        args.push("--python".to_string());
+        args.push(py.to_string());
+    }
+}
+
+fn verify_proof_in_process(
+    proof: &CausalProof,
+    out: Option<&str>,
+    working_dir: Option<&str>,
+) -> Result<Value> {
+    let verified = verify_proof(None, None, proof, None)?;
+    if let Some(out_path) = non_empty(out) {
+        let resolved_out = resolve_path_with_working_dir(out_path, working_dir);
+        verified.write_proof_file(&resolved_out)?;
+    }
+    Ok(serde_json::to_value(&verified)?)
+}
+
+/// Dispatch `rewind_prove` in-process for Gradle build proofs/verification or via `rewind prove`.
+fn run_rewind_prove(p: ProveParams) -> Result<Value> {
+    if p.max_probes == 0 {
+        bail!("max_probes must be >= 1");
+    }
+
+    if p.mode == ProveModeParam::Build {
+        if let Some(verify_path) = non_empty(p.verify.as_deref()) {
+            let resolved_verify =
+                resolve_path_with_working_dir(verify_path, p.working_dir.as_deref());
+            let proof = CausalProof::read_proof_file(&resolved_verify)?;
+            return verify_proof_in_process(&proof, p.out.as_deref(), p.working_dir.as_deref());
+        }
+
+        if p.seeds == 0 {
+            bail!("seeds must be >= 1");
+        }
+        let project_dir = non_empty(p.working_dir.as_deref())
+            .unwrap_or(".")
+            .to_string();
+        let out_path = non_empty(p.out.as_deref())
+            .map(|s| resolve_path_with_working_dir(s, p.working_dir.as_deref()));
+        let cfg = ProveBuildConfig {
+            project_dir,
+            tasks: p.tasks,
+            passing_order: p.passing_order,
+            failing_order: p.failing_order,
+            task_order_seed: p.task_order_seed,
+            output_files: p.output_files,
+            gradle_args: p.gradle_args,
+            check_seeds: p.seeds,
+            max_probes: p.max_probes,
+            out_path,
+        };
+        let proof = prove_build_causation(&cfg)?;
+        return Ok(serde_json::to_value(&proof)?);
+    }
+
+    if let Some(verify_path) = non_empty(p.verify.as_deref()) {
+        let resolved_verify =
+            resolve_path_with_working_dir(verify_path, p.working_dir.as_deref());
+        if let Ok(proof) = CausalProof::read_proof_file(&resolved_verify) {
+            if proof.verdict == ProofVerdict::ProvenBuildCausal || proof.build_evidence.is_some() {
+                return verify_proof_in_process(
+                    &proof,
+                    p.out.as_deref(),
+                    p.working_dir.as_deref(),
+                );
+            }
+        }
+
+        let bin = resolve_rewind_bin()?;
+        let mut args = vec!["prove".to_string()];
+        if let Some(rid) = non_empty(p.run_id.as_deref()) {
+            args.push(rid.to_string());
+        }
+        args.push("--verify".to_string());
+        args.push(verify_path.to_string());
+        args.push("--max-probes".to_string());
+        args.push(p.max_probes.to_string());
+        args.push("--json".to_string());
+        append_prove_common_cli_args(&mut args, &p);
+        return run_cli_json(&bin, &args, p.working_dir.as_deref());
+    }
+
+    let run_id = non_empty(p.run_id.as_deref()).ok_or_else(|| {
+        anyhow::anyhow!("rewind_prove requires run_id when verify is omitted and mode != 'build'")
+    })?;
+    let bin = resolve_rewind_bin()?;
+    let mut args = vec![
+        "prove".to_string(),
+        run_id.to_string(),
+        "--mode".to_string(),
+        p.mode.as_str().to_string(),
+        "--max-probes".to_string(),
+        p.max_probes.to_string(),
+        "--json".to_string(),
+    ];
+    append_prove_common_cli_args(&mut args, &p);
+    run_cli_json(&bin, &args, p.working_dir.as_deref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1620,6 +1938,282 @@ mod tests {
                 "15s",
                 "--",
                 "dev.rewind.examples.CounterTest#counterBuggy",
+            ]
+        );
+    }
+
+    #[test]
+    fn prove_tool_schema_and_parameter_validation() {
+        let defs = tool_definitions();
+        let tools = defs.as_array().unwrap();
+        assert_eq!(tools.len(), 9);
+        let prove_tool = tools
+            .iter()
+            .find(|t| t["name"] == "rewind_prove")
+            .expect("rewind_prove tool");
+        let schema = &prove_tool["inputSchema"];
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["additionalProperties"], false);
+
+        let props = &schema["properties"];
+        for key in [
+            "run_id",
+            "mode",
+            "verify",
+            "out",
+            "max_probes",
+            "runtime",
+            "working_dir",
+            "store",
+            "cp",
+            "junit",
+            "python",
+            "tasks",
+            "passing_order",
+            "failing_order",
+            "task_order_seed",
+            "output_files",
+            "seeds",
+            "gradle_args",
+        ] {
+            assert!(props[key].is_object(), "missing property {key}");
+        }
+        assert_eq!(
+            props["mode"]["enum"],
+            json!(["auto", "schedule", "perturbation", "env", "build"])
+        );
+        assert_eq!(props["mode"]["default"], "auto");
+        assert_eq!(props["runtime"]["enum"], json!(["auto", "python", "jvm"]));
+        assert_eq!(props["runtime"]["default"], "auto");
+        assert_eq!(props["max_probes"]["default"], 64);
+        assert_eq!(props["seeds"]["default"], 10);
+        assert_eq!(props["junit"]["default"], false);
+
+        // Missing or blank run_id when verify is omitted and mode != build.
+        match call_tool("rewind_prove", json!({"mode": "schedule"})) {
+            Err(ToolDispatchError::ExecutionError(msg)) => {
+                assert!(msg.contains("run_id"), "unexpected msg: {msg}");
+            }
+            other => panic!("expected ExecutionError for missing run_id, got {other:?}"),
+        }
+        match call_tool("rewind_prove", json!({"run_id": "   "})) {
+            Err(ToolDispatchError::ExecutionError(msg)) => {
+                assert!(msg.contains("run_id"), "unexpected msg: {msg}");
+            }
+            other => panic!("expected ExecutionError for blank run_id, got {other:?}"),
+        }
+
+        // Invalid mode rejected at deserialization.
+        match call_tool("rewind_prove", json!({"run_id": "abcd1234", "mode": "bogus"})) {
+            Err(ToolDispatchError::InvalidParams(msg)) => {
+                assert!(msg.contains("bogus") || msg.contains("unknown variant"), "{msg}");
+            }
+            other => panic!("expected InvalidParams for bogus mode, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prove_build_mode_and_verify_in_process_with_mock_gradlew() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let proj = tempdir().unwrap();
+        let gradlew = proj.path().join("gradlew");
+        std::fs::write(
+            &gradlew,
+            r#"#!/bin/sh
+order=""
+for arg in "$@"; do
+  case "$arg" in
+    -Prewind.taskOrder=*) order="${arg#-Prewind.taskOrder=}" ;;
+  esac
+done
+if [ -f fixed.flag ]; then
+  exit 0
+fi
+case "$order" in
+  *":produce"*":consume"*) exit 0 ;;
+  *":consume"*":produce"*) echo "missing shared output" >&2; exit 1 ;;
+esac
+exit 0
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&gradlew).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&gradlew, perms).unwrap();
+
+        let wd = proj.path().to_string_lossy().into_owned();
+        let proof_json = call_tool(
+            "rewind_prove",
+            json!({
+                "mode": "build",
+                "working_dir": wd,
+                "tasks": [":produce", ":consume"],
+                "passing_order": [":produce", ":consume"],
+                "failing_order": [":consume", ":produce"],
+                "out": "build-proof.json"
+            }),
+        )
+        .unwrap_or_else(|e| panic!("rewind_prove build failed: {e:?}"));
+
+        assert_eq!(proof_json["verdict"], "PROVEN_BUILD_CAUSAL");
+        assert_eq!(proof_json["minimalDiffSize"], 1);
+        assert_eq!(
+            proof_json["buildEvidence"]["swappedPair"],
+            json!([":produce", ":consume"])
+        );
+        assert!(proj.path().join("build-proof.json").is_file());
+
+        // Before fix, verify with mode="auto" peeks build_evidence and still confirms PROVEN_BUILD_CAUSAL.
+        let still_broken = call_tool(
+            "rewind_prove",
+            json!({
+                "working_dir": wd,
+                "verify": "build-proof.json"
+            }),
+        )
+        .unwrap_or_else(|e| panic!("verify before fix failed: {e:?}"));
+        assert_eq!(still_broken["verdict"], "PROVEN_BUILD_CAUSAL");
+
+        // Apply fix and verify with mode="build" -> FIXED and write verified-proof.json.
+        std::fs::write(proj.path().join("fixed.flag"), "fixed\n").unwrap();
+        let fixed = call_tool(
+            "rewind_prove",
+            json!({
+                "mode": "build",
+                "working_dir": wd,
+                "verify": "build-proof.json",
+                "out": "verified-proof.json"
+            }),
+        )
+        .unwrap_or_else(|e| panic!("verify after fix failed: {e:?}"));
+        assert_eq!(fixed["verdict"], "FIXED");
+        assert!(proj.path().join("verified-proof.json").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prove_runtime_and_verify_dispatch_via_mock_rewind_bin() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
+
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        struct EnvGuard(Option<String>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(prev) => std::env::set_var("REWIND_BIN", prev),
+                    None => std::env::remove_var("REWIND_BIN"),
+                }
+            }
+        }
+
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvGuard(std::env::var("REWIND_BIN").ok());
+
+        let tmp = tempdir().unwrap();
+        let args_log = tmp.path().join("args.log");
+        let mock_rewind = tmp.path().join("rewind");
+        std::fs::write(
+            &mock_rewind,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$@" > "{log}"
+if printf '%s\n' "$@" | grep -qx -- "--verify"; then
+  echo '{{"schemaVersion":"rewind-proof/v1","verdict":"FIXED","causeKind":"fixed","commonPrefixSteps":3,"minimalDiffSize":1,"minimalEventsDiff":[],"necessityProven":true,"sufficiencyProven":true,"verification":{{"passReplayedIdentical":false,"failReplayedIdentical":false,"prefixIdentical":false}},"explanation":"fixed","probesExecuted":2}}'
+else
+  echo '{{"schemaVersion":"rewind-proof/v1","verdict":"PROVEN_CAUSAL","causeKind":"schedule","commonPrefixSteps":3,"minimalDiffSize":1,"minimalEventsDiff":[],"necessityProven":true,"sufficiencyProven":true,"verification":{{"passReplayedIdentical":true,"failReplayedIdentical":true,"prefixIdentical":true}},"explanation":"proven","probesExecuted":4}}'
+fi
+"#,
+                log = args_log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&mock_rewind).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_rewind, perms).unwrap();
+
+        std::env::set_var("REWIND_BIN", &mock_rewind);
+        assert_eq!(resolve_rewind_bin().unwrap(), mock_rewind);
+
+        let wd = tmp.path().to_string_lossy().into_owned();
+        let prove_out = call_tool(
+            "rewind_prove",
+            json!({
+                "run_id": "deadbeef",
+                "mode": "schedule",
+                "max_probes": 12,
+                "runtime": "jvm",
+                "working_dir": wd,
+                "store": "/tmp/custom-store",
+                "out": "proof.json",
+                "cp": "build/classes",
+                "junit": true
+            }),
+        )
+        .unwrap_or_else(|e| panic!("mock rewind prove failed: {e:?}"));
+        assert_eq!(prove_out["verdict"], "PROVEN_CAUSAL");
+
+        let logged: Vec<String> = std::fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            logged,
+            vec![
+                "prove",
+                "deadbeef",
+                "--mode",
+                "schedule",
+                "--max-probes",
+                "12",
+                "--json",
+                "--runtime",
+                "jvm",
+                "--store",
+                "/tmp/custom-store",
+                "--out",
+                "proof.json",
+                "--cp",
+                "build/classes",
+                "--junit",
+            ]
+        );
+
+        let verify_path = tmp.path().join("runtime-proof.json");
+        std::fs::write(&verify_path, r#"{"verdict":"PROVEN_CAUSAL"}"#).unwrap();
+        let verify_out = call_tool(
+            "rewind_prove",
+            json!({
+                "verify": verify_path.to_string_lossy(),
+                "runtime": "python",
+                "python": "/usr/bin/python3",
+                "working_dir": wd
+            }),
+        )
+        .unwrap_or_else(|e| panic!("mock rewind verify failed: {e:?}"));
+        assert_eq!(verify_out["verdict"], "FIXED");
+
+        let verify_logged: Vec<String> = std::fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            verify_logged,
+            vec![
+                "prove",
+                "--verify",
+                verify_path.to_string_lossy().as_ref(),
+                "--max-probes",
+                "64",
+                "--json",
+                "--runtime",
+                "python",
+                "--python",
+                "/usr/bin/python3",
             ]
         );
     }

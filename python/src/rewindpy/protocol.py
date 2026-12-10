@@ -298,6 +298,9 @@ class WorkerConfig:
     step_cost_ns: int | None = None
     sleep_jitter_pct: int | None = None
     fail_on_unmanaged: bool = False
+    forced_step: int | None = None
+    forced_tid: int | None = None
+    record_branch_points: bool = False
 
 
 def normalize_preempt_on(raw: Any) -> str:
@@ -414,6 +417,9 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
     step_cost_ns = _parse_optional_nonneg_int(raw, "stepCostNs")
     sleep_jitter_pct = _parse_optional_nonneg_int(raw, "sleepJitterPct")
     fail_on_unmanaged = bool(raw.get("failOnUnmanaged", False))
+    forced_step = _parse_optional_nonneg_int(raw, "forcedStep")
+    forced_tid = _parse_optional_nonneg_int(raw, "forcedTid")
+    record_branch_points = bool(raw.get("recordBranchPoints", False))
 
     return WorkerConfig(
         run_id=str(raw["runId"]),
@@ -472,6 +478,9 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
         step_cost_ns=step_cost_ns,
         sleep_jitter_pct=sleep_jitter_pct,
         fail_on_unmanaged=fail_on_unmanaged,
+        forced_step=forced_step,
+        forced_tid=forced_tid,
+        record_branch_points=record_branch_points,
     )
 
 

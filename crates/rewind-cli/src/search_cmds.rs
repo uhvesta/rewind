@@ -395,6 +395,9 @@ fn build_run_request_from_ctx(
         pass_fast: false,
         no_cache,
         wall_timeout_ms: rewind_core::runner::wall_timeout_ms_from_env(),
+        forced_step: None,
+        forced_tid: None,
+        record_branch_points: false,
     };
 
     (ctx.adapter, req)

@@ -143,6 +143,9 @@ if (gradle.parent == null) {
                                 "rewind.timeoutChaos",
                                 "rewind.interruptChaos",
                                 "rewind.workerSeed",
+                                "rewind.forcedStep",
+                                "rewind.forcedTid",
+                                "rewind.recordBranchPoints",
                                 "rewind.overlapGateSeed",
                                 "rewind.collectionShuffle",
                                 "rewind.checkStaticMutation",
@@ -298,6 +301,393 @@ if (gradle.parent == null) {
             }
             pluginManager.withPlugin("java", applyFallback)
             pluginManager.withPlugin("org.jetbrains.kotlin.multiplatform", applyFallback)
+
+            if (path == ":") {
+                val isolatedProp = System.getProperty("org.gradle.unsafe.isolated-projects")
+                    ?: System.getProperty("org.gradle.isolated-projects")
+                    ?: providers.gradleProperty("org.gradle.unsafe.isolated-projects").orNull
+                    ?: providers.gradleProperty("org.gradle.isolated-projects").orNull
+                val isIsolatedProjects = isolatedProp.equals("true", ignoreCase = true)
+                val swapPropRaw = providers.gradleProperty("rewind.swapTaskPair").orNull?.trim()?.takeIf { it.isNotEmpty() }
+                val forcePropRaw = (providers.gradleProperty("rewind.forceTaskOrder").orNull?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: providers.gradleProperty("rewind.taskOrder").orNull?.trim()?.takeIf { it.isNotEmpty() })
+                if ((swapPropRaw != null || forcePropRaw != null) && !isIsolatedProjects) {
+                    val seedVal = providers.gradleProperty("rewind.taskOrderSeed").orNull?.trim()?.toLongOrNull() ?: 0L
+                    val preserveCache = providers.gradleProperty("rewind.preserveCache").orNull?.trim()
+                        .equals("true", ignoreCase = true)
+                    gradle.projectsEvaluated {
+                        fun parseTaskListFallback(raw: String?): List<String> {
+                            if (raw.isNullOrBlank()) return emptyList()
+                            return raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                        }
+
+                        fun parseSwapPairFallback(raw: String?): Pair<String, String>? {
+                            val tokens = parseTaskListFallback(raw)
+                            if (tokens.size != 2 || tokens[0] == tokens[1]) return null
+                            return tokens[0] to tokens[1]
+                        }
+
+                        fun resolveTaskPathFallback(token: String, availablePaths: Set<String>): String? {
+                            val trimmed = token.trim()
+                            if (trimmed.isEmpty()) return null
+                            if (trimmed in availablePaths) return trimmed
+                            val normalized = if (trimmed.startsWith(":")) trimmed else ":$trimmed"
+                            if (normalized in availablePaths) return normalized
+                            if (!trimmed.contains(':')) {
+                                val suffix = ":$trimmed"
+                                val matches = availablePaths.filter { it.endsWith(suffix) }
+                                if (matches.size == 1) return matches[0]
+                            }
+                            return null
+                        }
+
+                        fun reachesTaskFallback(preds: Map<String, Set<String>>, start: String, target: String): Boolean {
+                            val visited = HashSet<String>()
+                            val stack = java.util.ArrayDeque<String>()
+                            stack.addLast(start)
+                            while (stack.isNotEmpty()) {
+                                val cur = stack.removeLast()
+                                if (!visited.add(cur)) continue
+                                for (pred in preds[cur].orEmpty()) {
+                                    if (pred == target) return true
+                                    stack.addLast(pred)
+                                }
+                            }
+                            return false
+                        }
+
+                        fun reorderForceFallback(
+                            baseOrder: List<String>,
+                            forcedOrder: List<String>,
+                            preds: Map<String, Set<String>>
+                        ): List<String> {
+                            if (baseOrder.size <= 1) return baseOrder
+                            val baseSet = baseOrder.toHashSet()
+                            val effectiveForced = forcedOrder.filter { it in baseSet }.distinct()
+                            if (effectiveForced.size <= 1) return baseOrder
+
+                            val augPreds = HashMap<String, MutableSet<String>>(baseOrder.size)
+                            for (t in baseOrder) {
+                                val predsInBase = linkedSetOf<String>()
+                                val visited = HashSet<String>()
+                                val stack = java.util.ArrayDeque<String>()
+                                stack.addLast(t)
+                                while (stack.isNotEmpty()) {
+                                    val cur = stack.removeLast()
+                                    if (!visited.add(cur)) continue
+                                    for (p in preds[cur].orEmpty()) {
+                                        if (p != t && p in baseSet) {
+                                            predsInBase.add(p)
+                                        }
+                                        stack.addLast(p)
+                                    }
+                                }
+                                augPreds[t] = predsInBase
+                            }
+                            for (i in 0 until effectiveForced.size - 1) {
+                                val u = effectiveForced[i]
+                                val v = effectiveForced[i + 1]
+                                if (u != v && !reachesTaskFallback(augPreds, u, v)) {
+                                    augPreds.getValue(v).add(u)
+                                }
+                            }
+
+                            val baseIndex = HashMap<String, Int>(baseOrder.size)
+                            baseOrder.forEachIndexed { idx, p -> baseIndex[p] = idx }
+                            val inDegree = HashMap<String, Int>(baseOrder.size)
+                            val dependents = HashMap<String, MutableList<String>>(baseOrder.size)
+                            for (t in baseOrder) {
+                                dependents[t] = mutableListOf()
+                            }
+                            for ((node, nodePreds) in augPreds) {
+                                inDegree[node] = nodePreds.size
+                                for (p in nodePreds) {
+                                    dependents.getValue(p).add(node)
+                                }
+                            }
+                            val ready = java.util.PriorityQueue<String>(java.util.Comparator { a, b ->
+                                baseIndex.getValue(a).compareTo(baseIndex.getValue(b))
+                            })
+                            for (t in baseOrder) {
+                                if (inDegree.getValue(t) == 0) {
+                                    ready.add(t)
+                                }
+                            }
+                            val out = ArrayList<String>(baseOrder.size)
+                            while (ready.isNotEmpty()) {
+                                val cur = ready.poll()
+                                out.add(cur)
+                                for (dep in dependents.getValue(cur)) {
+                                    val nextDeg = inDegree.getValue(dep) - 1
+                                    inDegree[dep] = nextDeg
+                                    if (nextDeg == 0) {
+                                        ready.add(dep)
+                                    }
+                                }
+                            }
+                            if (out.size < baseOrder.size) {
+                                val seen = out.toHashSet()
+                                for (t in baseOrder) {
+                                    if (seen.add(t)) out.add(t)
+                                }
+                            }
+                            return out
+                        }
+
+                        fun reorderSwapFallback(
+                            baseOrder: List<String>,
+                            firstTask: String,
+                            secondTask: String,
+                            preds: Map<String, Set<String>>
+                        ): List<String> {
+                            if (firstTask == secondTask) return baseOrder
+                            val idxFirst = baseOrder.indexOf(firstTask)
+                            val idxSecond = baseOrder.indexOf(secondTask)
+                            if (idxFirst < 0 || idxSecond < 0) return baseOrder
+                            if (reachesTaskFallback(preds, firstTask, secondTask)) {
+                                return reorderForceFallback(baseOrder, listOf(firstTask, secondTask), preds)
+                            }
+                            val others = baseOrder.filter { it != firstTask && it != secondTask }
+                            val ancestorsOfPair = others.filterTo(HashSet()) { o ->
+                                reachesTaskFallback(preds, firstTask, o) || reachesTaskFallback(preds, secondTask, o)
+                            }
+                            val descendantsOfPair = others.filterTo(HashSet()) { o ->
+                                reachesTaskFallback(preds, o, firstTask) || reachesTaskFallback(preds, o, secondTask)
+                            }
+                            val minSlot = others.indexOfLast { it in ancestorsOfPair } + 1
+                            val maxSlotRaw = others.indexOfFirst { it in descendantsOfPair }
+                            val maxSlot = if (maxSlotRaw < 0) others.size else maxSlotRaw
+                            if (minSlot > maxSlot) {
+                                return reorderForceFallback(baseOrder, listOf(firstTask, secondTask), preds)
+                            }
+                            val preferredSlot = Math.max(minSlot, Math.min(maxSlot, Math.min(idxFirst, idxSecond)))
+                            val out = ArrayList<String>(baseOrder.size)
+                            out.addAll(others.subList(0, preferredSlot))
+                            out.add(firstTask)
+                            out.add(secondTask)
+                            out.addAll(others.subList(preferredSlot, others.size))
+                            return out
+                        }
+
+                        val parsedSwap = parseSwapPairFallback(swapPropRaw)
+                        val parsedForce = parseTaskListFallback(forcePropRaw)
+                        if (parsedSwap == null && parsedForce.isEmpty()) return@projectsEvaluated
+
+                        val root = gradle.rootProject
+                        val cliExcluded = gradle.startParameter.excludedTaskNames.toSet()
+                        val skippedPrefixes = listOf(
+                            "publish", "sign", "spotless", "dokka", "javadoc",
+                            "compileKotlinJs", "compileTestKotlinJs",
+                            "compileKotlinWasm", "compileTestKotlinWasm",
+                            "compileKotlinNative", "compileTestKotlinNative",
+                            "compileKotlinIos", "compileTestKotlinIos",
+                            "compileKotlinMacos", "compileTestKotlinMacos",
+                            "compileKotlinTvos", "compileTestKotlinTvos",
+                            "compileKotlinWatchos", "compileTestKotlinWatchos",
+                            "compileKotlinMingw", "compileTestKotlinMingw",
+                            "compileKotlinLinux", "compileTestKotlinLinux",
+                            "kotlin", "js", "wasm", "ios", "macos", "tvos", "watchos",
+                            "linux", "mingw", "native", "link", "cinterop", "embedAndSign", "pod"
+                        )
+                        val excludedNames = setOf(
+                            "clean", "help", "tasks", "projects", "properties", "dependencies", "dependencyInsight",
+                            "components", "dependentComponents", "model", "outgoingVariants", "resolvableConfigurations",
+                            "buildEnvironment", "init", "wrapper", "prepareKotlinBuildScriptModel", "kotlinDslAccessorsReport",
+                            "rewindTaskOrder", "rewindCheckBuild", "rewindAuditBuild", "rewindDiffArtifacts",
+                            "rewindExplainCache", "rewindAuditCodegen", "rewindStateMatrix",
+                            "rewindCheckIncrementalCleanup", "rewindAuditWarmLeaks",
+                            "rewindCheck", "rewindReplay", "rewindFork"
+                        )
+                        val excludedGroups = setOf("help", "build setup", "IDE")
+                        val internalBuildNames = setOf(
+                            "compileJava", "compileKotlin", "processResources", "classes",
+                            "compileTestJava", "compileTestKotlin", "processTestResources", "testClasses",
+                            "compileTestFixturesJava", "compileTestFixturesKotlin", "processTestFixturesResources", "testFixturesClasses",
+                            "jar", "javadoc", "assemble", "build", "checkKotlinGradlePluginConfigurationErrors"
+                        )
+
+                        fun isExcludedCli(taskName: String, taskPath: String): Boolean {
+                            if (cliExcluded.isEmpty()) return false
+                            val trimmedPath = taskPath.removePrefix(":")
+                            return taskName in cliExcluded || taskPath in cliExcluded || trimmedPath in cliExcluded
+                        }
+
+                        val allTasks = root.allprojects.flatMap { proj ->
+                            proj.tasks.names.toList().mapNotNull { name ->
+                                val taskPath = if (proj.path == ":") ":$name" else "${proj.path}:$name"
+                                if (skippedPrefixes.any { name.startsWith(it) } || isExcludedCli(name, taskPath)) {
+                                    null
+                                } else {
+                                    runCatching { proj.tasks.getByName(name) }.getOrNull()
+                                }
+                            }
+                        }.sortedBy { it.path }
+                        if (allTasks.size <= 1) return@projectsEvaluated
+
+                        val byPath = allTasks.associateBy { it.path }
+                        val forcedPaths = parsedForce.mapNotNull { resolveTaskPathFallback(it, byPath.keys) }.distinct()
+                        val resolvedSwapPair = parsedSwap?.let { (a, b) ->
+                            val pa = resolveTaskPathFallback(a, byPath.keys)
+                            val pb = resolveTaskPathFallback(b, byPath.keys)
+                            if (pa != null && pb != null && pa != pb) pa to pb else null
+                        }
+                        val explicitOverridePaths = linkedSetOf<String>()
+                        explicitOverridePaths.addAll(forcedPaths)
+                        if (resolvedSwapPair != null) {
+                            explicitOverridePaths.add(resolvedSwapPair.first)
+                            explicitOverridePaths.add(resolvedSwapPair.second)
+                        }
+                        if (explicitOverridePaths.isEmpty()) return@projectsEvaluated
+
+                        val predecessors = HashMap<String, MutableSet<String>>(allTasks.size)
+                        for (t in allTasks) {
+                            predecessors[t.path] = linkedSetOf()
+                        }
+                        for (t in allTasks) {
+                            val deps = runCatching { t.taskDependencies.getDependencies(t) }.getOrDefault(emptySet())
+                            val inputDeps = runCatching { t.inputs.files.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
+                            val compileDeps = when (t) {
+                                is org.gradle.api.tasks.compile.AbstractCompile ->
+                                    runCatching { t.classpath.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
+                                is org.gradle.api.tasks.testing.Test ->
+                                    runCatching { t.classpath.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
+                                else -> emptySet()
+                            }
+                            val mra = runCatching { t.mustRunAfter.getDependencies(t) }.getOrDefault(emptySet())
+                            val preds = predecessors.getValue(t.path)
+                            for (d in deps + inputDeps + compileDeps + mra) {
+                                if (d.path != t.path && d.path in byPath) {
+                                    preds.add(d.path)
+                                }
+                            }
+                        }
+                        for (t in allTasks) {
+                            val finals = runCatching { t.finalizedBy.getDependencies(t) }.getOrDefault(emptySet())
+                            for (f in finals) {
+                                if (f.path != t.path && f.path in byPath && !reachesTaskFallback(predecessors, t.path, f.path)) {
+                                    predecessors.getValue(f.path).add(t.path)
+                                }
+                            }
+                        }
+
+                        var rngState = seedVal
+                        fun nextU64Fallback(): Long {
+                            val s = rngState + -0x61c8864680b583ebL
+                            rngState = s
+                            var z = s
+                            z = (z xor (z ushr 30)) * -0x40a7b892e31b1a47L
+                            z = (z xor (z ushr 27)) * -0x6b2fb644ecceee15L
+                            return z xor (z ushr 31)
+                        }
+                        val priorities = HashMap<String, Long>(allTasks.size)
+                        for (t in allTasks) {
+                            priorities[t.path] = nextU64Fallback()
+                        }
+                        val inDegree = HashMap<String, Int>(allTasks.size)
+                        val dependents = HashMap<String, MutableList<String>>(allTasks.size)
+                        for (t in allTasks) {
+                            dependents[t.path] = mutableListOf()
+                        }
+                        for ((node, preds) in predecessors) {
+                            inDegree[node] = preds.size
+                            for (p in preds) {
+                                dependents.getValue(p).add(node)
+                            }
+                        }
+                        val ready = java.util.PriorityQueue<org.gradle.api.Task>(java.util.Comparator { a, b ->
+                            val cmp = java.lang.Long.compareUnsigned(priorities.getValue(a.path), priorities.getValue(b.path))
+                            if (cmp != 0) cmp else a.path.compareTo(b.path)
+                        })
+                        for (t in allTasks) {
+                            if (inDegree.getValue(t.path) == 0) {
+                                ready.add(t)
+                            }
+                        }
+                        val topoOrder = ArrayList<org.gradle.api.Task>(allTasks.size)
+                        while (ready.isNotEmpty()) {
+                            val cur = ready.poll()
+                            topoOrder.add(cur)
+                            for (dep in dependents.getValue(cur.path)) {
+                                val nextDeg = inDegree.getValue(dep) - 1
+                                inDegree[dep] = nextDeg
+                                if (nextDeg == 0) {
+                                    ready.add(byPath.getValue(dep))
+                                }
+                            }
+                        }
+
+                        val candidates = topoOrder.filter { t ->
+                            t.path in explicitOverridePaths || (t.name !in excludedNames && t.group !in excludedGroups)
+                        }
+                        val requestedNames = gradle.startParameter.taskNames.toSet()
+                        val targetTasks = candidates.filter { t ->
+                            t.path in explicitOverridePaths ||
+                                t is org.gradle.api.tasks.testing.Test || t.name == "check" || t.name.startsWith("verify") ||
+                                t.path in requestedNames || t.name in requestedNames ||
+                                t.name !in internalBuildNames
+                        }
+                        val rawToOrder = (if (targetTasks.size <= 200) {
+                            targetTasks
+                        } else {
+                            targetTasks.filter { t ->
+                                t.path in explicitOverridePaths ||
+                                    t is org.gradle.api.tasks.testing.Test || t.name == "check" || t.name.startsWith("verify") ||
+                                    t.path in requestedNames || t.name in requestedNames
+                            }
+                        }).filterNot { t -> isExcludedCli(t.name, t.path) }
+
+                        var orderedPaths = rawToOrder.map { it.path }
+                        if (forcedPaths.isNotEmpty()) {
+                            orderedPaths = reorderForceFallback(orderedPaths, forcedPaths, predecessors)
+                        }
+                        if (resolvedSwapPair != null) {
+                            orderedPaths = reorderSwapFallback(
+                                orderedPaths,
+                                resolvedSwapPair.first,
+                                resolvedSwapPair.second,
+                                predecessors
+                            )
+                        }
+                        val toOrder = orderedPaths.mapNotNull { byPath[it] }
+                        for (i in 0 until toOrder.size) {
+                            val prev = toOrder[i]
+                            for (j in (i + 1) until toOrder.size) {
+                                val next = toOrder[j]
+                                if (!reachesTaskFallback(predecessors, prev.path, next.path)) {
+                                    next.mustRunAfter(prev)
+                                }
+                            }
+                        }
+
+                        val reportFile = root.layout.buildDirectory.file("reports/rewind/task-order.txt").get().asFile
+                        val writeLock = Any()
+                        val executedEntries = ArrayList<String>()
+                        for (t in toOrder) {
+                            if (!preserveCache) {
+                                t.outputs.upToDateWhen { false }
+                                t.outputs.cacheIf { false }
+                            }
+                            val taskPath = t.path
+                            t.doFirst {
+                                synchronized(writeLock) {
+                                    executedEntries.add("$taskPath\tExecuted")
+                                    reportFile.parentFile?.mkdirs()
+                                    val lines = ArrayList<String>()
+                                    lines.add("# rewind task order seed=$seedVal")
+                                    if (swapPropRaw != null) {
+                                        lines.add("# rewind swapTaskPair=$swapPropRaw")
+                                    }
+                                    if (forcePropRaw != null) {
+                                        lines.add("# rewind forceTaskOrder=$forcePropRaw")
+                                    }
+                                    lines.addAll(executedEntries)
+                                    reportFile.writeText(lines.joinToString("\n", postfix = "\n"))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

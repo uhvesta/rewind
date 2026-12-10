@@ -217,6 +217,9 @@ pub fn execute_check_with_backend(
         pass_fast: false,
         no_cache: effective_args.no_cache,
         wall_timeout_ms,
+        forced_step: None,
+        forced_tid: None,
+        record_branch_points: false,
     };
 
     let (batch, exhaustive, guided) = if effective_args.strategy == CliStrategy::Exhaustive {
@@ -652,6 +655,9 @@ pub fn execute_replay_with_backend(
         pass_fast: false,
         no_cache: false,
         wall_timeout_ms,
+        forced_step: None,
+        forced_tid: None,
+        record_branch_points: false,
     };
 
     let rec = execute_single_run(store, adapter.as_ref(), &req)?;
@@ -869,6 +875,9 @@ pub fn execute_fork_with_backend(
         pass_fast: false,
         no_cache: false,
         wall_timeout_ms,
+        forced_step: None,
+        forced_tid: None,
+        record_branch_points: false,
     };
 
     let rec = execute_single_run(store, adapter.as_ref(), &req)?;

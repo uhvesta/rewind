@@ -289,6 +289,9 @@ def execute_worker_config(cfg: WorkerConfig, *, write_result: bool = True) -> Wo
         step_cost_ns=cfg.step_cost_ns,
         sleep_jitter_pct=cfg.sleep_jitter_pct,
         fail_on_unmanaged=cfg.fail_on_unmanaged,
+        forced_step=cfg.forced_step,
+        forced_tid=cfg.forced_tid,
+        record_branch_points=cfg.record_branch_points,
         test_id=cfg.target,
     )
     had_order_env = "REWIND_TEST_ORDER_SEED" in os.environ

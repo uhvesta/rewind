@@ -1,3 +1,10 @@
+use rewind_core::events::{compute_event_hash, serialize_events};
+use rewind_core::schedule::{DecisionKind, Schedule, ScheduleStep};
+use rewind_core::schema::{
+    CanonicalEvent, EventKind, FailureInfo, LocationInfo, PerturbationConfig, RunRecord, RunStatus,
+    RuntimeKind, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+};
+use rewind_core::store::RunStore;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -34,6 +41,32 @@ fn ensure_sibling_rewindpy(mcp_bin: &Path) -> PathBuf {
     assert!(
         sibling.is_file(),
         "expected rewindpy binary at {}",
+        sibling.display()
+    );
+    sibling
+}
+
+fn ensure_sibling_rewind(mcp_bin: &Path) -> PathBuf {
+    let exe_dir = mcp_bin.parent().unwrap();
+    let bin_name = if cfg!(windows) {
+        "rewind.exe"
+    } else {
+        "rewind"
+    };
+    let sibling = exe_dir.join(bin_name);
+    if sibling.is_file() {
+        return sibling;
+    }
+
+    let status = Command::new("cargo")
+        .current_dir(workspace_root())
+        .args(["build", "--bin", "rewind"])
+        .status()
+        .expect("failed to build rewind binary for integration test");
+    assert!(status.success(), "cargo build --bin rewind failed");
+    assert!(
+        sibling.is_file(),
+        "expected rewind binary at {}",
         sibling.display()
     );
     sibling
@@ -147,7 +180,7 @@ fn mcp_stdio_end_to_end_py_uv_project() {
         }),
     );
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 9);
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for expected in [
         "rewind_check",
@@ -158,6 +191,7 @@ fn mcp_stdio_end_to_end_py_uv_project() {
         "rewind_ls",
         "rewind_gradle_check_build",
         "rewind_gradle_diagnose",
+        "rewind_prove",
     ] {
         assert!(
             tool_names.contains(&expected),
@@ -341,6 +375,447 @@ fn mcp_stdio_end_to_end_py_uv_project() {
     assert_eq!(fork_json["forkFromStep"], fork_step);
 
     // Close stdin and ensure clean exit with zero stderr noise
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "rewind-mcp exited with status {}: stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "unexpected stderr from rewind-mcp: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_stdio_rewind_prove_and_build_verify_e2e() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mcp_bin = PathBuf::from(env!("CARGO_BIN_EXE_rewind-mcp"));
+    let _rewind_bin = ensure_sibling_rewind(&mcp_bin);
+
+    // 1. Setup temporary Gradle project with mock ./gradlew
+    let gradle_proj = tempdir().unwrap();
+    let gradlew = gradle_proj.path().join("gradlew");
+    let gradle_fixed_flag = gradle_proj.path().join("fixed.flag");
+    std::fs::write(
+        &gradlew,
+        format!(
+            r#"#!/bin/sh
+order=""
+for arg in "$@"; do
+  case "$arg" in
+    -Prewind.taskOrder=*) order="${{arg#-Prewind.taskOrder=}}" ;;
+  esac
+done
+if [ -f "{flag}" ]; then
+  exit 0
+fi
+case "$order" in
+  *":produce"*":consume"*) exit 0 ;;
+  *":consume"*":produce"*) echo "missing shared output" >&2; exit 1 ;;
+esac
+exit 0
+"#,
+            flag = gradle_fixed_flag.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&gradlew).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&gradlew, perms).unwrap();
+
+    // 2. Setup temporary Python project + store + mock_py.sh for runtime causal proof
+    let rt_proj = tempdir().unwrap();
+    std::fs::write(
+        rt_proj.path().join("pyproject.toml"),
+        "[project]\nname = \"prove-e2e\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let rt_fixed_flag = rt_proj.path().join("fixed.flag");
+    let mock_py = rt_proj.path().join("mock_py.sh");
+    std::fs::write(
+        &mock_py,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "-c" ]; then
+  echo "3.12.0"
+  echo "1"
+  exit 0
+fi
+exec python3 -c '
+import json, os
+
+with open(os.environ["REWIND_CONFIG"]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+mode = cfg["mode"]
+forced_step = cfg.get("forcedStep")
+forced_tid = cfg.get("forcedTid")
+fixed = os.path.exists({flag_json})
+
+def emit(events):
+    with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+        for ev in events:
+            out.write(json.dumps(ev, separators=(",", ":")) + "\n")
+
+def write_sched(tids):
+    data = bytearray(b"RWND")
+    data += (1).to_bytes(2, "little")
+    data += (0).to_bytes(2, "little")
+    data += int(cfg["seed"]).to_bytes(8, "little")
+    for tid in tids:
+        data.append(tid & 0x7F)
+        data.append(0)
+    with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
+        f.write(data)
+
+if mode == "replay":
+    with open(cfg["parentEventsPath"], "r") as pf:
+        lines = [json.loads(line) for line in pf if line.strip()]
+    has_fail = any(ev.get("detail") == "wrong" for ev in lines)
+    if fixed and has_fail:
+        lines[-1]["detail"] = "fixed_now"
+        emit(lines)
+        res = {{"status": "pass", "exitCode": 0, "steps": len(lines) - 1, "virtualTimeNs": 4000, "failure": None}}
+    else:
+        emit(lines)
+        status = "fail" if has_fail else "pass"
+        res = {{
+            "status": status,
+            "exitCode": 0 if status == "pass" else 1,
+            "steps": len(lines) - 1,
+            "virtualTimeNs": 4000,
+            "failure": None if status == "pass" else {{"kind": "assertion", "message": "race lost", "step": 4}},
+        }}
+else:
+    chose_t1 = (forced_step == 3 and forced_tid == 1)
+    passed = True if fixed else chose_t1
+    events = [
+        {{"step": 0, "t": 0, "tid": "T0", "kind": "RUN_START", "op": "start", "loc": "", "res": "", "detail": "seed=7"}},
+        {{"step": 1, "t": 1000, "tid": "T0", "kind": "THREAD_CREATE", "op": "thread.start", "loc": "race.py:5", "res": "T1", "detail": ""}},
+        {{"step": 2, "t": 2000, "tid": "T0", "kind": "STEP", "op": "prep", "loc": "race.py:8", "res": "", "detail": ""}},
+    ]
+    if chose_t1:
+        events.append({{"step": 3, "t": 3000, "tid": "T1", "kind": "MEM_WRITE", "op": "write", "loc": "race.py:21", "res": "shared_x", "detail": "ok"}})
+        events.append({{"step": 4, "t": 4000, "tid": "T0", "kind": "MEM_READ", "op": "read", "loc": "race.py:12", "res": "shared_x", "detail": "ok"}})
+        write_sched([0, 0, 1, 0])
+    else:
+        detail = "ok" if fixed else "wrong"
+        events.append({{"step": 3, "t": 3000, "tid": "T0", "kind": "MEM_READ", "op": "read", "loc": "race.py:12", "res": "shared_x", "detail": detail}})
+        events.append({{"step": 4, "t": 4000, "tid": "T1", "kind": "MEM_WRITE", "op": "write", "loc": "race.py:21", "res": "shared_x", "detail": detail}})
+        write_sched([0, 0, 0, 1])
+    emit(events)
+    res = {{
+        "status": "pass" if passed else "fail",
+        "exitCode": 0 if passed else 1,
+        "steps": 4,
+        "virtualTimeNs": 4000,
+        "failure": None if passed else {{"kind": "assertion", "message": "race lost", "step": 4}},
+    }}
+
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump(res, out)
+'
+"#,
+            flag_json = serde_json::to_string(&rt_fixed_flag.to_string_lossy().into_owned()).unwrap()
+        ),
+    )
+    .unwrap();
+    let mut py_perms = std::fs::metadata(&mock_py).unwrap().permissions();
+    py_perms.set_mode(0o755);
+    std::fs::set_permissions(&mock_py, py_perms).unwrap();
+
+    let rt_store_dir = rt_proj.path().join(".rewind-rt/runs");
+    let store = RunStore::new(rt_store_dir.clone());
+    let fail_id = "beef1234";
+    let (_id, fail_dir) = store.allocate_run_dir(fail_id).unwrap();
+    let evs = vec![
+        CanonicalEvent {
+            step: 0,
+            t: 0,
+            tid: "T0".to_string(),
+            kind: EventKind::RunStart,
+            op: "start".to_string(),
+            loc: String::new(),
+            res: String::new(),
+            detail: "seed=7".to_string(),
+        },
+        CanonicalEvent {
+            step: 1,
+            t: 1000,
+            tid: "T0".to_string(),
+            kind: EventKind::ThreadCreate,
+            op: "thread.start".to_string(),
+            loc: "race.py:5".to_string(),
+            res: "T1".to_string(),
+            detail: String::new(),
+        },
+        CanonicalEvent {
+            step: 2,
+            t: 2000,
+            tid: "T0".to_string(),
+            kind: EventKind::Step,
+            op: "prep".to_string(),
+            loc: "race.py:8".to_string(),
+            res: String::new(),
+            detail: String::new(),
+        },
+        CanonicalEvent {
+            step: 3,
+            t: 3000,
+            tid: "T0".to_string(),
+            kind: EventKind::MemRead,
+            op: "read".to_string(),
+            loc: "race.py:12".to_string(),
+            res: "shared_x".to_string(),
+            detail: "wrong".to_string(),
+        },
+        CanonicalEvent {
+            step: 4,
+            t: 4000,
+            tid: "T1".to_string(),
+            kind: EventKind::MemWrite,
+            op: "write".to_string(),
+            loc: "race.py:21".to_string(),
+            res: "shared_x".to_string(),
+            detail: "wrong".to_string(),
+        },
+    ];
+    let ev_bytes = serialize_events(&evs).unwrap();
+    std::fs::write(fail_dir.join("events.jsonl"), &ev_bytes).unwrap();
+    let ev_hash = compute_event_hash(&ev_bytes);
+    let sched = Schedule::new(
+        7,
+        vec![
+            ScheduleStep {
+                thread_id: 0,
+                kind: DecisionKind::Run,
+                clock_advance_ns: None,
+            },
+            ScheduleStep {
+                thread_id: 0,
+                kind: DecisionKind::Run,
+                clock_advance_ns: None,
+            },
+            ScheduleStep {
+                thread_id: 0,
+                kind: DecisionKind::Run,
+                clock_advance_ns: None,
+            },
+            ScheduleStep {
+                thread_id: 1,
+                kind: DecisionKind::Run,
+                clock_advance_ns: None,
+            },
+        ],
+    );
+    sched.write_to_file(&fail_dir.join("schedule.bin")).unwrap();
+
+    let rec = RunRecord {
+        format_version: 1,
+        run_id: fail_id.to_string(),
+        runtime: RuntimeKind::Python,
+        runtime_version: "3.12.0".to_string(),
+        target: "race.py::test_race".to_string(),
+        command: vec![mock_py.to_string_lossy().into_owned()],
+        inputs_hash: "sha256:00".to_string(),
+        strategy: StrategyKind::Pct,
+        seed: 7,
+        depth: 3,
+        max_steps: 1000,
+        timeout_virtual_ns: 30_000_000_000,
+        parent_run_id: None,
+        fork_from_step: None,
+        status: RunStatus::Fail,
+        exit_code: 1,
+        steps: 4,
+        virtual_time_ns: 4000,
+        event_count: evs.len() as u64,
+        event_hash: ev_hash,
+        failure: Some(FailureInfo {
+            kind: "assertion".to_string(),
+            message: "race lost".to_string(),
+            step: Some(4),
+            thread: Some("T0".to_string()),
+            location: Some(LocationInfo {
+                file: "race.py".to_string(),
+                line: Some(12),
+                function: None,
+            }),
+            deadlock: None,
+            divergence: None,
+        }),
+        started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+        duration_ms: 5,
+        detect_external_io: false,
+        fail_on_external_io: false,
+        fault_inject: Vec::new(),
+        granularity: "full".to_string(),
+        virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+        timezone: DEFAULT_TIMEZONE.to_string(),
+        locale: DEFAULT_LOCALE.to_string(),
+        replayable: Some(true),
+        perturbations: PerturbationConfig::default(),
+    };
+    store.write_run_record(&fail_dir, &rec).unwrap();
+
+    // 3. Spawn rewind-mcp and run JSON-RPC initialize -> tools/list -> tools/call(rewind_prove)
+    let mut child = Command::new(&mcp_bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn rewind-mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let init_resp = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "prove-e2e-test", "version": "0.1.0" }
+            }
+        }),
+    );
+    assert_eq!(init_resp["result"]["protocolVersion"], "2025-03-26");
+
+    send_notification(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }),
+    );
+
+    let list_resp = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list"
+        }),
+    );
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 9);
+    assert!(tools.iter().any(|t| t["name"] == "rewind_prove"));
+
+    // 4. Build proof via MCP stdio -> PROVEN_BUILD_CAUSAL, then fix & verify -> FIXED
+    let gradle_wd = gradle_proj.path().to_string_lossy().into_owned();
+    let build_prove_resp = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "rewind_prove",
+                "arguments": {
+                    "mode": "build",
+                    "working_dir": gradle_wd,
+                    "tasks": [":produce", ":consume"],
+                    "passing_order": [":produce", ":consume"],
+                    "failing_order": [":consume", ":produce"],
+                    "out": "build-proof.json"
+                }
+            }
+        }),
+    );
+    let build_proof = parse_tool_json(&build_prove_resp);
+    assert_eq!(build_proof["verdict"], "PROVEN_BUILD_CAUSAL");
+    assert_eq!(build_proof["minimalDiffSize"], 1);
+    assert_eq!(
+        build_proof["buildEvidence"]["swappedPair"],
+        json!([":produce", ":consume"])
+    );
+
+    std::fs::write(&gradle_fixed_flag, "fixed\n").unwrap();
+    let build_verify_resp = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "rewind_prove",
+                "arguments": {
+                    "mode": "build",
+                    "working_dir": gradle_wd,
+                    "verify": "build-proof.json"
+                }
+            }
+        }),
+    );
+    let build_verified = parse_tool_json(&build_verify_resp);
+    assert_eq!(build_verified["verdict"], "FIXED");
+
+    // 5. Runtime schedule proof via MCP stdio -> PROVEN_CAUSAL, then fix & verify -> FIXED
+    let rt_wd = rt_proj.path().to_string_lossy().into_owned();
+    let rt_store_str = rt_store_dir.to_string_lossy().into_owned();
+    let mock_py_str = mock_py.to_string_lossy().into_owned();
+    let rt_prove_resp = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "rewind_prove",
+                "arguments": {
+                    "run_id": fail_id,
+                    "mode": "schedule",
+                    "runtime": "python",
+                    "python": mock_py_str,
+                    "working_dir": rt_wd,
+                    "store": rt_store_str,
+                    "out": "rt-proof.json"
+                }
+            }
+        }),
+    );
+    let rt_proof = parse_tool_json(&rt_prove_resp);
+    assert_eq!(rt_proof["verdict"], "PROVEN_CAUSAL");
+    assert_eq!(rt_proof["minimalDiffSize"], 1);
+    assert_eq!(rt_proof["pivot"]["step"], 3);
+
+    std::fs::write(&rt_fixed_flag, "fixed\n").unwrap();
+    let rt_verify_resp = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "rewind_prove",
+                "arguments": {
+                    "verify": "rt-proof.json",
+                    "runtime": "python",
+                    "python": mock_py_str,
+                    "working_dir": rt_wd,
+                    "store": rt_store_str
+                }
+            }
+        }),
+    );
+    let rt_verified = parse_tool_json(&rt_verify_resp);
+    assert_eq!(rt_verified["verdict"], "FIXED");
+
     drop(stdin);
     let output = child.wait_with_output().unwrap();
     assert!(

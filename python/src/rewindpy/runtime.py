@@ -214,6 +214,9 @@ class RewindSession:
         step_cost_ns: int | None = None,
         sleep_jitter_pct: int | None = None,
         fail_on_unmanaged: bool = False,
+        forced_step: int | None = None,
+        forced_tid: int | None = None,
+        record_branch_points: bool = False,
         _skip_static_mutation_hook: bool = False,
         _state_leak_threads_only: bool = False,
     ) -> None:
@@ -313,6 +316,21 @@ class RewindSession:
         else:
             self.sleep_jitter_pct = None
         self.fail_on_unmanaged = bool(fail_on_unmanaged)
+        if forced_step is not None:
+            forced_step_val = int(forced_step)
+            if forced_step_val < 0:
+                raise ValueError("forced_step must be >= 0")
+            self.forced_step: int | None = forced_step_val
+        else:
+            self.forced_step = None
+        if forced_tid is not None:
+            forced_tid_val = int(forced_tid)
+            if forced_tid_val < 0:
+                raise ValueError("forced_tid must be >= 0")
+            self.forced_tid: int | None = forced_tid_val
+        else:
+            self.forced_tid = None
+        self.record_branch_points = bool(record_branch_points)
         self._skip_static_mutation_hook = bool(_skip_static_mutation_hook)
         self._state_leak_threads_only = bool(_state_leak_threads_only)
 
@@ -392,6 +410,9 @@ class RewindSession:
                 step_cost_ns=self.step_cost_ns,
                 sleep_jitter_pct=self.sleep_jitter_pct,
                 fail_on_unmanaged=self.fail_on_unmanaged,
+                forced_step=self.forced_step,
+                forced_tid=self.forced_tid,
+                record_branch_points=self.record_branch_points,
             )
             self.monitor = RewindMonitor(
                 self.scheduler,

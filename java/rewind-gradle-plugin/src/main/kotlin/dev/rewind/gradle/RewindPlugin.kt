@@ -380,6 +380,9 @@ abstract class RewindPlugin @Inject constructor(
                         "rewind.timeoutChaos",
                         "rewind.interruptChaos",
                         "rewind.workerSeed",
+                        "rewind.forcedStep",
+                        "rewind.forcedTid",
+                        "rewind.recordBranchPoints",
                         "rewind.testngGroups",
                         "rewind.testngExcludedGroups"
                     )
@@ -1037,7 +1040,16 @@ abstract class RewindPlugin @Inject constructor(
             }
 
             val explicitSeed = taskOrderProp ?: ext.taskOrderSeed.orNull
+            val swapTaskPairRaw = localOrGradleProperty(rootProject, "rewind.swapTaskPair")
+                ?.trim()?.takeIf { it.isNotEmpty() }
+            val forceTaskOrderRaw = (localOrGradleProperty(rootProject, "rewind.forceTaskOrder")
+                ?.trim()?.takeIf { it.isNotEmpty() }
+                ?: localOrGradleProperty(rootProject, "rewind.taskOrder")?.trim()?.takeIf { it.isNotEmpty() })
+            val parsedSwapPair = RewindTaskOrderService.parseSwapTaskPairProp(swapTaskPairRaw)
+            val parsedForceOrder = RewindTaskOrderService.parseTaskListProp(forceTaskOrderRaw)
+            val hasExplicitOrderOverride = parsedSwapPair != null || parsedForceOrder.isNotEmpty()
             val activeSeed = explicitSeed ?: when {
+                hasExplicitOrderOverride -> 0L
                 requestedTaskOrder -> 0L
                 settings.autoSeed -> RewindTaskSupport.nextRandom63BitSeed()
                 else -> null
@@ -1071,10 +1083,22 @@ abstract class RewindPlugin @Inject constructor(
                     parameters.outputFile.set(orderFile)
                     parameters.seed.set(activeSeed)
                     parameters.logSeedOnFailure.set(settings.autoSeed)
+                    if (swapTaskPairRaw != null) {
+                        parameters.swapTaskPair.set(swapTaskPairRaw)
+                    }
+                    if (forceTaskOrderRaw != null) {
+                        parameters.forceTaskOrder.set(forceTaskOrderRaw)
+                    }
                 }
                 listenerRegistry.onTaskCompletion(serviceProvider)
 
-                applyDeterministicTaskOrder(rootProject, activeSeed, settings.preserveCache)
+                applyDeterministicTaskOrder(
+                    rootProject,
+                    activeSeed,
+                    settings.preserveCache,
+                    parsedSwapPair,
+                    parsedForceOrder
+                )
             }
         }
     }
@@ -1094,7 +1118,13 @@ abstract class RewindPlugin @Inject constructor(
         listenerRegistry.onTaskCompletion(trapProvider)
     }
 
-    private fun applyDeterministicTaskOrder(rootProject: Project, seed: Long, preserveCache: Boolean) {
+    private fun applyDeterministicTaskOrder(
+        rootProject: Project,
+        seed: Long,
+        preserveCache: Boolean,
+        swapTaskPair: Pair<String, String>? = null,
+        forceTaskOrder: List<String> = emptyList()
+    ) {
         val cliExcludedTasks = rootProject.gradle.startParameter.excludedTaskNames.toSet()
         val projectsToOrder = selectProjectsToOrder(rootProject)
         val allTasks = projectsToOrder.flatMap { project ->
@@ -1137,7 +1167,7 @@ abstract class RewindPlugin @Inject constructor(
         for (t in allTasks) {
             val finals = runCatching { t.finalizedBy.getDependencies(t) }.getOrDefault(emptySet())
             for (f in finals) {
-                if (f.path != t.path && f.path in byPath && !reachesTask(predecessors, t.path, f.path)) {
+                if (f.path != t.path && f.path in byPath && !RewindTaskOrderService.reachesTask(predecessors, t.path, f.path)) {
                     predecessors.getValue(f.path).add(t.path)
                 }
             }
@@ -1202,38 +1232,88 @@ abstract class RewindPlugin @Inject constructor(
             "jar", "javadoc", "assemble", "build", "checkKotlinGradlePluginConfigurationErrors"
         )
 
+        val forcedPaths = forceTaskOrder.mapNotNull { token ->
+            RewindTaskOrderService.resolveTaskPath(token, byPath.keys)
+        }.distinct()
+        val resolvedSwapPair = swapTaskPair?.let { (firstTok, secondTok) ->
+            val firstPath = RewindTaskOrderService.resolveTaskPath(firstTok, byPath.keys)
+            val secondPath = RewindTaskOrderService.resolveTaskPath(secondTok, byPath.keys)
+            if (firstPath != null && secondPath != null && firstPath != secondPath) {
+                firstPath to secondPath
+            } else {
+                null
+            }
+        }
+        val explicitOverridePaths = linkedSetOf<String>().apply {
+            addAll(forcedPaths)
+            if (resolvedSwapPair != null) {
+                add(resolvedSwapPair.first)
+                add(resolvedSwapPair.second)
+            }
+        }
+        val hasExplicitOrderOverride = explicitOverridePaths.isNotEmpty()
+
         val candidates = topoOrder.filter { t ->
-            t.name !in excludedNames && t.group !in excludedGroups
+            t.path in explicitOverridePaths || (t.name !in excludedNames && t.group !in excludedGroups)
         }
 
         val requestedNames = rootProject.gradle.startParameter.taskNames.toSet()
         val targetTasks = candidates.filter { t ->
-            t is Test || t.name == "check" || t.name.startsWith("verify") ||
+            t.path in explicitOverridePaths ||
+                t is Test || t.name == "check" || t.name.startsWith("verify") ||
                 t.path in requestedNames || t.name in requestedNames ||
                 t.name !in internalBuildNames
         }
 
-        // Enforce pairwise mustRunAfter along the topological order so independent tasks actually
-        // respect the seed order even when intermediate tasks are not scheduled.
-        val toOrder = (if (targetTasks.size <= 200) {
+        // Enforce pairwise ordering along the topological order so independent tasks actually
+        // respect the seed/counterfactual order even when intermediate tasks are not scheduled.
+        val rawToOrder = (if (targetTasks.size <= 200) {
             targetTasks
         } else {
             targetTasks.filter { t ->
-                t is Test || t.name == "check" || t.name.startsWith("verify") ||
+                t.path in explicitOverridePaths ||
+                    t is Test || t.name == "check" || t.name.startsWith("verify") ||
                     t.path in requestedNames || t.name in requestedNames
             }
         }).filterNot { t -> isTaskExcludedByCli(t.name, t.path, cliExcludedTasks) }
+
+        var orderedPaths = rawToOrder.map { it.path }
+        if (forcedPaths.isNotEmpty()) {
+            orderedPaths = RewindTaskOrderService.reorderWithForceTaskOrder(
+                orderedPaths,
+                forcedPaths,
+                predecessors
+            )
+        }
+        if (resolvedSwapPair != null) {
+            orderedPaths = RewindTaskOrderService.reorderWithSwapTaskPair(
+                orderedPaths,
+                resolvedSwapPair.first,
+                resolvedSwapPair.second,
+                predecessors
+            )
+        }
+        val toOrder = orderedPaths.mapNotNull { byPath[it] }
+
         for (i in 0 until toOrder.size) {
             val prev = toOrder[i]
             for (j in (i + 1) until toOrder.size) {
-                toOrder[j].shouldRunAfter(prev)
+                val next = toOrder[j]
+                if (hasExplicitOrderOverride) {
+                    if (!RewindTaskOrderService.reachesTask(predecessors, prev.path, next.path)) {
+                        next.mustRunAfter(prev)
+                    }
+                } else {
+                    next.shouldRunAfter(prev)
+                }
             }
         }
 
-        // Disable up-to-date and caching on verification/requested tasks so task order is always exercised
+        // Disable up-to-date and caching on verification/requested/overridden tasks so task order is always exercised
         if (!preserveCache) {
             val noCacheTasks = targetTasks.filter { t ->
-                t is Test || t.name == "check" || t.name.startsWith("verify") ||
+                t.path in explicitOverridePaths ||
+                    t is Test || t.name == "check" || t.name.startsWith("verify") ||
                     t.path in requestedNames || t.name in requestedNames
             }
             for (t in noCacheTasks) {
@@ -1241,21 +1321,6 @@ abstract class RewindPlugin @Inject constructor(
                 t.outputs.cacheIf { false }
             }
         }
-    }
-
-    private fun reachesTask(predecessors: Map<String, Set<String>>, start: String, target: String): Boolean {
-        val visited = HashSet<String>()
-        val stack = ArrayDeque<String>()
-        stack.add(start)
-        while (stack.isNotEmpty()) {
-            val cur = stack.removeLast()
-            if (!visited.add(cur)) continue
-            for (pred in predecessors[cur].orEmpty()) {
-                if (pred == target) return true
-                stack.add(pred)
-            }
-        }
-        return false
     }
 
     internal companion object {

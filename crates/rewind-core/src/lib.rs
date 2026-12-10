@@ -23,6 +23,7 @@ pub mod manifest;
 pub mod minimize;
 pub mod pct;
 pub mod prng;
+pub mod prove;
 pub mod replay_fork;
 pub mod runner;
 pub mod scan;

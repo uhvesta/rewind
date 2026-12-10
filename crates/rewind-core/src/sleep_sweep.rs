@@ -373,6 +373,9 @@ exit 0
             pass_fast: true,
             no_cache: false,
             wall_timeout_ms: crate::schema::DEFAULT_WALL_TIMEOUT_MS,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
         }
     }
 

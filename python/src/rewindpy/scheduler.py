@@ -6,6 +6,7 @@ import _thread
 import ctypes
 import fcntl
 import gc
+import json
 import math
 import os
 import signal
@@ -82,6 +83,8 @@ VALID_FAULT_INJECT = frozenset(
 )
 
 DEFAULT_WALL_EPOCH_NS = 1_770_000_000_000_000_000
+BRANCH_POINTS_SCHEMA = "rewind-branch-points/v1"
+_MAX_BRANCH_POINTS = 5000
 CLOCK_EPOCH_PRESETS: dict[str, int] = {
     "midnight": 1_781_567_999_500_000_000,
     "leap_day": 1_709_251_199_500_000_000,
@@ -557,6 +560,9 @@ class RewindScheduler:
         step_cost_ns: int | None = None,
         sleep_jitter_pct: int | None = None,
         fail_on_unmanaged: bool = False,
+        forced_step: int | None = None,
+        forced_tid: int | None = None,
+        record_branch_points: bool = False,
     ) -> None:
         self.mode = "run" if mode == "check" else mode
         norm_strategy = str(strategy or "pct").strip().lower() or "pct"
@@ -675,6 +681,18 @@ class RewindScheduler:
             raise ValueError("sleep_jitter_pct must be >= 0")
         self.sleep_jitter_pct: int = int(sleep_jitter_pct) if sleep_jitter_pct is not None else 0
         self.fail_on_unmanaged: bool = bool(fail_on_unmanaged)
+        if forced_step is not None and int(forced_step) < 0:
+            raise ValueError("forced_step must be >= 0")
+        if forced_tid is not None and int(forced_tid) < 0:
+            raise ValueError("forced_tid must be >= 0")
+        self.forced_step: int | None = int(forced_step) if forced_step is not None else None
+        self.forced_tid: int | None = int(forced_tid) if forced_tid is not None else None
+        self.record_branch_points: bool = bool(record_branch_points)
+        self._forced_applied: bool = False
+        self._counterfactual_diverged: bool = False
+        self._replay_tiebreak: bool = False
+        self._branch_points: deque[tuple[int, int, tuple[int, ...], str, str]] = deque(maxlen=_MAX_BRANCH_POINTS)
+        self._total_branch_points: int = 0
         self.had_unmanaged: bool = False
         self.replayable: bool = True
         self._timing_margin_woke: bool = False
@@ -1302,10 +1320,53 @@ class RewindScheduler:
                     self.manifest.write_manifest(self.schedule_writer.path.parent / "manifest.json")
                 except Exception:
                     pass
+            if self._should_write_branch_points(status):
+                try:
+                    self._write_branch_points_file(status)
+                except Exception:
+                    pass
             return status, exit_code, self.failure_info, event_hash, event_count
         finally:
             self._stop_owned_process_watchdog()
             _set_active_scheduler(None)
+
+    def _should_write_branch_points(self, status: str) -> bool:
+        return bool(
+            self.record_branch_points
+            or status != "pass"
+            or (self.forced_step is not None and self.forced_tid is not None)
+        )
+
+    def _build_branch_points_payload(self, status: str) -> dict[str, Any]:
+        return {
+            "schemaVersion": BRANCH_POINTS_SCHEMA,
+            "status": status,
+            "forcedStep": self.forced_step,
+            "forcedTid": self.forced_tid,
+            "forcedApplied": self._forced_applied,
+            "totalBranchPoints": self._total_branch_points,
+            "maxBranchPoints": _MAX_BRANCH_POINTS,
+            "truncated": self._total_branch_points > len(self._branch_points),
+            "branchPoints": [
+                {
+                    "step": step,
+                    "chosenTid": chosen_tid,
+                    "alternatives": list(alternatives),
+                    "loc": bp_loc,
+                    "op": bp_op,
+                }
+                for (step, chosen_tid, alternatives, bp_loc, bp_op) in self._branch_points
+            ],
+        }
+
+    def _write_branch_points_file(self, status: str) -> None:
+        out = self.schedule_writer.path.parent / "branch_points.json"
+        _orig.orig_os_makedirs(out.parent, exist_ok=True)
+        tmp = out.with_suffix(".json.tmp")
+        payload = json.dumps(self._build_branch_points_payload(status), indent=2, sort_keys=True) + "\n"
+        with _orig.orig_builtins_open(tmp, "w", encoding="utf-8", newline="\n") as fp:
+            fp.write(payload)
+        _orig.orig_os_replace(tmp, out)
 
     def _build_exception_failure(self, exc: BaseException, tid_name: str) -> FailureInfo:
         kind = "assertion" if isinstance(exc, AssertionError) else "exception"
@@ -1537,6 +1598,11 @@ class RewindScheduler:
                     woken_join_tids.append(wtid)
             mt.join_waiters.clear()
 
+            if self._abort_requested or self._finished:
+                if self._active_tid == mt.tid:
+                    self._active_tid = None
+                return
+
             self.event_writer.emit(
                 step=self.current_step,
                 t=self.virtual_time_ns,
@@ -1547,11 +1613,6 @@ class RewindScheduler:
                 res="",
                 detail="",
             )
-
-            if self._abort_requested or self._finished:
-                if self._active_tid == mt.tid:
-                    self._active_tid = None
-                return
 
             if self._active_tid == mt.tid:
                 any_remaining = any(t.state != "finished" for t in self._threads.values())
@@ -5342,7 +5403,7 @@ class RewindScheduler:
         return caller
 
     def _record_wakeup_locked(self, woken_tids: list[int]) -> None:
-        if self.strategy != "wakeup" or self._in_prefix or not woken_tids:
+        if self.strategy != "wakeup" or self._in_prefix or self._replay_tiebreak or not woken_tids:
             return
         if len(woken_tids) == 1:
             target_tid = woken_tids[0]
@@ -5517,7 +5578,7 @@ class RewindScheduler:
                 self.first_concurrent_step = step
             self.last_concurrent_step = step
 
-        if not self._pct_initialized:
+        if not self._pct_initialized and not self._replay_tiebreak:
             if self.strategy in ("pct", "pct-sync", "conflict", "guided", "exhaustive"):
                 self._init_pct_locked(base_step=0)
             elif self.strategy == "wakeup" and self.seed > 0:
@@ -5603,21 +5664,48 @@ class RewindScheduler:
             self._active_tid = None
             return
 
+        forced_thread: ManagedThread | None = None
+        if self.forced_step is not None and step == self.forced_step and self.forced_tid is not None:
+            forced_thread = next((t for t in runnable if t.tid == self.forced_tid), None)
+
         # Thread selection
         if self._in_prefix:
             idx = step - 1
             if idx >= len(self._parent_decisions):
-                self._abort_divergence_locked(step, "end_of_schedule", f"runnable={[t.name for t in runnable]}")
-            rec = self._parent_decisions[idx]
-            if rec.decision_kind != actual_kind:
-                self._abort_divergence_locked(step, f"kind={rec.decision_kind}", f"kind={actual_kind}")
-            chosen = next((t for t in runnable if t.tid == rec.thread_id), None)
-            if chosen is None:
-                self._abort_divergence_locked(
-                    step,
-                    f"T{rec.thread_id}",
-                    ",".join(t.name for t in runnable),
-                )
+                if self._counterfactual_diverged:
+                    self._in_prefix = False
+                    if self.mode == "replay":
+                        self._replay_tiebreak = True
+                    chosen = self._select_thread_locked(
+                        step,
+                        runnable,
+                        is_sync=is_sync,
+                        is_conflict=is_conflict,
+                    )
+                else:
+                    self._abort_divergence_locked(step, "end_of_schedule", f"runnable={[t.name for t in runnable]}")
+            else:
+                rec = self._parent_decisions[idx]
+                if forced_thread is not None:
+                    chosen = forced_thread
+                    self._forced_applied = True
+                    if chosen.tid != rec.thread_id or rec.decision_kind != actual_kind:
+                        self._counterfactual_diverged = True
+                        if self.mode == "replay":
+                            self._in_prefix = False
+                            self._replay_tiebreak = True
+                        elif self.mode == "fork" and (self.fork_from_step is None or step < self.fork_from_step):
+                            self._perform_fork_handoff_locked(step)
+                else:
+                    if rec.decision_kind != actual_kind:
+                        self._abort_divergence_locked(step, f"kind={rec.decision_kind}", f"kind={actual_kind}")
+                    chosen = next((t for t in runnable if t.tid == rec.thread_id), None)
+                    if chosen is None:
+                        self._abort_divergence_locked(
+                            step,
+                            f"T{rec.thread_id}",
+                            ",".join(t.name for t in runnable),
+                        )
         else:
             chosen = self._select_thread_locked(
                 step,
@@ -5625,8 +5713,22 @@ class RewindScheduler:
                 is_sync=is_sync,
                 is_conflict=is_conflict,
             )
+            if forced_thread is not None:
+                chosen = forced_thread
+                self._forced_applied = True
 
         self.schedule_writer.write_decision(chosen.tid, actual_kind, clock_delta_ns)
+
+        if len(runnable) >= 2:
+            if actual_kind == DECISION_CLOCK_JUMP or (not chosen.started_emitted and chosen.tid != 0):
+                current_loc = chosen.loc or loc or caller.loc or ""
+            else:
+                current_loc = chosen.loc or loc or ""
+            chosen_tid = chosen.tid
+            self._total_branch_points += 1
+            self._branch_points.append(
+                (step, chosen_tid, tuple(t.tid for t in runnable if t.tid != chosen_tid), current_loc, op)
+            )
 
         # Emit 1-to-1 decision event at step
         if actual_kind == DECISION_CLOCK_JUMP:
@@ -5804,6 +5906,18 @@ class RewindScheduler:
             non_wd = [t for t in runnable if not t.yielded_by_watchdog]
             if non_wd:
                 runnable = non_wd
+        if self._replay_tiebreak:
+            if self._active_tid is not None and len(runnable) > 1:
+                active_t = self._threads.get(self._active_tid)
+                if (
+                    active_t is not None
+                    and active_t.state == "runnable"
+                    and active_t.consecutive_steps >= 64
+                ):
+                    self._demote_priority_band_locked(active_t)
+                    active_t.consecutive_steps = 0
+                    active_t.consecutive_sync_steps = 0
+            return max(runnable, key=lambda t: (t.prio, -t.tid))
         if self.strategy == "random":
             if len(runnable) == 1:
                 return runnable[0]

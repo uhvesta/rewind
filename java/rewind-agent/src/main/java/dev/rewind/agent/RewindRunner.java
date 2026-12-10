@@ -98,6 +98,9 @@ public final class RewindRunner {
         Long cliStepCostNs = null;
         Integer cliSleepJitterPct = null;
         boolean cliFailOnUnmanaged = false;
+        Long cliForcedStep = null;
+        Integer cliForcedTid = null;
+        Boolean cliRecordBranchPoints = null;
 
         for (int i = 0; i < args.length; i++) {
             String arg = args[i];
@@ -154,6 +157,22 @@ public final class RewindRunner {
                 cliSleepJitterPct = Integer.parseInt(arg.substring("--sleep-jitter-pct=".length()));
             } else if ("--fail-on-unmanaged".equals(arg)) {
                 cliFailOnUnmanaged = true;
+            } else if ("--forced-step".equals(arg) && i + 1 < args.length) {
+                cliForcedStep = Long.parseLong(args[++i].trim());
+            } else if (arg.startsWith("--forced-step=")) {
+                cliForcedStep = Long.parseLong(arg.substring("--forced-step=".length()).trim());
+            } else if ("--forced-tid".equals(arg) && i + 1 < args.length) {
+                cliForcedTid = parseTidIntOrNull(args[++i]);
+            } else if (arg.startsWith("--forced-tid=")) {
+                cliForcedTid = parseTidIntOrNull(arg.substring("--forced-tid=".length()));
+            } else if ("--record-branch-points".equals(arg)) {
+                cliRecordBranchPoints = Boolean.TRUE;
+            } else if (arg.startsWith("--record-branch-points=")) {
+                Boolean b = parseBoolOrNull(arg.substring("--record-branch-points=".length()));
+                if (b == null) {
+                    throw new IllegalArgumentException("Invalid --record-branch-points value: " + arg);
+                }
+                cliRecordBranchPoints = b;
             } else if (!arg.startsWith("--") && cliTarget == null) {
                 cliTarget = arg;
                 hasOneShotArg = true;
@@ -235,9 +254,24 @@ public final class RewindRunner {
                 }
             }
 
+            String propForcedStep = System.getProperty("rewind.forcedStep");
+            if (!isBlank(propForcedStep)) config.forcedStep = Long.parseLong(propForcedStep.trim());
+            String propForcedTid = System.getProperty("rewind.forcedTid");
+            if (!isBlank(propForcedTid)) config.forcedTid = parseTidIntOrNull(propForcedTid);
+            String propRecordBranchPoints = System.getProperty("rewind.recordBranchPoints");
+            if (!isBlank(propRecordBranchPoints)) {
+                Boolean b = parseBoolOrNull(propRecordBranchPoints);
+                if (b != null) {
+                    config.recordBranchPoints = b;
+                }
+            }
+
             if (cliStepCostNs != null) config.stepCostNs = cliStepCostNs;
             if (cliSleepJitterPct != null) config.sleepJitterPct = cliSleepJitterPct;
             if (cliFailOnUnmanaged) config.failOnUnmanaged = true;
+            if (cliForcedStep != null) config.forcedStep = cliForcedStep;
+            if (cliForcedTid != null) config.forcedTid = cliForcedTid;
+            if (cliRecordBranchPoints != null) config.recordBranchPoints = cliRecordBranchPoints;
         } catch (Throwable t) {
             System.err.println("[rewind-runner] Configuration error: " + t.getMessage());
             t.printStackTrace(System.err);
@@ -422,6 +456,24 @@ public final class RewindRunner {
                         if (envEpochNs != null) {
                             config.clockEpochMs = Math.floorDiv(envEpochNs, 1_000_000L);
                         }
+                    }
+                }
+                if (configMap.get("forcedStep") == null) {
+                    Long forcedStepEnv = parseLongOrNull(envMap.get("REWIND_FORCED_STEP"));
+                    if (forcedStepEnv != null) {
+                        config.forcedStep = forcedStepEnv;
+                    }
+                }
+                if (configMap.get("forcedTid") == null) {
+                    Integer forcedTidEnv = parseTidIntOrNull(envMap.get("REWIND_FORCED_TID"));
+                    if (forcedTidEnv != null) {
+                        config.forcedTid = forcedTidEnv;
+                    }
+                }
+                if (configMap.get("recordBranchPoints") == null) {
+                    Boolean rbpEnv = parseBoolOrNull(envMap.get("REWIND_RECORD_BRANCH_POINTS"));
+                    if (rbpEnv != null) {
+                        config.recordBranchPoints = rbpEnv;
                     }
                 }
             }
@@ -1235,6 +1287,11 @@ public final class RewindRunner {
             sleepScaleFactor = strOrNumVal(m.get("sleepScale"));
         }
         if (!isBlank(sleepScaleFactor)) cfg.sleepScaleFactor = sleepScaleFactor.trim();
+
+        cfg.forcedStep = parseLongOrNull(m.get("forcedStep"));
+        cfg.forcedTid = parseTidIntOrNull(m.get("forcedTid"));
+        Boolean recordBranchPoints = parseBoolOrNull(m.get("recordBranchPoints"));
+        if (recordBranchPoints != null) cfg.recordBranchPoints = recordBranchPoints;
         return cfg;
     }
 
@@ -1382,6 +1439,18 @@ public final class RewindRunner {
         if (!isBlank(sleepFactorEnv)) {
             cfg.sleepScaleFactor = sleepFactorEnv.trim();
         }
+        String forcedStepEnv = System.getenv("REWIND_FORCED_STEP");
+        if (!isBlank(forcedStepEnv)) {
+            cfg.forcedStep = Long.parseLong(forcedStepEnv.trim());
+        }
+        String forcedTidEnv = System.getenv("REWIND_FORCED_TID");
+        if (!isBlank(forcedTidEnv)) {
+            cfg.forcedTid = parseTidIntOrNull(forcedTidEnv);
+        }
+        Boolean rbpEnv = parseBoolOrNull(System.getenv("REWIND_RECORD_BRANCH_POINTS"));
+        if (rbpEnv != null) {
+            cfg.recordBranchPoints = rbpEnv;
+        }
         return cfg;
     }
 
@@ -1517,6 +1586,45 @@ public final class RewindRunner {
         String s = strOrNumVal(o);
         if (!isBlank(s)) {
             return Long.parseLong(s.trim());
+        }
+        return null;
+    }
+
+    private static Integer parseTidIntOrNull(Object o) {
+        if (o instanceof Integer) {
+            return (Integer) o;
+        }
+        if (o instanceof Long) {
+            return ((Long) o).intValue();
+        }
+        if (o instanceof Number) {
+            return ((Number) o).intValue();
+        }
+        if (o instanceof String) {
+            String s = ((String) o).trim();
+            if (s.isEmpty()) {
+                return null;
+            }
+            if ((s.startsWith("T") || s.startsWith("t")) && s.length() > 1) {
+                s = s.substring(1).trim();
+            }
+            return Integer.valueOf(Integer.parseInt(s));
+        }
+        return null;
+    }
+
+    private static Boolean parseBoolOrNull(Object o) {
+        if (o instanceof Boolean) {
+            return (Boolean) o;
+        }
+        if (o instanceof String) {
+            String s = ((String) o).trim();
+            if ("true".equalsIgnoreCase(s) || "1".equals(s)) {
+                return Boolean.TRUE;
+            }
+            if ("false".equalsIgnoreCase(s) || "0".equals(s)) {
+                return Boolean.FALSE;
+            }
         }
         return null;
     }

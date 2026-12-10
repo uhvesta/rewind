@@ -189,6 +189,9 @@ pub fn execute_fork_sweep(
         pass_fast: false,
         no_cache: false,
         wall_timeout_ms: cfg.wall_timeout_ms,
+        forced_step: None,
+        forced_tid: None,
+        record_branch_points: false,
     };
 
     let stop_flag = AtomicBool::new(false);

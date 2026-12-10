@@ -4,6 +4,7 @@ mod build_cmds;
 mod commands;
 mod diff_minimize;
 mod pointers;
+mod prove_cmds;
 mod search_cmds;
 mod skills;
 
@@ -29,6 +30,7 @@ use commands::{
     UnifiedReplayArgs, WhereArgs,
 };
 use diff_minimize::{handle_diff_runs, handle_minimize, DiffRunsArgs, MinimizeArgs};
+use prove_cmds::{handle_prove, handle_prove_build, ProveArgs, ProveBuildArgs};
 use rewind_cli_common::cli::{EventsArgs, LsArgs};
 use search_cmds::{
     handle_audit_blindspots, handle_bisect_time, handle_cluster, handle_confirm,
@@ -94,6 +96,11 @@ Bisection, Minimization & Diffs:
   rewind minimize <run_id>                    Delta-debug failing schedule into minimal switches
   rewind diff-runs <runA> <runB>              Pinpoint first canonical divergence between two runs
   rewind diff-artifacts <pathA> <pathB>       Diff ZIP/JAR/WHL archives, files, or directories
+
+Counterfactual Causal Proofs:
+  rewind prove <run_id>                       Prove minimal 1-step schedule/factor cause (`rewind-proof/v1`)
+  rewind prove --verify <proof.json>          Re-verify an existing proof (`FIXED` vs still reproducing)
+  rewind prove-build -- <tasks...>            Prove minimal adjacent Gradle task swap (`PROVEN_BUILD_CAUSAL`)
 
 Gradle Root-Cause, Classpath, Hermeticity & History:
   rewind check-build -- <tasks...>            Detect flaky Gradle task-order dependencies
@@ -685,6 +692,20 @@ Examples:
         after_help = "\nExamples:\n  rewind check-history --dir . --commits 5 -- assemble\n  rewind check-history --dir . --rev main --commits 8 --output-path build/libs/app.jar --json -- build"
     )]
     CheckHistory(CheckHistoryArgs),
+
+    /// Construct or verify a counterfactual causal proof (`rewind-proof/v1`) for a failing run.
+    #[command(
+        long_about = "\nIntent & Outcome:\n  Construct a machine-verifiable 1-step counterfactual causal proof (`rewind-proof/v1`)\n  pinpointing the exact scheduling decision (`PROVEN_CAUSAL`), perturbation flag\n  (`PROVEN_PERTURBATION_CAUSAL`), or environment/input factor (`PROVEN_INPUT_CAUSAL`)\n  that is both necessary and sufficient for a failure—or re-verify an existing\n  `proof.json` (`--verify`) to confirm the bug is `FIXED`.\n\nHow It Works:\n  Uses `--mode` (`auto`, `schedule`, `perturbation`, `env`) to search branch points\n  from `branch_points.json` or trace reconstruction, forks passing/failing twin\n  runs with identical prefixes up to the pivot step, verifies SHA-256 `eventHash`\n  replay parity, and persists `proof.json` with `next:` pointers. With `--verify`,\n  re-executes the passing/failing counterfactuals against current code or build.",
+        after_help = "\nExamples:\n  rewind prove a1b2c3d4 --json\n  rewind prove a1b2c3d4 --mode perturbation --max-probes 32\n  rewind prove --verify .rewind-rt/runs/a1b2c3d4/proof.json --json"
+    )]
+    Prove(ProveArgs),
+
+    /// Prove the minimal adjacent Gradle task swap causing a build failure or output diff.
+    #[command(
+        long_about = "\nIntent & Outcome:\n  Isolate and verify a single adjacent Gradle task swap `(TaskA, TaskB)` that is\n  necessary and sufficient to flip a build between passing and failing (or\n  divergent `--output-file` SHA-256 hashes), emitting `PROVEN_BUILD_CAUSAL`,\n  copy-pasteable Kotlin/Groovy `mustRunAfter` fixes, and `proof.json`.\n\nHow It Works:\n  Takes `--passing-order` and `--failing-order` (or discovers them via\n  `check-build` across `--seeds`), bisects intermediate permutations against\n  `./gradlew` up to `--max-probes` until an adjacent swap isolates the conflict,\n  and writes a `rewind-proof/v1` artifact re-verifiable via `rewind prove --verify`.",
+        after_help = "\nExamples:\n  rewind prove-build --dir . --passing-order :a,:b,:c --failing-order :c,:b,:a --json\n  rewind prove-build --dir examples/jvm-gradle-project --seeds 10 -- :sub-a:gen :sub-b:use\n  rewind prove-build --dir . --output-file build/libs/app.jar --out proof.json -- assemble"
+    )]
+    ProveBuild(ProveBuildArgs),
 }
 
 fn dispatch(cli: RewindUnifiedCli) -> anyhow::Result<i32> {
@@ -728,6 +749,8 @@ fn dispatch(cli: RewindUnifiedCli) -> anyhow::Result<i32> {
         RewindCommand::SuggestTaskAnnotations(args) => handle_suggest_task_annotations(&args),
         RewindCommand::BisectChange(args) => handle_bisect_change(&args),
         RewindCommand::CheckHistory(args) => handle_check_history(&args),
+        RewindCommand::Prove(args) => handle_prove(&args),
+        RewindCommand::ProveBuild(args) => handle_prove_build(&args),
     }
 }
 
@@ -1069,8 +1092,10 @@ mod tests {
             (&["rewind", "suggest-task-annotations", "--dir", ".", "--json"], |c| matches!(c, RewindCommand::SuggestTaskAnnotations(_))),
             (&["rewind", "bisect-change", "--good", "HEAD~1", "--bad", "HEAD", "--", "true"], |c| matches!(c, RewindCommand::BisectChange(_))),
             (&["rewind", "check-history", "--dir", ".", "--commits", "3", "--", "assemble"], |c| matches!(c, RewindCommand::CheckHistory(_))),
+            (&["rewind", "prove", "abcd1234", "--mode", "schedule", "--json"], |c| matches!(c, RewindCommand::Prove(_))),
+            (&["rewind", "prove-build", "--dir", ".", "--passing-order", ":a,:b", "--failing-order", ":b,:a", "--json"], |c| matches!(c, RewindCommand::ProveBuild(_))),
         ];
-        assert_eq!(parse_cases.len(), 39);
+        assert_eq!(parse_cases.len(), 41);
         for (argv, pred) in parse_cases {
             let parsed = RewindUnifiedCli::try_parse_from(*argv)
                 .unwrap_or_else(|e| panic!("failed parsing {argv:?}: {e}"));
@@ -1116,6 +1141,8 @@ mod tests {
             "suggest-task-annotations",
             "bisect-change",
             "check-history",
+            "prove",
+            "prove-build",
         ] {
             assert!(
                 top_help.contains(needle),
@@ -1163,8 +1190,10 @@ mod tests {
             "suggest-task-annotations",
             "bisect-change",
             "check-history",
+            "prove",
+            "prove-build",
         ];
-        assert_eq!(expected_subcommands.len(), 39);
+        assert_eq!(expected_subcommands.len(), 41);
 
         for name in expected_subcommands {
             let sub = root
