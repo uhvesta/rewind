@@ -6,6 +6,7 @@ use anyhow::{bail, Result};
 use clap::Args;
 use rewind_cli_common::cli::CheckArgs;
 use rewind_cli_common::commands::{CliBackend, ResolvedRunContext};
+use rewind_core::classpath_audit::{detect_classpath_duplicates, ClasspathDuplicate};
 use rewind_core::hash::hash_jvm_inputs_with_config;
 use rewind_core::runner::WorkerAdapter;
 use rewind_core::schema::{
@@ -33,6 +34,48 @@ pub struct JvmBackend {
     pub extra: JvmCliExtra,
 }
 
+/// Detect duplicate `.class` files and non-`META-INF/` resources across JVM classpath entries.
+pub fn detect_jvm_classpath_duplicates(cp_entries: &[PathBuf]) -> Result<Vec<ClasspathDuplicate>> {
+    detect_classpath_duplicates(cp_entries)
+}
+
+fn format_duplicate_classpath_warning(dups: &[ClasspathDuplicate]) -> Option<String> {
+    let differing: Vec<&ClasspathDuplicate> = dups.iter().filter(|d| d.bytes_differ).collect();
+    if differing.is_empty() {
+        return None;
+    }
+
+    let mut lines = vec![format!(
+        "warning: detected {} duplicate classpath resource(s) with differing bytes (--shuffle-classpath may expose linkage differences):",
+        differing.len()
+    )];
+    for dup in differing.iter().take(10) {
+        let shadowed: Vec<&str> = dup
+            .shadowed
+            .iter()
+            .map(|c| c.classpath_entry.as_str())
+            .collect();
+        lines.push(format!(
+            "  - {} (winner: {}, shadowed: [{}])",
+            dup.resource_path,
+            dup.winner.classpath_entry,
+            shadowed.join(", ")
+        ));
+    }
+    if differing.len() > 10 {
+        lines.push(format!("  ... and {} more", differing.len() - 10));
+    }
+    Some(lines.join("\n"))
+}
+
+fn warn_on_differing_classpath_duplicates(cp_entries: &[PathBuf]) {
+    if let Ok(dups) = detect_jvm_classpath_duplicates(cp_entries) {
+        if let Some(msg) = format_duplicate_classpath_warning(&dups) {
+            eprintln!("{msg}");
+        }
+    }
+}
+
 impl CliBackend for JvmBackend {
     fn tool_name(&self) -> &'static str {
         "rewindjvm"
@@ -50,6 +93,9 @@ impl CliBackend for JvmBackend {
         let env_info = discover_jvm_env(self.extra.cp.as_deref(), self.extra.agent_jar.as_deref())?;
 
         let perturbations = args.resolved_perturbations();
+        if perturbations.shuffle_classpath {
+            warn_on_differing_classpath_duplicates(&env_info.classpath_entries);
+        }
         let inputs_hash = hash_jvm_inputs_with_config(
             &env_info.agent_jar,
             &env_info.classpath_entries,
@@ -253,5 +299,42 @@ mod tests {
             parsed_override.jvm_args,
             vec!["-XX:+UseG1GC", "-XX:TieredStopAtLevel=4"]
         );
+    }
+
+    #[test]
+    fn detect_jvm_classpath_duplicates_and_formats_warning_for_differing_bytes() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "rewindjvm_cp_dup_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        let dir_a = root.join("cp_a");
+        let dir_b = root.join("cp_b");
+        std::fs::create_dir_all(dir_a.join("pkg")).unwrap();
+        std::fs::create_dir_all(dir_b.join("pkg")).unwrap();
+
+        std::fs::write(dir_a.join("pkg/Same.class"), b"\xCA\xFE\xBA\xBEsame").unwrap();
+        std::fs::write(dir_b.join("pkg/Same.class"), b"\xCA\xFE\xBA\xBEsame").unwrap();
+        std::fs::write(dir_a.join("pkg/Diff.class"), b"\xCA\xFE\xBA\xBEv1").unwrap();
+        std::fs::write(dir_b.join("pkg/Diff.class"), b"\xCA\xFE\xBA\xBEv2").unwrap();
+
+        let dups = detect_jvm_classpath_duplicates(&[dir_a.clone(), dir_b.clone()]).unwrap();
+        assert_eq!(dups.len(), 2);
+
+        let warn = format_duplicate_classpath_warning(&dups)
+            .expect("differing duplicate bytes must produce a warning");
+        assert!(warn.contains("pkg/Diff.class"));
+        assert!(!warn.contains("pkg/Same.class"));
+        assert!(warn.contains("1 duplicate classpath resource(s)"));
+
+        let same_only: Vec<ClasspathDuplicate> =
+            dups.into_iter().filter(|d| !d.bytes_differ).collect();
+        assert!(format_duplicate_classpath_warning(&same_only).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

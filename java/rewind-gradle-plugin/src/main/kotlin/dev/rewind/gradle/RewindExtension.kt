@@ -96,4 +96,13 @@ abstract class RewindExtension @Inject constructor(objects: ObjectFactory) {
     val workerSeed: Property<Long> = objects.property(Long::class.java)
     val explainCache: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
     val failOnHermeticityViolation: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
+    val collectionShuffle: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
+    val checkStaticMutation: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
+    val detectPortLeaks: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
+    val detectCheckThenAct: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
+    val detectFragileAsserts: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
+    val shuffleClasspath: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
+    val overlapGateSeed: Property<Long> = objects.property(Long::class.java)
+    val offlineTrap: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
+    val auditWarmLeaks: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
 }

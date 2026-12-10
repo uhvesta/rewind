@@ -4,6 +4,7 @@ import org.gradle.testkit.runner.GradleRunner
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -1272,6 +1273,160 @@ class RewindDiagnosePluginTest {
         val summary = json["summary"] as Map<String, Any?>
         assertEquals(0L, summary["configLeaks"])
         assertEquals(0L, summary["totalFindings"])
+    }
+
+    @Test
+    fun `compiled plugin classes target Java 11 bytecode`() {
+        val classes = listOf(
+            RewindDiagnosePlugin::class.java,
+            RewindDiagnoseService::class.java,
+            RewindDiagnoseHangAnalyzer::class.java
+        )
+        for (clazz in classes) {
+            val resName = clazz.simpleName + ".class"
+            val bytes = clazz.getResourceAsStream(resName)?.use { it.readBytes() }
+            assertNotNull(bytes, "Expected class bytes for ${clazz.name}")
+            val raw = bytes!!
+            assertTrue(raw.size >= 8, "Class file too small for ${clazz.name}")
+            assertEquals(0xCA.toByte(), raw[0])
+            assertEquals(0xFE.toByte(), raw[1])
+            assertEquals(0xBA.toByte(), raw[2])
+            assertEquals(0xBE.toByte(), raw[3])
+            val majorVersion = ((raw[6].toInt() and 0xFF) shl 8) or (raw[7].toInt() and 0xFF)
+            assertEquals(55, majorVersion, "Expected Java 11 (major 55) bytecode for ${clazz.name}, got $majorVersion")
+        }
+    }
+
+    @Test
+    fun `processLedger records Exec and Test tasks including under configuration cache`(@TempDir projectDir: File) {
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"process-ledger-test\"\n")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+                id("dev.rewind.diagnose")
+            }
+            repositories {
+                mavenCentral()
+            }
+            dependencies {
+                testImplementation("org.junit.jupiter:junit-jupiter:5.11.3")
+                testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+            }
+            tasks.test {
+                useJUnitPlatform()
+                jvmArgs("-Drewind.ledger.marker=yes")
+            }
+            val passExec = tasks.register<Exec>("passingExec") {
+                commandLine("sh", "-c", "true")
+            }
+            tasks.register<Exec>("failingExec") {
+                dependsOn(passExec)
+                commandLine("sh", "-c", "exit 42")
+            }
+            """.trimIndent()
+        )
+        File(projectDir, "src/test/java/sample/LedgerFailTest.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package sample;
+                import org.junit.jupiter.api.Test;
+                import static org.junit.jupiter.api.Assertions.fail;
+                public class LedgerFailTest {
+                    @Test
+                    void failsWithStderr() {
+                        System.err.println("stderr marker from LedgerFailTest");
+                        fail("ledger test boom");
+                    }
+                }
+                """.trimIndent()
+            )
+        }
+
+        val reportFile = File(projectDir, "build/reports/rewind/failure-report.json")
+
+        // 1. Failing Exec task (with passingExec upstream)
+        val execRes = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("failingExec")
+            .buildAndFail()
+        assertTrue(reportFile.isFile, execRes.output)
+        val execJson = parseJsonObject(reportFile.readText())
+        assertEquals("rewind-diagnose/v1", execJson["schemaVersion"])
+        assertNull(execJson["hangAnalysis"], "Normal Exec failure must leave hangAnalysis null: $execJson")
+
+        @Suppress("UNCHECKED_CAST")
+        val execLedger = execJson["processLedger"] as List<Map<String, Any?>>
+        val passEntry = execLedger.firstOrNull { it["taskPath"] == ":passingExec" }
+        assertNotNull(passEntry, "Expected :passingExec in processLedger=$execLedger")
+        assertEquals("Exec", passEntry!!["taskType"])
+        assertEquals(0L, passEntry["exitCode"])
+        assertEquals(false, passEntry["failed"])
+        assertEquals(listOf("sh", "-c", "true"), passEntry["argv"])
+        assertEquals(projectDir.canonicalPath, File(passEntry["cwd"] as String).canonicalPath)
+
+        val failEntry = execLedger.firstOrNull { it["taskPath"] == ":failingExec" }
+        assertNotNull(failEntry, "Expected :failingExec in processLedger=$execLedger")
+        assertEquals("Exec", failEntry!!["taskType"])
+        assertEquals(42L, failEntry["exitCode"])
+        assertNull(failEntry["signal"])
+        assertEquals(true, failEntry["failed"])
+        assertEquals(listOf("sh", "-c", "exit 42"), failEntry["argv"])
+        assertEquals(projectDir.canonicalPath, File(failEntry["cwd"] as String).canonicalPath)
+        @Suppress("UNCHECKED_CAST")
+        val execStderrTail = failEntry["stderrTail"] as List<String>
+        assertTrue(execStderrTail.any { it.contains("42") }, "execStderrTail=$execStderrTail")
+
+        // 2. Failing Test task under --configuration-cache (cold and warm)
+        assertTrue(reportFile.delete())
+        val coldTest = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("test", "--configuration-cache")
+            .buildAndFail()
+        assertTrue(coldTest.output.contains("Configuration cache entry stored."), coldTest.output)
+        assertTrue(reportFile.isFile)
+        val coldJson = parseJsonObject(reportFile.readText())
+        @Suppress("UNCHECKED_CAST")
+        val coldLedger = coldJson["processLedger"] as List<Map<String, Any?>>
+        val coldTestEntry = coldLedger.firstOrNull { it["taskPath"] == ":test" }
+        assertNotNull(coldTestEntry, "Expected :test in cold processLedger=$coldLedger")
+        assertEquals("Test", coldTestEntry!!["taskType"])
+        assertEquals(true, coldTestEntry["failed"])
+        @Suppress("UNCHECKED_CAST")
+        val coldArgv = coldTestEntry["argv"] as List<String>
+        assertTrue(coldArgv.isNotEmpty() && coldArgv.size <= 32, "coldArgv=$coldArgv")
+        assertTrue(coldArgv.contains("-Drewind.ledger.marker=yes"), "coldArgv=$coldArgv")
+        assertFalse(coldArgv.contains("-cp") || coldArgv.contains("-classpath"), "coldArgv=$coldArgv")
+        assertNotNull(coldTestEntry["cwd"])
+        @Suppress("UNCHECKED_CAST")
+        val coldStderr = coldTestEntry["stderrTail"] as List<String>
+        assertTrue(coldStderr.any { it.contains("stderr marker from LedgerFailTest") }, "coldStderr=$coldStderr")
+
+        assertTrue(reportFile.delete())
+        val warmTest = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("test", "--configuration-cache", "--rerun-tasks")
+            .buildAndFail()
+        assertTrue(warmTest.output.contains("Reusing configuration cache."), warmTest.output)
+        assertTrue(reportFile.isFile, warmTest.output)
+        val warmJson = parseJsonObject(reportFile.readText())
+        @Suppress("UNCHECKED_CAST")
+        val warmLedger = warmJson["processLedger"] as List<Map<String, Any?>>
+        val warmTestEntry = warmLedger.firstOrNull { it["taskPath"] == ":test" }
+        assertNotNull(warmTestEntry, "Expected :test in warm processLedger=$warmLedger")
+        assertEquals("Test", warmTestEntry!!["taskType"])
+        assertEquals(true, warmTestEntry["failed"])
+        @Suppress("UNCHECKED_CAST")
+        val warmArgv = warmTestEntry["argv"] as List<String>
+        assertTrue(warmArgv.contains("-Drewind.ledger.marker=yes"), "warmArgv=$warmArgv")
+        @Suppress("UNCHECKED_CAST")
+        val warmStderr = warmTestEntry["stderrTail"] as List<String>
+        assertTrue(warmStderr.any { it.contains("stderr marker from LedgerFailTest") }, "warmStderr=$warmStderr")
+        assertNull(warmJson["hangAnalysis"], "Normal Test failure must leave hangAnalysis null: $warmJson")
     }
 
     @Suppress("UNCHECKED_CAST")

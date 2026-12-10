@@ -1,0 +1,1089 @@
+//! Build-cache relocatability verifier and dual-path relocatability audit.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::artifact_diff::{
+    diff_artifacts, remediation_for_category, ArtifactDiffKind, ArtifactDiffReport, DiffCategory,
+};
+
+/// Invocation parameters passed to a Gradle runner (real `gradlew` or mock in tests).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GradleInvocation {
+    pub work_dir: PathBuf,
+    pub args: Vec<String>,
+}
+
+/// Captured output from a single Gradle invocation.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GradleInvocationOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Per-output comparison result between two build workspaces.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputArtifactDiff {
+    pub relative_path: String,
+    pub identical: bool,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<ArtifactDiffReport>,
+    pub categories: Vec<DiffCategory>,
+    pub summary: String,
+}
+
+/// Aggregated output comparison across all inspected build outputs.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct OutputComparisonSummary {
+    pub all_identical: bool,
+    pub diffs: Vec<OutputArtifactDiff>,
+    pub categories: Vec<DiffCategory>,
+    pub remediations: Vec<String>,
+    pub embedded_absolute_path: bool,
+}
+
+/// Configuration for the 3-run build-cache relocatability proof (`verify_build_cache`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyCacheConfig {
+    pub project_dir: PathBuf,
+    pub tasks: Vec<String>,
+    #[serde(default)]
+    pub output_paths: Vec<String>,
+    #[serde(default)]
+    pub gradle_args: Vec<String>,
+    #[serde(default = "default_max_diff_entries")]
+    pub max_diff_entries: usize,
+}
+
+impl Default for VerifyCacheConfig {
+    fn default() -> Self {
+        Self {
+            project_dir: PathBuf::from("."),
+            tasks: vec!["build".to_string()],
+            output_paths: Vec::new(),
+            gradle_args: Vec::new(),
+            max_diff_entries: default_max_diff_entries(),
+        }
+    }
+}
+
+/// Summary of a single Gradle build step within [`VerifyCacheReport`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheVerifyRunSummary {
+    pub label: String,
+    pub work_dir: String,
+    pub args: Vec<String>,
+    pub exit_code: i32,
+    pub from_cache_tasks: Vec<String>,
+}
+
+/// Result of the 3-run build-cache relocatability verification.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyCacheReport {
+    pub relocatable: bool,
+    pub from_cache_observed: bool,
+    pub embedded_absolute_path: bool,
+    pub cache_dir: String,
+    pub dir_a: String,
+    pub dir_b: String,
+    pub dir_b_clean: String,
+    pub runs: Vec<CacheVerifyRunSummary>,
+    pub diffs: Vec<OutputArtifactDiff>,
+    pub categories: Vec<DiffCategory>,
+    pub remediations: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_detail: Option<String>,
+    pub summary: String,
+}
+
+/// Configuration for dual-path relocatability auditing without build cache (`audit_relocatability`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditRelocatabilityConfig {
+    pub project_dir: PathBuf,
+    pub tasks: Vec<String>,
+    #[serde(default)]
+    pub output_paths: Vec<String>,
+    #[serde(default)]
+    pub gradle_args: Vec<String>,
+    #[serde(default = "default_max_diff_entries")]
+    pub max_diff_entries: usize,
+}
+
+impl Default for AuditRelocatabilityConfig {
+    fn default() -> Self {
+        Self {
+            project_dir: PathBuf::from("."),
+            tasks: vec!["build".to_string()],
+            output_paths: Vec::new(),
+            gradle_args: Vec::new(),
+            max_diff_entries: default_max_diff_entries(),
+        }
+    }
+}
+
+/// Result of running the same clean build across two distinct workspace path lengths.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditRelocatabilityReport {
+    pub relocatable: bool,
+    pub embedded_absolute_path: bool,
+    pub dir_a: String,
+    pub dir_b: String,
+    pub exit_code_a: i32,
+    pub exit_code_b: i32,
+    pub diffs: Vec<OutputArtifactDiff>,
+    pub categories: Vec<DiffCategory>,
+    pub remediations: Vec<String>,
+    pub summary: String,
+}
+
+const fn default_max_diff_entries() -> usize {
+    64
+}
+
+static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII temporary directory guard removed on drop (avoids `tempfile` in non-test builds).
+pub(crate) struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    pub(crate) fn new(prefix: &str) -> Result<Self> {
+        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("rewind-{prefix}-{pid}-{seq}"));
+        if path.exists() {
+            let _ = fs::remove_dir_all(&path);
+        }
+        fs::create_dir_all(&path)
+            .with_context(|| format!("failed to create temp dir '{}'", path.display()))?;
+        Ok(Self { path })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn should_skip_copy_entry(name: &str) -> bool {
+    matches!(name, ".git" | ".gradle" | "build" | "target") || name.starts_with(".rewind")
+}
+
+/// Recursively copy a project directory for isolated build execution.
+///
+/// Skips `.git`, `.gradle`, `build`, `target`, and `.rewind*` directories/files,
+/// and preserves file permissions (including the executable bit on `gradlew`).
+pub fn copy_project_for_build(src: &Path, dst: &Path) -> Result<()> {
+    if !src.is_dir() {
+        bail!("project_dir '{}' is not a directory", src.display());
+    }
+    fs::create_dir_all(dst)
+        .with_context(|| format!("failed to create destination '{}'", dst.display()))?;
+
+    copy_dir_filtered(src, dst, dst)
+}
+
+fn copy_dir_filtered(src_dir: &Path, dst_dir: &Path, dst_root: &Path) -> Result<()> {
+    let mut entries: Vec<fs::DirEntry> = fs::read_dir(src_dir)
+        .with_context(|| format!("failed to read directory '{}'", src_dir.display()))?
+        .collect::<std::io::Result<Vec<_>>>()
+        .with_context(|| format!("failed to iterate directory '{}'", src_dir.display()))?;
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if should_skip_copy_entry(&name) {
+            continue;
+        }
+        let src_path = entry.path();
+        if src_path == dst_root {
+            continue;
+        }
+        let dst_path = dst_dir.join(&file_name);
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("failed to stat '{}'", src_path.display()))?;
+
+        if file_type.is_dir() {
+            fs::create_dir_all(&dst_path)
+                .with_context(|| format!("failed to create directory '{}'", dst_path.display()))?;
+            copy_dir_filtered(&src_path, &dst_path, dst_root)?;
+        } else if file_type.is_symlink() {
+            copy_symlink_entry(&src_path, &dst_path)?;
+        } else if file_type.is_file() {
+            copy_regular_file_preserving_mode(&src_path, &dst_path, &name)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_regular_file_preserving_mode(src: &Path, dst: &Path, file_name: &str) -> Result<()> {
+    fs::copy(src, dst).with_context(|| {
+        format!("failed to copy '{}' to '{}'", src.display(), dst.display())
+    })?;
+    let src_meta =
+        fs::metadata(src).with_context(|| format!("failed to read metadata '{}'", src.display()))?;
+    let mut perms = src_meta.permissions();
+
+    #[cfg(unix)]
+    if file_name == "gradlew" {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = perms.mode();
+        if mode & 0o100 == 0 {
+            perms.set_mode(mode | 0o755);
+        }
+    }
+
+    #[cfg(not(unix))]
+    let _ = file_name;
+
+    fs::set_permissions(dst, perms)
+        .with_context(|| format!("failed to set permissions on '{}'", dst.display()))?;
+    Ok(())
+}
+
+fn copy_symlink_entry(src: &Path, dst: &Path) -> Result<()> {
+    let target = fs::read_link(src)
+        .with_context(|| format!("failed to read symlink '{}'", src.display()))?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&target, dst).with_context(|| {
+            format!(
+                "failed to recreate symlink '{}' -> '{}'",
+                dst.display(),
+                target.display()
+            )
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        if src.is_dir() {
+            fs::create_dir_all(dst)?;
+            copy_dir_filtered(src, dst, dst)?;
+        } else if src.is_file() {
+            fs::copy(src, dst)?;
+        }
+    }
+    Ok(())
+}
+
+/// Locate `gradlew` or `gradlew.bat` inside `project_dir`.
+pub(crate) fn resolve_gradlew(project_dir: &Path) -> Result<PathBuf> {
+    #[cfg(windows)]
+    let candidates = ["gradlew.bat", "gradlew"];
+    #[cfg(not(windows))]
+    let candidates = ["gradlew", "gradlew.bat"];
+
+    for name in candidates {
+        let p = project_dir.join(name);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    bail!(
+        "Gradle wrapper not found in project_dir '{}'",
+        project_dir.display()
+    )
+}
+
+/// Execute a real `gradlew` invocation in `inv.work_dir`.
+pub fn run_gradlew_command(inv: &GradleInvocation) -> Result<GradleInvocationOutput> {
+    let gradlew = resolve_gradlew(&inv.work_dir)?;
+    let output = Command::new(&gradlew)
+        .current_dir(&inv.work_dir)
+        .args(&inv.args)
+        .output()
+        .with_context(|| {
+            format!(
+                "failed to execute '{}' in '{}'",
+                gradlew.display(),
+                inv.work_dir.display()
+            )
+        })?;
+    Ok(GradleInvocationOutput {
+        exit_code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
+/// Parse task paths marked `FROM-CACHE` in Gradle console output.
+pub(crate) fn parse_from_cache_tasks(stdout: &str, stderr: &str) -> Vec<String> {
+    let mut tasks = BTreeSet::new();
+    for line in stdout.lines().chain(stderr.lines()) {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("> Task ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() >= 2 && parts.last() == Some(&"FROM-CACHE") {
+                tasks.insert(parts[0].to_string());
+            }
+        } else if trimmed.contains("FROM-CACHE") {
+            if let Some(tok) = trimmed.split_whitespace().find(|t| t.starts_with(':')) {
+                tasks.insert(tok.to_string());
+            } else {
+                tasks.insert("<unknown>".to_string());
+            }
+        }
+    }
+    tasks.into_iter().collect()
+}
+
+fn build_cache_init_script(cache_dir: &Path) -> String {
+    let escaped = cache_dir
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    format!(
+        "gradle.settingsEvaluated {{ settings ->\n\
+         \tsettings.buildCache {{\n\
+         \t\tlocal {{\n\
+         \t\t\tdirectory = new File(\"{escaped}\")\n\
+         \t\t\tenabled = true\n\
+         \t\t\tpush = true\n\
+         \t\t}}\n\
+         \t}}\n\
+         }}\n"
+    )
+}
+
+fn normalize_rel_path(raw: &str) -> String {
+    raw.trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string()
+}
+
+fn is_build_output_rel_path(rel: &Path) -> bool {
+    let comps: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    let Some(build_idx) = comps.iter().position(|c| c == "build") else {
+        return false;
+    };
+    let after_build = &comps[build_idx + 1..];
+    if after_build.is_empty() {
+        return false;
+    }
+    if matches!(after_build[0].as_str(), "tmp" | "kotlin") {
+        return false;
+    }
+    if after_build.len() >= 2 && after_build[0] == "reports" && after_build[1] == "rewind" {
+        return false;
+    }
+    !comps
+        .iter()
+        .any(|c| c == ".git" || c == ".gradle" || c.starts_with(".rewind"))
+}
+
+fn scan_build_outputs(root: &Path, out: &mut BTreeSet<String>) -> Result<()> {
+    if !root.is_dir() {
+        return Ok(());
+    }
+    for entry in walkdir::WalkDir::new(root).follow_links(false) {
+        let entry = entry.with_context(|| format!("failed to walk '{}'", root.display()))?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(root) else {
+            continue;
+        };
+        if is_build_output_rel_path(rel) {
+            out.insert(normalize_rel_path(&rel.to_string_lossy()));
+        }
+    }
+    Ok(())
+}
+
+/// Collect relative output paths to compare between two workspaces.
+pub(crate) fn collect_output_paths(
+    dir_a: &Path,
+    dir_b: &Path,
+    explicit: &[String],
+) -> Result<Vec<String>> {
+    let mut paths = BTreeSet::new();
+    if !explicit.is_empty() {
+        for raw in explicit {
+            let norm = normalize_rel_path(raw);
+            if !norm.is_empty() {
+                paths.insert(norm);
+            }
+        }
+    } else {
+        scan_build_outputs(dir_a, &mut paths)?;
+        scan_build_outputs(dir_b, &mut paths)?;
+    }
+    Ok(paths.into_iter().collect())
+}
+
+/// Compare outputs between `dir_a` and `dir_b` using `artifact_diff::diff_artifacts`.
+pub(crate) fn compare_build_outputs(
+    dir_a: &Path,
+    dir_b: &Path,
+    explicit_outputs: &[String],
+    max_diff_entries: usize,
+) -> Result<OutputComparisonSummary> {
+    let rel_paths = collect_output_paths(dir_a, dir_b, explicit_outputs)?;
+    let max_entries = if max_diff_entries == 0 {
+        default_max_diff_entries()
+    } else {
+        max_diff_entries
+    };
+
+    let mut diffs = Vec::new();
+    let mut category_set = BTreeSet::new();
+    let mut all_identical = true;
+
+    for rel in rel_paths {
+        let path_a = dir_a.join(&rel);
+        let path_b = dir_b.join(&rel);
+        match (path_a.exists(), path_b.exists()) {
+            (true, true) => {
+                let report = diff_artifacts(&path_a, &path_b, max_entries)?;
+                let identical =
+                    report.bytes_identical || report.kind == ArtifactDiffKind::Identical;
+                if !identical {
+                    all_identical = false;
+                }
+                for cat in &report.categories {
+                    category_set.insert(*cat);
+                }
+                let categories = report.categories.clone();
+                let status = report.kind.to_string();
+                let summary = report.summary.clone();
+                diffs.push(OutputArtifactDiff {
+                    relative_path: rel,
+                    identical,
+                    status,
+                    report: Some(report),
+                    categories,
+                    summary,
+                });
+            }
+            (true, false) => {
+                all_identical = false;
+                diffs.push(OutputArtifactDiff {
+                    relative_path: rel.clone(),
+                    identical: false,
+                    status: "missing_in_second".to_string(),
+                    report: None,
+                    categories: Vec::new(),
+                    summary: format!("output '{rel}' produced in first workspace but missing in second"),
+                });
+            }
+            (false, true) => {
+                all_identical = false;
+                diffs.push(OutputArtifactDiff {
+                    relative_path: rel.clone(),
+                    identical: false,
+                    status: "missing_in_first".to_string(),
+                    report: None,
+                    categories: Vec::new(),
+                    summary: format!("output '{rel}' missing in first workspace but produced in second"),
+                });
+            }
+            (false, false) => {
+                all_identical = false;
+                diffs.push(OutputArtifactDiff {
+                    relative_path: rel.clone(),
+                    identical: false,
+                    status: "missing_in_both".to_string(),
+                    report: None,
+                    categories: Vec::new(),
+                    summary: format!("expected output '{rel}' was not produced in either workspace"),
+                });
+            }
+        }
+    }
+
+    let categories: Vec<DiffCategory> = category_set.into_iter().collect();
+    let remediations: Vec<String> = categories
+        .iter()
+        .map(|&c| remediation_for_category(c).to_string())
+        .collect();
+    let embedded_absolute_path = categories.contains(&DiffCategory::EmbeddedAbsolutePath);
+
+    Ok(OutputComparisonSummary {
+        all_identical,
+        diffs,
+        categories,
+        remediations,
+        embedded_absolute_path,
+    })
+}
+
+fn validate_tasks(tasks: &[String]) -> Result<()> {
+    if tasks.is_empty() {
+        bail!("at least one Gradle task must be specified");
+    }
+    Ok(())
+}
+
+/// Run the 3-step build-cache relocatability proof using the real `gradlew` binary.
+pub fn verify_build_cache(cfg: &VerifyCacheConfig) -> Result<VerifyCacheReport> {
+    verify_build_cache_with_runner(cfg, run_gradlew_command)
+}
+
+/// Run the 3-step build-cache relocatability proof using a custom/mock Gradle runner.
+///
+/// Steps:
+/// 1. Populate an isolated local Gradle build cache from `dirA`.
+/// 2. Restore from that isolated build cache in a longer path `dirB`, checking `FROM-CACHE`.
+/// 3. Run a clean `--no-build-cache --rerun-tasks` build in `dirB_clean`.
+/// 4. Diff restored vs clean outputs via [`diff_artifacts`].
+pub fn verify_build_cache_with_runner<F>(
+    cfg: &VerifyCacheConfig,
+    mut runner: F,
+) -> Result<VerifyCacheReport>
+where
+    F: FnMut(&GradleInvocation) -> Result<GradleInvocationOutput>,
+{
+    validate_tasks(&cfg.tasks)?;
+    if !cfg.project_dir.is_dir() {
+        bail!(
+            "project_dir '{}' is not a directory",
+            cfg.project_dir.display()
+        );
+    }
+
+    let temp = TempDirGuard::new("verify-cache")?;
+    let cache_dir = temp.path().join("local-build-cache");
+    fs::create_dir_all(&cache_dir)?;
+
+    let init_script_path = temp.path().join("rewind-local-cache.init.gradle");
+    fs::write(&init_script_path, build_cache_init_script(&cache_dir))?;
+    let init_script_str = init_script_path.to_string_lossy().into_owned();
+
+    let dir_a = temp.path().join("a");
+    let dir_b = temp
+        .path()
+        .join("b-relocatability-longer-workspace-path");
+    let dir_b_clean = temp
+        .path()
+        .join("b-clean-relocatability-longer-workspace-path");
+
+    copy_project_for_build(&cfg.project_dir, &dir_a)?;
+    copy_project_for_build(&cfg.project_dir, &dir_b)?;
+    copy_project_for_build(&cfg.project_dir, &dir_b_clean)?;
+
+    // Run 1: populate isolated local Gradle cache from dirA.
+    let mut args_a = cfg.tasks.clone();
+    args_a.extend([
+        "--build-cache".to_string(),
+        "--rerun-tasks".to_string(),
+        "--no-daemon".to_string(),
+        "--max-workers=2".to_string(),
+        "--init-script".to_string(),
+        init_script_str.clone(),
+    ]);
+    args_a.extend(cfg.gradle_args.iter().cloned());
+
+    let out_a = runner(&GradleInvocation {
+        work_dir: dir_a.clone(),
+        args: args_a.clone(),
+    })?;
+    let run_a_summary = CacheVerifyRunSummary {
+        label: "populate_cache_dirA".to_string(),
+        work_dir: dir_a.to_string_lossy().into_owned(),
+        args: args_a,
+        exit_code: out_a.exit_code,
+        from_cache_tasks: parse_from_cache_tasks(&out_a.stdout, &out_a.stderr),
+    };
+    if out_a.exit_code != 0 {
+        bail!(
+            "baseline cache-populate build in dirA failed with exit code {}: {}",
+            out_a.exit_code,
+            excerpt(&out_a.stdout, &out_a.stderr)
+        );
+    }
+
+    // Run 2: restore from isolated cache in longer path dirB.
+    let mut args_b = cfg.tasks.clone();
+    args_b.extend([
+        "--build-cache".to_string(),
+        "--no-daemon".to_string(),
+        "--max-workers=2".to_string(),
+        "--init-script".to_string(),
+        init_script_str,
+    ]);
+    args_b.extend(cfg.gradle_args.iter().cloned());
+
+    let out_b = runner(&GradleInvocation {
+        work_dir: dir_b.clone(),
+        args: args_b.clone(),
+    })?;
+    let from_cache_tasks = parse_from_cache_tasks(&out_b.stdout, &out_b.stderr);
+    let from_cache_observed = !from_cache_tasks.is_empty();
+    let run_b_summary = CacheVerifyRunSummary {
+        label: "restore_cache_dirB".to_string(),
+        work_dir: dir_b.to_string_lossy().into_owned(),
+        args: args_b,
+        exit_code: out_b.exit_code,
+        from_cache_tasks,
+    };
+
+    // Run 3: clean build without cache in dirB_clean.
+    let mut args_clean = cfg.tasks.clone();
+    args_clean.extend([
+        "--no-build-cache".to_string(),
+        "--rerun-tasks".to_string(),
+        "--no-daemon".to_string(),
+        "--max-workers=2".to_string(),
+    ]);
+    args_clean.extend(cfg.gradle_args.iter().cloned());
+
+    let out_clean = runner(&GradleInvocation {
+        work_dir: dir_b_clean.clone(),
+        args: args_clean.clone(),
+    })?;
+    let run_clean_summary = CacheVerifyRunSummary {
+        label: "clean_build_dirB_clean".to_string(),
+        work_dir: dir_b_clean.to_string_lossy().into_owned(),
+        args: args_clean,
+        exit_code: out_clean.exit_code,
+        from_cache_tasks: parse_from_cache_tasks(&out_clean.stdout, &out_clean.stderr),
+    };
+    if out_clean.exit_code != 0 {
+        bail!(
+            "clean reference build in dirB_clean failed with exit code {}: {}",
+            out_clean.exit_code,
+            excerpt(&out_clean.stdout, &out_clean.stderr)
+        );
+    }
+
+    let runs = vec![run_a_summary, run_b_summary, run_clean_summary];
+
+    if out_b.exit_code != 0 {
+        let failure_detail = Some(format!(
+            "cached build in dirB failed with exit code {}: {}",
+            out_b.exit_code,
+            excerpt(&out_b.stdout, &out_b.stderr)
+        ));
+        return Ok(VerifyCacheReport {
+            relocatable: false,
+            from_cache_observed,
+            embedded_absolute_path: false,
+            cache_dir: cache_dir.to_string_lossy().into_owned(),
+            dir_a: dir_a.to_string_lossy().into_owned(),
+            dir_b: dir_b.to_string_lossy().into_owned(),
+            dir_b_clean: dir_b_clean.to_string_lossy().into_owned(),
+            runs,
+            diffs: Vec::new(),
+            categories: Vec::new(),
+            remediations: Vec::new(),
+            failure_detail,
+            summary: format!(
+                "Build-cache restore failed in dirB (exit code {}).",
+                out_b.exit_code
+            ),
+        });
+    }
+
+    let cmp = compare_build_outputs(&dir_b, &dir_b_clean, &cfg.output_paths, cfg.max_diff_entries)?;
+    let relocatable = cmp.all_identical;
+    let mismatched = cmp.diffs.iter().filter(|d| !d.identical).count();
+    let summary = if relocatable {
+        if from_cache_observed {
+            format!(
+                "Build cache is relocatable across distinct workspace paths ({} output(s) byte-identical, FROM-CACHE observed).",
+                cmp.diffs.len()
+            )
+        } else {
+            format!(
+                "Outputs match clean build ({} output(s) byte-identical), but no FROM-CACHE hit was observed in dirB.",
+                cmp.diffs.len()
+            )
+        }
+    } else {
+        format!(
+            "Build cache is NOT relocatable: {mismatched} of {} output(s) differed between cached dirB and clean dirB_clean (embedded_absolute_path={}).",
+            cmp.diffs.len(),
+            cmp.embedded_absolute_path
+        )
+    };
+
+    Ok(VerifyCacheReport {
+        relocatable,
+        from_cache_observed,
+        embedded_absolute_path: cmp.embedded_absolute_path,
+        cache_dir: cache_dir.to_string_lossy().into_owned(),
+        dir_a: dir_a.to_string_lossy().into_owned(),
+        dir_b: dir_b.to_string_lossy().into_owned(),
+        dir_b_clean: dir_b_clean.to_string_lossy().into_owned(),
+        runs,
+        diffs: cmp.diffs,
+        categories: cmp.categories,
+        remediations: cmp.remediations,
+        failure_detail: None,
+        summary,
+    })
+}
+
+/// Audit build output relocatability across two distinct path lengths using the real `gradlew`.
+pub fn audit_relocatability(cfg: &AuditRelocatabilityConfig) -> Result<AuditRelocatabilityReport> {
+    audit_relocatability_with_runner(cfg, run_gradlew_command)
+}
+
+/// Audit build output relocatability across `a` vs `b-relocatability-longer-path` using a runner.
+pub fn audit_relocatability_with_runner<F>(
+    cfg: &AuditRelocatabilityConfig,
+    mut runner: F,
+) -> Result<AuditRelocatabilityReport>
+where
+    F: FnMut(&GradleInvocation) -> Result<GradleInvocationOutput>,
+{
+    validate_tasks(&cfg.tasks)?;
+    if !cfg.project_dir.is_dir() {
+        bail!(
+            "project_dir '{}' is not a directory",
+            cfg.project_dir.display()
+        );
+    }
+
+    let temp = TempDirGuard::new("audit-reloc")?;
+    let dir_a = temp.path().join("a");
+    let dir_b = temp.path().join("b-relocatability-longer-path");
+
+    copy_project_for_build(&cfg.project_dir, &dir_a)?;
+    copy_project_for_build(&cfg.project_dir, &dir_b)?;
+
+    let mut args = cfg.tasks.clone();
+    args.extend([
+        "--no-build-cache".to_string(),
+        "--rerun-tasks".to_string(),
+        "--no-daemon".to_string(),
+        "--max-workers=2".to_string(),
+    ]);
+    args.extend(cfg.gradle_args.iter().cloned());
+
+    let out_a = runner(&GradleInvocation {
+        work_dir: dir_a.clone(),
+        args: args.clone(),
+    })?;
+    if out_a.exit_code != 0 {
+        bail!(
+            "audit build in '{}' failed with exit code {}: {}",
+            dir_a.display(),
+            out_a.exit_code,
+            excerpt(&out_a.stdout, &out_a.stderr)
+        );
+    }
+
+    let out_b = runner(&GradleInvocation {
+        work_dir: dir_b.clone(),
+        args,
+    })?;
+    if out_b.exit_code != 0 {
+        bail!(
+            "audit build in '{}' failed with exit code {}: {}",
+            dir_b.display(),
+            out_b.exit_code,
+            excerpt(&out_b.stdout, &out_b.stderr)
+        );
+    }
+
+    let cmp = compare_build_outputs(&dir_a, &dir_b, &cfg.output_paths, cfg.max_diff_entries)?;
+    let mismatched = cmp.diffs.iter().filter(|d| !d.identical).count();
+    let summary = if cmp.all_identical {
+        format!(
+            "Dual-path relocatability audit passed ({} output(s) identical across short and long paths).",
+            cmp.diffs.len()
+        )
+    } else {
+        format!(
+            "Dual-path relocatability audit found {mismatched} differing output(s) out of {} (embedded_absolute_path={}).",
+            cmp.diffs.len(),
+            cmp.embedded_absolute_path
+        )
+    };
+
+    Ok(AuditRelocatabilityReport {
+        relocatable: cmp.all_identical,
+        embedded_absolute_path: cmp.embedded_absolute_path,
+        dir_a: dir_a.to_string_lossy().into_owned(),
+        dir_b: dir_b.to_string_lossy().into_owned(),
+        exit_code_a: out_a.exit_code,
+        exit_code_b: out_b.exit_code,
+        diffs: cmp.diffs,
+        categories: cmp.categories,
+        remediations: cmp.remediations,
+        summary,
+    })
+}
+
+fn excerpt(stdout: &str, stderr: &str) -> String {
+    let raw = if stderr.trim().is_empty() {
+        stdout
+    } else {
+        stderr
+    };
+    let lines: Vec<&str> = raw.lines().collect();
+    let start = lines.len().saturating_sub(20);
+    lines[start..].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create_sample_project(root: &Path) {
+        fs::create_dir_all(root.join("src/main/java")).unwrap();
+        fs::create_dir_all(root.join("build/stale")).unwrap();
+        fs::create_dir_all(root.join(".git/objects")).unwrap();
+        fs::create_dir_all(root.join(".gradle/8.0")).unwrap();
+        fs::create_dir_all(root.join(".rewind/runs")).unwrap();
+        fs::create_dir_all(root.join("target/debug")).unwrap();
+
+        fs::write(root.join("settings.gradle"), "rootProject.name = 'demo'\n").unwrap();
+        fs::write(root.join("build.gradle"), "// demo\n").unwrap();
+        fs::write(root.join("src/main/java/App.java"), "class App {}\n").unwrap();
+        fs::write(root.join("build/stale/old.jar"), "old").unwrap();
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(root.join(".gradle/8.0/lock"), "lock").unwrap();
+        fs::write(root.join(".rewind/runs/r1.json"), "{}").unwrap();
+        fs::write(root.join("target/debug/bin"), "bin").unwrap();
+
+        let gradlew = root.join("gradlew");
+        fs::write(&gradlew, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&gradlew).unwrap().permissions();
+            perms.set_mode(0o644);
+            fs::set_permissions(&gradlew, perms).unwrap();
+        }
+    }
+
+    #[test]
+    fn copy_project_skips_build_artifacts_and_preserves_gradlew_exec_bit() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        create_sample_project(src.path());
+
+        copy_project_for_build(src.path(), dst.path()).unwrap();
+
+        assert!(dst.path().join("settings.gradle").is_file());
+        assert!(dst.path().join("src/main/java/App.java").is_file());
+        assert!(dst.path().join("gradlew").is_file());
+        assert!(!dst.path().join(".git").exists());
+        assert!(!dst.path().join(".gradle").exists());
+        assert!(!dst.path().join("build").exists());
+        assert!(!dst.path().join("target").exists());
+        assert!(!dst.path().join(".rewind").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dst.path().join("gradlew"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_ne!(mode & 0o100, 0, "gradlew must be executable after copy");
+        }
+    }
+
+    fn extract_init_cache_dir(args: &[String]) -> PathBuf {
+        let idx = args.iter().position(|a| a == "--init-script").unwrap();
+        let script = fs::read_to_string(&args[idx + 1]).unwrap();
+        let start = script.find("new File(\"").unwrap() + "new File(\"".len();
+        let end = script[start..].find("\")").unwrap() + start;
+        PathBuf::from(&script[start..end])
+    }
+
+    #[test]
+    fn verify_build_cache_passes_when_relocatable_and_from_cache_observed() {
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+
+        let cfg = VerifyCacheConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec!["jar".to_string()],
+            output_paths: vec!["build/libs/app.jar".to_string()],
+            gradle_args: Vec::new(),
+            max_diff_entries: 32,
+        };
+
+        let valid_empty_zip: &[u8] = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+        let report = verify_build_cache_with_runner(&cfg, |inv| {
+            assert!(inv.args.contains(&"--no-daemon".to_string()));
+            assert!(inv.args.contains(&"--max-workers=2".to_string()));
+
+            let out_jar = inv.work_dir.join("build/libs/app.jar");
+            fs::create_dir_all(out_jar.parent().unwrap())?;
+
+            if inv.args.contains(&"--build-cache".to_string()) {
+                let cache_dir = extract_init_cache_dir(&inv.args);
+                let cached = cache_dir.join("jar-entry.bin");
+                if inv.args.contains(&"--rerun-tasks".to_string()) {
+                    fs::write(&cached, valid_empty_zip)?;
+                    fs::write(&out_jar, valid_empty_zip)?;
+                    return Ok(GradleInvocationOutput {
+                        exit_code: 0,
+                        stdout: "> Task :jar\nBUILD SUCCESSFUL\n".to_string(),
+                        stderr: String::new(),
+                    });
+                } else {
+                    let bytes = fs::read(&cached)?;
+                    fs::write(&out_jar, bytes)?;
+                    return Ok(GradleInvocationOutput {
+                        exit_code: 0,
+                        stdout: "> Task :jar FROM-CACHE\nBUILD SUCCESSFUL\n".to_string(),
+                        stderr: String::new(),
+                    });
+                }
+            }
+
+            // Run 3: clean --no-build-cache --rerun-tasks
+            assert!(inv.args.contains(&"--no-build-cache".to_string()));
+            assert!(inv.args.contains(&"--rerun-tasks".to_string()));
+            fs::write(&out_jar, valid_empty_zip)?;
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :jar\nBUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+
+        assert!(report.relocatable);
+        assert!(report.from_cache_observed);
+        assert!(!report.embedded_absolute_path);
+        assert_eq!(report.runs.len(), 3);
+        assert!(report.dir_b.len() > report.dir_a.len());
+    }
+
+    #[test]
+    fn verify_build_cache_detects_embedded_absolute_path_leak_from_cache() {
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+
+        let cfg = VerifyCacheConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec!["generateMetadata".to_string()],
+            output_paths: Vec::new(),
+            gradle_args: Vec::new(),
+            max_diff_entries: 32,
+        };
+
+        let report = verify_build_cache_with_runner(&cfg, |inv| {
+            let out_file = inv.work_dir.join("build/generated/meta.txt");
+            fs::create_dir_all(out_file.parent().unwrap())?;
+
+            if inv.args.contains(&"--build-cache".to_string()) {
+                let cache_dir = extract_init_cache_dir(&inv.args);
+                let cached = cache_dir.join("meta.txt");
+                if inv.args.contains(&"--rerun-tasks".to_string()) {
+                    let payload = format!("workspace={}\n", inv.work_dir.display());
+                    fs::write(&cached, &payload)?;
+                    fs::write(&out_file, &payload)?;
+                    return Ok(GradleInvocationOutput {
+                        exit_code: 0,
+                        stdout: "> Task :generateMetadata\n".to_string(),
+                        stderr: String::new(),
+                    });
+                } else {
+                    let bytes = fs::read(&cached)?;
+                    fs::write(&out_file, bytes)?;
+                    return Ok(GradleInvocationOutput {
+                        exit_code: 0,
+                        stdout: "> Task :generateMetadata FROM-CACHE\n".to_string(),
+                        stderr: String::new(),
+                    });
+                }
+            }
+
+            let payload = format!("workspace={}\n", inv.work_dir.display());
+            fs::write(&out_file, payload)?;
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "> Task :generateMetadata\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+
+        assert!(!report.relocatable);
+        assert!(report.from_cache_observed);
+        assert!(report.embedded_absolute_path);
+        assert!(report
+            .categories
+            .contains(&DiffCategory::EmbeddedAbsolutePath));
+    }
+
+    #[test]
+    fn audit_relocatability_detects_path_length_leak_and_passes_when_clean() {
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+
+        let cfg = AuditRelocatabilityConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec!["build".to_string()],
+            output_paths: Vec::new(),
+            gradle_args: Vec::new(),
+            max_diff_entries: 32,
+        };
+
+        let bad_report = audit_relocatability_with_runner(&cfg, |inv| {
+            assert!(inv.args.contains(&"--no-build-cache".to_string()));
+            assert!(inv.args.contains(&"--rerun-tasks".to_string()));
+            assert!(inv.args.contains(&"--no-daemon".to_string()));
+            assert!(inv.args.contains(&"--max-workers=2".to_string()));
+
+            let out = inv.work_dir.join("build/info.properties");
+            fs::create_dir_all(out.parent().unwrap())?;
+            fs::write(&out, format!("root={}\n", inv.work_dir.display()))?;
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "OK\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+
+        assert!(!bad_report.relocatable);
+        assert!(bad_report.embedded_absolute_path);
+        assert!(bad_report.dir_b.ends_with("b-relocatability-longer-path"));
+        assert!(bad_report.dir_a.ends_with("/a") || bad_report.dir_a.ends_with("\\a"));
+
+        let good_report = audit_relocatability_with_runner(&cfg, |inv| {
+            let out = inv.work_dir.join("build/info.properties");
+            fs::create_dir_all(out.parent().unwrap())?;
+            fs::write(&out, "root=.\n")?;
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "OK\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+
+        assert!(good_report.relocatable);
+        assert!(!good_report.embedded_absolute_path);
+    }
+}

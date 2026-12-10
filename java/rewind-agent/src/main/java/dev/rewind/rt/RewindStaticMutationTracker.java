@@ -1,0 +1,577 @@
+package dev.rewind.rt;
+
+import java.lang.ref.WeakReference;
+import java.lang.reflect.Array;
+import java.lang.reflect.Field;
+import java.lang.reflect.InaccessibleObjectException;
+import java.lang.reflect.Modifier;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * Single-pass snapshot and diff tracker for mutable non-final, non-synthetic {@code static}
+ * fields on loaded user-package classes.
+ */
+public final class RewindStaticMutationTracker {
+
+    private static final int MAX_DEPTH = 4;
+    private static final int MAX_COLLECTION_ELEMENTS = 4096;
+    private static final int MAX_STRING_INLINE = 128;
+    private static final int MAX_DISPLAY_STRING = 48;
+
+    private static final ConcurrentHashMap<String, ClassReg> REGISTRY = new ConcurrentHashMap<>();
+    private static final Set<String> PENDING_CLINIT = ConcurrentHashMap.newKeySet();
+
+    private RewindStaticMutationTracker() {
+    }
+
+    /**
+     * Registers a user class for static-field mutation tracking.
+     *
+     * @param internalName JVM internal name (e.g. {@code com/example/Foo}) or binary name
+     * @param loader       the defining classloader (may be {@code null} for bootstrap)
+     * @param hasClinit    whether the class declares a {@code <clinit>} method
+     */
+    public static void registerUserClass(String internalName, ClassLoader loader, boolean hasClinit) {
+        if (internalName == null || internalName.isEmpty()) {
+            return;
+        }
+        String norm = normalizeInternalName(internalName);
+        boolean alreadyClinitDone = !hasClinit || PENDING_CLINIT.remove(norm);
+        REGISTRY.compute(norm, (k, existing) -> {
+            if (existing != null && sameLoader(existing, loader)) {
+                if (alreadyClinitDone) {
+                    existing.clinitDone = true;
+                }
+                return existing;
+            }
+            ClassReg reg = new ClassReg(norm, loader, hasClinit);
+            if (alreadyClinitDone) {
+                reg.clinitDone = true;
+            }
+            return reg;
+        });
+    }
+
+    /**
+     * Marks a class as having completed {@code <clinit>} so {@link #captureSnapshot()} will
+     * never trigger class initialization prematurely.
+     */
+    public static void markClinitDone(String internalName) {
+        if (internalName == null || internalName.isEmpty()) {
+            return;
+        }
+        String norm = normalizeInternalName(internalName);
+        ClassReg reg = REGISTRY.get(norm);
+        if (reg != null) {
+            reg.clinitDone = true;
+        } else {
+            PENDING_CLINIT.add(norm);
+        }
+    }
+
+    /**
+     * Captures a single-pass snapshot of all currently initialized user classes' mutable
+     * static fields.
+     */
+    public static Snapshot captureSnapshot() {
+        Snapshot snap = new Snapshot();
+        for (ClassReg reg : REGISTRY.values()) {
+            if (reg.hasClinit && !reg.clinitDone) {
+                continue;
+            }
+            captureClassInto(snap, reg);
+        }
+        return snap;
+    }
+
+    /**
+     * Lazily records the initial post-{@code <clinit>} static-field state of a newly
+     * initialized class into {@code baseline} if not already present, ensuring {@code <clinit>}
+     * initialization itself never produces false positives.
+     */
+    public static void ensurePostClinitBaseline(Snapshot baseline, String internalName) {
+        if (baseline == null || internalName == null || internalName.isEmpty()) {
+            return;
+        }
+        String norm = normalizeInternalName(internalName);
+        ClassReg reg = REGISTRY.get(norm);
+        if (reg == null || (reg.hasClinit && !reg.clinitDone)) {
+            return;
+        }
+        synchronized (baseline) {
+            if (baseline.initializedClasses.contains(norm)) {
+                return;
+            }
+            captureClassInto(baseline, reg);
+        }
+    }
+
+    /**
+     * Compares {@code before} and {@code after} snapshots for fields present in both (including
+     * post-{@code <clinit>} baselines added via {@link #ensurePostClinitBaseline}), returning
+     * formatted strings {@code "PolluterTest -> ClassName.fieldName (before -> after)"}.
+     */
+    public static List<String> diff(Snapshot before, Snapshot after, String polluterTest) {
+        if (before == null || after == null || before == after) {
+            return Collections.emptyList();
+        }
+        String polluter = polluterTest != null ? polluterTest : "<unknown>";
+
+        Map<String, FieldValue> beforeEntries;
+        Map<String, FieldValue> afterEntries;
+        synchronized (before) {
+            beforeEntries = new TreeMap<>(before.entries);
+        }
+        synchronized (after) {
+            afterEntries = new TreeMap<>(after.entries);
+        }
+
+        List<String> diffs = new ArrayList<>();
+        for (Map.Entry<String, FieldValue> e : beforeEntries.entrySet()) {
+            String key = e.getKey();
+            FieldValue afterVal = afterEntries.get(key);
+            if (afterVal == null) {
+                continue;
+            }
+            FieldValue beforeVal = e.getValue();
+            if (!beforeVal.fingerprint.equals(afterVal.fingerprint)) {
+                diffs.add(polluter + " -> " + key + " (" + beforeVal.display + " -> " + afterVal.display + ")");
+            }
+        }
+        return diffs;
+    }
+
+    /**
+     * Clears registered class tracking (for test isolation).
+     */
+    public static void clearRegistry() {
+        REGISTRY.clear();
+        PENDING_CLINIT.clear();
+    }
+
+    private static void captureClassInto(Snapshot snap, ClassReg reg) {
+        Class<?> cls = resolveClass(reg);
+        if (cls == null) {
+            return;
+        }
+        Field[] fields;
+        try {
+            fields = cls.getDeclaredFields();
+        } catch (Throwable ignored) {
+            return;
+        }
+        synchronized (snap) {
+            snap.initializedClasses.add(reg.internalName);
+            for (Field field : fields) {
+                if (isIgnoredField(field)) {
+                    continue;
+                }
+                FieldValue fv = readStaticField(field);
+                if (fv != null) {
+                    snap.entries.put(reg.binaryName + "." + field.getName(), fv);
+                }
+            }
+        }
+    }
+
+    private static Class<?> resolveClass(ClassReg reg) {
+        WeakReference<Class<?>> cachedRef = reg.resolvedClassRef;
+        Class<?> cached = cachedRef != null ? cachedRef.get() : null;
+        if (cached != null) {
+            return cached;
+        }
+        ClassLoader cl = reg.bootstrapLoader ? null : reg.loaderRef.get();
+        if (!reg.bootstrapLoader && cl == null) {
+            return null;
+        }
+        try {
+            Class<?> cls = Class.forName(reg.binaryName, false, cl);
+            reg.resolvedClassRef = new WeakReference<>(cls);
+            return cls;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static boolean isIgnoredField(Field field) {
+        int mods = field.getModifiers();
+        if (!Modifier.isStatic(mods) || Modifier.isFinal(mods) || field.isSynthetic()) {
+            return true;
+        }
+        String name = field.getName();
+        return "$jacocoData".equals(name)
+                || "serialVersionUID".equals(name)
+                || "$VALUES".equals(name)
+                || "ENUM$VALUES".equals(name);
+    }
+
+    private static FieldValue readStaticField(Field field) {
+        try {
+            field.setAccessible(true);
+            Object val = field.get(null);
+            IdentityHashMap<Object, Boolean> seen = new IdentityHashMap<>();
+            return describeValue(val, seen, 0);
+        } catch (InaccessibleObjectException | SecurityException ignored) {
+            return null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static FieldValue describeValue(Object val, IdentityHashMap<Object, Boolean> seen, int depth) {
+        if (val == null) {
+            return new FieldValue("null", "null");
+        }
+        if (val instanceof Boolean || val instanceof Byte || val instanceof Short || val instanceof Integer) {
+            String s = String.valueOf(val);
+            return new FieldValue(val.getClass().getSimpleName() + ":" + s, s);
+        }
+        if (val instanceof Long) {
+            String s = String.valueOf(val);
+            return new FieldValue("Long:" + s, s + "L");
+        }
+        if (val instanceof Character) {
+            char c = (Character) val;
+            return new FieldValue("Character:" + (int) c, "'" + c + "'");
+        }
+        if (val instanceof Float) {
+            float f = (Float) val;
+            int bits = Float.floatToIntBits(f);
+            String disp = Float.isNaN(f) ? "NaN" : String.valueOf(f);
+            return new FieldValue("Float:" + bits, disp);
+        }
+        if (val instanceof Double) {
+            double d = (Double) val;
+            long bits = Double.doubleToLongBits(d);
+            String disp = Double.isNaN(d) ? "NaN" : String.valueOf(d);
+            return new FieldValue("Double:" + bits, disp);
+        }
+        if (val instanceof String) {
+            String s = (String) val;
+            String fp = s.length() <= MAX_STRING_INLINE
+                    ? "String:" + s.length() + ":" + s
+                    : "String:" + s.length() + ":" + sha256Hex(s);
+            String disp = "\"" + truncate(s, MAX_DISPLAY_STRING) + "\"";
+            return new FieldValue(fp, disp);
+        }
+        if (val instanceof Enum<?>) {
+            Enum<?> e = (Enum<?>) val;
+            String fp = "Enum:" + e.getClass().getName() + "#" + e.name() + "#" + e.ordinal();
+            String disp = simpleClassName(e.getClass()) + "." + e.name();
+            return new FieldValue(fp, disp);
+        }
+
+        String idHex = Integer.toHexString(System.identityHashCode(val));
+        if (val instanceof AtomicInteger) {
+            int v = ((AtomicInteger) val).get();
+            return new FieldValue("AtomicInteger@" + idHex + ":" + v, "AtomicInteger(" + v + ")");
+        }
+        if (val instanceof AtomicLong) {
+            long v = ((AtomicLong) val).get();
+            return new FieldValue("AtomicLong@" + idHex + ":" + v, "AtomicLong(" + v + ")");
+        }
+        if (val instanceof AtomicBoolean) {
+            boolean v = ((AtomicBoolean) val).get();
+            return new FieldValue("AtomicBoolean@" + idHex + ":" + v, "AtomicBoolean(" + v + ")");
+        }
+        if (val instanceof AtomicReference<?>) {
+            if (depth >= MAX_DEPTH || seen.containsKey(val)) {
+                return new FieldValue("AtomicReference@" + idHex + ":<cycle>", "AtomicReference@" + idHex);
+            }
+            seen.put(val, Boolean.TRUE);
+            try {
+                FieldValue inner = describeValue(((AtomicReference<?>) val).get(), seen, depth + 1);
+                return new FieldValue(
+                        "AtomicReference@" + idHex + ":" + inner.fingerprint,
+                        "AtomicReference(" + inner.display + ")"
+                );
+            } finally {
+                seen.remove(val);
+            }
+        }
+
+        if (depth >= MAX_DEPTH) {
+            return new FieldValue(
+                    "obj:" + val.getClass().getName() + "@" + idHex,
+                    simpleClassName(val.getClass()) + "@" + idHex
+            );
+        }
+
+        if (val instanceof Collection<?>) {
+            return describeCollection((Collection<?>) val, idHex, seen, depth);
+        }
+        if (val instanceof Map<?, ?>) {
+            return describeMap((Map<?, ?>) val, idHex, seen, depth);
+        }
+        if (val.getClass().isArray()) {
+            return describeArray(val, idHex, seen, depth);
+        }
+
+        return new FieldValue(
+                "obj:" + val.getClass().getName() + "@" + idHex,
+                simpleClassName(val.getClass()) + "@" + idHex
+        );
+    }
+
+    private static FieldValue describeCollection(
+            Collection<?> col,
+            String idHex,
+            IdentityHashMap<Object, Boolean> seen,
+            int depth
+    ) {
+        String clsName = col.getClass().getName();
+        String simple = simpleClassName(col.getClass());
+        if (seen.containsKey(col)) {
+            return new FieldValue("cycle:" + clsName + "@" + idHex, simple + "@<cycle>");
+        }
+        seen.put(col, Boolean.TRUE);
+        try {
+            int size = col.size();
+            List<String> elemFps = new ArrayList<>(Math.min(size, MAX_COLLECTION_ELEMENTS));
+            int count = 0;
+            for (Object elem : col) {
+                if (count >= MAX_COLLECTION_ELEMENTS) {
+                    break;
+                }
+                elemFps.add(describeValue(elem, seen, depth + 1).fingerprint);
+                count++;
+            }
+            if (col instanceof Set<?>) {
+                Collections.sort(elemFps);
+            }
+            String digest = sha256OfList(elemFps, size);
+            String shortHash = digest.substring(0, 8);
+            String fp = "Collection:" + clsName + "@" + idHex + ":size=" + size + ":" + digest;
+            String disp = simple + "(size=" + size + ",#" + shortHash + ")";
+            return new FieldValue(fp, disp);
+        } catch (Throwable t) {
+            return new FieldValue("Collection:" + clsName + "@" + idHex + ":err", simple + "@" + idHex);
+        } finally {
+            seen.remove(col);
+        }
+    }
+
+    private static FieldValue describeMap(
+            Map<?, ?> map,
+            String idHex,
+            IdentityHashMap<Object, Boolean> seen,
+            int depth
+    ) {
+        String clsName = map.getClass().getName();
+        String simple = simpleClassName(map.getClass());
+        if (seen.containsKey(map)) {
+            return new FieldValue("cycle:" + clsName + "@" + idHex, simple + "@<cycle>");
+        }
+        seen.put(map, Boolean.TRUE);
+        try {
+            int size = map.size();
+            List<String> entryFps = new ArrayList<>(Math.min(size, MAX_COLLECTION_ELEMENTS));
+            int count = 0;
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                if (count >= MAX_COLLECTION_ELEMENTS) {
+                    break;
+                }
+                String kFp = describeValue(entry.getKey(), seen, depth + 1).fingerprint;
+                String vFp = describeValue(entry.getValue(), seen, depth + 1).fingerprint;
+                entryFps.add(kFp + "=>" + vFp);
+                count++;
+            }
+            Collections.sort(entryFps);
+            String digest = sha256OfList(entryFps, size);
+            String shortHash = digest.substring(0, 8);
+            String fp = "Map:" + clsName + "@" + idHex + ":size=" + size + ":" + digest;
+            String disp = simple + "(size=" + size + ",#" + shortHash + ")";
+            return new FieldValue(fp, disp);
+        } catch (Throwable t) {
+            return new FieldValue("Map:" + clsName + "@" + idHex + ":err", simple + "@" + idHex);
+        } finally {
+            seen.remove(map);
+        }
+    }
+
+    private static FieldValue describeArray(
+            Object arr,
+            String idHex,
+            IdentityHashMap<Object, Boolean> seen,
+            int depth
+    ) {
+        Class<?> cls = arr.getClass();
+        String clsName = cls.getName();
+        String compSimple = simpleClassName(cls.getComponentType());
+        if (seen.containsKey(arr)) {
+            return new FieldValue("cycle:" + clsName + "@" + idHex, compSimple + "[]@<cycle>");
+        }
+        seen.put(arr, Boolean.TRUE);
+        try {
+            int len = Array.getLength(arr);
+            int limit = Math.min(len, MAX_COLLECTION_ELEMENTS);
+            List<String> itemFps = new ArrayList<>(limit);
+            if (arr instanceof boolean[]) {
+                boolean[] a = (boolean[]) arr;
+                for (int i = 0; i < limit; i++) {
+                    itemFps.add(Boolean.toString(a[i]));
+                }
+            } else if (arr instanceof byte[]) {
+                byte[] a = (byte[]) arr;
+                for (int i = 0; i < limit; i++) {
+                    itemFps.add(Byte.toString(a[i]));
+                }
+            } else if (arr instanceof short[]) {
+                short[] a = (short[]) arr;
+                for (int i = 0; i < limit; i++) {
+                    itemFps.add(Short.toString(a[i]));
+                }
+            } else if (arr instanceof char[]) {
+                char[] a = (char[]) arr;
+                for (int i = 0; i < limit; i++) {
+                    itemFps.add(Integer.toString(a[i]));
+                }
+            } else if (arr instanceof int[]) {
+                int[] a = (int[]) arr;
+                for (int i = 0; i < limit; i++) {
+                    itemFps.add(Integer.toString(a[i]));
+                }
+            } else if (arr instanceof long[]) {
+                long[] a = (long[]) arr;
+                for (int i = 0; i < limit; i++) {
+                    itemFps.add(Long.toString(a[i]));
+                }
+            } else if (arr instanceof float[]) {
+                float[] a = (float[]) arr;
+                for (int i = 0; i < limit; i++) {
+                    itemFps.add(Integer.toString(Float.floatToIntBits(a[i])));
+                }
+            } else if (arr instanceof double[]) {
+                double[] a = (double[]) arr;
+                for (int i = 0; i < limit; i++) {
+                    itemFps.add(Long.toString(Double.doubleToLongBits(a[i])));
+                }
+            } else {
+                Object[] a = (Object[]) arr;
+                for (int i = 0; i < limit; i++) {
+                    itemFps.add(describeValue(a[i], seen, depth + 1).fingerprint);
+                }
+            }
+            String digest = sha256OfList(itemFps, len);
+            String shortHash = digest.substring(0, 8);
+            String fp = "Array:" + clsName + "@" + idHex + ":len=" + len + ":" + digest;
+            String disp = compSimple + "[" + len + "]#" + shortHash;
+            return new FieldValue(fp, disp);
+        } finally {
+            seen.remove(arr);
+        }
+    }
+
+    private static String sha256OfList(List<String> items, int totalSize) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            md.update(Integer.toString(totalSize).getBytes(StandardCharsets.UTF_8));
+            md.update((byte) '|');
+            for (String item : items) {
+                byte[] bytes = item.getBytes(StandardCharsets.UTF_8);
+                md.update(Integer.toString(bytes.length).getBytes(StandardCharsets.UTF_8));
+                md.update((byte) ':');
+                md.update(bytes);
+            }
+            return EventLog.toLowerHex(md.digest());
+        } catch (NoSuchAlgorithmException e) {
+            return Integer.toHexString(items.hashCode());
+        }
+    }
+
+    private static String sha256Hex(String s) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            return EventLog.toLowerHex(md.digest(s.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) {
+            return Integer.toHexString(s.hashCode());
+        }
+    }
+
+    private static String truncate(String s, int maxLen) {
+        if (s.length() <= maxLen) {
+            return s;
+        }
+        return s.substring(0, maxLen) + "...";
+    }
+
+    private static String simpleClassName(Class<?> cls) {
+        if (cls == null) {
+            return "Object";
+        }
+        String simple = cls.getSimpleName();
+        if (!simple.isEmpty()) {
+            return simple;
+        }
+        String name = cls.getName();
+        int dot = name.lastIndexOf('.');
+        return dot >= 0 ? name.substring(dot + 1) : name;
+    }
+
+    private static String normalizeInternalName(String name) {
+        return name.replace('.', '/');
+    }
+
+    private static boolean sameLoader(ClassReg reg, ClassLoader loader) {
+        if (reg.bootstrapLoader) {
+            return loader == null;
+        }
+        return loader != null && reg.loaderRef.get() == loader;
+    }
+
+    /**
+     * Immutable-to-callers snapshot of static field values at a point in time.
+     */
+    public static final class Snapshot {
+        final Set<String> initializedClasses = new HashSet<>();
+        final Map<String, FieldValue> entries = new TreeMap<>();
+
+        Snapshot() {
+        }
+    }
+
+    private static final class FieldValue {
+        final String fingerprint;
+        final String display;
+
+        FieldValue(String fingerprint, String display) {
+            this.fingerprint = fingerprint;
+            this.display = display;
+        }
+    }
+
+    private static final class ClassReg {
+        final String internalName;
+        final String binaryName;
+        final boolean bootstrapLoader;
+        final WeakReference<ClassLoader> loaderRef;
+        final boolean hasClinit;
+        volatile boolean clinitDone;
+        volatile WeakReference<Class<?>> resolvedClassRef;
+
+        ClassReg(String internalName, ClassLoader loader, boolean hasClinit) {
+            this.internalName = internalName;
+            this.binaryName = internalName.replace('/', '.');
+            this.bootstrapLoader = loader == null;
+            this.loaderRef = loader == null ? null : new WeakReference<>(loader);
+            this.hasClinit = hasClinit;
+            this.clinitDone = !hasClinit;
+        }
+    }
+}

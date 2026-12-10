@@ -1,0 +1,872 @@
+//! Bounded-preemption exhaustive schedule exploration via BFS trace-forking.
+
+use crate::prng::derive_seed;
+use crate::runner::{execute_single_run, RunMode, RunRequest, WorkerAdapter};
+use crate::schedule::{DecisionKind, Schedule};
+use crate::schema::{CanonicalEvent, EventKind, RunRecord, StrategyKind};
+use crate::store::RunStore;
+use anyhow::Result;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, VecDeque};
+use std::path::PathBuf;
+
+const PROBE_STRATEGIES: &[StrategyKind] = &[
+    StrategyKind::Starve,
+    StrategyKind::Wakeup,
+    StrategyKind::Conflict,
+    StrategyKind::Pct,
+];
+
+/// Configuration for bounded-preemption exhaustive schedule search.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExhaustiveConfig {
+    pub max_preemptions: u32,
+    pub max_runs: usize,
+    pub keep_passing: usize,
+    pub jobs: Option<usize>,
+    pub branch_probe_seeds: u64,
+}
+
+impl Default for ExhaustiveConfig {
+    fn default() -> Self {
+        Self {
+            max_preemptions: 2,
+            max_runs: 256,
+            keep_passing: 1,
+            jobs: None,
+            branch_probe_seeds: 4,
+        }
+    }
+}
+
+/// Summary of an exhaustive bounded-preemption search.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExhaustiveReport {
+    pub max_preemptions: u32,
+    pub explored: usize,
+    pub pruned_equivalent: usize,
+    pub pruned_preemption_bound: usize,
+    pub exhaustive_proven: bool,
+    pub budget_exhausted: bool,
+    pub passed: usize,
+    pub failed: usize,
+    pub records: Vec<RunRecord>,
+    pub retained_passing: Vec<RunRecord>,
+    pub failed_runs: Vec<RunRecord>,
+}
+
+/// Count non-exit/non-blocking context switches across threads.
+///
+/// Inspects consecutive thread-execution `events` (ignoring `RunStart`, `RunEnd`, and
+/// empty-`tid` meta events) and counts transitions where `tid` changes and the previous
+/// event is not `ThreadEnd`, `SyncBlock`, `Sleep`, or `Timeout`. Falls back to `schedule`
+/// steps when fewer than two thread-execution events are available.
+pub fn count_preemptions(events: &[CanonicalEvent], schedule: Option<&Schedule>) -> u32 {
+    let exec_events: Vec<&CanonicalEvent> = events
+        .iter()
+        .filter(|ev| {
+            !ev.tid.is_empty() && !matches!(ev.kind, EventKind::RunStart | EventKind::RunEnd)
+        })
+        .collect();
+
+    if exec_events.len() >= 2 {
+        let mut count = 0u32;
+        for w in exec_events.windows(2) {
+            let prev = w[0];
+            let curr = w[1];
+            if prev.tid != curr.tid
+                && !matches!(
+                    prev.kind,
+                    EventKind::ThreadEnd
+                        | EventKind::SyncBlock
+                        | EventKind::Sleep
+                        | EventKind::Timeout
+                )
+            {
+                count = count.saturating_add(1);
+            }
+        }
+        return count;
+    }
+
+    if let Some(sched) = schedule {
+        if sched.steps.len() >= 2 {
+            let mut count = 0u32;
+            for w in sched.steps.windows(2) {
+                if w[0].thread_id != w[1].thread_id && w[0].kind != DecisionKind::ThreadExit {
+                    count = count.saturating_add(1);
+                }
+            }
+            return count;
+        }
+    }
+
+    0
+}
+
+fn count_preemptions_up_to(events: &[CanonicalEvent], max_step: u64) -> u32 {
+    let prefix: Vec<CanonicalEvent> = events
+        .iter()
+        .filter(|ev| ev.step <= max_step)
+        .cloned()
+        .collect();
+    count_preemptions(&prefix, None)
+}
+
+fn prefix_hash(events: &[CanonicalEvent], max_step: u64) -> String {
+    let mut hasher = Sha256::new();
+    for ev in events.iter().filter(|ev| ev.step >= 1 && ev.step <= max_step) {
+        hasher.update(ev.step.to_le_bytes());
+        hasher.update(b"\0");
+        hasher.update(ev.tid.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(ev.kind.to_string().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(ev.op.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(ev.loc.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(ev.res.as_bytes());
+        hasher.update(b"\n");
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn next_tid_after(events: &[CanonicalEvent], fork_step: u64) -> String {
+    events
+        .iter()
+        .find(|ev| {
+            ev.step > fork_step
+                && !ev.tid.is_empty()
+                && !matches!(ev.kind, EventKind::RunStart | EventKind::RunEnd)
+        })
+        .map(|ev| ev.tid.clone())
+        .unwrap_or_default()
+}
+
+/// Identify candidate concurrent decision steps (`step >= 1`) where `>= 2` threads are active
+/// or adjacent thread switches / sync / memory events occur.
+fn candidate_decision_steps(events: &[CanonicalEvent]) -> Vec<u64> {
+    let mut active: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_tids: BTreeSet<&str> = BTreeSet::new();
+    let mut prev_tid: Option<&str> = None;
+    let mut steps = BTreeSet::new();
+
+    for ev in events {
+        if matches!(ev.kind, EventKind::RunStart | EventKind::RunEnd) {
+            continue;
+        }
+        if !ev.tid.is_empty() {
+            seen_tids.insert(ev.tid.as_str());
+            if ev.kind != EventKind::ThreadEnd {
+                active.insert(ev.tid.as_str());
+            }
+        }
+        if ev.kind == EventKind::ThreadCreate && !ev.res.is_empty() {
+            active.insert(ev.res.as_str());
+            seen_tids.insert(ev.res.as_str());
+        }
+
+        let switched = prev_tid.is_some_and(|p| !ev.tid.is_empty() && p != ev.tid.as_str());
+        let is_sync_or_mem = matches!(
+            ev.kind,
+            EventKind::MemRead
+                | EventKind::MemWrite
+                | EventKind::SyncTry
+                | EventKind::SyncAcquire
+                | EventKind::SyncBlock
+                | EventKind::SyncRelease
+                | EventKind::Sleep
+                | EventKind::Timeout
+        );
+
+        if ev.step >= 1
+            && (active.len() >= 2 || switched || (seen_tids.len() >= 2 && is_sync_or_mem))
+        {
+            steps.insert(ev.step);
+        }
+
+        if ev.kind == EventKind::ThreadEnd && !ev.tid.is_empty() {
+            active.remove(ev.tid.as_str());
+        }
+        if !ev.tid.is_empty() {
+            prev_tid = Some(ev.tid.as_str());
+        }
+    }
+
+    steps.into_iter().collect()
+}
+
+struct ProbeTask {
+    fork_step: u64,
+    prefix_digest: String,
+    req: RunRequest,
+}
+
+fn load_run_artifacts(
+    store: &RunStore,
+    run_id: &str,
+) -> (Option<PathBuf>, Vec<CanonicalEvent>, Option<Schedule>) {
+    let Ok((_, run_dir)) = store.resolve_run(run_id) else {
+        return (None, Vec::new(), None);
+    };
+    let events = store
+        .read_run_events(&run_dir)
+        .map(|(evs, _)| evs)
+        .unwrap_or_default();
+    let sched = Schedule::read_from_file(&run_dir.join("schedule.bin")).ok();
+    (Some(run_dir), events, sched)
+}
+
+fn execute_probe_batch(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    tasks: Vec<ProbeTask>,
+    jobs: Option<usize>,
+) -> Result<Vec<(u64, String, RunRecord)>> {
+    let run_one = |task: ProbeTask| -> Result<(u64, String, RunRecord)> {
+        let rec = execute_single_run(store, adapter, &task.req)?;
+        Ok((task.fork_step, task.prefix_digest, rec))
+    };
+
+    match jobs {
+        Some(n) if n > 1 => {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(n).build()?;
+            pool.install(|| tasks.into_par_iter().map(run_one).collect::<Result<Vec<_>>>())
+        }
+        _ => tasks.into_iter().map(run_one).collect::<Result<Vec<_>>>(),
+    }
+}
+
+/// Execute bounded-preemption exhaustive schedule exploration over `template_req`.
+pub fn execute_exhaustive_check(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    template_req: &RunRequest,
+    cfg: &ExhaustiveConfig,
+) -> Result<ExhaustiveReport> {
+    if cfg.max_runs == 0 {
+        return Ok(ExhaustiveReport {
+            max_preemptions: cfg.max_preemptions,
+            explored: 0,
+            pruned_equivalent: 0,
+            pruned_preemption_bound: 0,
+            exhaustive_proven: false,
+            budget_exhausted: true,
+            passed: 0,
+            failed: 0,
+            records: Vec::new(),
+            retained_passing: Vec::new(),
+            failed_runs: Vec::new(),
+        });
+    }
+
+    let mut root_req = template_req.clone();
+    root_req.strategy = StrategyKind::Pct;
+    root_req.depth = cfg.max_preemptions;
+    root_req.pass_fast = false;
+    root_req.no_cache = true;
+
+    let root_rec = execute_single_run(store, adapter, &root_req)?;
+    let (root_dir_opt, root_events, root_sched) = load_run_artifacts(store, &root_rec.run_id);
+
+    let mut explored = 1usize;
+    let mut pruned_equivalent = 0usize;
+    let mut pruned_preemption_bound = 0usize;
+    let mut budget_exhausted = false;
+
+    let mut records = vec![root_rec.clone()];
+    let mut visited_event_hashes: BTreeSet<String> = BTreeSet::new();
+    visited_event_hashes.insert(root_rec.event_hash.clone());
+    let mut visited_branch_keys: BTreeSet<(String, u64, String)> = BTreeSet::new();
+    let mut probed_prefix_forks: BTreeSet<(String, u64)> = BTreeSet::new();
+
+    let mut bfs_queue: VecDeque<(RunRecord, PathBuf, Vec<CanonicalEvent>)> = VecDeque::new();
+    let root_preemptions = count_preemptions(&root_events, root_sched.as_ref());
+    if root_preemptions > cfg.max_preemptions {
+        pruned_preemption_bound += 1;
+    } else if let Some(root_dir) = root_dir_opt {
+        bfs_queue.push_back((root_rec, root_dir, root_events));
+    }
+
+    let probes_per_step = cfg.branch_probe_seeds.max(1);
+
+    'bfs: while let Some((parent_rec, parent_dir, parent_events)) = bfs_queue.pop_front() {
+        let decision_steps = candidate_decision_steps(&parent_events);
+        let mut seen_fork_steps = BTreeSet::new();
+        let mut pending_tasks = Vec::new();
+
+        for step in decision_steps {
+            let fork_step = step.saturating_sub(1);
+            if !seen_fork_steps.insert(fork_step) {
+                continue;
+            }
+            let prefix_digest = prefix_hash(&parent_events, fork_step);
+            if !probed_prefix_forks.insert((prefix_digest.clone(), fork_step)) {
+                continue;
+            }
+            if count_preemptions_up_to(&parent_events, fork_step) > cfg.max_preemptions {
+                pruned_preemption_bound += 1;
+                continue;
+            }
+
+            let parent_next = next_tid_after(&parent_events, fork_step);
+            visited_branch_keys.insert((prefix_digest.clone(), fork_step, parent_next));
+
+            for probe_idx in 0..probes_per_step {
+                let strategy = PROBE_STRATEGIES[(probe_idx as usize) % PROBE_STRATEGIES.len()];
+                let seed = derive_seed(template_req.seed, fork_step, probe_idx as usize);
+                let mut req = template_req.clone();
+                req.mode = RunMode::Fork {
+                    parent_run_id: parent_rec.run_id.clone(),
+                    parent_dir: parent_dir.clone(),
+                    from_step: fork_step,
+                };
+                req.strategy = strategy;
+                req.seed = seed;
+                req.depth = cfg.max_preemptions;
+                req.pass_fast = false;
+                req.no_cache = true;
+
+                pending_tasks.push(ProbeTask {
+                    fork_step,
+                    prefix_digest: prefix_digest.clone(),
+                    req,
+                });
+            }
+        }
+
+        if pending_tasks.is_empty() {
+            continue;
+        }
+
+        let remaining_budget = cfg.max_runs.saturating_sub(explored);
+        if remaining_budget == 0 {
+            budget_exhausted = true;
+            break 'bfs;
+        }
+        if pending_tasks.len() > remaining_budget {
+            pending_tasks.truncate(remaining_budget);
+            budget_exhausted = true;
+        }
+
+        let results = execute_probe_batch(store, adapter, pending_tasks, cfg.jobs)?;
+        explored += results.len();
+
+        for (fork_step, prefix_digest, child_rec) in results {
+            let (child_dir_opt, child_events, child_sched) =
+                load_run_artifacts(store, &child_rec.run_id);
+            let chosen_next_tid = next_tid_after(&child_events, fork_step);
+            visited_branch_keys.insert((prefix_digest, fork_step, chosen_next_tid));
+
+            let child_preemptions = count_preemptions(&child_events, child_sched.as_ref());
+            records.push(child_rec.clone());
+
+            if child_preemptions > cfg.max_preemptions {
+                pruned_preemption_bound += 1;
+                continue;
+            }
+
+            if !visited_event_hashes.insert(child_rec.event_hash.clone()) {
+                pruned_equivalent += 1;
+                continue;
+            }
+
+            if let Some(child_dir) = child_dir_opt {
+                bfs_queue.push_back((child_rec, child_dir, child_events));
+            }
+        }
+
+        if budget_exhausted {
+            break 'bfs;
+        }
+    }
+
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut retained_passing = Vec::new();
+    let mut failed_runs = Vec::new();
+
+    for rec in &records {
+        if rec.status.is_pass() {
+            passed += 1;
+            if retained_passing.len() < cfg.keep_passing {
+                retained_passing.push(rec.clone());
+            } else {
+                let _ = store.delete_run(&rec.run_id);
+            }
+        } else {
+            failed += 1;
+            failed_runs.push(rec.clone());
+        }
+    }
+
+    let exhaustive_proven = !budget_exhausted && failed == 0;
+
+    Ok(ExhaustiveReport {
+        max_preemptions: cfg.max_preemptions,
+        explored,
+        pruned_equivalent,
+        pruned_preemption_bound,
+        exhaustive_proven,
+        budget_exhausted,
+        passed,
+        failed,
+        records,
+        retained_passing,
+        failed_runs,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::WorkerCommand;
+    use crate::schema::{
+        PerturbationConfig, RuntimeKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+    };
+    use std::path::Path;
+    use tempfile::tempdir;
+
+    fn make_ev(step: u64, tid: &str, kind: EventKind, loc: &str, res: &str) -> CanonicalEvent {
+        CanonicalEvent {
+            step,
+            t: step * 10,
+            tid: tid.to_string(),
+            kind,
+            op: "op".to_string(),
+            loc: loc.to_string(),
+            res: res.to_string(),
+            detail: String::new(),
+        }
+    }
+
+    fn base_req(seed: u64) -> RunRequest {
+        RunRequest {
+            runtime: RuntimeKind::Jvm,
+            target: "AppTest#testConcurrent".to_string(),
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed,
+            depth: 2,
+            max_steps: 200,
+            timeout_virtual_ns: 1_000_000_000,
+            debug: false,
+            inputs_hash: "sha256:1234".to_string(),
+            runtime_version: "21".to_string(),
+            unmanaged_block_ms: 2000,
+            target_kind: "junit".to_string(),
+            preempt_on: "sync".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: true,
+        }
+    }
+
+    /// Mock adapter whose trace depends on `depth` (max_preemptions) and `(forkFromStep, strategy)`.
+    ///
+    /// - `bug_at_preemption`:
+    ///   - `None`: all schedules pass; at most 2 distinct traces exist -> proves clean & prunes equivalents.
+    ///   - `Some(1)`: passes when `depth == 0` (0 preemptions), fails on a 1-preemption fork when `depth >= 1`.
+    ///   - `Some(2)`: passes when `depth <= 1`, fails only after a 2-preemption sequence when `depth >= 2`.
+    struct ExhaustiveMockAdapter {
+        bug_at_preemption: Option<u32>,
+    }
+
+    impl WorkerAdapter for ExhaustiveMockAdapter {
+        fn build_command(
+            &self,
+            _req: &RunRequest,
+            _run_dir: &Path,
+            _config_path: &Path,
+        ) -> Result<WorkerCommand> {
+            let bug_k = self.bug_at_preemption.unwrap_or(999);
+            let script = format!(
+                r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+mode=$(sed -n 's/.*"mode": *"\([^"]*\)".*/\1/p' "$cfg")
+depth=$(sed -n 's/.*"depth": *\([0-9]*\).*/\1/p' "$cfg")
+fork_step=$(sed -n 's/.*"forkFromStep": *\([0-9]*\).*/\1/p' "$cfg")
+strategy=$(sed -n 's/.*"strategy": *"\([^"]*\)".*/\1/p' "$cfg")
+parent_events=$(sed -n 's/.*"parentEventsPath": *"\([^"]*\)".*/\1/p' "$cfg")
+
+if [ "$mode" = "run" ] || [ -z "$fork_step" ]; then
+  cat > "$run_dir/events.jsonl" <<EOF
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}}
+{{"step":1,"t":10,"tid":"T0","kind":"THREAD_CREATE","op":"spawn","loc":"App.java:10","res":"T1","detail":""}}
+{{"step":2,"t":20,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"App.java:11","res":"x","detail":""}}
+{{"step":3,"t":30,"tid":"T0","kind":"THREAD_END","op":"end","loc":"App.java:12","res":"","detail":""}}
+{{"step":4,"t":40,"tid":"T1","kind":"THREAD_START","op":"start","loc":"App.java:20","res":"","detail":""}}
+{{"step":5,"t":50,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"App.java:21","res":"x","detail":""}}
+{{"step":6,"t":60,"tid":"T1","kind":"THREAD_END","op":"end","loc":"App.java:22","res":"","detail":""}}
+{{"step":7,"t":70,"tid":"T0","kind":"RUN_END","op":"end","loc":"","res":"","detail":""}}
+EOF
+  cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"pass","exitCode":0,"steps":7,"virtualTimeNs":70,"failure":null}}
+EOF
+  exit 0
+fi
+
+# Fork mode: check if parent already had a preemption (tag "p1")
+parent_had_p1=0
+if [ -n "$parent_events" ] && grep -q '"detail":"p1"' "$parent_events"; then
+  parent_had_p1=1
+fi
+
+if [ "$depth" -eq 0 ]; then
+  # 0 preemptions allowed: always stay on T0 -> T1 non-preemptive order (equivalent to root)
+  cat > "$run_dir/events.jsonl" <<EOF
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}}
+{{"step":1,"t":10,"tid":"T0","kind":"THREAD_CREATE","op":"spawn","loc":"App.java:10","res":"T1","detail":""}}
+{{"step":2,"t":20,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"App.java:11","res":"x","detail":""}}
+{{"step":3,"t":30,"tid":"T0","kind":"THREAD_END","op":"end","loc":"App.java:12","res":"","detail":""}}
+{{"step":4,"t":40,"tid":"T1","kind":"THREAD_START","op":"start","loc":"App.java:20","res":"","detail":""}}
+{{"step":5,"t":50,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"App.java:21","res":"x","detail":""}}
+{{"step":6,"t":60,"tid":"T1","kind":"THREAD_END","op":"end","loc":"App.java:22","res":"","detail":""}}
+{{"step":7,"t":70,"tid":"T0","kind":"RUN_END","op":"end","loc":"","res":"","detail":""}}
+EOF
+  cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"pass","exitCode":0,"steps":7,"virtualTimeNs":70,"failure":null}}
+EOF
+  exit 0
+fi
+
+if [ "$parent_had_p1" = "1" ] && [ "$depth" -ge 2 ] && [ "$fork_step" = "3" ] && [ "$strategy" = "conflict" ]; then
+  # 2-preemption interleaving: T0 -> T1 -> T0 -> T1
+  cat > "$run_dir/events.jsonl" <<EOF
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}}
+{{"step":1,"t":10,"tid":"T0","kind":"THREAD_CREATE","op":"spawn","loc":"App.java:10","res":"T1","detail":""}}
+{{"step":2,"t":20,"tid":"T1","kind":"THREAD_START","op":"start","loc":"App.java:20","res":"","detail":"p1"}}
+{{"step":3,"t":30,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"App.java:21","res":"x","detail":""}}
+{{"step":4,"t":40,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"App.java:11","res":"x","detail":"p2"}}
+{{"step":5,"t":50,"tid":"T1","kind":"THREAD_END","op":"end","loc":"App.java:22","res":"","detail":""}}
+{{"step":6,"t":60,"tid":"T0","kind":"THREAD_END","op":"end","loc":"App.java:12","res":"","detail":""}}
+{{"step":7,"t":70,"tid":"T0","kind":"RUN_END","op":"end","loc":"","res":"","detail":""}}
+EOF
+  if [ "{bug_k}" = "2" ]; then
+    cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"fail","exitCode":1,"steps":7,"virtualTimeNs":70,"failure":{{"kind":"assertion","message":"2-preemption bug","step":4,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}
+EOF
+    exit 1
+  fi
+  cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"pass","exitCode":0,"steps":7,"virtualTimeNs":70,"failure":null}}
+EOF
+  exit 0
+fi
+
+if [ "$fork_step" = "1" ] && [ "$strategy" = "starve" ]; then
+  # 1-preemption interleaving: T0 spawns T1, T1 runs and ends, T0 resumes
+  cat > "$run_dir/events.jsonl" <<EOF
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}}
+{{"step":1,"t":10,"tid":"T0","kind":"THREAD_CREATE","op":"spawn","loc":"App.java:10","res":"T1","detail":""}}
+{{"step":2,"t":20,"tid":"T1","kind":"THREAD_START","op":"start","loc":"App.java:20","res":"","detail":"p1"}}
+{{"step":3,"t":30,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"App.java:21","res":"x","detail":""}}
+{{"step":4,"t":40,"tid":"T1","kind":"THREAD_END","op":"end","loc":"App.java:22","res":"","detail":""}}
+{{"step":5,"t":50,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"App.java:11","res":"x","detail":""}}
+{{"step":6,"t":60,"tid":"T0","kind":"THREAD_END","op":"end","loc":"App.java:12","res":"","detail":""}}
+{{"step":7,"t":70,"tid":"T0","kind":"RUN_END","op":"end","loc":"","res":"","detail":""}}
+EOF
+  if [ "{bug_k}" = "1" ]; then
+    cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"fail","exitCode":1,"steps":7,"virtualTimeNs":70,"failure":{{"kind":"assertion","message":"1-preemption bug","step":5,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}
+EOF
+    exit 1
+  fi
+  cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"pass","exitCode":0,"steps":7,"virtualTimeNs":70,"failure":null}}
+EOF
+  exit 0
+fi
+
+# Default: preserve parent prefix if parent had p1, else root trace
+if [ "$parent_had_p1" = "1" ]; then
+  cat > "$run_dir/events.jsonl" <<EOF
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}}
+{{"step":1,"t":10,"tid":"T0","kind":"THREAD_CREATE","op":"spawn","loc":"App.java:10","res":"T1","detail":""}}
+{{"step":2,"t":20,"tid":"T1","kind":"THREAD_START","op":"start","loc":"App.java:20","res":"","detail":"p1"}}
+{{"step":3,"t":30,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"App.java:21","res":"x","detail":""}}
+{{"step":4,"t":40,"tid":"T1","kind":"THREAD_END","op":"end","loc":"App.java:22","res":"","detail":""}}
+{{"step":5,"t":50,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"App.java:11","res":"x","detail":""}}
+{{"step":6,"t":60,"tid":"T0","kind":"THREAD_END","op":"end","loc":"App.java:12","res":"","detail":""}}
+{{"step":7,"t":70,"tid":"T0","kind":"RUN_END","op":"end","loc":"","res":"","detail":""}}
+EOF
+else
+  cat > "$run_dir/events.jsonl" <<EOF
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}}
+{{"step":1,"t":10,"tid":"T0","kind":"THREAD_CREATE","op":"spawn","loc":"App.java:10","res":"T1","detail":""}}
+{{"step":2,"t":20,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"App.java:11","res":"x","detail":""}}
+{{"step":3,"t":30,"tid":"T0","kind":"THREAD_END","op":"end","loc":"App.java:12","res":"","detail":""}}
+{{"step":4,"t":40,"tid":"T1","kind":"THREAD_START","op":"start","loc":"App.java:20","res":"","detail":""}}
+{{"step":5,"t":50,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"App.java:21","res":"x","detail":""}}
+{{"step":6,"t":60,"tid":"T1","kind":"THREAD_END","op":"end","loc":"App.java:22","res":"","detail":""}}
+{{"step":7,"t":70,"tid":"T0","kind":"RUN_END","op":"end","loc":"","res":"","detail":""}}
+EOF
+fi
+cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"pass","exitCode":0,"steps":7,"virtualTimeNs":70,"failure":null}}
+EOF
+exit 0
+"#
+            );
+
+            Ok(WorkerCommand {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), script],
+                env: Vec::new(),
+                cwd: None,
+            })
+        }
+    }
+
+    #[test]
+    fn count_preemptions_ignores_non_preemptive_switches_and_falls_back_to_schedule() {
+        let non_preemptive = vec![
+            make_ev(0, "T0", EventKind::RunStart, "", ""),
+            make_ev(1, "T0", EventKind::Step, "a:1", ""),
+            make_ev(2, "T0", EventKind::SyncBlock, "a:2", "L1"),
+            make_ev(3, "T1", EventKind::Step, "b:1", ""),
+            make_ev(4, "T1", EventKind::Sleep, "b:2", ""),
+            make_ev(5, "T0", EventKind::Step, "a:3", ""),
+            make_ev(6, "T0", EventKind::ThreadEnd, "a:4", ""),
+            make_ev(7, "T1", EventKind::Step, "b:3", ""),
+            make_ev(8, "T0", EventKind::RunEnd, "", ""),
+        ];
+        assert_eq!(count_preemptions(&non_preemptive, None), 0);
+
+        let preemptive = vec![
+            make_ev(0, "T0", EventKind::RunStart, "", ""),
+            make_ev(1, "T0", EventKind::MemWrite, "a:1", "x"),
+            make_ev(2, "T1", EventKind::MemRead, "b:1", "x"),
+            make_ev(3, "T0", EventKind::MemWrite, "a:2", "x"),
+        ];
+        assert_eq!(count_preemptions(&preemptive, None), 2);
+
+        let sched = Schedule::new(
+            0,
+            vec![
+                crate::schedule::ScheduleStep {
+                    thread_id: 0,
+                    kind: DecisionKind::Run,
+                    clock_advance_ns: None,
+                },
+                crate::schedule::ScheduleStep {
+                    thread_id: 1,
+                    kind: DecisionKind::Run,
+                    clock_advance_ns: None,
+                },
+                crate::schedule::ScheduleStep {
+                    thread_id: 1,
+                    kind: DecisionKind::ThreadExit,
+                    clock_advance_ns: None,
+                },
+                crate::schedule::ScheduleStep {
+                    thread_id: 0,
+                    kind: DecisionKind::Run,
+                    clock_advance_ns: None,
+                },
+            ],
+        );
+        assert_eq!(count_preemptions(&[], Some(&sched)), 1);
+    }
+
+    #[test]
+    fn exhaustive_proves_clean_target_and_prunes_equivalents() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = ExhaustiveMockAdapter {
+            bug_at_preemption: None,
+        };
+        let cfg = ExhaustiveConfig {
+            max_preemptions: 1,
+            max_runs: 100,
+            keep_passing: 1,
+            jobs: Some(1),
+            branch_probe_seeds: 4,
+        };
+
+        let report = execute_exhaustive_check(&store, &adapter, &base_req(0), &cfg).unwrap();
+        assert!(report.exhaustive_proven);
+        assert!(!report.budget_exhausted);
+        assert_eq!(report.failed, 0);
+        assert!(report.passed > 1);
+        assert!(report.pruned_equivalent > 0);
+        assert_eq!(report.retained_passing.len(), 1);
+        assert_eq!(store.list_runs(None, None, 100).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn exhaustive_misses_bug_at_k0_and_catches_at_k1_and_k2() {
+        // Bug requires 1 preemption: missed at K=0, caught at K=1.
+        let dir0 = tempdir().unwrap();
+        let store0 = RunStore::new(dir0.path().join("runs"));
+        let adapter1 = ExhaustiveMockAdapter {
+            bug_at_preemption: Some(1),
+        };
+        let rep0 = execute_exhaustive_check(
+            &store0,
+            &adapter1,
+            &base_req(0),
+            &ExhaustiveConfig {
+                max_preemptions: 0,
+                max_runs: 64,
+                keep_passing: 0,
+                jobs: Some(1),
+                branch_probe_seeds: 4,
+            },
+        )
+        .unwrap();
+        assert_eq!(rep0.failed, 0);
+        assert!(rep0.exhaustive_proven);
+
+        let dir1 = tempdir().unwrap();
+        let store1 = RunStore::new(dir1.path().join("runs"));
+        let rep1 = execute_exhaustive_check(
+            &store1,
+            &adapter1,
+            &base_req(0),
+            &ExhaustiveConfig {
+                max_preemptions: 1,
+                max_runs: 64,
+                keep_passing: 0,
+                jobs: Some(1),
+                branch_probe_seeds: 4,
+            },
+        )
+        .unwrap();
+        assert_eq!(rep1.failed, 1);
+        assert!(!rep1.exhaustive_proven);
+        assert_eq!(rep1.failed_runs.len(), 1);
+        assert_eq!(store1.list_runs(None, None, 100).unwrap().len(), 1);
+
+        // Bug requires 2 preemptions: missed at K=1, caught at K=2.
+        let adapter2 = ExhaustiveMockAdapter {
+            bug_at_preemption: Some(2),
+        };
+        let dir_k1 = tempdir().unwrap();
+        let store_k1 = RunStore::new(dir_k1.path().join("runs"));
+        let rep_k1 = execute_exhaustive_check(
+            &store_k1,
+            &adapter2,
+            &base_req(0),
+            &ExhaustiveConfig {
+                max_preemptions: 1,
+                max_runs: 64,
+                keep_passing: 0,
+                jobs: Some(1),
+                branch_probe_seeds: 4,
+            },
+        )
+        .unwrap();
+        assert_eq!(rep_k1.failed, 0);
+
+        let dir_k2 = tempdir().unwrap();
+        let store_k2 = RunStore::new(dir_k2.path().join("runs"));
+        let rep_k2 = execute_exhaustive_check(
+            &store_k2,
+            &adapter2,
+            &base_req(0),
+            &ExhaustiveConfig {
+                max_preemptions: 2,
+                max_runs: 128,
+                keep_passing: 0,
+                jobs: Some(2),
+                branch_probe_seeds: 4,
+            },
+        )
+        .unwrap();
+        assert!(
+            rep_k2.failed >= 1,
+            "expected failure at K=2, got rep_k2: explored={}, passed={}, failed={}, pruned_eq={}, pruned_bound={}, budget_exhausted={}",
+            rep_k2.explored,
+            rep_k2.passed,
+            rep_k2.failed,
+            rep_k2.pruned_equivalent,
+            rep_k2.pruned_preemption_bound,
+            rep_k2.budget_exhausted
+        );
+        assert!(!rep_k2.exhaustive_proven);
+    }
+
+    #[test]
+    fn exhaustive_respects_budget_exhaustion_and_preemption_bound_pruning() {
+        struct OverPreemptAdapter;
+        impl WorkerAdapter for OverPreemptAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+mode=$(sed -n 's/.*"mode": *"\([^"]*\)".*/\1/p' "$cfg")
+if [ "$mode" = "run" ]; then
+  cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":10,"tid":"T0","kind":"THREAD_CREATE","op":"spawn","loc":"A.java:1","res":"T1","detail":""}
+{"step":2,"t":20,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"A.java:2","res":"x","detail":""}
+{"step":3,"t":30,"tid":"T1","kind":"MEM_READ","op":"read","loc":"A.java:3","res":"x","detail":""}
+{"step":4,"t":40,"tid":"T0","kind":"RUN_END","op":"end","loc":"","res":"","detail":""}
+EOF
+else
+  cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":10,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"A.java:1","res":"x","detail":""}
+{"step":2,"t":20,"tid":"T1","kind":"MEM_READ","op":"read","loc":"A.java:3","res":"x","detail":""}
+{"step":3,"t":30,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"A.java:2","res":"x","detail":""}
+{"step":4,"t":40,"tid":"T0","kind":"RUN_END","op":"end","loc":"","res":"","detail":""}
+EOF
+fi
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":4,"virtualTimeNs":40,"failure":null}
+EOF
+exit 0
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let rep = execute_exhaustive_check(
+            &store,
+            &OverPreemptAdapter,
+            &base_req(0),
+            &ExhaustiveConfig {
+                max_preemptions: 1,
+                max_runs: 3,
+                keep_passing: 1,
+                jobs: Some(1),
+                branch_probe_seeds: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.explored, 3);
+        assert!(rep.budget_exhausted);
+        assert!(!rep.exhaustive_proven);
+        assert!(rep.pruned_preemption_bound >= 1);
+    }
+}

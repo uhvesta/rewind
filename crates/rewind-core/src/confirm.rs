@@ -1,0 +1,1264 @@
+//! Targeted schedule confirmation for candidate data races and lock cycles.
+
+use crate::prng::derive_seed;
+use crate::runner::{execute_single_run, RunMode, RunRequest, WorkerAdapter};
+use crate::schema::{
+    CanonicalEvent, EventKind, RunRecord, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE,
+    DEFAULT_VIRTUAL_CPUS,
+};
+use crate::store::RunStore;
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+const CONFIRM_STRATEGIES: &[StrategyKind] = &[
+    StrategyKind::Starve,
+    StrategyKind::Conflict,
+    StrategyKind::Wakeup,
+    StrategyKind::PctSync,
+    StrategyKind::Pct,
+];
+
+/// Classification of a concurrency bug candidate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateKind {
+    DataRace,
+    LockCycle,
+}
+
+/// Pair of conflicting concurrent access or lock-acquisition endpoints.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidatePair {
+    pub id: String,
+    pub kind: CandidateKind,
+    pub resource: String,
+    pub tid_a: String,
+    pub op_a: String,
+    pub loc_a: String,
+    pub step_a: u64,
+    pub tid_b: String,
+    pub op_b: String,
+    pub loc_b: String,
+    pub step_b: u64,
+}
+
+/// Confirmation outcome for a candidate pair.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfirmStatus {
+    Confirmed,
+    Benign,
+}
+
+/// Confirmation details for a single candidate pair.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmedCandidate {
+    pub candidate: CandidatePair,
+    pub status: ConfirmStatus,
+    pub observed_a_before_b: bool,
+    pub observed_b_before_a: bool,
+    pub attempts: usize,
+    pub failing_run_id: Option<String>,
+    pub failure_kind: Option<String>,
+    pub failure_message: Option<String>,
+}
+
+/// Aggregate confirmation report for all candidates extracted from a parent run.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmReport {
+    pub parent_run_id: String,
+    pub total_candidates: usize,
+    pub confirmed_count: usize,
+    pub benign_count: usize,
+    pub total_attempts: usize,
+    pub candidates: Vec<ConfirmedCandidate>,
+    pub failing_run_ids: Vec<String>,
+}
+
+fn find_matching_step(
+    events: &[CanonicalEvent],
+    tid: &str,
+    loc: &str,
+    res: &str,
+    max_step: u64,
+    is_lock: bool,
+) -> u64 {
+    let matches_kind = |k: EventKind| {
+        if is_lock {
+            matches!(
+                k,
+                EventKind::SyncAcquire | EventKind::SyncTry | EventKind::SyncBlock
+            )
+        } else {
+            matches!(k, EventKind::MemRead | EventKind::MemWrite)
+        }
+    };
+
+    if !loc.is_empty() {
+        if let Some(ev) = events
+            .iter()
+            .rev()
+            .find(|e| e.step <= max_step && e.tid == tid && e.loc == loc && matches_kind(e.kind))
+        {
+            return ev.step;
+        }
+        if let Some(ev) = events
+            .iter()
+            .rev()
+            .find(|e| e.step <= max_step && e.tid == tid && e.loc == loc)
+        {
+            return ev.step;
+        }
+    }
+
+    if !res.is_empty() {
+        if let Some(ev) = events
+            .iter()
+            .rev()
+            .find(|e| e.step <= max_step && e.tid == tid && e.res == res && matches_kind(e.kind))
+        {
+            return ev.step;
+        }
+    }
+
+    max_step.max(1)
+}
+
+fn split_op_at_loc(token: &str) -> (String, String) {
+    if let Some((op, loc)) = token.split_once('@') {
+        (op.trim().to_string(), loc.trim().to_string())
+    } else {
+        (token.trim().to_string(), String::new())
+    }
+}
+
+fn canonicalize_pair(
+    kind: CandidateKind,
+    resource: String,
+    ep1: (String, String, String, u64),
+    ep2: (String, String, String, u64),
+) -> CandidatePair {
+    let (a, b) = if (ep1.3, &ep1.0, &ep1.2) <= (ep2.3, &ep2.0, &ep2.2) {
+        (ep1, ep2)
+    } else {
+        (ep2, ep1)
+    };
+    let (k1, k2) = if (&a.0, &a.2) <= (&b.0, &b.2) {
+        ((&a.0, &a.2), (&b.0, &b.2))
+    } else {
+        ((&b.0, &b.2), (&a.0, &a.2))
+    };
+    let prefix = match kind {
+        CandidateKind::DataRace => "data_race",
+        CandidateKind::LockCycle => "lock_cycle",
+    };
+    let id = format!("{prefix}:{resource}:{}@{}|{}@{}", k1.0, k1.1, k2.0, k2.1);
+
+    CandidatePair {
+        id,
+        kind,
+        resource,
+        tid_a: a.0,
+        op_a: a.1,
+        loc_a: a.2,
+        step_a: a.3,
+        tid_b: b.0,
+        op_b: b.1,
+        loc_b: b.2,
+        step_b: b.3,
+    }
+}
+
+/// Parse Java or Python `diag.data_race` events:
+/// - Python: `detail = "threads=T0,T1 prev=WRITE@a.py:10 curr=READ@a.py:20"`
+/// - Java:   `detail = "T1 WRITE@Foo.java:20 vs T0 READ@Foo.java:10"`
+fn parse_diag_data_race(ev: &CanonicalEvent, events: &[CanonicalEvent]) -> Option<CandidatePair> {
+    let detail = ev.detail.trim();
+    if detail.is_empty() {
+        return None;
+    }
+
+    let (tid1, op1, loc1, tid2, op2, loc2) = if detail.contains("threads=") {
+        let mut threads_part = None;
+        let mut prev_part = None;
+        let mut curr_part = None;
+        for tok in detail.split_whitespace() {
+            if let Some(rest) = tok.strip_prefix("threads=") {
+                threads_part = Some(rest);
+            } else if let Some(rest) = tok.strip_prefix("prev=") {
+                prev_part = Some(rest);
+            } else if let Some(rest) = tok.strip_prefix("curr=") {
+                curr_part = Some(rest);
+            }
+        }
+        let (t1, t2) = threads_part?.split_once(',')?;
+        let (o1, l1) = split_op_at_loc(prev_part?);
+        let (o2, l2) = split_op_at_loc(curr_part?);
+        (
+            t1.trim().to_string(),
+            o1,
+            l1,
+            t2.trim().to_string(),
+            o2,
+            l2,
+        )
+    } else if let Some((lhs, rhs)) = detail.split_once(" vs ") {
+        let (t1, rest1) = lhs.trim().split_once(' ')?;
+        let (t2, rest2) = rhs.trim().split_once(' ')?;
+        let (o1, l1) = split_op_at_loc(rest1);
+        let (o2, l2) = split_op_at_loc(rest2);
+        (
+            t1.trim().to_string(),
+            o1,
+            l1,
+            t2.trim().to_string(),
+            o2,
+            l2,
+        )
+    } else {
+        return None;
+    };
+
+    if tid1 == tid2 || tid1.is_empty() || tid2.is_empty() {
+        return None;
+    }
+
+    let step1 = find_matching_step(events, &tid1, &loc1, &ev.res, ev.step, false);
+    let step2 = find_matching_step(events, &tid2, &loc2, &ev.res, ev.step, false);
+
+    Some(canonicalize_pair(
+        CandidateKind::DataRace,
+        ev.res.clone(),
+        (tid1, op1, loc1, step1),
+        (tid2, op2, loc2, step2),
+    ))
+}
+
+/// Parse Java or Python `diag.lock_cycle` events:
+/// - Python: `detail = "L1->L2(T0@a.py:10); L2->L1(T1@a.py:20)"`
+/// - Java:   `detail = "edges=[T0@Foo.java:10(L1->L2), T1@Foo.java:20(L2->L1)]"`
+fn parse_diag_lock_cycle(ev: &CanonicalEvent, events: &[CanonicalEvent]) -> Option<CandidatePair> {
+    let detail = ev.detail.trim();
+    if detail.is_empty() {
+        return None;
+    }
+
+    let mut parsed_edges: Vec<(String, String, String)> = Vec::new();
+    if let Some(inner) = detail
+        .strip_prefix("edges=[")
+        .and_then(|s| s.strip_suffix(']'))
+    {
+        for part in inner.split(',') {
+            let p = part.trim();
+            if let Some((left, edge_paren)) = p.split_once('(') {
+                let lock_edge = edge_paren.trim_end_matches(')').trim().to_string();
+                let (tid, loc) = if let Some((t, l)) = left.split_once('@') {
+                    (t.trim().to_string(), l.trim().to_string())
+                } else {
+                    (left.trim().to_string(), String::new())
+                };
+                if !tid.is_empty() {
+                    parsed_edges.push((tid, lock_edge, loc));
+                }
+            }
+        }
+    } else {
+        for part in detail.split(';') {
+            let p = part.trim();
+            if let Some((lock_edge, rest)) = p.split_once('(') {
+                let inner = rest.trim_end_matches(')').trim();
+                let (tid, loc) = if let Some((t, l)) = inner.split_once('@') {
+                    (t.trim().to_string(), l.trim().to_string())
+                } else {
+                    (inner.to_string(), String::new())
+                };
+                if !tid.is_empty() {
+                    parsed_edges.push((tid, lock_edge.trim().to_string(), loc));
+                }
+            }
+        }
+    }
+
+    if parsed_edges.len() < 2 {
+        return None;
+    }
+
+    let first = &parsed_edges[0];
+    let second = parsed_edges.iter().find(|e| e.0 != first.0)?;
+
+    let first_lock = first
+        .1
+        .split("->")
+        .nth(1)
+        .unwrap_or(&first.1)
+        .trim()
+        .to_string();
+    let second_lock = second
+        .1
+        .split("->")
+        .nth(1)
+        .unwrap_or(&second.1)
+        .trim()
+        .to_string();
+
+    let step1 = find_matching_step(events, &first.0, &first.2, &first_lock, ev.step, true);
+    let step2 = find_matching_step(events, &second.0, &second.2, &second_lock, ev.step, true);
+
+    Some(canonicalize_pair(
+        CandidateKind::LockCycle,
+        ev.res.clone(),
+        (first.0.clone(), first.1.clone(), first.2.clone(), step1),
+        (second.0.clone(), second.1.clone(), second.2.clone(), step2),
+    ))
+}
+
+fn extract_deadlock_candidate(
+    run_record: &RunRecord,
+    events: &[CanonicalEvent],
+) -> Option<CandidatePair> {
+    let dl = run_record.failure.as_ref()?.deadlock.as_ref()?;
+    if dl.cycle.len() < 2 {
+        return None;
+    }
+    let e0 = &dl.cycle[0];
+    let e1 = dl.cycle.iter().find(|e| e.thread != e0.thread)?;
+    let max_step = run_record.failure.as_ref()?.step.unwrap_or(run_record.steps).max(1);
+
+    let find_loc_step = |tid: &str, waits_for: &str| -> (String, u64) {
+        if let Some(ev) = events.iter().rev().find(|ev| {
+            ev.tid == tid
+                && matches!(
+                    ev.kind,
+                    EventKind::SyncBlock | EventKind::SyncTry | EventKind::SyncAcquire
+                )
+                && (waits_for.is_empty() || ev.res == waits_for)
+        }) {
+            (ev.loc.clone(), ev.step)
+        } else {
+            (String::new(), max_step)
+        }
+    };
+
+    let (loc0, step0) = find_loc_step(&e0.thread, &e0.waits_for);
+    let (loc1, step1) = find_loc_step(&e1.thread, &e1.waits_for);
+    let mut locks: Vec<String> = dl.cycle.iter().map(|e| e.waits_for.clone()).collect();
+    if let Some(first) = locks.first().cloned() {
+        locks.push(first);
+    }
+    let resource = locks.join("->");
+
+    Some(canonicalize_pair(
+        CandidateKind::LockCycle,
+        resource,
+        (e0.thread.clone(), format!("wait:{}", e0.waits_for), loc0, step0),
+        (e1.thread.clone(), format!("wait:{}", e1.waits_for), loc1, step1),
+    ))
+}
+
+#[derive(Clone)]
+struct MemObs {
+    tid: String,
+    is_write: bool,
+    loc: String,
+    step: u64,
+    locks: BTreeSet<String>,
+}
+
+fn infer_raw_data_races(events: &[CanonicalEvent]) -> Vec<CandidatePair> {
+    let mut held_locks: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut spawn_step_by_tid: BTreeMap<String, u64> = BTreeMap::new();
+    let mut obs_by_res: BTreeMap<String, Vec<MemObs>> = BTreeMap::new();
+    let mut out = Vec::new();
+    let mut seen_keys: BTreeSet<(String, String, String)> = BTreeSet::new();
+
+    for ev in events {
+        match ev.kind {
+            EventKind::ThreadCreate => {
+                if !ev.res.is_empty() {
+                    spawn_step_by_tid.insert(ev.res.clone(), ev.step);
+                }
+            }
+            EventKind::SyncAcquire => {
+                if !ev.tid.is_empty() && !ev.res.is_empty() {
+                    held_locks
+                        .entry(ev.tid.clone())
+                        .or_default()
+                        .push(ev.res.clone());
+                }
+            }
+            EventKind::SyncRelease => {
+                if !ev.tid.is_empty() && !ev.res.is_empty() {
+                    if let Some(stack) = held_locks.get_mut(&ev.tid) {
+                        if let Some(pos) = stack.iter().rposition(|l| l == &ev.res) {
+                            stack.remove(pos);
+                        }
+                    }
+                }
+            }
+            EventKind::MemRead | EventKind::MemWrite => {
+                if ev.tid.is_empty() || ev.res.is_empty() {
+                    continue;
+                }
+                let is_write = ev.kind == EventKind::MemWrite;
+                let locks: BTreeSet<String> = held_locks
+                    .get(&ev.tid)
+                    .map(|v| v.iter().cloned().collect())
+                    .unwrap_or_default();
+
+                let prevs = obs_by_res.entry(ev.res.clone()).or_default();
+                for prev in prevs.iter() {
+                    if prev.tid == ev.tid {
+                        continue;
+                    }
+                    if !is_write && !prev.is_write {
+                        continue;
+                    }
+                    if !locks.is_disjoint(&prev.locks) {
+                        continue;
+                    }
+                    // Pre-spawn initialization on parent happens-before child ThreadStart.
+                    if let Some(&sp) = spawn_step_by_tid.get(&ev.tid) {
+                        if prev.step < sp {
+                            continue;
+                        }
+                    }
+                    if let Some(&sp) = spawn_step_by_tid.get(&prev.tid) {
+                        if ev.step < sp {
+                            continue;
+                        }
+                    }
+
+                    let (l1, l2) = if prev.loc <= ev.loc {
+                        (prev.loc.clone(), ev.loc.clone())
+                    } else {
+                        (ev.loc.clone(), prev.loc.clone())
+                    };
+                    if seen_keys.insert((ev.res.clone(), l1, l2)) {
+                        let prev_op = if prev.is_write { "WRITE" } else { "READ" };
+                        let curr_op = if is_write { "WRITE" } else { "READ" };
+                        out.push(canonicalize_pair(
+                            CandidateKind::DataRace,
+                            ev.res.clone(),
+                            (prev.tid.clone(), prev_op.to_string(), prev.loc.clone(), prev.step),
+                            (ev.tid.clone(), curr_op.to_string(), ev.loc.clone(), ev.step),
+                        ));
+                    }
+                }
+
+                prevs.push(MemObs {
+                    tid: ev.tid.clone(),
+                    is_write,
+                    loc: ev.loc.clone(),
+                    step: ev.step,
+                    locks,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    out
+}
+
+#[derive(Clone)]
+struct LockEdgeObs {
+    tid: String,
+    loc: String,
+    step: u64,
+    gates: BTreeSet<String>,
+}
+
+fn infer_goodlock_cycles(events: &[CanonicalEvent]) -> Vec<CandidatePair> {
+    let mut held_locks: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut edges: BTreeMap<(String, String), Vec<LockEdgeObs>> = BTreeMap::new();
+
+    for ev in events {
+        match ev.kind {
+            EventKind::SyncAcquire => {
+                if ev.tid.is_empty() || ev.res.is_empty() {
+                    continue;
+                }
+                let stack = held_locks.entry(ev.tid.clone()).or_default();
+                for (idx, held) in stack.iter().enumerate() {
+                    if held == &ev.res {
+                        continue;
+                    }
+                    let gates: BTreeSet<String> = stack[..idx].iter().cloned().collect();
+                    edges
+                        .entry((held.clone(), ev.res.clone()))
+                        .or_default()
+                        .push(LockEdgeObs {
+                            tid: ev.tid.clone(),
+                            loc: ev.loc.clone(),
+                            step: ev.step,
+                            gates,
+                        });
+                }
+                stack.push(ev.res.clone());
+            }
+            EventKind::SyncRelease => {
+                if ev.tid.is_empty() || ev.res.is_empty() {
+                    continue;
+                }
+                if let Some(stack) = held_locks.get_mut(&ev.tid) {
+                    if let Some(pos) = stack.iter().rposition(|l| l == &ev.res) {
+                        stack.remove(pos);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut seen_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut out = Vec::new();
+    for ((l1, l2), forward_obs) in &edges {
+        if l1 >= l2 {
+            continue;
+        }
+        let Some(reverse_obs) = edges.get(&(l2.clone(), l1.clone())) else {
+            continue;
+        };
+        for f in forward_obs {
+            for r in reverse_obs {
+                if f.tid == r.tid || !f.gates.is_disjoint(&r.gates) {
+                    continue;
+                }
+                if seen_pairs.insert((l1.clone(), l2.clone())) {
+                    let res = format!("{l1}->{l2}->{l1}");
+                    out.push(canonicalize_pair(
+                        CandidateKind::LockCycle,
+                        res,
+                        (f.tid.clone(), format!("{l1}->{l2}"), f.loc.clone(), f.step),
+                        (r.tid.clone(), format!("{l2}->{l1}"), r.loc.clone(), r.step),
+                    ));
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn lock_cycle_key(cand: &CandidatePair) -> (BTreeSet<String>, String, String) {
+    let locks: BTreeSet<String> = cand
+        .resource
+        .split("->")
+        .flat_map(|part| part.split("<->"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let (t1, t2) = if cand.tid_a <= cand.tid_b {
+        (cand.tid_a.clone(), cand.tid_b.clone())
+    } else {
+        (cand.tid_b.clone(), cand.tid_a.clone())
+    };
+    (locks, t1, t2)
+}
+
+fn record_candidate(
+    candidates: &mut Vec<CandidatePair>,
+    seen_ids: &mut BTreeSet<String>,
+    seen_race_res_locs: &mut BTreeSet<(String, String, String)>,
+    seen_lock_cycles: &mut BTreeSet<(BTreeSet<String>, String, String)>,
+    cand: CandidatePair,
+) {
+    if seen_ids.insert(cand.id.clone()) {
+        match cand.kind {
+            CandidateKind::DataRace => {
+                let (l1, l2) = if cand.loc_a <= cand.loc_b {
+                    (cand.loc_a.clone(), cand.loc_b.clone())
+                } else {
+                    (cand.loc_b.clone(), cand.loc_a.clone())
+                };
+                seen_race_res_locs.insert((cand.resource.clone(), l1, l2));
+            }
+            CandidateKind::LockCycle => {
+                seen_lock_cycles.insert(lock_cycle_key(&cand));
+            }
+        }
+        candidates.push(cand);
+    }
+}
+
+/// Extract data-race and lock-cycle candidates from diagnostics, failure metadata, and raw events.
+pub fn extract_candidates(run_record: &RunRecord, events: &[CanonicalEvent]) -> Vec<CandidatePair> {
+    let mut candidates = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_race_res_locs: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let mut seen_lock_cycles: BTreeSet<(BTreeSet<String>, String, String)> = BTreeSet::new();
+
+    for ev in events {
+        if ev.kind == EventKind::Step && ev.op == "diag.data_race" {
+            if let Some(cand) = parse_diag_data_race(ev, events) {
+                record_candidate(
+                    &mut candidates,
+                    &mut seen_ids,
+                    &mut seen_race_res_locs,
+                    &mut seen_lock_cycles,
+                    cand,
+                );
+            }
+        } else if ev.kind == EventKind::Step && ev.op == "diag.lock_cycle" {
+            if let Some(cand) = parse_diag_lock_cycle(ev, events) {
+                record_candidate(
+                    &mut candidates,
+                    &mut seen_ids,
+                    &mut seen_race_res_locs,
+                    &mut seen_lock_cycles,
+                    cand,
+                );
+            }
+        }
+    }
+
+    if let Some(dl_cand) = extract_deadlock_candidate(run_record, events) {
+        if !seen_lock_cycles.contains(&lock_cycle_key(&dl_cand)) {
+            record_candidate(
+                &mut candidates,
+                &mut seen_ids,
+                &mut seen_race_res_locs,
+                &mut seen_lock_cycles,
+                dl_cand,
+            );
+        }
+    }
+
+    for raw_race in infer_raw_data_races(events) {
+        let (l1, l2) = if raw_race.loc_a <= raw_race.loc_b {
+            (raw_race.loc_a.clone(), raw_race.loc_b.clone())
+        } else {
+            (raw_race.loc_b.clone(), raw_race.loc_a.clone())
+        };
+        if !seen_race_res_locs.contains(&(raw_race.resource.clone(), l1, l2)) {
+            record_candidate(
+                &mut candidates,
+                &mut seen_ids,
+                &mut seen_race_res_locs,
+                &mut seen_lock_cycles,
+                raw_race,
+            );
+        }
+    }
+
+    for raw_cycle in infer_goodlock_cycles(events) {
+        if !seen_lock_cycles.contains(&lock_cycle_key(&raw_cycle)) {
+            record_candidate(
+                &mut candidates,
+                &mut seen_ids,
+                &mut seen_race_res_locs,
+                &mut seen_lock_cycles,
+                raw_cycle,
+            );
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        a.kind
+            .cmp(&b.kind)
+            .then_with(|| a.step_a.min(a.step_b).cmp(&b.step_a.min(b.step_b)))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    candidates
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ObservedOrder {
+    ABeforeB,
+    BBeforeA,
+}
+
+fn find_endpoint_pos(
+    events: &[CanonicalEvent],
+    kind: CandidateKind,
+    resource: &str,
+    tid: &str,
+    loc: &str,
+) -> Option<usize> {
+    let is_target_kind = |k: EventKind| match kind {
+        CandidateKind::DataRace => matches!(k, EventKind::MemRead | EventKind::MemWrite),
+        CandidateKind::LockCycle => matches!(
+            k,
+            EventKind::SyncAcquire | EventKind::SyncTry | EventKind::SyncBlock
+        ),
+    };
+
+    if !loc.is_empty() {
+        if let Some(pos) = events
+            .iter()
+            .position(|e| e.tid == tid && e.loc == loc && is_target_kind(e.kind))
+        {
+            return Some(pos);
+        }
+        if let Some(pos) = events
+            .iter()
+            .position(|e| e.tid == tid && e.loc == loc && e.op != "diag.data_race" && e.op != "diag.lock_cycle")
+        {
+            return Some(pos);
+        }
+    }
+
+    if !resource.is_empty() {
+        if let Some(pos) = events.iter().position(|e| {
+            e.tid == tid
+                && is_target_kind(e.kind)
+                && (e.res == resource || (kind == CandidateKind::LockCycle && resource.contains(&e.res)))
+        }) {
+            return Some(pos);
+        }
+    }
+
+    None
+}
+
+fn observed_order(events: &[CanonicalEvent], cand: &CandidatePair) -> Option<ObservedOrder> {
+    let pos_a = find_endpoint_pos(events, cand.kind, &cand.resource, &cand.tid_a, &cand.loc_a)?;
+    let pos_b = find_endpoint_pos(events, cand.kind, &cand.resource, &cand.tid_b, &cand.loc_b)?;
+    if pos_a < pos_b {
+        Some(ObservedOrder::ABeforeB)
+    } else if pos_b < pos_a {
+        Some(ObservedOrder::BBeforeA)
+    } else {
+        None
+    }
+}
+
+fn build_fork_request(
+    parent: &RunRecord,
+    parent_dir: &Path,
+    from_step: u64,
+    strategy: StrategyKind,
+    seed: u64,
+    conflict_sites: Vec<String>,
+) -> RunRequest {
+    let granularity = if parent.granularity.is_empty() {
+        "full".to_string()
+    } else {
+        parent.granularity.clone()
+    };
+    let virtual_cpus = if parent.virtual_cpus == 0 {
+        DEFAULT_VIRTUAL_CPUS
+    } else {
+        parent.virtual_cpus
+    };
+    let timezone = if parent.timezone.is_empty() {
+        DEFAULT_TIMEZONE.to_string()
+    } else {
+        parent.timezone.clone()
+    };
+    let locale = if parent.locale.is_empty() {
+        DEFAULT_LOCALE.to_string()
+    } else {
+        parent.locale.clone()
+    };
+
+    RunRequest {
+        runtime: parent.runtime,
+        target: parent.target.clone(),
+        mode: RunMode::Fork {
+            parent_run_id: parent.run_id.clone(),
+            parent_dir: parent_dir.to_path_buf(),
+            from_step,
+        },
+        strategy,
+        seed,
+        depth: parent.depth.max(2),
+        max_steps: parent.max_steps,
+        timeout_virtual_ns: parent.timeout_virtual_ns,
+        debug: false,
+        inputs_hash: parent.inputs_hash.clone(),
+        runtime_version: parent.runtime_version.clone(),
+        unmanaged_block_ms: 2000,
+        target_kind: String::new(),
+        preempt_on: String::new(),
+        detect_external_io: parent.detect_external_io,
+        fail_on_external_io: parent.fail_on_external_io,
+        fault_inject: parent.fault_inject.clone(),
+        granularity,
+        virtual_cpus,
+        timezone,
+        locale,
+        perturbations: parent.perturbations.clone(),
+        pct_horizon: None,
+        conflict_sites,
+        first_concurrent_step: None,
+        last_concurrent_step: None,
+        pass_fast: false,
+        no_cache: true,
+    }
+}
+
+/// Actively confirm or refute candidate races and lock cycles via targeted schedule forks.
+pub fn execute_confirm(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    parent: &RunRecord,
+    parent_dir: &Path,
+    attempts_per_order: usize,
+) -> Result<ConfirmReport> {
+    let (parent_events, _) = store.read_run_events(parent_dir)?;
+    let candidates = extract_candidates(parent, &parent_events);
+
+    let mut confirmed_candidates = Vec::with_capacity(candidates.len());
+    let mut confirmed_count = 0usize;
+    let mut benign_count = 0usize;
+    let mut total_attempts = 0usize;
+    let mut failing_run_ids = Vec::new();
+
+    for (cand_idx, cand) in candidates.into_iter().enumerate() {
+        let mut observed_a_before_b = false;
+        let mut observed_b_before_a = false;
+
+        if let Some(ord) = observed_order(&parent_events, &cand) {
+            match ord {
+                ObservedOrder::ABeforeB => observed_a_before_b = true,
+                ObservedOrder::BBeforeA => observed_b_before_a = true,
+            }
+        }
+
+        let from_step = cand.step_a.min(cand.step_b).saturating_sub(1);
+        let mut sites_set = BTreeSet::new();
+        for s in [&cand.resource, &cand.loc_a, &cand.loc_b] {
+            if !s.is_empty() {
+                sites_set.insert(s.clone());
+            }
+        }
+        let conflict_sites: Vec<String> = sites_set.into_iter().collect();
+
+        let mut attempts = 0usize;
+        let mut failing_run_id: Option<String> = None;
+        let mut failure_kind: Option<String> = None;
+        let mut failure_message: Option<String> = None;
+
+        for target_order in [ObservedOrder::ABeforeB, ObservedOrder::BBeforeA] {
+            let order_offset = match target_order {
+                ObservedOrder::ABeforeB => 0usize,
+                ObservedOrder::BBeforeA => attempts_per_order,
+            };
+
+            for i in 0..attempts_per_order {
+                let strat_idx = (order_offset + i) % CONFIRM_STRATEGIES.len();
+                let strategy = CONFIRM_STRATEGIES[strat_idx];
+                let seed = derive_seed(
+                    parent.seed ^ ((cand_idx as u64) << 16),
+                    from_step,
+                    order_offset + i,
+                );
+                let req = build_fork_request(
+                    parent,
+                    parent_dir,
+                    from_step,
+                    strategy,
+                    seed,
+                    conflict_sites.clone(),
+                );
+
+                let child_rec = execute_single_run(store, adapter, &req)?;
+                attempts += 1;
+                total_attempts += 1;
+
+                if let Ok((_, child_dir)) = store.resolve_run(&child_rec.run_id) {
+                    if let Ok((child_events, _)) = store.read_run_events(&child_dir) {
+                        if let Some(ord) = observed_order(&child_events, &cand) {
+                            match ord {
+                                ObservedOrder::ABeforeB => observed_a_before_b = true,
+                                ObservedOrder::BBeforeA => observed_b_before_a = true,
+                            }
+                        }
+                    }
+                }
+
+                if child_rec.status.is_pass() {
+                    let _ = store.delete_run(&child_rec.run_id);
+                } else {
+                    if failing_run_id.is_none() {
+                        failing_run_id = Some(child_rec.run_id.clone());
+                        failure_kind = child_rec.failure.as_ref().map(|f| f.kind.clone());
+                        failure_message = child_rec.failure.as_ref().map(|f| f.message.clone());
+                    }
+                    failing_run_ids.push(child_rec.run_id.clone());
+                    break;
+                }
+
+                let target_satisfied = match target_order {
+                    ObservedOrder::ABeforeB => observed_a_before_b,
+                    ObservedOrder::BBeforeA => observed_b_before_a,
+                };
+                if target_satisfied && i + 1 >= attempts_per_order.min(2) {
+                    break;
+                }
+            }
+
+            if failing_run_id.is_some() && observed_a_before_b && observed_b_before_a {
+                break;
+            }
+        }
+
+        let status = if failing_run_id.is_some() {
+            confirmed_count += 1;
+            ConfirmStatus::Confirmed
+        } else {
+            benign_count += 1;
+            ConfirmStatus::Benign
+        };
+
+        confirmed_candidates.push(ConfirmedCandidate {
+            candidate: cand,
+            status,
+            observed_a_before_b,
+            observed_b_before_a,
+            attempts,
+            failing_run_id,
+            failure_kind,
+            failure_message,
+        });
+    }
+
+    Ok(ConfirmReport {
+        parent_run_id: parent.run_id.clone(),
+        total_candidates: confirmed_candidates.len(),
+        confirmed_count,
+        benign_count,
+        total_attempts,
+        candidates: confirmed_candidates,
+        failing_run_ids,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::serialize_events;
+    use crate::runner::WorkerCommand;
+    use crate::schema::{DeadlockEdge, DeadlockInfo, FailureInfo, PerturbationConfig, RunStatus, RuntimeKind};
+    use std::fs;
+    use tempfile::tempdir;
+
+    fn make_ev(
+        step: u64,
+        tid: &str,
+        kind: EventKind,
+        op: &str,
+        loc: &str,
+        res: &str,
+        detail: &str,
+    ) -> CanonicalEvent {
+        CanonicalEvent {
+            step,
+            t: step * 10,
+            tid: tid.to_string(),
+            kind,
+            op: op.to_string(),
+            loc: loc.to_string(),
+            res: res.to_string(),
+            detail: detail.to_string(),
+        }
+    }
+
+    fn dummy_parent_record(run_id: &str, status: RunStatus, failure: Option<FailureInfo>) -> RunRecord {
+        RunRecord {
+            format_version: 1,
+            run_id: run_id.to_string(),
+            runtime: RuntimeKind::Jvm,
+            runtime_version: "21".to_string(),
+            target: "AppTest#testRace".to_string(),
+            command: vec!["java".to_string()],
+            inputs_hash: "sha256:cafe".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 200,
+            timeout_virtual_ns: 1_000_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status,
+            exit_code: if status.is_pass() { 0 } else { 1 },
+            steps: 6,
+            virtual_time_ns: 60,
+            event_count: 6,
+            event_hash: "sha256:00".to_string(),
+            failure,
+            started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+            duration_ms: 5,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
+        }
+    }
+
+    #[test]
+    fn extract_candidates_parses_java_and_python_diag_plus_raw_events() {
+        let events = vec![
+            make_ev(0, "T0", EventKind::RunStart, "start", "", "", ""),
+            make_ev(1, "T0", EventKind::ThreadCreate, "spawn", "Main.java:5", "T1", ""),
+            make_ev(2, "T0", EventKind::MemWrite, "write", "Main.java:10", "count", ""),
+            make_ev(3, "T1", EventKind::MemRead, "read", "Main.java:20", "count", ""),
+            make_ev(
+                4,
+                "T1",
+                EventKind::Step,
+                "diag.data_race",
+                "Main.java:20",
+                "count",
+                "T1 READ@Main.java:20 vs T0 WRITE@Main.java:10",
+            ),
+            make_ev(
+                5,
+                "T1",
+                EventKind::Step,
+                "diag.data_race",
+                "cache.py:30",
+                "cache",
+                "threads=T0,T1 prev=WRITE@cache.py:12 curr=WRITE@cache.py:30",
+            ),
+            make_ev(6, "T0", EventKind::SyncAcquire, "lock", "Main.java:40", "L1", ""),
+            make_ev(7, "T0", EventKind::SyncAcquire, "lock", "Main.java:41", "L2", ""),
+            make_ev(8, "T0", EventKind::SyncRelease, "unlock", "Main.java:42", "L2", ""),
+            make_ev(9, "T0", EventKind::SyncRelease, "unlock", "Main.java:43", "L1", ""),
+            make_ev(10, "T1", EventKind::SyncAcquire, "lock", "Main.java:50", "L2", ""),
+            make_ev(11, "T1", EventKind::SyncAcquire, "lock", "Main.java:51", "L1", ""),
+            make_ev(12, "T0", EventKind::MemWrite, "write", "Main.java:60", "raw_var", ""),
+            make_ev(13, "T1", EventKind::MemWrite, "write", "Main.java:70", "raw_var", ""),
+            make_ev(
+                14,
+                "T1",
+                EventKind::Step,
+                "diag.lock_cycle",
+                "lock.py:55",
+                "A->B->A",
+                "A->B(T0@lock.py:15); B->A(T1@lock.py:55)",
+            ),
+        ];
+
+        let rec = dummy_parent_record("parent01", RunStatus::Pass, None);
+        let cands = extract_candidates(&rec, &events);
+
+        assert!(cands.iter().any(|c| c.kind == CandidateKind::DataRace && c.resource == "count"));
+        assert!(cands.iter().any(|c| c.kind == CandidateKind::DataRace && c.resource == "cache"));
+        assert!(cands.iter().any(|c| c.kind == CandidateKind::DataRace && c.resource == "raw_var"));
+        assert!(cands.iter().any(|c| c.kind == CandidateKind::LockCycle && c.resource == "L1->L2->L1"));
+        assert!(cands.iter().any(|c| c.kind == CandidateKind::LockCycle && c.resource == "A->B->A"));
+
+        // Also check DeadlockInfo fallback when no diag.lock_cycle is present
+        let dl_rec = dummy_parent_record(
+            "dl01",
+            RunStatus::Deadlock,
+            Some(FailureInfo {
+                kind: "deadlock".to_string(),
+                message: "cycle".to_string(),
+                step: Some(5),
+                thread: Some("T0".to_string()),
+                location: None,
+                deadlock: Some(DeadlockInfo {
+                    cycle: vec![
+                        DeadlockEdge {
+                            thread: "T0".to_string(),
+                            holds: vec!["M1".to_string()],
+                            waits_for: "M2".to_string(),
+                        },
+                        DeadlockEdge {
+                            thread: "T1".to_string(),
+                            holds: vec!["M2".to_string()],
+                            waits_for: "M1".to_string(),
+                        },
+                    ],
+                }),
+                divergence: None,
+            }),
+        );
+        let dl_cands = extract_candidates(&dl_rec, &[]);
+        assert_eq!(dl_cands.len(), 1);
+        assert_eq!(dl_cands[0].kind, CandidateKind::LockCycle);
+    }
+
+    #[test]
+    fn confirm_distinguishes_confirmed_vs_benign_race_and_lock_cycle() {
+        /// Mock adapter:
+        /// - Candidate 1 ("harmful", steps 2/3, fork_step=1): when forked with strategy "conflict",
+        ///   reverses B before A and fails!
+        /// - Candidate 2 ("benign", steps 4/5, fork_step=3): reverses B before A on "starve",
+        ///   yet still passes!
+        /// - Candidate 3 ("L1->L2->L1", steps 6/7, fork_step=5): deadlocks on "wakeup"!
+        struct ConfirmMockAdapter;
+        impl WorkerAdapter for ConfirmMockAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+fork_step=$(sed -n 's/.*"forkFromStep": *\([0-9]*\).*/\1/p' "$cfg")
+strategy=$(sed -n 's/.*"strategy": *"\([^"]*\)".*/\1/p' "$cfg")
+
+if [ "$fork_step" = "1" ] && [ "$strategy" = "conflict" ]; then
+  cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":10,"tid":"T0","kind":"THREAD_CREATE","op":"spawn","loc":"App.java:1","res":"T1","detail":""}
+{"step":2,"t":20,"tid":"T1","kind":"MEM_READ","op":"read","loc":"App.java:20","res":"harmful","detail":""}
+{"step":3,"t":30,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"App.java:10","res":"harmful","detail":""}
+EOF
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":3,"virtualTimeNs":30,"failure":{"kind":"assertion","message":"race broke invariant","step":3,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+  exit 1
+fi
+
+if [ "$fork_step" = "3" ] && [ "$strategy" = "starve" ]; then
+  cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":10,"tid":"T0","kind":"THREAD_CREATE","op":"spawn","loc":"App.java:1","res":"T1","detail":""}
+{"step":2,"t":20,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"App.java:10","res":"harmful","detail":""}
+{"step":3,"t":30,"tid":"T1","kind":"MEM_READ","op":"read","loc":"App.java:20","res":"harmful","detail":""}
+{"step":4,"t":40,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"App.java:40","res":"benign","detail":""}
+{"step":5,"t":50,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"App.java:30","res":"benign","detail":""}
+EOF
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":5,"virtualTimeNs":50,"failure":null}
+EOF
+  exit 0
+fi
+
+if [ "$fork_step" = "5" ] && [ "$strategy" = "wakeup" ]; then
+  cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":10,"tid":"T0","kind":"THREAD_CREATE","op":"spawn","loc":"App.java:1","res":"T1","detail":""}
+{"step":2,"t":20,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"App.java:10","res":"harmful","detail":""}
+{"step":3,"t":30,"tid":"T1","kind":"MEM_READ","op":"read","loc":"App.java:20","res":"harmful","detail":""}
+{"step":4,"t":40,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"App.java:30","res":"benign","detail":""}
+{"step":5,"t":50,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"App.java:40","res":"benign","detail":""}
+{"step":6,"t":60,"tid":"T1","kind":"SYNC_ACQUIRE","op":"lock","loc":"App.java:60","res":"L2","detail":""}
+{"step":7,"t":70,"tid":"T0","kind":"SYNC_ACQUIRE","op":"lock","loc":"App.java:50","res":"L1","detail":""}
+{"step":8,"t":80,"tid":"T0","kind":"DEADLOCK","op":"deadlock","loc":"App.java:51","res":"L2","detail":""}
+EOF
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"deadlock","exitCode":1,"steps":8,"virtualTimeNs":80,"failure":{"kind":"deadlock","message":"AB-BA deadlock confirmed","step":8,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+  exit 1
+fi
+
+# Default: parent-like passing order
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":10,"tid":"T0","kind":"THREAD_CREATE","op":"spawn","loc":"App.java:1","res":"T1","detail":""}
+{"step":2,"t":20,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"App.java:10","res":"harmful","detail":""}
+{"step":3,"t":30,"tid":"T1","kind":"MEM_READ","op":"read","loc":"App.java:20","res":"harmful","detail":""}
+{"step":4,"t":40,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"App.java:30","res":"benign","detail":""}
+{"step":5,"t":50,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"App.java:40","res":"benign","detail":""}
+{"step":6,"t":60,"tid":"T0","kind":"SYNC_ACQUIRE","op":"lock","loc":"App.java:50","res":"L1","detail":""}
+{"step":7,"t":70,"tid":"T1","kind":"SYNC_ACQUIRE","op":"lock","loc":"App.java:60","res":"L2","detail":""}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":7,"virtualTimeNs":70,"failure":null}
+EOF
+exit 0
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let (parent_id, parent_dir) = store.allocate_run_dir("parent01").unwrap();
+
+        let parent_events = vec![
+            make_ev(0, "T0", EventKind::RunStart, "start", "", "", ""),
+            make_ev(1, "T0", EventKind::ThreadCreate, "spawn", "App.java:1", "T1", ""),
+            make_ev(2, "T0", EventKind::MemWrite, "write", "App.java:10", "harmful", ""),
+            make_ev(3, "T1", EventKind::MemRead, "read", "App.java:20", "harmful", ""),
+            make_ev(4, "T0", EventKind::MemWrite, "write", "App.java:30", "benign", ""),
+            make_ev(5, "T1", EventKind::MemWrite, "write", "App.java:40", "benign", ""),
+            make_ev(6, "T0", EventKind::SyncAcquire, "lock", "App.java:50", "L1", ""),
+            make_ev(7, "T1", EventKind::SyncAcquire, "lock", "App.java:60", "L2", ""),
+            make_ev(
+                8,
+                "T1",
+                EventKind::Step,
+                "diag.data_race",
+                "App.java:20",
+                "harmful",
+                "T1 READ@App.java:20 vs T0 WRITE@App.java:10",
+            ),
+            make_ev(
+                9,
+                "T1",
+                EventKind::Step,
+                "diag.data_race",
+                "App.java:40",
+                "benign",
+                "T1 WRITE@App.java:40 vs T0 WRITE@App.java:30",
+            ),
+            make_ev(
+                10,
+                "T1",
+                EventKind::Step,
+                "diag.lock_cycle",
+                "App.java:60",
+                "L1->L2->L1",
+                "edges=[T0@App.java:50(L1->L2), T1@App.java:60(L2->L1)]",
+            ),
+        ];
+        fs::write(
+            parent_dir.join("events.jsonl"),
+            serialize_events(&parent_events).unwrap(),
+        )
+        .unwrap();
+        let parent_rec = dummy_parent_record(&parent_id, RunStatus::Pass, None);
+        store.write_run_record(&parent_dir, &parent_rec).unwrap();
+
+        let report = execute_confirm(&store, &ConfirmMockAdapter, &parent_rec, &parent_dir, 4).unwrap();
+        assert_eq!(report.total_candidates, 3);
+        assert_eq!(report.confirmed_count, 2);
+        assert_eq!(report.benign_count, 1);
+        assert_eq!(report.failing_run_ids.len(), 2);
+
+        let harmful = report
+            .candidates
+            .iter()
+            .find(|c| c.candidate.resource == "harmful")
+            .unwrap();
+        assert_eq!(harmful.status, ConfirmStatus::Confirmed);
+        assert!(harmful.observed_a_before_b);
+        assert!(harmful.observed_b_before_a);
+        assert!(harmful.failing_run_id.is_some());
+
+        let benign = report
+            .candidates
+            .iter()
+            .find(|c| c.candidate.resource == "benign")
+            .unwrap();
+        assert_eq!(benign.status, ConfirmStatus::Benign);
+        assert!(benign.observed_a_before_b);
+        assert!(benign.observed_b_before_a);
+        assert!(benign.failing_run_id.is_none());
+
+        let cycle = report
+            .candidates
+            .iter()
+            .find(|c| c.candidate.kind == CandidateKind::LockCycle)
+            .unwrap();
+        assert_eq!(cycle.status, ConfirmStatus::Confirmed);
+        assert!(cycle.failing_run_id.is_some());
+
+        // Passing ephemeral forks were cleaned up; only parent + 2 failing runs remain.
+        let listed = store.list_runs(None, None, 100).unwrap();
+        assert_eq!(listed.len(), 3);
+    }
+}

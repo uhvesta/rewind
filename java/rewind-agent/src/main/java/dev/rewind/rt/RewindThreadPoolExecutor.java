@@ -95,7 +95,12 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
         this.workQueue = workQueue;
         this.threadFactory = threadFactory;
         this.rejectedHandler = handler;
-        this.createdLoc = RewindScheduler.isCheckResourceLeaksActive() ? RewindHooks.captureUserCallerLoc() : "";
+        if (RewindScheduler.isCheckResourceLeaksActive()) {
+            this.createdLoc = RewindHooks.captureUserCallerLoc();
+        } else {
+            RewindLoc.clear();
+            this.createdLoc = "";
+        }
         registerIfActive();
     }
 

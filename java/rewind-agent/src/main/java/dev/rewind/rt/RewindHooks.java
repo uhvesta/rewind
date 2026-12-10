@@ -13,8 +13,11 @@ import java.lang.ref.Cleaner;
 import java.lang.ref.Reference;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ProtocolFamily;
@@ -22,6 +25,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketAddress;
 import java.nio.ByteBuffer;
+import java.nio.channels.Channel;
 import java.nio.channels.DatagramChannel;
 import java.nio.channels.FileChannel;
 import java.nio.channels.SeekableByteChannel;
@@ -34,12 +38,15 @@ import java.nio.file.CopyOption;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
 import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.FileAttribute;
+import java.nio.file.attribute.FileTime;
 import java.security.SecureRandom;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -47,26 +54,35 @@ import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.util.AbstractCollection;
+import java.util.AbstractSet;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Calendar;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.Properties;
 import java.util.Random;
+import java.util.ServiceLoader;
 import java.util.Set;
 import java.util.TimeZone;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorCompletionService;
@@ -88,9 +104,16 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.DoubleConsumer;
+import java.util.function.IntConsumer;
+import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.util.stream.DoubleStream;
+import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
 /**
@@ -323,24 +346,19 @@ public final class RewindHooks {
         }
     }
 
-    private static String normalizeLoc(String owner, String sourceFile, int line) {
-        if (sourceFile == null || sourceFile.isEmpty()) {
-            return (owner == null ? "" : owner) + ":" + line;
-        }
-        if (owner != null) {
-            int slash = owner.lastIndexOf('/');
-            if (slash >= 0) {
-                return owner.substring(0, slash + 1) + sourceFile + ":" + line;
-            }
-        }
-        return sourceFile + ":" + line;
+    public static String normalizeLoc(String owner, String sourceFile, int line) {
+        return RewindLoc.normalizeLoc(owner, sourceFile, line);
     }
 
-    private static String fileLoc(String sourceFile, int line) {
-        if (sourceFile == null || sourceFile.isEmpty()) {
-            return ":" + line;
+    public static String fileLoc(String sourceFile, int line) {
+        return RewindLoc.fileLoc(sourceFile, line);
+    }
+
+    private static String resolveCallerLoc(String sourceFile, int line) {
+        if ((sourceFile != null && !sourceFile.isEmpty()) || line > 0) {
+            return fileLoc(sourceFile, line);
         }
-        return sourceFile + ":" + line;
+        return captureUserCallerLoc();
     }
 
     public static void onStep(String owner, String sourceFile, int line, String op) {
@@ -464,6 +482,123 @@ public final class RewindHooks {
         if (sched != null) {
             sched.onAtomicAfter(target, methodName, succeeded);
         }
+    }
+
+    public static void onVarHandleAccess(String owner, String methodName, String sourceFile, int line) {
+        if (!RewindScheduler.isActive()) return;
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null) {
+            sched.onWeakMemOpAccess("varhandle.", owner, methodName, fileLoc(sourceFile, line));
+        }
+    }
+
+    public static boolean shouldInjectWeakCasBefore(String owner, String methodName, String sourceFile, int line) {
+        if (!RewindScheduler.isActive()) {
+            return false;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) {
+            return false;
+        }
+        String prefix = (owner != null && owner.contains("VarHandle")) ? "varhandle." : "atomic.";
+        String loc = fileLoc(sourceFile, line);
+        sched.onWeakMemOpAccess(prefix, owner, methodName, loc);
+        Object targetSentinel = owner != null ? owner : RewindHooks.class;
+        return sched.shouldInjectWeakCasFailure(targetSentinel, prefix, methodName, loc);
+    }
+
+    public static void onAtomicTarget(Object target, String owner, String methodName, String sourceFile, int line) {
+        if (target == null || methodName == null || !RewindScheduler.isDetectCheckThenActEnabled()) {
+            return;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) {
+            return;
+        }
+        boolean isWrite;
+        boolean isAtomicRmw;
+        if ("get".equals(methodName) || "getPlain".equals(methodName)
+                || "getAcquire".equals(methodName) || "getOpaque".equals(methodName)
+                || "getVolatile".equals(methodName)) {
+            isWrite = false;
+            isAtomicRmw = false;
+        } else if ("set".equals(methodName) || "lazySet".equals(methodName)
+                || "setPlain".equals(methodName) || "setOpaque".equals(methodName)
+                || "setRelease".equals(methodName) || "setVolatile".equals(methodName)) {
+            isWrite = true;
+            isAtomicRmw = false;
+        } else if ("compareAndSet".equals(methodName)
+                || methodName.startsWith("weakCompareAndSet")
+                || methodName.startsWith("compareAndExchange")
+                || methodName.startsWith("getAnd")
+                || methodName.endsWith("AndGet")) {
+            isWrite = true;
+            isAtomicRmw = true;
+        } else {
+            return;
+        }
+        sched.onAtomicCheckThenAct(target, methodName, isWrite, isAtomicRmw, fileLoc(sourceFile, line));
+    }
+
+    private static Object defaultOldValueForVarHandle(Object boxedVal) {
+        if (boxedVal instanceof Integer) return Integer.valueOf(0);
+        if (boxedVal instanceof Long) return Long.valueOf(0L);
+        if (boxedVal instanceof Boolean) return Boolean.FALSE;
+        return null;
+    }
+
+    public static void varHandleRecordWrite(
+            Object vh, Object target, Object boxedVal, String methodName,
+            boolean establishHb, String sourceFile, int line) {
+        String opName = (methodName != null && !methodName.isEmpty()) ? methodName : "set";
+        Object keyTarget = target != null ? target : vh;
+        onVarHandleAccess("java/lang/invoke/VarHandle", opName, sourceFile, line);
+        onAtomicTarget(keyTarget, "java/lang/invoke/VarHandle", opName, sourceFile, line);
+        if (!STALE_READS_ACTIVE || !RewindScheduler.isActive() || keyTarget == null) {
+            return;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null) {
+            String fieldId = "vh#" + identityHashCode(vh);
+            sched.recordWeakWrite(
+                    keyTarget, fieldId, defaultOldValueForVarHandle(boxedVal), boxedVal,
+                    establishHb, fileLoc(sourceFile, line));
+        }
+    }
+
+    public static Object varHandleMaybeStaleObject(
+            Object vh, Object target, Object actualVal, boolean establishHb, String sourceFile, int line) {
+        String opName = establishHb ? "getVolatile" : "get";
+        Object keyTarget = target != null ? target : vh;
+        onVarHandleAccess("java/lang/invoke/VarHandle", opName, sourceFile, line);
+        onAtomicTarget(keyTarget, "java/lang/invoke/VarHandle", opName, sourceFile, line);
+        if (!STALE_READS_ACTIVE || !RewindScheduler.isActive() || keyTarget == null) {
+            return actualVal;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) {
+            return actualVal;
+        }
+        String fieldId = "vh#" + identityHashCode(vh);
+        return sched.maybeStaleWeakRead(keyTarget, fieldId, actualVal, establishHb, fileLoc(sourceFile, line));
+    }
+
+    public static int varHandleMaybeStaleInt(
+            Object vh, Object target, int actualVal, boolean establishHb, String sourceFile, int line) {
+        Object res = varHandleMaybeStaleObject(vh, target, Integer.valueOf(actualVal), establishHb, sourceFile, line);
+        return res instanceof Integer ? (Integer) res : actualVal;
+    }
+
+    public static long varHandleMaybeStaleLong(
+            Object vh, Object target, long actualVal, boolean establishHb, String sourceFile, int line) {
+        Object res = varHandleMaybeStaleObject(vh, target, Long.valueOf(actualVal), establishHb, sourceFile, line);
+        return res instanceof Long ? (Long) res : actualVal;
+    }
+
+    public static boolean varHandleMaybeStaleBoolean(
+            Object vh, Object target, boolean actualVal, boolean establishHb, String sourceFile, int line) {
+        Object res = varHandleMaybeStaleObject(vh, target, Boolean.valueOf(actualVal), establishHb, sourceFile, line);
+        return res instanceof Boolean ? (Boolean) res : actualVal;
     }
 
     public static void monitorEnter(Object obj, String sourceFile, int line) {
@@ -992,19 +1127,106 @@ public final class RewindHooks {
     public static long nanoTime() {
         if (!RewindScheduler.isActive()) return System.nanoTime();
         RewindScheduler sched = RewindScheduler.current();
-        return sched != null ? sched.nanoTime() : System.nanoTime();
+        if (sched == null) return System.nanoTime();
+        long val = sched.nanoTime();
+        sched.recordClockReadForFragileAndManifest("System.nanoTime", val, true, false);
+        return val;
     }
 
     public static long currentTimeMillis() {
         if (!RewindScheduler.isActive()) return System.currentTimeMillis();
         RewindScheduler sched = RewindScheduler.current();
-        return sched != null ? sched.currentTimeMillis() : System.currentTimeMillis();
+        if (sched == null) return System.currentTimeMillis();
+        long val = sched.currentTimeMillis();
+        sched.recordClockReadForFragileAndManifest("System.currentTimeMillis", val, false, true);
+        return val;
     }
 
     public static Instant instantNow() {
         if (!RewindScheduler.isActive()) return Instant.now();
         RewindScheduler sched = RewindScheduler.current();
-        return sched != null ? sched.currentInstant() : Instant.now();
+        if (sched == null) return Instant.now();
+        Instant inst = sched.currentInstant();
+        sched.recordClockReadForFragileAndManifest("Instant.now", inst.toEpochMilli(), false, true);
+        return inst;
+    }
+
+    public static int lcmp(long a, long b) {
+        if (RewindScheduler.isFragileAssertsEnabled()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.recordFragileTimingCompare(a, b, RewindLoc.consume());
+            }
+        }
+        return Long.compare(a, b);
+    }
+
+    public static int durationCompareTo(Duration a, Duration b) {
+        if (RewindScheduler.isFragileAssertsEnabled() && a != null && b != null) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                try {
+                    sched.recordFragileTimingCompare(a.toNanos(), b.toNanos(), RewindLoc.consume());
+                } catch (ArithmeticException ignored) {
+                }
+            }
+        }
+        return a.compareTo(b);
+    }
+
+    public static String getenv(String name) {
+        String val = System.getenv(name);
+        if (RewindScheduler.isManifestActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.recordEnvReadForManifest(name, val);
+            }
+        }
+        return val;
+    }
+
+    public static Map<String, String> getenv() {
+        Map<String, String> map = System.getenv();
+        if (RewindScheduler.isManifestActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.recordEnvReadForManifest("*", "size=" + map.size());
+            }
+        }
+        return map;
+    }
+
+    public static String getProperty(String key) {
+        String val = System.getProperty(key);
+        if (RewindScheduler.isManifestActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.recordSysPropReadForManifest(key, val);
+            }
+        }
+        return val;
+    }
+
+    public static String getProperty(String key, String def) {
+        String val = System.getProperty(key, def);
+        if (RewindScheduler.isManifestActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.recordSysPropReadForManifest(key, val);
+            }
+        }
+        return val;
+    }
+
+    public static Properties getProperties() {
+        Properties props = System.getProperties();
+        if (RewindScheduler.isManifestActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.recordSysPropReadForManifest("*", "size=" + props.size());
+            }
+        }
+        return props;
     }
 
     public static Clock clockSystemUTC() {
@@ -1197,10 +1419,21 @@ public final class RewindHooks {
         }
     }
 
+    private static void recordEntropyManifest(long count) {
+        if (RewindScheduler.MANIFEST_ACTIVE && RewindScheduler.isActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.recordEntropyReadForManifest(count);
+            }
+        }
+    }
+
     public static long nextUserSeed() {
         if (!RewindScheduler.isActive()) return System.nanoTime();
         RewindScheduler sched = RewindScheduler.current();
-        return sched != null ? sched.nextUserSeed() : System.nanoTime();
+        if (sched == null) return System.nanoTime();
+        recordEntropyManifest(1L);
+        return sched.nextUserSeed();
     }
 
     public static Random newRandom() {
@@ -1214,50 +1447,65 @@ public final class RewindHooks {
     public static int tlrNextInt(ThreadLocalRandom tlr) {
         if (!RewindScheduler.isActive()) return tlr.nextInt();
         RewindScheduler sched = RewindScheduler.current();
-        return sched != null ? (int) sched.nextUserLong() : tlr.nextInt();
+        if (sched == null) return tlr.nextInt();
+        recordEntropyManifest(1L);
+        return (int) sched.nextUserLong();
     }
 
     public static int tlrNextInt(ThreadLocalRandom tlr, int bound) {
         if (!RewindScheduler.isActive()) return tlr.nextInt(bound);
         RewindScheduler sched = RewindScheduler.current();
-        return sched != null ? sched.nextUserInt(bound) : tlr.nextInt(bound);
+        if (sched == null) return tlr.nextInt(bound);
+        recordEntropyManifest(1L);
+        return sched.nextUserInt(bound);
     }
 
     public static int tlrNextInt(ThreadLocalRandom tlr, int origin, int bound) {
         if (!RewindScheduler.isActive()) return tlr.nextInt(origin, bound);
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null) return tlr.nextInt(origin, bound);
+        recordEntropyManifest(1L);
         return origin + sched.nextUserInt(bound - origin);
     }
 
     public static long tlrNextLong(ThreadLocalRandom tlr) {
         if (!RewindScheduler.isActive()) return tlr.nextLong();
         RewindScheduler sched = RewindScheduler.current();
-        return sched != null ? sched.nextUserLong() : tlr.nextLong();
+        if (sched == null) return tlr.nextLong();
+        recordEntropyManifest(1L);
+        return sched.nextUserLong();
     }
 
     public static long tlrNextLong(ThreadLocalRandom tlr, long bound) {
         if (!RewindScheduler.isActive()) return tlr.nextLong(bound);
         RewindScheduler sched = RewindScheduler.current();
-        return sched != null ? sched.nextUserLongBound(bound) : tlr.nextLong(bound);
+        if (sched == null) return tlr.nextLong(bound);
+        recordEntropyManifest(1L);
+        return sched.nextUserLongBound(bound);
     }
 
     public static double tlrNextDouble(ThreadLocalRandom tlr) {
         if (!RewindScheduler.isActive()) return tlr.nextDouble();
         RewindScheduler sched = RewindScheduler.current();
-        return sched != null ? sched.nextUserDouble() : tlr.nextDouble();
+        if (sched == null) return tlr.nextDouble();
+        recordEntropyManifest(1L);
+        return sched.nextUserDouble();
     }
 
     public static boolean tlrNextBoolean(ThreadLocalRandom tlr) {
         if (!RewindScheduler.isActive()) return tlr.nextBoolean();
         RewindScheduler sched = RewindScheduler.current();
-        return sched != null ? (sched.nextUserLong() & 1L) != 0L : tlr.nextBoolean();
+        if (sched == null) return tlr.nextBoolean();
+        recordEntropyManifest(1L);
+        return (sched.nextUserLong() & 1L) != 0L;
     }
 
     public static double mathRandom() {
         if (!RewindScheduler.isActive()) return Math.random();
         RewindScheduler sched = RewindScheduler.current();
-        return sched != null ? sched.nextUserDouble() : Math.random();
+        if (sched == null) return Math.random();
+        recordEntropyManifest(1L);
+        return sched.nextUserDouble();
     }
 
     public static void shuffle(List<?> list) {
@@ -1301,6 +1549,7 @@ public final class RewindHooks {
     }
 
     public static UUID uuidRandomUUID() {
+        recordEntropyManifest(1L);
         if (RewindScheduler.isSeedEntropyActive()) {
             RewindScheduler sched = RewindScheduler.current();
             if (sched != null) {
@@ -1313,6 +1562,7 @@ public final class RewindHooks {
     }
 
     public static void secureRandomNextBytes(SecureRandom sr, byte[] bytes) {
+        recordEntropyManifest(bytes != null ? bytes.length : 1L);
         if (RewindScheduler.isSeedEntropyActive()) {
             RewindScheduler sched = RewindScheduler.current();
             if (sched != null) {
@@ -1324,6 +1574,7 @@ public final class RewindHooks {
     }
 
     public static int secureRandomNextInt(SecureRandom sr) {
+        recordEntropyManifest(1L);
         if (RewindScheduler.isSeedEntropyActive()) {
             RewindScheduler sched = RewindScheduler.current();
             if (sched != null) {
@@ -1337,6 +1588,7 @@ public final class RewindHooks {
         if (bound <= 0) {
             throw new IllegalArgumentException("bound must be positive");
         }
+        recordEntropyManifest(1L);
         if (RewindScheduler.isSeedEntropyActive()) {
             RewindScheduler sched = RewindScheduler.current();
             if (sched != null) {
@@ -1347,6 +1599,7 @@ public final class RewindHooks {
     }
 
     public static long secureRandomNextLong(SecureRandom sr) {
+        recordEntropyManifest(1L);
         if (RewindScheduler.isSeedEntropyActive()) {
             RewindScheduler sched = RewindScheduler.current();
             if (sched != null) {
@@ -1549,16 +1802,16 @@ public final class RewindHooks {
         return new SubmissionPublisher<>(forkJoinCommonPool(), Flow.defaultBufferSize());
     }
 
+    public static Cleaner cleanerCreate() {
+        return RewindCleaner.create();
+    }
+
     public static Cleaner cleanerCreate(ThreadFactory threadFactory) {
-        Objects.requireNonNull(threadFactory, "threadFactory");
-        ThreadFactory wrapped = r -> {
-            Thread t = threadFactory.newThread(r);
-            if (t instanceof RewindThread) {
-                ((RewindThread) t).setInternalJvmBypass(true);
-            }
-            return t;
-        };
-        return Cleaner.create(wrapped);
+        return RewindCleaner.create(threadFactory);
+    }
+
+    public static Cleaner.Cleanable cleanerRegister(Cleaner cleaner, Object obj, Runnable action) {
+        return RewindCleaner.register(cleaner, obj, action);
     }
 
     private static final ClassValue<Boolean> OVERRIDES_RQ_REMOVE = new ClassValue<>() {
@@ -1789,11 +2042,18 @@ public final class RewindHooks {
         if (pool == null) {
             return CompletableFuture.runAsync(runnable);
         }
-        if (runnable == null) {
+        return cfRunAsync(runnable, pool);
+    }
+
+    public static CompletableFuture<Void> cfRunAsync(Runnable runnable, Executor executor) {
+        if (!RewindScheduler.isActive()) {
+            return CompletableFuture.runAsync(runnable, executor);
+        }
+        if (runnable == null || executor == null) {
             throw new NullPointerException();
         }
         RewindCompletableFuture<Void> cf = new RewindCompletableFuture<>();
-        pool.execute(() -> {
+        executor.execute(() -> {
             try {
                 runnable.run();
                 cf.complete(null);
@@ -1812,11 +2072,18 @@ public final class RewindHooks {
         if (pool == null) {
             return CompletableFuture.supplyAsync(supplier);
         }
-        if (supplier == null) {
+        return cfSupplyAsync(supplier, pool);
+    }
+
+    public static <U> CompletableFuture<U> cfSupplyAsync(Supplier<U> supplier, Executor executor) {
+        if (!RewindScheduler.isActive()) {
+            return CompletableFuture.supplyAsync(supplier, executor);
+        }
+        if (supplier == null || executor == null) {
             throw new NullPointerException();
         }
         RewindCompletableFuture<U> cf = new RewindCompletableFuture<>();
-        pool.execute(() -> {
+        executor.execute(() -> {
             try {
                 cf.complete(supplier.get());
             } catch (RewindAbortError err) {
@@ -1827,6 +2094,20 @@ public final class RewindHooks {
             }
         });
         return cf;
+    }
+
+    public static CompletableFuture<Object> cfAnyOf(CompletableFuture<?>[] cfs) {
+        if (!RewindScheduler.isActive()) {
+            return CompletableFuture.anyOf(cfs);
+        }
+        return RewindCompletableFuture.anyOfDeterministic(cfs);
+    }
+
+    public static CompletableFuture<Void> cfAllOf(CompletableFuture<?>[] cfs) {
+        if (!RewindScheduler.isActive()) {
+            return CompletableFuture.allOf(cfs);
+        }
+        return RewindCompletableFuture.allOfDeterministic(cfs);
     }
 
     public static <T> T cfGet(CompletableFuture<T> cf) throws InterruptedException, ExecutionException {
@@ -2051,6 +2332,18 @@ public final class RewindHooks {
         }
     }
 
+    public static void onClinitDone(String internalClassName) {
+        if (!RewindScheduler.isCheckStaticMutationActive()) {
+            return;
+        }
+        RewindStaticMutationTracker.markClinitDone(internalClassName);
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null) {
+            RewindStaticMutationTracker.ensurePostClinitBaseline(
+                    sched.getSessionStaticSnapshot(), internalClassName);
+        }
+    }
+
     public static boolean lockHasQueuedThreads(java.util.concurrent.locks.ReentrantLock lock) {
         if (lock instanceof RewindReentrantLock) {
             return ((RewindReentrantLock) lock).rewindHasQueuedThreads();
@@ -2093,25 +2386,30 @@ public final class RewindHooks {
         return phaser.getPhase();
     }
 
+    private static void auditSocketConnect(SocketAddress endpoint, String sourceFile, int line) throws IOException {
+        if (!RewindScheduler.isActive()) {
+            return;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) {
+            return;
+        }
+        String loc = resolveCallerLoc(sourceFile, line);
+        if (RewindScheduler.isExternalBoundaryActive()) {
+            sched.onNetworkIo("socket.connect", loc, String.valueOf(endpoint));
+        }
+        sched.onSocketConnectAudit(endpoint, loc);
+    }
+
     public static void socketConnect(java.net.Socket socket, java.net.SocketAddress endpoint, String sourceFile, int line)
             throws java.io.IOException {
-        if (RewindScheduler.isExternalBoundaryActive()) {
-            RewindScheduler sched = RewindScheduler.current();
-            if (sched != null) {
-                sched.onNetworkIo("socket.connect", fileLoc(sourceFile, line), String.valueOf(endpoint));
-            }
-        }
+        auditSocketConnect(endpoint, sourceFile, line);
         socket.connect(endpoint);
     }
 
     public static void socketConnect(java.net.Socket socket, java.net.SocketAddress endpoint, int timeout, String sourceFile, int line)
             throws java.io.IOException {
-        if (RewindScheduler.isExternalBoundaryActive()) {
-            RewindScheduler sched = RewindScheduler.current();
-            if (sched != null) {
-                sched.onNetworkIo("socket.connect", fileLoc(sourceFile, line), String.valueOf(endpoint));
-            }
-        }
+        auditSocketConnect(endpoint, sourceFile, line);
         socket.connect(endpoint, timeout);
     }
 
@@ -2120,12 +2418,7 @@ public final class RewindHooks {
             java.net.SocketAddress endpoint,
             String sourceFile,
             int line) throws java.io.IOException {
-        if (RewindScheduler.isExternalBoundaryActive()) {
-            RewindScheduler sched = RewindScheduler.current();
-            if (sched != null) {
-                sched.onNetworkIo("socket.connect", fileLoc(sourceFile, line), String.valueOf(endpoint));
-            }
-        }
+        auditSocketConnect(endpoint, sourceFile, line);
         return channel.connect(endpoint);
     }
 
@@ -2286,10 +2579,48 @@ public final class RewindHooks {
         if (port > 0 && RewindScheduler.isExternalBoundaryActive()) {
             RewindScheduler sched = RewindScheduler.current();
             if (sched != null) {
-                sched.onHardcodedPortBind("", new InetSocketAddress(bindAddr, port), port);
+                String loc = RewindLoc.peek();
+                if (loc == null || loc.isEmpty()) {
+                    loc = walkUserCallerLoc();
+                }
+                sched.onHardcodedPortBind(loc, new InetSocketAddress(bindAddr, port), port);
             }
         }
         return port;
+    }
+
+    private static void recordPortBind(Object sockOrChannel, SocketAddress addr, String sourceFile, int line) {
+        if (!RewindScheduler.isActive()) {
+            return;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) {
+            return;
+        }
+        int port = (addr instanceof InetSocketAddress) ? ((InetSocketAddress) addr).getPort() : 0;
+        String loc = resolveCallerLoc(sourceFile, line);
+        sched.onPortBind(sockOrChannel, addr, port, loc);
+    }
+
+    public static ServerSocketChannel serverSocketChannelOpen() throws IOException {
+        ServerSocketChannel ch = ServerSocketChannel.open();
+        if (RewindScheduler.isCheckResourceLeaksActive() || RewindScheduler.isDetectPortLeaksActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.registerServerSocketChannelForLeakCheck(ch, captureUserCallerLoc());
+            }
+        } else {
+            RewindLoc.clear();
+        }
+        return ch;
+    }
+
+    public static void serverSocketClose(ServerSocket sock) throws IOException {
+        sock.close();
+    }
+
+    public static void channelClose(Channel ch) throws IOException {
+        ch.close();
     }
 
     public static void socketBind(Socket socket, SocketAddress bindpoint, String sourceFile, int line)
@@ -2306,6 +2637,7 @@ public final class RewindHooks {
             throws IOException {
         auditHardcodedBind(endpoint, sourceFile, line);
         server.bind(endpoint);
+        recordPortBind(server, endpoint, sourceFile, line);
     }
 
     public static void serverSocketBind(ServerSocket server, SocketAddress endpoint) throws IOException {
@@ -2317,6 +2649,7 @@ public final class RewindHooks {
             throws IOException {
         auditHardcodedBind(endpoint, sourceFile, line);
         server.bind(endpoint, backlog);
+        recordPortBind(server, endpoint, sourceFile, line);
     }
 
     public static void serverSocketBind(ServerSocket server, SocketAddress endpoint, int backlog) throws IOException {
@@ -2326,7 +2659,9 @@ public final class RewindHooks {
     public static ServerSocketChannel serverSocketChannelBind(
             ServerSocketChannel channel, SocketAddress local, String sourceFile, int line) throws IOException {
         auditHardcodedBind(local, sourceFile, line);
-        return channel.bind(local);
+        ServerSocketChannel bound = channel.bind(local);
+        recordPortBind(channel, local, sourceFile, line);
+        return bound;
     }
 
     public static ServerSocketChannel serverSocketChannelBind(ServerSocketChannel channel, SocketAddress local)
@@ -2338,7 +2673,9 @@ public final class RewindHooks {
             ServerSocketChannel channel, SocketAddress local, int backlog, String sourceFile, int line)
             throws IOException {
         auditHardcodedBind(local, sourceFile, line);
-        return channel.bind(local, backlog);
+        ServerSocketChannel bound = channel.bind(local, backlog);
+        recordPortBind(channel, local, sourceFile, line);
+        return bound;
     }
 
     public static ServerSocketChannel serverSocketChannelBind(
@@ -2583,104 +2920,94 @@ public final class RewindHooks {
         return sel.selectNow(action);
     }
 
+    private static RewindScheduler beforeSubprocessStart(String cmd, String sourceFile, int line)
+            throws IOException {
+        if (!RewindScheduler.isSubprocessBoundaryActive() && !RewindScheduler.isManifestActive()) {
+            return null;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null && RewindScheduler.isSubprocessBoundaryActive()) {
+            sched.onSubprocessBefore("subprocess.spawn", fileLoc(sourceFile, line), cmd);
+        }
+        return sched;
+    }
+
+    private static void afterSubprocessStart(
+            RewindScheduler sched, Process proc, List<String> argv, File dir, String cmd, String sourceFile, int line) {
+        if (sched == null) {
+            return;
+        }
+        if (RewindScheduler.isSubprocessBoundaryActive()) {
+            sched.trackSubprocess(proc, fileLoc(sourceFile, line), cmd);
+        }
+        if (RewindScheduler.MANIFEST_ACTIVE) {
+            sched.recordSubprocessForManifest(argv, dir != null ? dir.getPath() : null, proc);
+        }
+    }
+
     public static Process processBuilderStart(ProcessBuilder pb, String sourceFile, int line) throws java.io.IOException {
-        RewindScheduler sched = RewindScheduler.isSubprocessBoundaryActive() ? RewindScheduler.current() : null;
-        String loc = fileLoc(sourceFile, line);
+        List<String> argv = pb.command() != null ? pb.command() : Collections.emptyList();
         String cmd = pb.command() != null ? String.join(" ", pb.command()) : "";
-        if (sched != null) {
-            sched.onSubprocessBefore("subprocess.spawn", loc, cmd);
-        }
+        RewindScheduler sched = beforeSubprocessStart(cmd, sourceFile, line);
         Process proc = pb.start();
-        if (sched != null) {
-            sched.trackSubprocess(proc, loc, cmd);
-        }
+        afterSubprocessStart(sched, proc, argv, pb.directory(), cmd, sourceFile, line);
         return proc;
     }
 
     public static Process runtimeExec(Runtime runtime, String command, String sourceFile, int line)
             throws java.io.IOException {
-        RewindScheduler sched = RewindScheduler.isSubprocessBoundaryActive() ? RewindScheduler.current() : null;
-        String loc = fileLoc(sourceFile, line);
-        if (sched != null) {
-            sched.onSubprocessBefore("subprocess.spawn", loc, command);
-        }
+        RewindScheduler sched = beforeSubprocessStart(command, sourceFile, line);
         Process proc = runtime.exec(command);
-        if (sched != null) {
-            sched.trackSubprocess(proc, loc, command);
-        }
+        afterSubprocessStart(sched, proc, command != null ? Collections.singletonList(command) : Collections.emptyList(),
+                null, command, sourceFile, line);
         return proc;
     }
 
     public static Process runtimeExec(Runtime runtime, String command, String[] envp, String sourceFile, int line)
             throws java.io.IOException {
-        RewindScheduler sched = RewindScheduler.isSubprocessBoundaryActive() ? RewindScheduler.current() : null;
-        String loc = fileLoc(sourceFile, line);
-        if (sched != null) {
-            sched.onSubprocessBefore("subprocess.spawn", loc, command);
-        }
+        RewindScheduler sched = beforeSubprocessStart(command, sourceFile, line);
         Process proc = runtime.exec(command, envp);
-        if (sched != null) {
-            sched.trackSubprocess(proc, loc, command);
-        }
+        afterSubprocessStart(sched, proc, command != null ? Collections.singletonList(command) : Collections.emptyList(),
+                null, command, sourceFile, line);
         return proc;
     }
 
     public static Process runtimeExec(Runtime runtime, String command, String[] envp, java.io.File dir, String sourceFile, int line)
             throws java.io.IOException {
-        RewindScheduler sched = RewindScheduler.isSubprocessBoundaryActive() ? RewindScheduler.current() : null;
-        String loc = fileLoc(sourceFile, line);
-        if (sched != null) {
-            sched.onSubprocessBefore("subprocess.spawn", loc, command);
-        }
+        RewindScheduler sched = beforeSubprocessStart(command, sourceFile, line);
         Process proc = runtime.exec(command, envp, dir);
-        if (sched != null) {
-            sched.trackSubprocess(proc, loc, command);
-        }
+        afterSubprocessStart(sched, proc, command != null ? Collections.singletonList(command) : Collections.emptyList(),
+                dir, command, sourceFile, line);
         return proc;
     }
 
     public static Process runtimeExec(Runtime runtime, String[] cmdarray, String sourceFile, int line)
             throws java.io.IOException {
-        RewindScheduler sched = RewindScheduler.isSubprocessBoundaryActive() ? RewindScheduler.current() : null;
-        String loc = fileLoc(sourceFile, line);
         String cmd = cmdarray != null ? String.join(" ", cmdarray) : "";
-        if (sched != null) {
-            sched.onSubprocessBefore("subprocess.spawn", loc, cmd);
-        }
+        RewindScheduler sched = beforeSubprocessStart(cmd, sourceFile, line);
         Process proc = runtime.exec(cmdarray);
-        if (sched != null) {
-            sched.trackSubprocess(proc, loc, cmd);
-        }
+        afterSubprocessStart(sched, proc, cmdarray != null ? Arrays.asList(cmdarray) : Collections.emptyList(),
+                null, cmd, sourceFile, line);
         return proc;
     }
 
     public static Process runtimeExec(Runtime runtime, String[] cmdarray, String[] envp, String sourceFile, int line)
             throws java.io.IOException {
-        RewindScheduler sched = RewindScheduler.isSubprocessBoundaryActive() ? RewindScheduler.current() : null;
-        String loc = fileLoc(sourceFile, line);
         String cmd = cmdarray != null ? String.join(" ", cmdarray) : "";
-        if (sched != null) {
-            sched.onSubprocessBefore("subprocess.spawn", loc, cmd);
-        }
+        RewindScheduler sched = beforeSubprocessStart(cmd, sourceFile, line);
         Process proc = runtime.exec(cmdarray, envp);
-        if (sched != null) {
-            sched.trackSubprocess(proc, loc, cmd);
-        }
+        afterSubprocessStart(sched, proc, cmdarray != null ? Arrays.asList(cmdarray) : Collections.emptyList(),
+                null, cmd, sourceFile, line);
         return proc;
     }
 
     public static Process runtimeExec(Runtime runtime, String[] cmdarray, String[] envp, java.io.File dir, String sourceFile, int line)
             throws java.io.IOException {
-        RewindScheduler sched = RewindScheduler.isSubprocessBoundaryActive() ? RewindScheduler.current() : null;
-        String loc = fileLoc(sourceFile, line);
         String cmd = cmdarray != null ? String.join(" ", cmdarray) : "";
-        if (sched != null) {
-            sched.onSubprocessBefore("subprocess.spawn", loc, cmd);
-        }
+        RewindScheduler sched = beforeSubprocessStart(cmd, sourceFile, line);
         Process proc = runtime.exec(cmdarray, envp, dir);
-        if (sched != null) {
-            sched.trackSubprocess(proc, loc, cmd);
-        }
+        afterSubprocessStart(sched, proc, cmdarray != null ? Arrays.asList(cmdarray) : Collections.emptyList(),
+                dir, cmd, sourceFile, line);
         return proc;
     }
 
@@ -2864,81 +3191,146 @@ public final class RewindHooks {
 
     // ---- Hermetic FS hooks ----
 
+    private static String manifestWriteOp(String op) {
+        if (op != null && op.startsWith("fs.")) {
+            return op.substring(3);
+        }
+        return op != null ? op : "write";
+    }
+
     private static void auditFs(String op, Path path, String sourceFile, int line) {
-        if (path != null && RewindScheduler.isHermeticFsActive()) {
-            RewindScheduler sched = RewindScheduler.current();
-            if (sched != null) {
-                sched.auditFsAccess(op, path, fileLoc(sourceFile, line));
+        if (path == null || !RewindScheduler.isActive()) {
+            return;
+        }
+        boolean hermetic = RewindScheduler.isHermeticFsActive();
+        boolean manifest = RewindScheduler.MANIFEST_ACTIVE;
+        if (!hermetic && !manifest) {
+            return;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) {
+            return;
+        }
+        String loc = resolveCallerLoc(sourceFile, line);
+        if (hermetic) {
+            sched.auditFsAccess(op, path, loc);
+        }
+        if (manifest) {
+            if ("fs.read".equals(op)) {
+                sched.recordFileReadForManifest(path, loc);
+            } else {
+                sched.recordFileWriteForManifest(path, manifestWriteOp(op), loc);
             }
         }
     }
 
     private static void auditFs(String op, File file, String sourceFile, int line) {
-        if (file != null && RewindScheduler.isHermeticFsActive()) {
-            RewindScheduler sched = RewindScheduler.current();
-            if (sched != null) {
-                try {
-                    sched.auditFsAccess(op, file.toPath(), fileLoc(sourceFile, line));
-                } catch (InvalidPathException ignored) {
-                }
-            }
+        if (file == null || !RewindScheduler.isActive()) {
+            return;
+        }
+        if (!RewindScheduler.isHermeticFsActive() && !RewindScheduler.MANIFEST_ACTIVE) {
+            return;
+        }
+        try {
+            auditFs(op, file.toPath(), sourceFile, line);
+        } catch (InvalidPathException ignored) {
         }
     }
 
     public static String auditFsReadPath(String name) {
-        if (name != null && RewindScheduler.isHermeticFsActive()) {
-            RewindScheduler sched = RewindScheduler.current();
-            if (sched != null) {
-                try {
-                    sched.auditFsAccess("fs.read", Path.of(name), "");
-                } catch (InvalidPathException ignored) {
-                }
+        if (name != null && RewindScheduler.isActive()
+                && (RewindScheduler.isHermeticFsActive() || RewindScheduler.MANIFEST_ACTIVE)) {
+            try {
+                auditFs("fs.read", Path.of(name), "", 0);
+            } catch (InvalidPathException ignored) {
             }
+        } else {
+            RewindLoc.clear();
         }
         return name;
     }
 
     public static File auditFsReadFile(File file) {
-        auditFs("fs.read", file, "", 0);
+        if (file != null && RewindScheduler.isActive()
+                && (RewindScheduler.isHermeticFsActive() || RewindScheduler.MANIFEST_ACTIVE)) {
+            auditFs("fs.read", file, "", 0);
+        } else {
+            RewindLoc.clear();
+        }
         return file;
     }
 
     public static String auditFsWritePath(String name) {
-        if (name != null && RewindScheduler.isHermeticFsActive()) {
-            RewindScheduler sched = RewindScheduler.current();
-            if (sched != null) {
-                try {
-                    sched.auditFsAccess("fs.write", Path.of(name), "");
-                } catch (InvalidPathException ignored) {
-                }
+        if (name != null && RewindScheduler.isActive()
+                && (RewindScheduler.isHermeticFsActive() || RewindScheduler.MANIFEST_ACTIVE)) {
+            try {
+                auditFs("fs.write", Path.of(name), "", 0);
+            } catch (InvalidPathException ignored) {
             }
+        } else {
+            RewindLoc.clear();
         }
         return name;
     }
 
     public static File auditFsWriteFile(File file) {
-        auditFs("fs.write", file, "", 0);
+        if (file != null && RewindScheduler.isActive()
+                && (RewindScheduler.isHermeticFsActive() || RewindScheduler.MANIFEST_ACTIVE)) {
+            auditFs("fs.write", file, "", 0);
+        } else {
+            RewindLoc.clear();
+        }
         return file;
     }
 
     public static String auditFsRandomAccess(String name, String mode) {
-        if (name != null && RewindScheduler.isHermeticFsActive()) {
-            RewindScheduler sched = RewindScheduler.current();
-            if (sched != null) {
-                String op = (mode != null && mode.contains("w")) ? "fs.write" : "fs.read";
-                try {
-                    sched.auditFsAccess(op, Path.of(name), "");
-                } catch (InvalidPathException ignored) {
-                }
+        if (name != null && RewindScheduler.isActive()
+                && (RewindScheduler.isHermeticFsActive() || RewindScheduler.MANIFEST_ACTIVE)) {
+            String op = (mode != null && mode.contains("w")) ? "fs.write" : "fs.read";
+            try {
+                auditFs(op, Path.of(name), "", 0);
+            } catch (InvalidPathException ignored) {
             }
+        } else {
+            RewindLoc.clear();
         }
         return name;
     }
 
     public static File auditFsRandomAccess(File file, String mode) {
-        String op = (mode != null && mode.contains("w")) ? "fs.write" : "fs.read";
-        auditFs(op, file, "", 0);
+        if (file != null && RewindScheduler.isActive()
+                && (RewindScheduler.isHermeticFsActive() || RewindScheduler.MANIFEST_ACTIVE)) {
+            String op = (mode != null && mode.contains("w")) ? "fs.write" : "fs.read";
+            auditFs(op, file, "", 0);
+        } else {
+            RewindLoc.clear();
+        }
         return file;
+    }
+
+    public static long fileLastModified(File file, String sourceFile, int line) {
+        long ms = file.lastModified();
+        if (RewindScheduler.isActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.recordMtimeReadAfterJump(ms, fileLoc(sourceFile, line));
+            }
+        }
+        return ms;
+    }
+
+    public static FileTime filesGetLastModifiedTime(
+            Path path, LinkOption[] options, String sourceFile, int line) throws IOException {
+        FileTime ft = Files.getLastModifiedTime(path, options);
+        if (RewindScheduler.isActive()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                String loc = fileLoc(sourceFile, line);
+                sched.recordFileReadForManifest(path, loc);
+                sched.recordMtimeReadAfterJump(ft.toMillis(), loc);
+            }
+        }
+        return ft;
     }
 
     private static String openOptionsOp(OpenOption[] options) {
@@ -3427,7 +3819,7 @@ public final class RewindHooks {
         }
     }
 
-    static String captureUserCallerLoc() {
+    private static String walkUserCallerLoc() {
         return USER_CALLER_WALKER.walk(frames -> frames
                 .filter(f -> {
                     String cls = f.getClassName();
@@ -3448,13 +3840,40 @@ public final class RewindHooks {
                 .orElse(""));
     }
 
+    static String captureUserCallerLoc() {
+        String loc = RewindLoc.consume();
+        if (loc != null && !loc.isEmpty()) {
+            return loc;
+        }
+        return walkUserCallerLoc();
+    }
+
     public static void onServerSocketCreated(ServerSocket sock) {
-        if (sock == null || !RewindScheduler.isCheckResourceLeaksActive()) {
+        onServerSocketCreated(sock, -1);
+    }
+
+    public static void onServerSocketCreated(ServerSocket sock, int requestedPort) {
+        if (sock == null) {
+            return;
+        }
+        boolean trackLeak = RewindScheduler.isCheckResourceLeaksActive() || RewindScheduler.isDetectPortLeaksActive();
+        boolean trackBind = requestedPort >= 0 && sock.isBound()
+                && (RewindScheduler.isDetectPortLeaksActive() || RewindScheduler.isManifestActive());
+        if (!trackLeak && !trackBind) {
+            RewindLoc.clear();
             return;
         }
         RewindScheduler sched = RewindScheduler.current();
-        if (sched != null) {
-            sched.registerServerSocketForLeakCheck(sock, captureUserCallerLoc());
+        if (sched == null) {
+            RewindLoc.clear();
+            return;
+        }
+        String loc = captureUserCallerLoc();
+        if (trackLeak) {
+            sched.registerServerSocketForLeakCheck(sock, loc);
+        }
+        if (trackBind) {
+            sched.onPortBind(sock, sock.getLocalSocketAddress(), requestedPort, loc);
         }
     }
 
@@ -3505,6 +3924,709 @@ public final class RewindHooks {
             }
         } finally {
             WORKER_TASK_TLS.remove();
+        }
+    }
+
+    // ---- Map check-then-act hooks ----
+
+    private static void recordMapCta(Map<?, ?> map, Object key, boolean isWrite, String sourceFile, int line) {
+        if (map != null && RewindScheduler.isDetectCheckThenActEnabled()) {
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.onMapAccess(map, key, isWrite, false, fileLoc(sourceFile, line));
+            }
+        }
+    }
+
+    public static <V> V mapGet(Map<?, V> map, Object key, String sourceFile, int line) {
+        recordMapCta(map, key, false, sourceFile, line);
+        return map.get(key);
+    }
+
+    public static boolean mapContainsKey(Map<?, ?> map, Object key, String sourceFile, int line) {
+        recordMapCta(map, key, false, sourceFile, line);
+        return map.containsKey(key);
+    }
+
+    public static <K, V> V mapPut(Map<K, V> map, K key, V value, String sourceFile, int line) {
+        recordMapCta(map, key, true, sourceFile, line);
+        return map.put(key, value);
+    }
+
+    public static Object mapRemove(Map<?, ?> map, Object key, String sourceFile, int line) {
+        recordMapCta(map, key, true, sourceFile, line);
+        return map.remove(key);
+    }
+
+    public static boolean mapRemove(Map<?, ?> map, Object key, Object value, String sourceFile, int line) {
+        recordMapCta(map, key, true, sourceFile, line);
+        return map.remove(key, value);
+    }
+
+    public static <K, V> V mapReplace(Map<K, V> map, K key, V value, String sourceFile, int line) {
+        recordMapCta(map, key, true, sourceFile, line);
+        return map.replace(key, value);
+    }
+
+    public static <K, V> boolean mapReplace(
+            Map<K, V> map, K key, V oldValue, V newValue, String sourceFile, int line) {
+        recordMapCta(map, key, true, sourceFile, line);
+        return map.replace(key, oldValue, newValue);
+    }
+
+    // ---- Collection shuffle hooks ----
+
+    private static boolean isUnorderedMap(Map<?, ?> map) {
+        if (map == null) {
+            return false;
+        }
+        Class<?> cls = map.getClass();
+        if (cls == HashMap.class || cls == ConcurrentHashMap.class) {
+            return true;
+        }
+        return cls.getName().startsWith("java.util.ImmutableCollections$Map");
+    }
+
+    private static boolean isUnorderedCollection(Collection<?> col) {
+        if (col == null) {
+            return false;
+        }
+        Class<?> cls = col.getClass();
+        if (cls == HashSet.class) {
+            return true;
+        }
+        String name = cls.getName();
+        return "java.util.HashMap$KeySet".equals(name)
+                || "java.util.HashMap$EntrySet".equals(name)
+                || "java.util.HashMap$Values".equals(name)
+                || "java.util.concurrent.ConcurrentHashMap$KeySetView".equals(name)
+                || "java.util.concurrent.ConcurrentHashMap$EntrySetView".equals(name)
+                || "java.util.concurrent.ConcurrentHashMap$ValuesView".equals(name)
+                || name.startsWith("java.util.ImmutableCollections$Set")
+                || name.startsWith("java.util.ImmutableCollections$Map");
+    }
+
+    private static String canonicalSortKey(Object obj) {
+        if (obj == null) {
+            return "\u0000";
+        }
+        if (obj instanceof Map.Entry<?, ?>) {
+            Map.Entry<?, ?> e = (Map.Entry<?, ?>) obj;
+            return canonicalSortKey(e.getKey()) + "\u0001" + canonicalSortKey(e.getValue());
+        }
+        if (obj instanceof String || obj instanceof Number || obj instanceof Boolean
+                || obj instanceof Character || obj instanceof Enum<?>) {
+            return obj.getClass().getName() + ":" + obj;
+        }
+        if (obj instanceof Class<?>) {
+            return "Class:" + ((Class<?>) obj).getName();
+        }
+        String str;
+        try {
+            str = String.valueOf(obj);
+        } catch (Throwable t) {
+            str = obj.getClass().getName();
+        }
+        int detHash = objectHashCode(obj);
+        if (detHash != obj.hashCode() || str.startsWith(obj.getClass().getName() + "@")) {
+            return obj.getClass().getName() + "@" + detHash;
+        }
+        return obj.getClass().getName() + ":" + str + "#" + detHash;
+    }
+
+    private static final Comparator<Object> CANONICAL_COMPARATOR =
+            (a, b) -> canonicalSortKey(a).compareTo(canonicalSortKey(b));
+
+    private static <T> List<T> canonicalShuffledList(Collection<T> src, String typeName) {
+        ArrayList<T> list = new ArrayList<>(src);
+        if (list.size() > 1) {
+            list.sort(CANONICAL_COMPARATOR);
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.shuffleCollection(list, typeName, RewindLoc.consume());
+            } else {
+                RewindLoc.clear();
+            }
+        } else {
+            RewindLoc.clear();
+        }
+        return list;
+    }
+
+    private static final class ShuffledRemovingIterator<E> implements Iterator<E> {
+        private final List<E> snapshot;
+        private final Collection<?> backing;
+        private int cursor = 0;
+        private E lastReturned = null;
+        private boolean canRemove = false;
+
+        ShuffledRemovingIterator(List<E> snapshot, Collection<?> backing) {
+            this.snapshot = snapshot;
+            this.backing = backing;
+        }
+
+        @Override
+        public boolean hasNext() {
+            return cursor < snapshot.size();
+        }
+
+        @Override
+        public E next() {
+            if (cursor >= snapshot.size()) {
+                throw new NoSuchElementException();
+            }
+            lastReturned = snapshot.get(cursor++);
+            canRemove = true;
+            return lastReturned;
+        }
+
+        @Override
+        public void remove() {
+            if (!canRemove) {
+                throw new IllegalStateException();
+            }
+            canRemove = false;
+            backing.remove(lastReturned);
+        }
+    }
+
+    private static final class ShuffledSetView<E> extends AbstractSet<E> {
+        private final Set<E> backing;
+        private final String typeName;
+
+        ShuffledSetView(Set<E> backing, String typeName) {
+            this.backing = backing;
+            this.typeName = typeName;
+        }
+
+        @Override
+        public Iterator<E> iterator() {
+            if (!RewindScheduler.isCollectionShuffleActive()) {
+                return backing.iterator();
+            }
+            return new ShuffledRemovingIterator<>(canonicalShuffledList(backing, typeName), backing);
+        }
+
+        @Override
+        public int size() {
+            return backing.size();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return backing.isEmpty();
+        }
+
+        @Override
+        public boolean contains(Object o) {
+            return backing.contains(o);
+        }
+
+        @Override
+        public boolean add(E e) {
+            return backing.add(e);
+        }
+
+        @Override
+        public boolean remove(Object o) {
+            return backing.remove(o);
+        }
+
+        @Override
+        public boolean containsAll(Collection<?> c) {
+            return backing.containsAll(c);
+        }
+
+        @Override
+        public boolean addAll(Collection<? extends E> c) {
+            return backing.addAll(c);
+        }
+
+        @Override
+        public boolean removeAll(Collection<?> c) {
+            return backing.removeAll(c);
+        }
+
+        @Override
+        public boolean retainAll(Collection<?> c) {
+            return backing.retainAll(c);
+        }
+
+        @Override
+        public void clear() {
+            backing.clear();
+        }
+
+        @Override
+        public Object[] toArray() {
+            if (!RewindScheduler.isCollectionShuffleActive()) {
+                return backing.toArray();
+            }
+            return canonicalShuffledList(backing, typeName).toArray();
+        }
+
+        @Override
+        public <T> T[] toArray(T[] a) {
+            if (!RewindScheduler.isCollectionShuffleActive()) {
+                return backing.toArray(a);
+            }
+            return canonicalShuffledList(backing, typeName).toArray(a);
+        }
+
+        @Override
+        public Stream<E> stream() {
+            if (!RewindScheduler.isCollectionShuffleActive()) {
+                return backing.stream();
+            }
+            return canonicalShuffledList(backing, typeName).stream();
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return o == this || backing.equals(o);
+        }
+
+        @Override
+        public int hashCode() {
+            return backing.hashCode();
+        }
+    }
+
+    private static final class ShuffledCollectionView<E> extends AbstractCollection<E> {
+        private final Collection<E> backing;
+        private final String typeName;
+
+        ShuffledCollectionView(Collection<E> backing, String typeName) {
+            this.backing = backing;
+            this.typeName = typeName;
+        }
+
+        @Override
+        public Iterator<E> iterator() {
+            if (!RewindScheduler.isCollectionShuffleActive()) {
+                return backing.iterator();
+            }
+            return new ShuffledRemovingIterator<>(canonicalShuffledList(backing, typeName), backing);
+        }
+
+        @Override
+        public int size() {
+            return backing.size();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return backing.isEmpty();
+        }
+
+        @Override
+        public boolean contains(Object o) {
+            return backing.contains(o);
+        }
+
+        @Override
+        public boolean add(E e) {
+            return backing.add(e);
+        }
+
+        @Override
+        public boolean remove(Object o) {
+            return backing.remove(o);
+        }
+
+        @Override
+        public boolean containsAll(Collection<?> c) {
+            return backing.containsAll(c);
+        }
+
+        @Override
+        public boolean addAll(Collection<? extends E> c) {
+            return backing.addAll(c);
+        }
+
+        @Override
+        public boolean removeAll(Collection<?> c) {
+            return backing.removeAll(c);
+        }
+
+        @Override
+        public boolean retainAll(Collection<?> c) {
+            return backing.retainAll(c);
+        }
+
+        @Override
+        public void clear() {
+            backing.clear();
+        }
+
+        @Override
+        public Object[] toArray() {
+            if (!RewindScheduler.isCollectionShuffleActive()) {
+                return backing.toArray();
+            }
+            return canonicalShuffledList(backing, typeName).toArray();
+        }
+
+        @Override
+        public <T> T[] toArray(T[] a) {
+            if (!RewindScheduler.isCollectionShuffleActive()) {
+                return backing.toArray(a);
+            }
+            return canonicalShuffledList(backing, typeName).toArray(a);
+        }
+
+        @Override
+        public Stream<E> stream() {
+            if (!RewindScheduler.isCollectionShuffleActive()) {
+                return backing.stream();
+            }
+            return canonicalShuffledList(backing, typeName).stream();
+        }
+    }
+
+    public static <K, V> Set<Map.Entry<K, V>> mapEntrySet(Map<K, V> map) {
+        Set<Map.Entry<K, V>> set = map.entrySet();
+        if (!RewindScheduler.isCollectionShuffleActive() || !isUnorderedMap(map)) {
+            return set;
+        }
+        return new ShuffledSetView<>(set, map.getClass().getSimpleName() + ".entrySet");
+    }
+
+    public static <K, V> Set<K> mapKeySet(Map<K, V> map) {
+        Set<K> set = map.keySet();
+        if (!RewindScheduler.isCollectionShuffleActive() || !isUnorderedMap(map)) {
+            return set;
+        }
+        return new ShuffledSetView<>(set, map.getClass().getSimpleName() + ".keySet");
+    }
+
+    public static <K, V> Collection<V> mapValues(Map<K, V> map) {
+        Collection<V> values = map.values();
+        if (!RewindScheduler.isCollectionShuffleActive() || !isUnorderedMap(map)) {
+            return values;
+        }
+        return new ShuffledCollectionView<>(values, map.getClass().getSimpleName() + ".values");
+    }
+
+    public static <K, V> void mapForEach(Map<K, V> map, BiConsumer<? super K, ? super V> action) {
+        Objects.requireNonNull(action);
+        if (!RewindScheduler.isCollectionShuffleActive() || !isUnorderedMap(map)) {
+            map.forEach(action);
+            return;
+        }
+        List<Map.Entry<K, V>> entries = canonicalShuffledList(
+                map.entrySet(), map.getClass().getSimpleName() + ".forEach");
+        for (int i = 0; i < entries.size(); i++) {
+            Map.Entry<K, V> e = entries.get(i);
+            action.accept(e.getKey(), e.getValue());
+        }
+    }
+
+    public static <T> Iterator<T> iterableIterator(Iterable<T> iterable) {
+        if (!RewindScheduler.isCollectionShuffleActive()
+                || !(iterable instanceof Collection<?>)
+                || !isUnorderedCollection((Collection<?>) iterable)) {
+            return iterable.iterator();
+        }
+        Collection<T> col = (Collection<T>) iterable;
+        return new ShuffledRemovingIterator<>(
+                canonicalShuffledList(col, col.getClass().getSimpleName() + ".iterator"), col);
+    }
+
+    public static <T> Object[] collectionToArray(Collection<T> col) {
+        if (!RewindScheduler.isCollectionShuffleActive() || !isUnorderedCollection(col)) {
+            return col.toArray();
+        }
+        return canonicalShuffledList(col, col.getClass().getSimpleName() + ".toArray").toArray();
+    }
+
+    public static <T> T[] collectionToArray(Collection<?> col, T[] a) {
+        if (!RewindScheduler.isCollectionShuffleActive() || !isUnorderedCollection(col)) {
+            return col.toArray(a);
+        }
+        return canonicalShuffledList(col, col.getClass().getSimpleName() + ".toArray").toArray(a);
+    }
+
+    public static <T> Stream<T> collectionStream(Collection<T> col) {
+        if (!RewindScheduler.isCollectionShuffleActive() || !isUnorderedCollection(col)) {
+            return col.stream();
+        }
+        return canonicalShuffledList(col, col.getClass().getSimpleName() + ".stream").stream();
+    }
+
+    private static String methodSignatureKey(Method m) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(m.getName()).append('(');
+        Class<?>[] params = m.getParameterTypes();
+        for (int i = 0; i < params.length; i++) {
+            if (i > 0) sb.append(',');
+            sb.append(params[i].getName());
+        }
+        sb.append(')').append(m.getReturnType().getName());
+        sb.append('@').append(m.getDeclaringClass().getName());
+        return sb.toString();
+    }
+
+    private static String fieldSignatureKey(Field f) {
+        return f.getName() + ':' + f.getType().getName() + '@' + f.getDeclaringClass().getName();
+    }
+
+    private static Method[] maybeShuffleMethods(Method[] methods, String kind) {
+        if (!RewindScheduler.isCollectionShuffleActive() || methods == null || methods.length <= 1) {
+            return methods;
+        }
+        Arrays.sort(methods, Comparator.comparing(RewindHooks::methodSignatureKey));
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null) {
+            sched.shuffleCollection(Arrays.asList(methods), kind, RewindLoc.consume());
+        }
+        return methods;
+    }
+
+    private static Field[] maybeShuffleFields(Field[] fields, String kind) {
+        if (!RewindScheduler.isCollectionShuffleActive() || fields == null || fields.length <= 1) {
+            return fields;
+        }
+        Arrays.sort(fields, Comparator.comparing(RewindHooks::fieldSignatureKey));
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null) {
+            sched.shuffleCollection(Arrays.asList(fields), kind, RewindLoc.consume());
+        }
+        return fields;
+    }
+
+    public static Method[] classGetDeclaredMethods(Class<?> cls) {
+        Method[] methods = cls.getDeclaredMethods();
+        return maybeShuffleMethods(methods, "Class.getDeclaredMethods");
+    }
+
+    public static Field[] classGetDeclaredFields(Class<?> cls) {
+        Field[] fields = cls.getDeclaredFields();
+        return maybeShuffleFields(fields, "Class.getDeclaredFields");
+    }
+
+    public static Method[] classGetMethods(Class<?> cls) {
+        Method[] methods = cls.getMethods();
+        return maybeShuffleMethods(methods, "Class.getMethods");
+    }
+
+    public static Field[] classGetFields(Class<?> cls) {
+        Field[] fields = cls.getFields();
+        return maybeShuffleFields(fields, "Class.getFields");
+    }
+
+    public static <S> Iterator<S> serviceLoaderIterator(ServiceLoader<S> loader) {
+        if (!RewindScheduler.isCollectionShuffleActive()) {
+            return loader.iterator();
+        }
+        List<S> items = new ArrayList<>();
+        Iterator<S> it = loader.iterator();
+        while (it.hasNext()) {
+            items.add(it.next());
+        }
+        if (items.size() > 1) {
+            items.sort(Comparator.comparing(s -> s.getClass().getName()));
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.shuffleCollection(items, "ServiceLoader.iterator", RewindLoc.consume());
+            }
+        }
+        return items.iterator();
+    }
+
+    public static <S> Stream<ServiceLoader.Provider<S>> serviceLoaderStream(ServiceLoader<S> loader) {
+        if (!RewindScheduler.isCollectionShuffleActive()) {
+            return loader.stream();
+        }
+        List<ServiceLoader.Provider<S>> items = loader.stream().collect(Collectors.toList());
+        if (items.size() > 1) {
+            items.sort(Comparator.comparing(p -> p.type().getName()));
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.shuffleCollection(items, "ServiceLoader.stream", RewindLoc.consume());
+            }
+        }
+        return items.stream();
+    }
+
+    // ---- Deterministic parallel streams ----
+
+    public static <T> Stream<T> collectionParallelStream(Collection<T> col) {
+        if (!RewindScheduler.isActive()) {
+            return col.parallelStream();
+        }
+        return wrapParallelStream(Stream.class, collectionStream(col));
+    }
+
+    public static <T> Stream<T> streamParallel(Stream<T> stream) {
+        if (!RewindScheduler.isActive()) {
+            return stream.parallel();
+        }
+        if (Proxy.isProxyClass(stream.getClass())
+                && Proxy.getInvocationHandler(stream) instanceof ParallelStreamHandler) {
+            return stream;
+        }
+        return wrapParallelStream(Stream.class, stream.sequential());
+    }
+
+    public static IntStream intStreamParallel(IntStream s) {
+        if (!RewindScheduler.isActive()) {
+            return s.parallel();
+        }
+        if (Proxy.isProxyClass(s.getClass())
+                && Proxy.getInvocationHandler(s) instanceof ParallelStreamHandler) {
+            return s;
+        }
+        return wrapParallelStream(IntStream.class, s.sequential());
+    }
+
+    public static LongStream longStreamParallel(LongStream s) {
+        if (!RewindScheduler.isActive()) {
+            return s.parallel();
+        }
+        if (Proxy.isProxyClass(s.getClass())
+                && Proxy.getInvocationHandler(s) instanceof ParallelStreamHandler) {
+            return s;
+        }
+        return wrapParallelStream(LongStream.class, s.sequential());
+    }
+
+    public static DoubleStream doubleStreamParallel(DoubleStream s) {
+        if (!RewindScheduler.isActive()) {
+            return s.parallel();
+        }
+        if (Proxy.isProxyClass(s.getClass())
+                && Proxy.getInvocationHandler(s) instanceof ParallelStreamHandler) {
+            return s;
+        }
+        return wrapParallelStream(DoubleStream.class, s.sequential());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <S> S wrapParallelStream(Class<S> iface, Object sequentialDelegate) {
+        return (S) Proxy.newProxyInstance(
+                iface.getClassLoader(),
+                new Class<?>[] { iface },
+                new ParallelStreamHandler(iface, sequentialDelegate));
+    }
+
+    private static void runChunkedParallel(int size, IntConsumer indexAction) {
+        if (size <= 0) {
+            return;
+        }
+        if (size == 1 || !RewindScheduler.isActive() || CURRENT_FJ_EXECUTOR.get() != null) {
+            for (int i = 0; i < size; i++) {
+                indexAction.accept(i);
+            }
+            return;
+        }
+        int chunks = Math.min(Math.max(2, availableProcessors()), size);
+        List<Callable<Void>> tasks = new ArrayList<>(chunks);
+        int base = size / chunks;
+        int rem = size % chunks;
+        int pos = 0;
+        for (int c = 0; c < chunks; c++) {
+            final int start = pos;
+            final int end = start + base + (c < rem ? 1 : 0);
+            pos = end;
+            tasks.add(() -> {
+                for (int i = start; i < end; i++) {
+                    indexAction.accept(i);
+                }
+                return null;
+            });
+        }
+        List<Future<Void>> futures = forkJoinCommonPool().invokeAll(tasks);
+        for (int i = 0; i < futures.size(); i++) {
+            try {
+                futures.get(i).get();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new CompletionException(e);
+            } catch (ExecutionException e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof RuntimeException) {
+                    throw (RuntimeException) cause;
+                }
+                if (cause instanceof Error) {
+                    throw (Error) cause;
+                }
+                throw new CompletionException(cause);
+            }
+        }
+    }
+
+    private static final class ParallelStreamHandler implements InvocationHandler {
+        private final Class<?> iface;
+        private final Object delegate;
+
+        ParallelStreamHandler(Class<?> iface, Object delegate) {
+            this.iface = iface;
+            this.delegate = delegate;
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+            String name = method.getName();
+            int paramCount = method.getParameterCount();
+            if ("isParallel".equals(name) && paramCount == 0) {
+                return Boolean.TRUE;
+            }
+            if ("parallel".equals(name) && paramCount == 0) {
+                return proxy;
+            }
+            if ("sequential".equals(name) && paramCount == 0) {
+                return delegate;
+            }
+            if ("forEach".equals(name) && paramCount == 1) {
+                if (iface == Stream.class) {
+                    Consumer<Object> action = Objects.requireNonNull((Consumer<Object>) args[0]);
+                    List<Object> items = ((Stream<Object>) delegate).collect(Collectors.toList());
+                    runChunkedParallel(items.size(), i -> action.accept(items.get(i)));
+                    return null;
+                }
+                if (iface == IntStream.class) {
+                    IntConsumer action = Objects.requireNonNull((IntConsumer) args[0]);
+                    int[] arr = ((IntStream) delegate).toArray();
+                    runChunkedParallel(arr.length, i -> action.accept(arr[i]));
+                    return null;
+                }
+                if (iface == LongStream.class) {
+                    LongConsumer action = Objects.requireNonNull((LongConsumer) args[0]);
+                    long[] arr = ((LongStream) delegate).toArray();
+                    runChunkedParallel(arr.length, i -> action.accept(arr[i]));
+                    return null;
+                }
+                if (iface == DoubleStream.class) {
+                    DoubleConsumer action = Objects.requireNonNull((DoubleConsumer) args[0]);
+                    double[] arr = ((DoubleStream) delegate).toArray();
+                    runChunkedParallel(arr.length, i -> action.accept(arr[i]));
+                    return null;
+                }
+            }
+            Object result;
+            try {
+                result = method.invoke(delegate, args);
+            } catch (InvocationTargetException ite) {
+                throw ite.getCause();
+            }
+            if (result == delegate) {
+                return proxy;
+            }
+            if (result instanceof Stream) {
+                return wrapParallelStream(Stream.class, result);
+            }
+            if (result instanceof IntStream) {
+                return wrapParallelStream(IntStream.class, result);
+            }
+            if (result instanceof LongStream) {
+                return wrapParallelStream(LongStream.class, result);
+            }
+            if (result instanceof DoubleStream) {
+                return wrapParallelStream(DoubleStream.class, result);
+            }
+            return result;
         }
     }
 }

@@ -174,6 +174,7 @@ abstract class RewindDiagnoseService :
         val staticConfigLeakFindingsJson: ListProperty<String>
         val staticConfigIoFindingsJson: ListProperty<String>
         val taskGraphNodesJson: ListProperty<String>
+        val forkedProcessMetadataJson: ListProperty<String>
         val runtimeClasspathIgnorePatterns: ListProperty<String>
         val projectDirs: ListProperty<String>
         val knownTestTaskPaths: ListProperty<String>
@@ -223,6 +224,32 @@ abstract class RewindDiagnoseService :
         val stderrTail: List<String>
     )
 
+    data class TaskOutcomeRecord(
+        val taskPath: String,
+        val outcome: String,
+        val failed: Boolean,
+        val durationMs: Long
+    )
+
+    data class ForkedProcessMetadata(
+        val taskPath: String,
+        val taskType: String?,
+        val argv: List<String>,
+        val cwd: String?
+    )
+
+    data class ProcessLedgerEntry(
+        val taskPath: String,
+        val taskType: String?,
+        val argv: List<String>,
+        val cwd: String?,
+        val exitCode: Int?,
+        val signal: String?,
+        val failed: Boolean,
+        val durationMs: Long,
+        val stderrTail: List<String>
+    )
+
     data class UndeclaredInputFinding(
         val kind: String,
         val severity: String,
@@ -254,6 +281,7 @@ abstract class RewindDiagnoseService :
     val failedTasks: ConcurrentLinkedQueue<FailedTaskRecord> = ConcurrentLinkedQueue()
     val failedTests: ConcurrentLinkedQueue<FailedTestRecord> = ConcurrentLinkedQueue()
     val taskAuditRecords: ConcurrentLinkedQueue<TaskAuditRecord> = ConcurrentLinkedQueue()
+    val taskOutcomes: ConcurrentLinkedQueue<TaskOutcomeRecord> = ConcurrentLinkedQueue()
     private val taskFingerprints: ConcurrentHashMap<String, RewindCacheExplainAnalyzer.TaskFingerprintSnapshot> =
         ConcurrentHashMap()
     private val resolvedDependencyHashes: ConcurrentHashMap<String, String> = ConcurrentHashMap()
@@ -291,8 +319,26 @@ abstract class RewindDiagnoseService :
             val taskPath = event.descriptor.taskPath
             executedTasks.add(taskPath)
             val result = event.result
+            val durationMs = (result.endTime - result.startTime).coerceAtLeast(0L)
+            val outcome = when (result) {
+                is TaskSuccessResult -> when {
+                    result.isFromCache -> "FROM-CACHE"
+                    result.isUpToDate -> "UP-TO-DATE"
+                    else -> "EXECUTED"
+                }
+                is TaskFailureResult -> "FAILED"
+                is TaskSkippedResult -> result.skipMessage.ifBlank { "SKIPPED" }
+                else -> "UNKNOWN"
+            }
+            taskOutcomes.add(
+                TaskOutcomeRecord(
+                    taskPath = taskPath,
+                    outcome = outcome,
+                    failed = result is TaskFailureResult,
+                    durationMs = durationMs
+                )
+            )
             if (result is TaskFailureResult) {
-                val durationMs = (result.endTime - result.startTime).coerceAtLeast(0L)
                 val failures = result.failures.map { toFailureDetail(it) }
                 failedTasks.add(
                     FailedTaskRecord(
@@ -488,6 +534,24 @@ abstract class RewindDiagnoseService :
             gradleVersion = gradleVersion,
             buildStartTimeMillis = effectiveStart
         )
+        val metadataByTask = parseForkedProcessMetadata(parameters.forkedProcessMetadataJson.orNull.orEmpty())
+        val processLedger = buildProcessLedger(
+            taskOutcomes = taskOutcomes.toList(),
+            failedTasks = failedTasksList,
+            failedTests = resolvedTests,
+            metadataByTask = metadataByTask,
+            gradleUserHomeDir = gradleUserHome,
+            gradleVersion = gradleVersion,
+            minModifiedMillis = effectiveStart - 5000L
+        )
+        val hangAnalysis = harvestHangAnalysis(
+            failedTasks = failedTasksList,
+            failedTests = resolvedTests,
+            rootDir = rootDir,
+            gradleUserHomeDir = gradleUserHome,
+            gradleVersion = gradleVersion,
+            minModifiedMillis = effectiveStart - 5000L
+        )
 
         val kind = if (resolvedTests.isNotEmpty()) "test_failure" else "task_failure"
         val json = formatFailureReportJson(
@@ -499,7 +563,9 @@ abstract class RewindDiagnoseService :
             executedTasks = executedTasks.toList(),
             failedTasks = failedTasksList,
             failedTests = resolvedTests,
-            crashDiagnostics = crashDiagnostics
+            crashDiagnostics = crashDiagnostics,
+            processLedger = processLedger,
+            hangAnalysis = hangAnalysis
         )
 
         out.parentFile?.mkdirs()
@@ -1023,6 +1089,14 @@ abstract class RewindDiagnoseService :
             "(?:exit(?:ed with)?\\s*(?:value|code)?\\s*:?\\s*|finished with non-zero exit value\\s*)(137|134|139|143)\\b",
             RegexOption.IGNORE_CASE
         )
+        private val ANY_EXIT_CODE_REGEX = Regex(
+            "(?:finished with non-zero exit value|exit(?:ed)?(?:\\s+with)?\\s*(?:value|code|status))\\s*:?\\s*(-?\\d+)\\b",
+            RegexOption.IGNORE_CASE
+        )
+        private val TIMEOUT_OR_HANG_REGEX = Regex(
+            "(?:\\btimed\\s*out\\b|\\btimeout\\b|TimeoutException|TestTimedOutException|\\bdeadlock\\b|\\bthread\\s*dump\\b)",
+            RegexOption.IGNORE_CASE
+        )
 
         private val STANDARD_ENV_VARS = setOf(
             "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LC_ALL", "LC_CTYPE",
@@ -1036,6 +1110,17 @@ abstract class RewindDiagnoseService :
 
         private val STANDARD_ENV_PREFIXES = listOf("REWIND_", "LC_", "XDG_", "SSH_", "DYLD_", "LD_")
 
+        private fun collectFailureLines(failures: List<FailureDetail>): List<String> {
+            val out = ArrayList<String>()
+            fun collectDetail(d: FailureDetail) {
+                d.message?.let { out.add(it) }
+                d.description?.let { out.addAll(it.lines()) }
+                d.causes.forEach(::collectDetail)
+            }
+            failures.forEach(::collectDetail)
+            return out
+        }
+
         internal fun harvestCrashDiagnostics(
             failedTasks: List<FailedTaskRecord>,
             failedTests: List<FailedTestRecord>,
@@ -1045,13 +1130,8 @@ abstract class RewindDiagnoseService :
             buildStartTimeMillis: Long
         ): CrashDiagnostics? {
             val allFailureLines = ArrayList<String>()
-            fun collectDetail(d: FailureDetail) {
-                d.message?.let { allFailureLines.add(it) }
-                d.description?.let { allFailureLines.addAll(it.lines()) }
-                d.causes.forEach(::collectDetail)
-            }
             for (ft in failedTasks) {
-                ft.failures.forEach(::collectDetail)
+                allFailureLines.addAll(collectFailureLines(ft.failures))
             }
             for (test in failedTests) {
                 test.exceptionClass?.let { allFailureLines.add(it) }
@@ -1130,12 +1210,300 @@ abstract class RewindDiagnoseService :
         private fun extractCrashExitCode(text: String): Int? =
             EXIT_CODE_REGEX.find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
 
+        internal fun extractAnyExitCode(text: String): Int? =
+            ANY_EXIT_CODE_REGEX.find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
+
         internal fun decodeExitSignal(exitCode: Int?): String? = when (exitCode) {
-            137 -> "SIGKILL (OOM/kill -9)"
-            139 -> "SIGSEGV"
+            130 -> "SIGINT"
+            131 -> "SIGQUIT"
             134 -> "SIGABRT"
+            137 -> "SIGKILL (OOM/kill -9)"
+            138 -> "SIGBUS"
+            139 -> "SIGSEGV"
+            141 -> "SIGPIPE"
             143 -> "SIGTERM"
             else -> null
+        }
+
+        internal fun parseForkedProcessMetadata(rawJsonItems: List<String>): Map<String, ForkedProcessMetadata> {
+            val map = LinkedHashMap<String, ForkedProcessMetadata>()
+            for (rawJson in rawJsonItems) {
+                val obj = runCatching { RewindCacheExplainAnalyzer.parseJsonObject(rawJson) }.getOrNull() ?: continue
+                val taskPath = obj["taskPath"] as? String ?: continue
+                val taskType = obj["taskType"] as? String
+                val argv = (obj["argv"] as? List<*>).orEmpty().mapNotNull { it as? String }
+                val cwd = obj["cwd"] as? String
+                map[taskPath] = ForkedProcessMetadata(
+                    taskPath = taskPath,
+                    taskType = taskType,
+                    argv = argv,
+                    cwd = cwd
+                )
+            }
+            return map
+        }
+
+        private fun collectConciseFailureMessages(failures: List<FailureDetail>): List<String> {
+            val out = ArrayList<String>()
+            fun collectDetail(d: FailureDetail) {
+                d.message?.let { msg ->
+                    msg.lineSequence().map { it.trimEnd() }.filter { it.isNotBlank() }.forEach { out.add(it) }
+                }
+                if (d.message.isNullOrBlank()) {
+                    d.description?.lineSequence()
+                        ?.map { it.trimEnd() }
+                        ?.filter { it.isNotBlank() && !it.trimStart().startsWith("at org.gradle.") }
+                        ?.take(10)
+                        ?.forEach { out.add(it) }
+                }
+                d.causes.forEach(::collectDetail)
+            }
+            failures.forEach(::collectDetail)
+            return out
+        }
+
+        internal fun buildProcessLedger(
+            taskOutcomes: List<TaskOutcomeRecord>,
+            failedTasks: List<FailedTaskRecord>,
+            failedTests: List<FailedTestRecord>,
+            metadataByTask: Map<String, ForkedProcessMetadata>,
+            gradleUserHomeDir: File?,
+            gradleVersion: String?,
+            minModifiedMillis: Long
+        ): List<ProcessLedgerEntry> {
+            val failedTaskByPath = failedTasks.associateBy { it.taskPath }
+            val failedTestsByTask = failedTests.groupBy { it.taskPath }
+            val outcomeByPath = LinkedHashMap<String, TaskOutcomeRecord>()
+            for (rec in taskOutcomes) {
+                outcomeByPath[rec.taskPath] = rec
+            }
+            for (ft in failedTasks) {
+                outcomeByPath.putIfAbsent(
+                    ft.taskPath,
+                    TaskOutcomeRecord(
+                        taskPath = ft.taskPath,
+                        outcome = "FAILED",
+                        failed = true,
+                        durationMs = ft.durationMs
+                    )
+                )
+            }
+
+            val entries = ArrayList<ProcessLedgerEntry>()
+            for ((taskPath, outcomeRec) in outcomeByPath) {
+                val meta = metadataByTask[taskPath]
+                val failedTask = failedTaskByPath[taskPath]
+                val failureLines = if (failedTask != null) collectFailureLines(failedTask.failures) else emptyList()
+                val conciseFailureLines = if (failedTask != null) {
+                    collectConciseFailureMessages(failedTask.failures)
+                } else {
+                    emptyList()
+                }
+                val reportedExitCode = if (failureLines.isNotEmpty()) {
+                    extractAnyExitCode(failureLines.joinToString("\n"))
+                } else {
+                    null
+                }
+                val isExecutedForked = meta != null &&
+                    (outcomeRec.outcome == "EXECUTED" || outcomeRec.outcome == "FAILED")
+                val isFailedWithExitCode = failedTask != null && reportedExitCode != null
+
+                if (!isExecutedForked && !isFailedWithExitCode) {
+                    continue
+                }
+
+                val exitCode = when {
+                    !outcomeRec.failed -> 0
+                    reportedExitCode != null -> reportedExitCode
+                    else -> null
+                }
+                val signal = decodeExitSignal(exitCode)
+                val stderrTail = if (outcomeRec.failed) {
+                    collectProcessStderrTail(
+                        failureLines = conciseFailureLines,
+                        taskFailedTests = failedTestsByTask[taskPath].orEmpty(),
+                        gradleUserHomeDir = gradleUserHomeDir,
+                        gradleVersion = gradleVersion,
+                        minModifiedMillis = minModifiedMillis
+                    )
+                } else {
+                    emptyList()
+                }
+
+                entries.add(
+                    ProcessLedgerEntry(
+                        taskPath = taskPath,
+                        taskType = meta?.taskType,
+                        argv = meta?.argv ?: emptyList(),
+                        cwd = meta?.cwd,
+                        exitCode = exitCode,
+                        signal = signal,
+                        failed = outcomeRec.failed,
+                        durationMs = outcomeRec.durationMs,
+                        stderrTail = stderrTail
+                    )
+                )
+            }
+            return entries
+        }
+
+        private fun collectProcessStderrTail(
+            failureLines: List<String>,
+            taskFailedTests: List<FailedTestRecord>,
+            gradleUserHomeDir: File?,
+            gradleVersion: String?,
+            minModifiedMillis: Long
+        ): List<String> {
+            val collected = ArrayList<String>()
+            val xmlFiles = LinkedHashSet<File>()
+            for (test in taskFailedTests) {
+                test.junitXmlPath?.let { path ->
+                    val f = File(path)
+                    if (f.isFile) xmlFiles.add(f)
+                }
+            }
+            if (xmlFiles.isEmpty()) {
+                for (test in taskFailedTests) {
+                    val dir = test.junitXmlDir
+                    if (dir != null && dir.isDirectory) {
+                        dir.listFiles { f -> f.isFile && f.name.startsWith("TEST-") && f.extension.equals("xml", true) }
+                            ?.sortedBy { it.name }
+                            ?.let { xmlFiles.addAll(it) }
+                    }
+                }
+            }
+            for (line in failureLines) {
+                val trimmed = line.trimEnd()
+                if (trimmed.isNotBlank()) {
+                    collected.add(trimmed)
+                }
+            }
+            for (xmlFile in xmlFiles) {
+                val xmlText = runCatching { xmlFile.readText() }.getOrNull() ?: continue
+                collected.addAll(extractXmlTagContents(xmlText, "system-err"))
+            }
+            if (collected.isNotEmpty()) {
+                return collected.takeLast(MAX_STDERR_TAIL_LINES)
+            }
+            return collectDaemonLogTail(
+                gradleUserHomeDir = gradleUserHomeDir,
+                gradleVersion = gradleVersion,
+                minModifiedMillis = minModifiedMillis,
+                maxLines = MAX_STDERR_TAIL_LINES
+            )
+        }
+
+        internal fun extractXmlTagContents(xmlText: String, tagName: String): List<String> {
+            val tagRegex = Regex(
+                "<$tagName\\b[^>]*>(.*?)</$tagName>",
+                setOf(RegexOption.DOT_MATCHES_ALL)
+            )
+            val lines = ArrayList<String>()
+            for (match in tagRegex.findAll(xmlText)) {
+                var body = match.groupValues[1]
+                body = body.replace("]]]]><![CDATA[>", "]]>")
+                body = body.replace("<![CDATA[", "").replace("]]>", "")
+                body = body
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&quot;", "\"")
+                    .replace("&apos;", "'")
+                    .replace("&#10;", "\n")
+                    .replace("&#13;", "\r")
+                    .replace("&amp;", "&")
+                for (line in body.lineSequence()) {
+                    val trimmed = line.trimEnd()
+                    if (trimmed.isNotBlank()) {
+                        lines.add(trimmed)
+                    }
+                }
+            }
+            return lines
+        }
+
+        internal fun harvestHangAnalysis(
+            failedTasks: List<FailedTaskRecord>,
+            failedTests: List<FailedTestRecord>,
+            rootDir: File?,
+            gradleUserHomeDir: File?,
+            gradleVersion: String?,
+            minModifiedMillis: Long
+        ): RewindDiagnoseHangAnalyzer.ThreadDumpAnalysis? {
+            val failureTextLines = ArrayList<String>()
+            for (ft in failedTasks) {
+                failureTextLines.addAll(collectFailureLines(ft.failures))
+            }
+            for (test in failedTests) {
+                test.exceptionClass?.let { failureTextLines.add(it) }
+                test.message?.let { failureTextLines.add(it) }
+                failureTextLines.addAll(test.stackTraceTop)
+                test.junitXmlPath?.let { path ->
+                    val f = File(path)
+                    if (f.isFile) {
+                        val xmlText = runCatching { f.readText() }.getOrNull()
+                        if (xmlText != null) {
+                            failureTextLines.addAll(extractXmlTagContents(xmlText, "system-out"))
+                            failureTextLines.addAll(extractXmlTagContents(xmlText, "system-err"))
+                        }
+                    }
+                }
+            }
+
+            val joinedFailureText = failureTextLines.joinToString("\n")
+            RewindDiagnoseHangAnalyzer.extractThreadDumpFromLogs(joinedFailureText)?.let { dump ->
+                val analysis = RewindDiagnoseHangAnalyzer.analyzeThreadDump(dump)
+                if (analysis.threads.isNotEmpty()) {
+                    return analysis
+                }
+            }
+
+            val threadDumpFiles = findRecentThreadDumpFiles(rootDir, minModifiedMillis)
+            for (file in threadDumpFiles) {
+                val text = runCatching { file.readText() }.getOrNull() ?: continue
+                val dump = RewindDiagnoseHangAnalyzer.extractThreadDumpFromLogs(text) ?: text
+                val analysis = RewindDiagnoseHangAnalyzer.analyzeThreadDump(dump)
+                if (analysis.threads.isNotEmpty()) {
+                    return analysis
+                }
+            }
+
+            if (TIMEOUT_OR_HANG_REGEX.containsMatchIn(joinedFailureText)) {
+                val daemonLogLines = collectDaemonLogTail(
+                    gradleUserHomeDir = gradleUserHomeDir,
+                    gradleVersion = gradleVersion,
+                    minModifiedMillis = minModifiedMillis,
+                    maxLines = 4000
+                )
+                if (daemonLogLines.isNotEmpty()) {
+                    val daemonText = daemonLogLines.joinToString("\n")
+                    RewindDiagnoseHangAnalyzer.extractThreadDumpFromLogs(daemonText)?.let { dump ->
+                        val analysis = RewindDiagnoseHangAnalyzer.analyzeThreadDump(dump)
+                        if (analysis.threads.isNotEmpty()) {
+                            return analysis
+                        }
+                    }
+                }
+                return RewindDiagnoseHangAnalyzer.captureLiveThreadDump()
+            }
+
+            return null
+        }
+
+        private fun findRecentThreadDumpFiles(rootDir: File?, minModifiedMillis: Long): List<File> {
+            if (rootDir == null || !rootDir.isDirectory) return emptyList()
+            val candidates = LinkedHashSet<File>()
+            fun isMatchingThreadDump(f: File): Boolean =
+                f.isFile &&
+                    f.name.startsWith("threaddump", ignoreCase = true) &&
+                    f.name.endsWith(".txt", ignoreCase = true) &&
+                    f.lastModified() >= minModifiedMillis
+
+            rootDir.listFiles()?.filter(::isMatchingThreadDump)?.let { candidates.addAll(it) }
+            val buildDir = File(rootDir, "build")
+            if (buildDir.isDirectory) {
+                buildDir.walkTopDown().maxDepth(4).filter(::isMatchingThreadDump).forEach { candidates.add(it) }
+            }
+            return candidates.sortedByDescending { it.lastModified() }
         }
 
         private fun findRecentHsErrLogs(
@@ -1192,19 +1560,42 @@ abstract class RewindDiagnoseService :
             if (nonBlank.isNotEmpty()) {
                 return nonBlank.takeLast(MAX_STDERR_TAIL_LINES)
             }
-            if (gradleUserHomeDir != null && !gradleVersion.isNullOrBlank()) {
-                val daemonDir = File(gradleUserHomeDir, "daemon/$gradleVersion")
-                val latestLog = daemonDir.listFiles { f ->
-                    f.isFile && f.name.startsWith("daemon-") && f.name.endsWith(".out.log") &&
-                        f.lastModified() >= minModifiedMillis
-                }?.maxByOrNull { it.lastModified() }
-                if (latestLog != null) {
-                    return runCatching {
-                        latestLog.readLines().filter { it.isNotBlank() }.takeLast(MAX_STDERR_TAIL_LINES)
-                    }.getOrDefault(emptyList())
-                }
+            return collectDaemonLogTail(
+                gradleUserHomeDir = gradleUserHomeDir,
+                gradleVersion = gradleVersion,
+                minModifiedMillis = minModifiedMillis,
+                maxLines = MAX_STDERR_TAIL_LINES
+            )
+        }
+
+        private fun collectDaemonLogTail(
+            gradleUserHomeDir: File?,
+            gradleVersion: String?,
+            minModifiedMillis: Long,
+            maxLines: Int
+        ): List<String> {
+            if (gradleVersion.isNullOrBlank()) return emptyList()
+            val daemonDirs = LinkedHashSet<File>()
+            if (gradleUserHomeDir != null) {
+                daemonDirs.add(File(gradleUserHomeDir, "daemon/$gradleVersion"))
             }
-            return emptyList()
+            System.getProperty("user.home")?.takeIf { it.isNotBlank() }?.let { home ->
+                daemonDirs.add(File(home, ".gradle/daemon/$gradleVersion"))
+            }
+            val latestLog = daemonDirs
+                .filter { it.isDirectory }
+                .flatMap { dir ->
+                    dir.listFiles { f ->
+                        f.isFile && f.name.startsWith("daemon-") && f.name.endsWith(".out.log") &&
+                            f.lastModified() >= minModifiedMillis
+                    }?.toList().orEmpty()
+                }
+                .maxByOrNull { it.lastModified() }
+                ?: return emptyList()
+
+            return runCatching {
+                latestLog.readLines().filter { it.isNotBlank() }.takeLast(maxLines)
+            }.getOrDefault(emptyList())
         }
 
         internal fun formatFailureReportJson(
@@ -1216,7 +1607,9 @@ abstract class RewindDiagnoseService :
             executedTasks: List<String>,
             failedTasks: List<FailedTaskRecord>,
             failedTests: List<FailedTestRecord>,
-            crashDiagnostics: CrashDiagnostics? = null
+            crashDiagnostics: CrashDiagnostics? = null,
+            processLedger: List<ProcessLedgerEntry> = emptyList(),
+            hangAnalysis: RewindDiagnoseHangAnalyzer.ThreadDumpAnalysis? = null
         ): String {
             val sb = StringBuilder(512)
             sb.append("{\n")
@@ -1238,8 +1631,50 @@ abstract class RewindDiagnoseService :
             sb.append(",\n")
             sb.append("  \"crashDiagnostics\": ")
             appendCrashDiagnostics(sb, crashDiagnostics)
+            sb.append(",\n")
+            sb.append("  \"processLedger\": ")
+            appendProcessLedgerArray(sb, processLedger)
+            sb.append(",\n")
+            sb.append("  \"hangAnalysis\": ")
+            if (hangAnalysis == null) {
+                sb.append("null")
+            } else {
+                val lines = hangAnalysis.toJson().trim().lines()
+                lines.forEachIndexed { idx, line ->
+                    if (idx > 0) sb.append("  ")
+                    sb.append(line)
+                    if (idx + 1 < lines.size) sb.append("\n")
+                }
+            }
             sb.append("\n}\n")
             return sb.toString()
+        }
+
+        private fun appendProcessLedgerArray(sb: StringBuilder, entries: List<ProcessLedgerEntry>) {
+            if (entries.isEmpty()) {
+                sb.append("[]")
+                return
+            }
+            sb.append("[\n")
+            entries.forEachIndexed { idx, entry ->
+                sb.append("    {\n")
+                sb.append("      \"taskPath\": ").append(jsonStringOrNull(entry.taskPath)).append(",\n")
+                sb.append("      \"taskType\": ").append(jsonStringOrNull(entry.taskType)).append(",\n")
+                sb.append("      \"argv\": ")
+                appendStringArray(sb, entry.argv, indent = "      ")
+                sb.append(",\n")
+                sb.append("      \"cwd\": ").append(jsonStringOrNull(entry.cwd)).append(",\n")
+                sb.append("      \"exitCode\": ").append(entry.exitCode?.toString() ?: "null").append(",\n")
+                sb.append("      \"signal\": ").append(jsonStringOrNull(entry.signal)).append(",\n")
+                sb.append("      \"failed\": ").append(entry.failed).append(",\n")
+                sb.append("      \"durationMs\": ").append(entry.durationMs).append(",\n")
+                sb.append("      \"stderrTail\": ")
+                appendStringArray(sb, entry.stderrTail, indent = "      ")
+                sb.append("\n    }")
+                if (idx + 1 < entries.size) sb.append(",")
+                sb.append("\n")
+            }
+            sb.append("  ]")
         }
 
         private fun appendCrashDiagnostics(sb: StringBuilder, crash: CrashDiagnostics?) {

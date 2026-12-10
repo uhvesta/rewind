@@ -119,7 +119,7 @@ pub fn parse_task_order_text(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn hash_output_files(project_dir: &Path, output_files: &[String]) -> Result<BTreeMap<String, String>> {
+pub(crate) fn hash_output_files(project_dir: &Path, output_files: &[String]) -> Result<BTreeMap<String, String>> {
     let mut hashes = BTreeMap::new();
     for rel in output_files {
         let p = project_dir.join(rel);
@@ -136,7 +136,7 @@ fn hash_output_files(project_dir: &Path, output_files: &[String]) -> Result<BTre
     Ok(hashes)
 }
 
-fn build_error_excerpt(stdout: &[u8], stderr: &[u8]) -> String {
+pub(crate) fn build_error_excerpt(stdout: &[u8], stderr: &[u8]) -> String {
     let err_str = String::from_utf8_lossy(stderr);
     let out_str = String::from_utf8_lossy(stdout);
     let source = if !err_str.trim().is_empty() {
@@ -159,7 +159,7 @@ fn build_error_excerpt(stdout: &[u8], stderr: &[u8]) -> String {
     }
 }
 
-fn resolve_gradlew(project_dir: &Path) -> Result<PathBuf> {
+pub(crate) fn resolve_gradlew(project_dir: &Path) -> Result<PathBuf> {
     #[cfg(windows)]
     let candidates = ["gradlew.bat", "gradlew"];
     #[cfg(not(windows))]
@@ -1401,6 +1401,8 @@ pub struct GradleDiagnoseReport {
     pub executed_tasks: Vec<String>,
     pub failed_tasks: Vec<DiagnosedFailedTask>,
     pub failed_tests: Vec<DiagnosedFailedTest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failure_classifications: Vec<crate::log_signatures::LogSignatureMatch>,
     pub next_actions: Vec<DiagnoseNextAction>,
 }
 
@@ -2011,7 +2013,110 @@ fn is_test_task_path(task_path: &str) -> bool {
     leaf == "test" || leaf.ends_with("Test") || leaf.ends_with("Tests")
 }
 
+fn collect_signature_inputs<'a>(
+    failed_tasks: &'a [DiagnosedFailedTask],
+    failed_tests: &'a [DiagnosedFailedTest],
+    extra_log: Option<&'a (String, String)>,
+    owned_sources: &'a mut Vec<(String, String)>,
+) -> Vec<(&'a str, &'a str)> {
+    for task in failed_tasks {
+        let src = format!("task:{}", task.task_path);
+        if let Some(ft) = &task.failure_type {
+            owned_sources.push((src.clone(), ft.clone()));
+        }
+        if let Some(msg) = &task.message {
+            owned_sources.push((src.clone(), msg.clone()));
+        }
+        if let Some(st) = &task.stack_trace {
+            owned_sources.push((src, st.clone()));
+        }
+    }
+    for test in failed_tests {
+        let src = format!("test:{}#{}", test.class_name, test.method_name);
+        if let Some(ft) = &test.failure_type {
+            owned_sources.push((src.clone(), ft.clone()));
+        }
+        if let Some(msg) = &test.message {
+            owned_sources.push((src.clone(), msg.clone()));
+        }
+        if let Some(st) = &test.stack_trace {
+            owned_sources.push((src, st.clone()));
+        }
+    }
+
+    let mut slices: Vec<(&'a str, &'a str)> = owned_sources
+        .iter()
+        .map(|(s, t)| (s.as_str(), t.as_str()))
+        .collect();
+    if let Some((log_src, log_body)) = extra_log {
+        slices.push((log_src.as_str(), log_body.as_str()));
+    }
+    slices
+}
+
+fn append_signature_next_actions(
+    classifications: &[crate::log_signatures::LogSignatureMatch],
+    failed_tests: &[DiagnosedFailedTest],
+    project_dir_str: &str,
+    next_actions: &mut Vec<DiagnoseNextAction>,
+) {
+    use crate::log_signatures::SignatureCategory;
+
+    for m in classifications {
+        match m.category {
+            SignatureCategory::Infra => {
+                next_actions.push(DiagnoseNextAction {
+                    tool: "gradle_cli".to_string(),
+                    args: json!({
+                        "project_dir": project_dir_str,
+                        "signature_id": m.id,
+                        "command": m.next_commands.first().cloned().unwrap_or_default(),
+                    }),
+                    reason: format!("{}: {}", m.label, m.remediation),
+                });
+            }
+            SignatureCategory::Code if m.id == "classpath_abi_linkage" => {
+                next_actions.push(DiagnoseNextAction {
+                    tool: "rewind_audit_classpath".to_string(),
+                    args: json!({
+                        "project_dir": project_dir_str,
+                        "signature_id": m.id,
+                        "command": m.next_commands.first().cloned().unwrap_or_default(),
+                    }),
+                    reason: format!("{}: {}", m.label, m.remediation),
+                });
+            }
+            SignatureCategory::Code => {
+                // Preserve existing `rewind_check` / `rewind_gradle_check_build` actions when
+                // test assertion failures are already covered by `failed_tests`.
+                let is_compile_msg = m
+                    .matched_text
+                    .to_ascii_lowercase()
+                    .contains("compilation failed");
+                if failed_tests.is_empty() && (next_actions.is_empty() || is_compile_msg) {
+                    next_actions.push(DiagnoseNextAction {
+                        tool: "rewind_why_failed".to_string(),
+                        args: json!({
+                            "project_dir": project_dir_str,
+                            "signature_id": m.id,
+                            "command": m.next_commands.first().cloned().unwrap_or_default(),
+                        }),
+                        reason: format!("{}: {}", m.label, m.remediation),
+                    });
+                }
+            }
+        }
+    }
+}
+
 pub fn run_gradle_diagnose(params: &GradleDiagnoseParams) -> Result<GradleDiagnoseReport> {
+    run_gradle_diagnose_with_log(params, None)
+}
+
+pub fn run_gradle_diagnose_with_log(
+    params: &GradleDiagnoseParams,
+    log_path: Option<&Path>,
+) -> Result<GradleDiagnoseReport> {
     let project_dir = resolve_diagnose_project_dir(params.project_dir.as_deref())?;
     let report_path = resolve_diagnose_report_path(&project_dir, params.report_path.as_deref());
     let report_found = report_path.is_file();
@@ -2095,6 +2200,33 @@ pub fn run_gradle_diagnose(params: &GradleDiagnoseParams) -> Result<GradleDiagno
     let failed_tests = merge_test_candidates(test_candidates, params.max_stack_frames);
 
     let project_dir_str = project_dir.to_string_lossy().into_owned();
+    let resolved_log_path = match log_path {
+        Some(p) if p.is_absolute() => p.to_path_buf(),
+        Some(p) => project_dir.join(p),
+        None => project_dir.join("build/reports/rewind/build.log"),
+    };
+    let extra_log: Option<(String, String)> = if resolved_log_path.is_file() {
+        let body = fs::read_to_string(&resolved_log_path).with_context(|| {
+            format!(
+                "failed to read build log '{}'",
+                resolved_log_path.display()
+            )
+        })?;
+        Some((resolved_log_path.to_string_lossy().into_owned(), body))
+    } else {
+        None
+    };
+
+    let mut owned_sig_sources: Vec<(String, String)> = Vec::new();
+    let sig_inputs = collect_signature_inputs(
+        &failed_tasks,
+        &failed_tests,
+        extra_log.as_ref(),
+        &mut owned_sig_sources,
+    );
+    let failure_classifications =
+        crate::log_signatures::classify_failure_signatures(&sig_inputs, &project_dir);
+
     let mut next_actions: Vec<DiagnoseNextAction> = Vec::new();
     for ft in &failed_tests {
         next_actions.push(DiagnoseNextAction {
@@ -2130,10 +2262,18 @@ pub fn run_gradle_diagnose(params: &GradleDiagnoseParams) -> Result<GradleDiagno
         });
     }
 
+    append_signature_next_actions(
+        &failure_classifications,
+        &failed_tests,
+        &project_dir_str,
+        &mut next_actions,
+    );
+
     let report_status = raw_report
         .as_ref()
         .and_then(|r| non_empty_opt(r.status.clone()));
-    let has_failures = !failed_tests.is_empty() || !failed_tasks.is_empty();
+    let has_failures =
+        !failed_tests.is_empty() || !failed_tasks.is_empty() || !failure_classifications.is_empty();
     let report_indicates_pass = matches!(
         report_status.as_deref().map(str::to_ascii_lowercase).as_deref(),
         Some("passed" | "pass" | "success" | "ok" | "no_failures_found")
@@ -2159,6 +2299,12 @@ pub fn run_gradle_diagnose(params: &GradleDiagnoseParams) -> Result<GradleDiagno
                 if !failed_tests.is_empty() {
                     Some("test_failure".to_string())
                 } else if !failed_tasks.is_empty() {
+                    Some("build_failure".to_string())
+                } else if failure_classifications.iter().any(|m| {
+                    m.category == crate::log_signatures::SignatureCategory::Infra
+                }) {
+                    Some("infra_failure".to_string())
+                } else if !failure_classifications.is_empty() {
                     Some("build_failure".to_string())
                 } else {
                     None
@@ -2191,6 +2337,7 @@ pub fn run_gradle_diagnose(params: &GradleDiagnoseParams) -> Result<GradleDiagno
         executed_tasks,
         failed_tasks,
         failed_tests,
+        failure_classifications,
         next_actions,
     })
 }
@@ -3388,5 +3535,110 @@ fi
             leftovers.is_empty(),
             "expected zero leftover temp clone directories, found {leftovers:?}"
         );
+    }
+
+    #[test]
+    fn diagnose_with_log_classifies_infra_and_abi_signatures() {
+        use crate::log_signatures::SignatureCategory;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        let report_dir = proj.join("build/reports/rewind");
+        fs::create_dir_all(&report_dir).unwrap();
+
+        let report_json = json!({
+            "schemaVersion": "rewind-diagnose/v1",
+            "status": "failed",
+            "kind": "build_failure",
+            "executedTasks": [":app:test"],
+            "failedTasks": [
+                {
+                    "taskPath": ":app:compileJava",
+                    "failureType": "java.lang.NoSuchMethodError",
+                    "message": "java.lang.NoSuchMethodError: 'void com.example.Helper.run()'"
+                }
+            ],
+            "failedTests": []
+        });
+        fs::write(
+            report_dir.join("failure-report.json"),
+            serde_json::to_string_pretty(&report_json).unwrap(),
+        )
+        .unwrap();
+
+        let log_file = proj.join("custom-build.log");
+        fs::write(
+            &log_file,
+            "FAILURE: Build failed with an exception.\nTimeout waiting to lock artifact cache.\n",
+        )
+        .unwrap();
+
+        let report = run_gradle_diagnose_with_log(
+            &GradleDiagnoseParams {
+                project_dir: Some(proj.to_string_lossy().into_owned()),
+                report_path: None,
+                max_stack_frames: 15,
+            },
+            Some(&log_file),
+        )
+        .unwrap();
+
+        assert_eq!(report.failure_classifications.len(), 2);
+        assert_eq!(report.failure_classifications[0].id, "gradle_lock_timeout");
+        assert_eq!(
+            report.failure_classifications[0].category,
+            SignatureCategory::Infra
+        );
+        assert_eq!(
+            report.failure_classifications[1].id,
+            "classpath_abi_linkage"
+        );
+        assert_eq!(
+            report.failure_classifications[1].category,
+            SignatureCategory::Code
+        );
+
+        assert!(report
+            .next_actions
+            .iter()
+            .any(|a| a.tool == "rewind_gradle_check_build"));
+        assert!(report.next_actions.iter().any(|a| a.tool == "gradle_cli"));
+        assert!(report
+            .next_actions
+            .iter()
+            .any(|a| a.tool == "rewind_audit_classpath"));
+    }
+
+    #[test]
+    fn diagnose_reads_default_build_log_when_log_path_is_none() {
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        let report_dir = proj.join("build/reports/rewind");
+        fs::create_dir_all(&report_dir).unwrap();
+        fs::write(
+            report_dir.join("build.log"),
+            "Gradle build daemon disappeared unexpectedly\n",
+        )
+        .unwrap();
+
+        let report = run_gradle_diagnose(&GradleDiagnoseParams {
+            project_dir: Some(proj.to_string_lossy().into_owned()),
+            report_path: None,
+            max_stack_frames: 15,
+        })
+        .unwrap();
+
+        assert_eq!(report.status, "failed");
+        assert_eq!(report.kind.as_deref(), Some("infra_failure"));
+        assert_eq!(report.failure_classifications.len(), 1);
+        assert_eq!(
+            report.failure_classifications[0].id,
+            "gradle_daemon_disappeared"
+        );
+        assert_eq!(report.next_actions.len(), 1);
+        assert_eq!(report.next_actions[0].tool, "gradle_cli");
     }
 }

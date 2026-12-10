@@ -118,7 +118,9 @@ internal object RewindArtifactAuditor {
         }
         if (hasSegmentPrefix(norm, "build/tmp") ||
             hasSegmentPrefix(norm, "build/kotlin") ||
-            hasSegmentPrefix(norm, "build/reports/rewind")
+            hasSegmentPrefix(norm, "build/reports/rewind") ||
+            hasSegmentPrefix(norm, "build/reports/configuration-cache") ||
+            hasSegmentPrefix(norm, "build/reports/problems")
         ) {
             return true
         }

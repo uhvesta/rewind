@@ -465,8 +465,7 @@ fn apply_zip64_extra(
     }
 }
 
-/// Parse a raw ZIP/JAR/WHL archive from bytes and compute content/compressed digests.
-pub fn parse_zip_entries(data: &[u8]) -> Result<Vec<ZipEntryInfo>> {
+fn parse_zip_entries_inner(data: &[u8], retain_data: bool) -> Result<Vec<(ZipEntryInfo, Vec<u8>)>> {
     let eocd_off = find_eocd_offset(data)?;
     let mut total_entries = u64::from(read_u16_le(data, eocd_off + 10)?);
     let mut cd_size = u64::from(read_u32_le(data, eocd_off + 12)?);
@@ -557,7 +556,7 @@ pub fn parse_zip_entries(data: &[u8]) -> Result<Vec<ZipEntryInfo>> {
         let payload = &data[payload_start..payload_end];
         let compressed_sha256 = sha256_prefixed(payload);
 
-        let content_sha256 = match compression_method {
+        let (content_sha256, entry_bytes) = match compression_method {
             0 => {
                 if payload.len() as u64 != uncompressed_size {
                     bail!(
@@ -571,7 +570,8 @@ pub fn parse_zip_entries(data: &[u8]) -> Result<Vec<ZipEntryInfo>> {
                         "stored ZIP entry '{name}' CRC-32 mismatch: computed={actual_crc:#010x} header={crc32:#010x}"
                     );
                 }
-                Some(sha256_prefixed(payload))
+                let data_vec = if retain_data { payload.to_vec() } else { Vec::new() };
+                (Some(sha256_prefixed(payload)), data_vec)
             }
             8 => {
                 let inflated = inflate_raw(payload)
@@ -588,32 +588,50 @@ pub fn parse_zip_entries(data: &[u8]) -> Result<Vec<ZipEntryInfo>> {
                         "deflated ZIP entry '{name}' CRC-32 mismatch: computed={actual_crc:#010x} header={crc32:#010x}"
                     );
                 }
-                Some(sha256_prefixed(&inflated))
+                let digest = sha256_prefixed(&inflated);
+                let data_vec = if retain_data { inflated } else { Vec::new() };
+                (Some(digest), data_vec)
             }
-            _ => None,
+            _ => (None, Vec::new()),
         };
 
-        entries.push(ZipEntryInfo {
-            index: idx,
-            name,
-            compression_method,
-            dos_time,
-            dos_date,
-            timestamp: format_dos_timestamp(dos_date, dos_time),
-            crc32,
-            compressed_size,
-            uncompressed_size,
-            external_attr,
-            extra_field,
-            compressed_sha256,
-            content_sha256,
-        });
+        entries.push((
+            ZipEntryInfo {
+                index: idx,
+                name,
+                compression_method,
+                dos_time,
+                dos_date,
+                timestamp: format_dos_timestamp(dos_date, dos_time),
+                crc32,
+                compressed_size,
+                uncompressed_size,
+                external_attr,
+                extra_field,
+                compressed_sha256,
+                content_sha256,
+            },
+            entry_bytes,
+        ));
 
         pos = next_pos;
         idx += 1;
     }
 
     Ok(entries)
+}
+
+/// Parse a raw ZIP/JAR/WHL archive from bytes and compute content/compressed digests.
+pub fn parse_zip_entries(data: &[u8]) -> Result<Vec<ZipEntryInfo>> {
+    Ok(parse_zip_entries_inner(data, false)?
+        .into_iter()
+        .map(|(info, _)| info)
+        .collect())
+}
+
+/// Parse a raw ZIP/JAR/WHL archive from bytes and return both entry metadata and uncompressed bytes.
+pub fn read_zip_entries_with_data(data: &[u8]) -> Result<Vec<(ZipEntryInfo, Vec<u8>)>> {
+    parse_zip_entries_inner(data, true)
 }
 
 /// Top-level classification of differences between two build artifacts.
@@ -652,6 +670,50 @@ pub enum EntryDiffKind {
     MetadataChanged,
 }
 
+/// Fine-grained root-cause category for an individual artifact difference.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffCategory {
+    EntryOrder,
+    Timestamp,
+    Permissions,
+    EmbeddedAbsolutePath,
+    EmbeddedHostnameOrUser,
+    ReorderedLines,
+    LambdaNumbering,
+    ContentDiff,
+}
+
+/// Return a concise, actionable remediation recommendation for a [`DiffCategory`].
+pub fn remediation_for_category(cat: DiffCategory) -> &'static str {
+    match cat {
+        DiffCategory::EntryOrder => {
+            "Configure deterministic archive entry ordering (e.g., Gradle AbstractArchiveTask.isReproducibleFileOrder = true or sort entries before writing)."
+        }
+        DiffCategory::Timestamp => {
+            "Disable or fix archive and property timestamps (e.g., Gradle isPreserveFileTimestamps = false, SOURCE_DATE_EPOCH, or strip Properties.store() date comments)."
+        }
+        DiffCategory::Permissions => {
+            "Normalize file and directory permissions in archive tasks (e.g., Gradle filePermissions / dirPermissions or explicit umask)."
+        }
+        DiffCategory::EmbeddedAbsolutePath => {
+            "Remove absolute host paths from generated outputs, manifests, and compiler flags (e.g., use relative paths or -ffile-prefix-map)."
+        }
+        DiffCategory::EmbeddedHostnameOrUser => {
+            "Omit host-specific user and machine metadata (e.g., Built-By, Build-Host, user.name, and hostname properties)."
+        }
+        DiffCategory::ReorderedLines => {
+            "Sort lines deterministically before writing generated text, service, or manifest files (e.g., BTreeSet instead of HashSet iteration)."
+        }
+        DiffCategory::LambdaNumbering => {
+            "Stabilize synthetic lambda numbering by sorting compiler/processor inputs and avoiding nondeterministic code generation order."
+        }
+        DiffCategory::ContentDiff => {
+            "Inspect the differing entry bytes and task inputs to identify the nondeterministic generator or build step."
+        }
+    }
+}
+
 /// Structured difference for one archive entry or directory/file path.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -671,6 +733,12 @@ pub struct ArtifactEntryDiff {
     pub index_a: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index_b: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<DiffCategory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_task: Option<String>,
 }
 
 /// Full structured diff report comparing two files, archives, or directories.
@@ -696,6 +764,12 @@ pub struct ArtifactDiffReport {
     pub truncated: bool,
     pub entry_diffs: Vec<ArtifactEntryDiff>,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<DiffCategory>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remediations: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub writer_attribution: BTreeMap<String, String>,
 }
 
 fn has_zip_magic(bytes: &[u8]) -> bool {
@@ -739,12 +813,512 @@ fn strip_timestamp_extra_fields(extra: &[u8]) -> Vec<u8> {
     out
 }
 
-fn key_zip_entries(entries: &[ZipEntryInfo]) -> BTreeMap<(String, usize), &ZipEntryInfo> {
+fn normalize_lambda_bytes(bytes: &[u8]) -> Vec<u8> {
+    const MARKER: &[u8] = b"$$Lambda$";
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(MARKER) {
+            let after_marker = i + MARKER.len();
+            let mut j = after_marker;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > after_marker {
+                out.extend_from_slice(MARKER);
+                out.extend_from_slice(b"<N>");
+                i = j;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn normalize_lambda_str(s: &str) -> String {
+    let bytes = normalize_lambda_bytes(s.as_bytes());
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn has_lambda_token(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    const MARKER: &[u8] = b"$$Lambda$";
+    bytes
+        .windows(MARKER.len() + 1)
+        .any(|w| w.starts_with(MARKER) && w[MARKER.len()].is_ascii_digit())
+}
+
+fn is_properties_date_comment(line: &str) -> bool {
+    let trimmed = line.trim();
+    let Some(rest) = trimmed.strip_prefix('#') else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if tokens.len() < 5 {
+        return false;
+    }
+    let valid_day = matches!(
+        tokens[0],
+        "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun"
+    );
+    let valid_month = matches!(
+        tokens[1],
+        "Jan"
+            | "Feb"
+            | "Mar"
+            | "Apr"
+            | "May"
+            | "Jun"
+            | "Jul"
+            | "Aug"
+            | "Sep"
+            | "Oct"
+            | "Nov"
+            | "Dec"
+    );
+    let valid_dom = (1..=2).contains(&tokens[2].len())
+        && tokens[2].bytes().all(|b| b.is_ascii_digit());
+    let time_parts: Vec<&str> = tokens[3].split(':').collect();
+    let valid_time = time_parts.len() == 3
+        && time_parts
+            .iter()
+            .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_digit()));
+    let last = tokens[tokens.len() - 1];
+    let valid_year = last.len() == 4 && last.bytes().all(|b| b.is_ascii_digit());
+    valid_day && valid_month && valid_dom && valid_time && valid_year
+}
+
+fn is_timestamp_key_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    let key = trimmed
+        .split([':', '='])
+        .next()
+        .map(str::trim)
+        .unwrap_or("");
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "built-date" | "build-date" | "build-time" | "built-time" | "build-timestamp" | "built-timestamp"
+    )
+}
+
+fn normalize_iso_timestamps(line: &str) -> (String, bool) {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    let mut found = false;
+    while i < bytes.len() {
+        // Match YYYY-MM-DD[T ]HH:MM:SS
+        if i + 19 <= bytes.len()
+            && bytes[i..i + 4].iter().all(u8::is_ascii_digit)
+            && bytes[i + 4] == b'-'
+            && bytes[i + 5..i + 7].iter().all(u8::is_ascii_digit)
+            && bytes[i + 7] == b'-'
+            && bytes[i + 8..i + 10].iter().all(u8::is_ascii_digit)
+            && (bytes[i + 10] == b'T' || bytes[i + 10] == b' ')
+            && bytes[i + 11..i + 13].iter().all(u8::is_ascii_digit)
+            && bytes[i + 13] == b':'
+            && bytes[i + 14..i + 16].iter().all(u8::is_ascii_digit)
+            && bytes[i + 16] == b':'
+            && bytes[i + 17..i + 19].iter().all(u8::is_ascii_digit)
+        {
+            found = true;
+            let mut end = i + 19;
+            if end < bytes.len() && bytes[end] == b'.' {
+                end += 1;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+            }
+            if end < bytes.len() && bytes[end] == b'Z' {
+                end += 1;
+            } else if end + 6 <= bytes.len()
+                && (bytes[end] == b'+' || bytes[end] == b'-')
+                && bytes[end + 1..end + 3].iter().all(u8::is_ascii_digit)
+                && bytes[end + 3] == b':'
+                && bytes[end + 4..end + 6].iter().all(u8::is_ascii_digit)
+            {
+                end += 6;
+            }
+            out.push_str("<ISO_TS>");
+            i = end;
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, found)
+}
+
+fn lines_differ_only_in_timestamps(text_a: &str, text_b: &str) -> bool {
+    let lines_a: Vec<&str> = text_a.lines().collect();
+    let lines_b: Vec<&str> = text_b.lines().collect();
+    if lines_a.len() != lines_b.len() {
+        return false;
+    }
+    let mut saw_diff = false;
+    for (la, lb) in lines_a.iter().zip(lines_b.iter()) {
+        if la == lb {
+            continue;
+        }
+        saw_diff = true;
+        if is_properties_date_comment(la) && is_properties_date_comment(lb) {
+            continue;
+        }
+        if is_timestamp_key_line(la) && is_timestamp_key_line(lb) {
+            let key_a = la.trim().split([':', '=']).next().map(str::trim);
+            let key_b = lb.trim().split([':', '=']).next().map(str::trim);
+            if key_a == key_b {
+                continue;
+            }
+        }
+        let (na, found_a) = normalize_iso_timestamps(la);
+        let (nb, found_b) = normalize_iso_timestamps(lb);
+        if found_a && found_b && na == nb {
+            continue;
+        }
+        return false;
+    }
+    saw_diff
+}
+
+fn is_reordered_lines(text_a: &str, text_b: &str) -> bool {
+    let mut lines_a: Vec<&str> = text_a.lines().collect();
+    let mut lines_b: Vec<&str> = text_b.lines().collect();
+    if lines_a.len() != lines_b.len() || lines_a.is_empty() || lines_a == lines_b {
+        return false;
+    }
+    lines_a.sort_unstable();
+    lines_b.sort_unstable();
+    lines_a == lines_b
+}
+
+fn extract_printable_strings(bytes: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    for &b in bytes {
+        if (0x20..=0x7e).contains(&b) {
+            cur.push(b);
+        } else {
+            if cur.len() >= 4 {
+                if let Ok(s) = std::str::from_utf8(&cur) {
+                    out.push(s.to_string());
+                }
+            }
+            cur.clear();
+        }
+    }
+    if cur.len() >= 4 {
+        if let Ok(s) = std::str::from_utf8(&cur) {
+            out.push(s.to_string());
+        }
+    }
+    out
+}
+
+fn collect_differing_fragments(bytes_a: &[u8], bytes_b: &[u8]) -> Vec<String> {
+    if let (Ok(ta), Ok(tb)) = (std::str::from_utf8(bytes_a), std::str::from_utf8(bytes_b)) {
+        let set_a: BTreeSet<&str> = ta.lines().collect();
+        let set_b: BTreeSet<&str> = tb.lines().collect();
+        let mut frags = Vec::new();
+        for line in ta.lines() {
+            if !set_b.contains(line) {
+                frags.push(line.to_string());
+            }
+        }
+        for line in tb.lines() {
+            if !set_a.contains(line) {
+                frags.push(line.to_string());
+            }
+        }
+        return frags;
+    }
+    let strings_a = extract_printable_strings(bytes_a);
+    let strings_b = extract_printable_strings(bytes_b);
+    let set_a: BTreeSet<&str> = strings_a.iter().map(String::as_str).collect();
+    let set_b: BTreeSet<&str> = strings_b.iter().map(String::as_str).collect();
+    let mut frags = Vec::new();
+    for s in &strings_a {
+        if !set_b.contains(s.as_str()) {
+            frags.push(s.clone());
+        }
+    }
+    for s in &strings_b {
+        if !set_a.contains(s.as_str()) {
+            frags.push(s.clone());
+        }
+    }
+    frags
+}
+
+fn contains_token_with_boundary(haystack: &str, needle: &str) -> bool {
+    if needle.len() < 3 {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let before_ok = abs == 0
+            || !haystack[..abs]
+                .chars()
+                .next_back()
+                .map(|c| c.is_ascii_alphanumeric() || c == '_')
+                .unwrap_or(false);
+        let after = abs + needle.len();
+        let after_ok = after == haystack.len()
+            || !haystack[after..]
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_alphanumeric() || c == '_')
+                .unwrap_or(false);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn has_embedded_absolute_path(fragments: &[String]) -> bool {
+    let home_env = std::env::var("HOME")
+        .ok()
+        .filter(|h| h.len() >= 4 && (h.starts_with('/') || h.contains(":\\")));
+    let userprofile_env = std::env::var("USERPROFILE")
+        .ok()
+        .filter(|h| h.len() >= 4 && h.contains(":\\"));
+    for frag in fragments {
+        let lower = frag.to_ascii_lowercase();
+        if frag.contains("/Users/")
+            || frag.contains("/home/")
+            || frag.contains("/var/")
+            || lower.contains("c:\\users\\")
+            || frag.contains("$HOME")
+        {
+            return true;
+        }
+        if let Some(ref home) = home_env {
+            if frag.contains(home.as_str()) {
+                return true;
+            }
+        }
+        if let Some(ref up) = userprofile_env {
+            if lower.contains(&up.to_ascii_lowercase()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_embedded_hostname_or_user(fragments: &[String]) -> bool {
+    let env_users: Vec<String> = ["USER", "USERNAME", "LOGNAME"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .filter(|v| v.len() >= 3)
+        .collect();
+    let env_hosts: Vec<String> = ["HOSTNAME", "COMPUTERNAME"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .filter(|v| v.len() >= 3)
+        .collect();
+
+    for frag in fragments {
+        let lower = frag.to_ascii_lowercase();
+        if lower.contains("built-by")
+            || lower.contains("build-host")
+            || frag.contains("user.name")
+            || lower.contains("hostname")
+        {
+            return true;
+        }
+        for u in &env_users {
+            if contains_token_with_boundary(frag, u) {
+                return true;
+            }
+        }
+        for h in &env_hosts {
+            if contains_token_with_boundary(frag, h) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn classify_content_bytes(entry_name: &str, bytes_a: &[u8], bytes_b: &[u8]) -> DiffCategory {
+    if normalize_lambda_bytes(bytes_a) == normalize_lambda_bytes(bytes_b)
+        && (has_lambda_token(entry_name)
+            || has_lambda_token(&String::from_utf8_lossy(bytes_a))
+            || has_lambda_token(&String::from_utf8_lossy(bytes_b)))
+    {
+        return DiffCategory::LambdaNumbering;
+    }
+
+    if let (Ok(ta), Ok(tb)) = (std::str::from_utf8(bytes_a), std::str::from_utf8(bytes_b)) {
+        if normalize_lambda_str(ta) == normalize_lambda_str(tb)
+            && (has_lambda_token(ta) || has_lambda_token(tb))
+        {
+            return DiffCategory::LambdaNumbering;
+        }
+        if lines_differ_only_in_timestamps(ta, tb) {
+            return DiffCategory::Timestamp;
+        }
+        if is_reordered_lines(ta, tb) {
+            return DiffCategory::ReorderedLines;
+        }
+    }
+
+    let frags = collect_differing_fragments(bytes_a, bytes_b);
+    if has_embedded_absolute_path(&frags) {
+        return DiffCategory::EmbeddedAbsolutePath;
+    }
+    if has_embedded_hostname_or_user(&frags) {
+        return DiffCategory::EmbeddedHostnameOrUser;
+    }
+
+    DiffCategory::ContentDiff
+}
+
+fn normalize_manifest_path(raw: &str) -> String {
+    let s = raw.trim().replace('\\', "/");
+    s.strip_prefix("./").unwrap_or(&s).to_string()
+}
+
+/// Load a Gradle/build artifact writers manifest mapping output paths to producer task paths.
+///
+/// Supports both `{"artifactWriters": {"path": ":task"}}` and
+/// `{"tasks": [{"taskPath": ":task", "outputs": ["path"]}]}` shapes.
+pub fn load_artifact_writers_manifest(path: &Path) -> Result<BTreeMap<String, String>> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("failed to read artifact writers manifest '{}'", path.display()))?;
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .with_context(|| format!("failed to parse artifact writers manifest '{}'", path.display()))?;
+
+    let mut writers = BTreeMap::new();
+    if let Some(map) = val.get("artifactWriters").and_then(|v| v.as_object()) {
+        for (out_path, task_val) in map {
+            if let Some(task) = task_val.as_str() {
+                writers.insert(normalize_manifest_path(out_path), task.to_string());
+            }
+        }
+    }
+    if let Some(tasks) = val.get("tasks").and_then(|v| v.as_array()) {
+        for task_obj in tasks {
+            let Some(task_path) = task_obj.get("taskPath").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if let Some(outputs) = task_obj.get("outputs").and_then(|v| v.as_array()) {
+                for out in outputs {
+                    if let Some(out_str) = out.as_str() {
+                        writers.insert(normalize_manifest_path(out_str), task_path.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok(writers)
+}
+
+fn resolve_writer_for_path(
+    entry_path: &str,
+    artifact_paths: (&str, &str),
+    writers: Option<&BTreeMap<String, String>>,
+) -> Option<String> {
+    let writers = writers?;
+    if writers.is_empty() {
+        return None;
+    }
+
+    let mut candidates = Vec::new();
+    let norm_entry = normalize_manifest_path(entry_path);
+    candidates.push(norm_entry.clone());
+    if let Some((outer, inner)) = norm_entry.split_once("!/") {
+        candidates.push(inner.to_string());
+        candidates.push(outer.to_string());
+    }
+    for raw_art in [artifact_paths.0, artifact_paths.1] {
+        let norm_art = normalize_manifest_path(raw_art);
+        if !norm_art.is_empty() {
+            candidates.push(norm_art);
+        }
+    }
+
+    for cand in &candidates {
+        if let Some(task) = writers.get(cand) {
+            return Some(task.clone());
+        }
+    }
+
+    // Fallback to longest path-boundary suffix match for deterministic attribution.
+    let mut best: Option<(usize, &str, &str)> = None;
+    for cand in &candidates {
+        let suffix = format!("/{cand}");
+        for (manifest_path, task) in writers {
+            if manifest_path.ends_with(&suffix) {
+                let score = cand.len();
+                let replace = best
+                    .map(|(best_score, best_key, _)| {
+                        score > best_score || (score == best_score && manifest_path.as_str() < best_key)
+                    })
+                    .unwrap_or(true);
+                if replace {
+                    best = Some((score, manifest_path.as_str(), task.as_str()));
+                }
+            }
+        }
+    }
+    best.map(|(_, _, task)| task.to_string())
+}
+
+fn finalize_diff_metadata(
+    diffs: &mut Vec<ArtifactEntryDiff>,
+    artifact_paths: (&str, &str),
+    writers: Option<&BTreeMap<String, String>>,
+    max_entries: usize,
+) -> (Vec<DiffCategory>, Vec<String>, BTreeMap<String, String>, usize, bool) {
+    let mut category_set = BTreeSet::new();
+    let mut writer_attribution = BTreeMap::new();
+
+    for diff in diffs.iter_mut() {
+        if let Some(cat) = diff.category {
+            category_set.insert(cat);
+            if diff.remediation.is_none() {
+                diff.remediation = Some(remediation_for_category(cat).to_string());
+            }
+        }
+        if diff.writer_task.is_none() {
+            diff.writer_task = resolve_writer_for_path(&diff.path, artifact_paths, writers);
+        }
+        if let Some(ref task) = diff.writer_task {
+            writer_attribution.insert(diff.path.clone(), task.clone());
+        }
+    }
+
+    let categories: Vec<DiffCategory> = category_set.into_iter().collect();
+    let remediations: Vec<String> = categories
+        .iter()
+        .map(|&c| remediation_for_category(c).to_string())
+        .collect();
+    let total_diffs = diffs.len();
+    let truncated = total_diffs > max_entries;
+    if truncated {
+        diffs.truncate(max_entries);
+    }
+
+    (categories, remediations, writer_attribution, total_diffs, truncated)
+}
+
+fn key_zip_entries_with_data<'a>(
+    entries: &'a [(ZipEntryInfo, Vec<u8>)],
+) -> BTreeMap<(String, usize), (&'a ZipEntryInfo, &'a [u8])> {
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     let mut keyed = BTreeMap::new();
-    for entry in entries {
+    for (entry, data) in entries {
         let count = seen.entry(entry.name.clone()).or_insert(0);
-        keyed.insert((entry.name.clone(), *count), entry);
+        keyed.insert((entry.name.clone(), *count), (entry, data.as_slice()));
         *count += 1;
     }
     keyed
@@ -804,20 +1378,35 @@ fn diff_archive_bytes(
     path_b: &str,
     bytes_b: &[u8],
     max_entries: usize,
+    writers: Option<&BTreeMap<String, String>>,
 ) -> Result<ArtifactDiffReport> {
     let sha256_a = sha256_prefixed(bytes_a);
     let sha256_b = sha256_prefixed(bytes_b);
     let bytes_identical = bytes_a == bytes_b;
 
-    let entries_a = parse_zip_entries(bytes_a)
+    let entries_a = read_zip_entries_with_data(bytes_a)
         .with_context(|| format!("failed to parse ZIP/JAR archive '{path_a}'"))?;
-    let entries_b = parse_zip_entries(bytes_b)
+    let entries_b = read_zip_entries_with_data(bytes_b)
         .with_context(|| format!("failed to parse ZIP/JAR archive '{path_b}'"))?;
 
-    let map_a = key_zip_entries(&entries_a);
-    let map_b = key_zip_entries(&entries_b);
+    let map_a = key_zip_entries_with_data(&entries_a);
+    let map_b = key_zip_entries_with_data(&entries_b);
     let all_keys: BTreeSet<(String, usize)> =
         map_a.keys().chain(map_b.keys()).cloned().collect();
+
+    let mut only_a_lambda_norm = BTreeSet::new();
+    let mut only_b_lambda_norm = BTreeSet::new();
+    for key in &all_keys {
+        match (map_a.get(key), map_b.get(key)) {
+            (Some((ea, _)), None) if has_lambda_token(&ea.name) => {
+                only_a_lambda_norm.insert(normalize_lambda_str(&ea.name));
+            }
+            (None, Some((eb, _))) if has_lambda_token(&eb.name) => {
+                only_b_lambda_norm.insert(normalize_lambda_str(&eb.name));
+            }
+            _ => {}
+        }
+    }
 
     let mut diffs = Vec::new();
     let mut only_in_a = 0usize;
@@ -829,8 +1418,22 @@ fn diff_archive_bytes(
 
     for key in all_keys {
         match (map_a.get(&key), map_b.get(&key)) {
-            (Some(ea), None) => {
+            (Some((ea, data_a)), None) => {
                 only_in_a += 1;
+                let cat = if has_lambda_token(&ea.name)
+                    && only_b_lambda_norm.contains(&normalize_lambda_str(&ea.name))
+                {
+                    DiffCategory::LambdaNumbering
+                } else {
+                    let frags = collect_differing_fragments(data_a, &[]);
+                    if has_embedded_absolute_path(&frags) {
+                        DiffCategory::EmbeddedAbsolutePath
+                    } else if has_embedded_hostname_or_user(&frags) {
+                        DiffCategory::EmbeddedHostnameOrUser
+                    } else {
+                        DiffCategory::ContentDiff
+                    }
+                };
                 diffs.push(ArtifactEntryDiff {
                     path: ea.name.clone(),
                     kind: EntryDiffKind::OnlyInA,
@@ -841,10 +1444,27 @@ fn diff_archive_bytes(
                     timestamp_b: None,
                     index_a: Some(ea.index),
                     index_b: None,
+                    category: Some(cat),
+                    remediation: Some(remediation_for_category(cat).to_string()),
+                    writer_task: None,
                 });
             }
-            (None, Some(eb)) => {
+            (None, Some((eb, data_b))) => {
                 only_in_b += 1;
+                let cat = if has_lambda_token(&eb.name)
+                    && only_a_lambda_norm.contains(&normalize_lambda_str(&eb.name))
+                {
+                    DiffCategory::LambdaNumbering
+                } else {
+                    let frags = collect_differing_fragments(&[], data_b);
+                    if has_embedded_absolute_path(&frags) {
+                        DiffCategory::EmbeddedAbsolutePath
+                    } else if has_embedded_hostname_or_user(&frags) {
+                        DiffCategory::EmbeddedHostnameOrUser
+                    } else {
+                        DiffCategory::ContentDiff
+                    }
+                };
                 diffs.push(ArtifactEntryDiff {
                     path: eb.name.clone(),
                     kind: EntryDiffKind::OnlyInB,
@@ -855,9 +1475,12 @@ fn diff_archive_bytes(
                     timestamp_b: Some(eb.timestamp.clone()),
                     index_a: None,
                     index_b: Some(eb.index),
+                    category: Some(cat),
+                    remediation: Some(remediation_for_category(cat).to_string()),
+                    writer_task: None,
                 });
             }
-            (Some(ea), Some(eb)) => {
+            (Some((ea, data_a)), Some((eb, data_b))) => {
                 let same_content = match (&ea.content_sha256, &eb.content_sha256) {
                     (Some(ha), Some(hb)) => ha == hb,
                     _ => {
@@ -869,6 +1492,7 @@ fn diff_archive_bytes(
 
                 if !same_content {
                     content_changed += 1;
+                    let cat = classify_content_bytes(&ea.name, data_a, data_b);
                     diffs.push(ArtifactEntryDiff {
                         path: ea.name.clone(),
                         kind: EntryDiffKind::ContentChanged,
@@ -882,6 +1506,9 @@ fn diff_archive_bytes(
                         timestamp_b: Some(eb.timestamp.clone()),
                         index_a: Some(ea.index),
                         index_b: Some(eb.index),
+                        category: Some(cat),
+                        remediation: Some(remediation_for_category(cat).to_string()),
+                        writer_task: None,
                     });
                     continue;
                 }
@@ -914,6 +1541,11 @@ fn diff_archive_bytes(
                             extra_b.len()
                         ));
                     }
+                    let cat = if ea.external_attr != eb.external_attr {
+                        DiffCategory::Permissions
+                    } else {
+                        DiffCategory::ContentDiff
+                    };
                     diffs.push(ArtifactEntryDiff {
                         path: ea.name.clone(),
                         kind: EntryDiffKind::MetadataChanged,
@@ -924,11 +1556,15 @@ fn diff_archive_bytes(
                         timestamp_b: Some(eb.timestamp.clone()),
                         index_a: Some(ea.index),
                         index_b: Some(eb.index),
+                        category: Some(cat),
+                        remediation: Some(remediation_for_category(cat).to_string()),
+                        writer_task: None,
                     });
                 }
 
                 if ea.dos_time != eb.dos_time || ea.dos_date != eb.dos_date {
                     timestamp_changed += 1;
+                    let cat = DiffCategory::Timestamp;
                     diffs.push(ArtifactEntryDiff {
                         path: ea.name.clone(),
                         kind: EntryDiffKind::TimestampChanged,
@@ -939,11 +1575,15 @@ fn diff_archive_bytes(
                         timestamp_b: Some(eb.timestamp.clone()),
                         index_a: Some(ea.index),
                         index_b: Some(eb.index),
+                        category: Some(cat),
+                        remediation: Some(remediation_for_category(cat).to_string()),
+                        writer_task: None,
                     });
                 }
 
                 if ea.index != eb.index {
                     order_changed += 1;
+                    let cat = DiffCategory::EntryOrder;
                     diffs.push(ArtifactEntryDiff {
                         path: ea.name.clone(),
                         kind: EntryDiffKind::OrderChanged,
@@ -954,6 +1594,9 @@ fn diff_archive_bytes(
                         timestamp_b: Some(eb.timestamp.clone()),
                         index_a: Some(ea.index),
                         index_b: Some(eb.index),
+                        category: Some(cat),
+                        remediation: Some(remediation_for_category(cat).to_string()),
+                        writer_task: None,
                     });
                 }
             }
@@ -969,11 +1612,8 @@ fn diff_archive_bytes(
         order_changed,
         metadata_changed,
     );
-    let total_diffs = diffs.len();
-    let truncated = total_diffs > max_entries;
-    if truncated {
-        diffs.truncate(max_entries);
-    }
+    let (categories, remediations, writer_attribution, total_diffs, truncated) =
+        finalize_diff_metadata(&mut diffs, (path_a, path_b), writers, max_entries);
 
     let summary = format_summary(
         kind,
@@ -1006,6 +1646,9 @@ fn diff_archive_bytes(
         truncated,
         entry_diffs: diffs,
         summary,
+        categories,
+        remediations,
+        writer_attribution,
     })
 }
 
@@ -1040,6 +1683,7 @@ fn diff_regular_files(
     path_b: &Path,
     bytes_b: &[u8],
     max_entries: usize,
+    writers: Option<&BTreeMap<String, String>>,
 ) -> ArtifactDiffReport {
     let sha256_a = sha256_prefixed(bytes_a);
     let sha256_b = sha256_prefixed(bytes_b);
@@ -1052,6 +1696,7 @@ fn diff_regular_files(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path_a.to_string_lossy().into_owned());
+        let cat = classify_content_bytes(&rel, bytes_a, bytes_b);
         (
             ArtifactDiffKind::ContentDiff,
             1,
@@ -1065,21 +1710,23 @@ fn diff_regular_files(
                 timestamp_b: None,
                 index_a: None,
                 index_b: None,
+                category: Some(cat),
+                remediation: Some(remediation_for_category(cat).to_string()),
+                writer_task: None,
             }],
         )
     };
 
-    let total_diffs = diffs.len();
-    let truncated = total_diffs > max_entries;
-    if truncated {
-        diffs.truncate(max_entries);
-    }
+    let path_a_str = path_a.to_string_lossy();
+    let path_b_str = path_b.to_string_lossy();
+    let (categories, remediations, writer_attribution, total_diffs, truncated) =
+        finalize_diff_metadata(&mut diffs, (&path_a_str, &path_b_str), writers, max_entries);
 
     let summary = format_summary(kind, "file", 0, 0, content_changed, 0, 0, 0);
 
     ArtifactDiffReport {
-        path_a: path_a.to_string_lossy().into_owned(),
-        path_b: path_b.to_string_lossy().into_owned(),
+        path_a: path_a_str.into_owned(),
+        path_b: path_b_str.into_owned(),
         artifact_type: "file".to_string(),
         sha256_a,
         sha256_b,
@@ -1097,6 +1744,9 @@ fn diff_regular_files(
         truncated,
         entry_diffs: diffs,
         summary,
+        categories,
+        remediations,
+        writer_attribution,
     }
 }
 
@@ -1133,11 +1783,26 @@ fn diff_directories(
     path_a: &Path,
     path_b: &Path,
     max_entries: usize,
+    writers: Option<&BTreeMap<String, String>>,
 ) -> Result<ArtifactDiffReport> {
     let (files_a, sha256_a) = collect_directory_files(path_a)?;
     let (files_b, sha256_b) = collect_directory_files(path_b)?;
 
     let all_paths: BTreeSet<String> = files_a.keys().chain(files_b.keys()).cloned().collect();
+
+    let mut only_a_lambda_norm = BTreeSet::new();
+    let mut only_b_lambda_norm = BTreeSet::new();
+    for rel in &all_paths {
+        match (files_a.get(rel), files_b.get(rel)) {
+            (Some(_), None) if has_lambda_token(rel) => {
+                only_a_lambda_norm.insert(normalize_lambda_str(rel));
+            }
+            (None, Some(_)) if has_lambda_token(rel) => {
+                only_b_lambda_norm.insert(normalize_lambda_str(rel));
+            }
+            _ => {}
+        }
+    }
 
     let mut diffs = Vec::new();
     let mut only_in_a = 0usize;
@@ -1151,7 +1816,22 @@ fn diff_directories(
         match (files_a.get(&rel), files_b.get(&rel)) {
             (Some((full_a, ha)), None) => {
                 only_in_a += 1;
-                let size = fs::metadata(full_a).map(|m| m.len()).unwrap_or(0);
+                let bytes_a = fs::read(full_a).unwrap_or_default();
+                let size = bytes_a.len() as u64;
+                let cat = if has_lambda_token(&rel)
+                    && only_b_lambda_norm.contains(&normalize_lambda_str(&rel))
+                {
+                    DiffCategory::LambdaNumbering
+                } else {
+                    let frags = collect_differing_fragments(&bytes_a, &[]);
+                    if has_embedded_absolute_path(&frags) {
+                        DiffCategory::EmbeddedAbsolutePath
+                    } else if has_embedded_hostname_or_user(&frags) {
+                        DiffCategory::EmbeddedHostnameOrUser
+                    } else {
+                        DiffCategory::ContentDiff
+                    }
+                };
                 diffs.push(ArtifactEntryDiff {
                     path: rel,
                     kind: EntryDiffKind::OnlyInA,
@@ -1162,11 +1842,29 @@ fn diff_directories(
                     timestamp_b: None,
                     index_a: None,
                     index_b: None,
+                    category: Some(cat),
+                    remediation: Some(remediation_for_category(cat).to_string()),
+                    writer_task: None,
                 });
             }
             (None, Some((full_b, hb))) => {
                 only_in_b += 1;
-                let size = fs::metadata(full_b).map(|m| m.len()).unwrap_or(0);
+                let bytes_b = fs::read(full_b).unwrap_or_default();
+                let size = bytes_b.len() as u64;
+                let cat = if has_lambda_token(&rel)
+                    && only_a_lambda_norm.contains(&normalize_lambda_str(&rel))
+                {
+                    DiffCategory::LambdaNumbering
+                } else {
+                    let frags = collect_differing_fragments(&[], &bytes_b);
+                    if has_embedded_absolute_path(&frags) {
+                        DiffCategory::EmbeddedAbsolutePath
+                    } else if has_embedded_hostname_or_user(&frags) {
+                        DiffCategory::EmbeddedHostnameOrUser
+                    } else {
+                        DiffCategory::ContentDiff
+                    }
+                };
                 diffs.push(ArtifactEntryDiff {
                     path: rel,
                     kind: EntryDiffKind::OnlyInB,
@@ -1177,6 +1875,9 @@ fn diff_directories(
                     timestamp_b: None,
                     index_a: None,
                     index_b: None,
+                    category: Some(cat),
+                    remediation: Some(remediation_for_category(cat).to_string()),
+                    writer_task: None,
                 });
             }
             (Some((full_a, ha)), Some((full_b, hb))) => {
@@ -1197,6 +1898,7 @@ fn diff_directories(
                         &full_b.to_string_lossy(),
                         &bytes_b,
                         usize::MAX,
+                        writers,
                     )?;
                     only_in_a += sub.only_in_a;
                     only_in_b += sub.only_in_b;
@@ -1205,11 +1907,17 @@ fn diff_directories(
                     order_changed += sub.order_changed;
                     metadata_changed += sub.metadata_changed;
                     for mut d in sub.entry_diffs {
+                        let inner_writer = d.writer_task.clone();
                         d.path = format!("{rel}!/ {}", d.path).replace("!/ ", "!/");
+                        if d.writer_task.is_none() {
+                            d.writer_task = resolve_writer_for_path(&d.path, (&rel, &rel), writers)
+                                .or(inner_writer);
+                        }
                         diffs.push(d);
                     }
                 } else {
                     content_changed += 1;
+                    let cat = classify_content_bytes(&rel, &bytes_a, &bytes_b);
                     diffs.push(ArtifactEntryDiff {
                         path: rel,
                         kind: EntryDiffKind::ContentChanged,
@@ -1220,6 +1928,9 @@ fn diff_directories(
                         timestamp_b: None,
                         index_a: None,
                         index_b: None,
+                        category: Some(cat),
+                        remediation: Some(remediation_for_category(cat).to_string()),
+                        writer_task: None,
                     });
                 }
             }
@@ -1236,11 +1947,10 @@ fn diff_directories(
         metadata_changed,
     );
     let bytes_identical = kind == ArtifactDiffKind::Identical && sha256_a == sha256_b;
-    let total_diffs = diffs.len();
-    let truncated = total_diffs > max_entries;
-    if truncated {
-        diffs.truncate(max_entries);
-    }
+    let path_a_str = path_a.to_string_lossy();
+    let path_b_str = path_b.to_string_lossy();
+    let (categories, remediations, writer_attribution, total_diffs, truncated) =
+        finalize_diff_metadata(&mut diffs, (&path_a_str, &path_b_str), writers, max_entries);
 
     let summary = format_summary(
         kind,
@@ -1254,8 +1964,8 @@ fn diff_directories(
     );
 
     Ok(ArtifactDiffReport {
-        path_a: path_a.to_string_lossy().into_owned(),
-        path_b: path_b.to_string_lossy().into_owned(),
+        path_a: path_a_str.into_owned(),
+        path_b: path_b_str.into_owned(),
         artifact_type: "directory".to_string(),
         sha256_a,
         sha256_b,
@@ -1273,6 +1983,9 @@ fn diff_directories(
         truncated,
         entry_diffs: diffs,
         summary,
+        categories,
+        remediations,
+        writer_attribution,
     })
 }
 
@@ -1283,12 +1996,26 @@ pub fn diff_artifacts(
     path_b: &Path,
     max_entries: usize,
 ) -> Result<ArtifactDiffReport> {
+    diff_artifacts_with_writers(path_a, path_b, max_entries, None)
+}
+
+/// Compare two artifacts with optional Gradle/build `artifactWriters` manifest attribution.
+pub fn diff_artifacts_with_writers(
+    path_a: &Path,
+    path_b: &Path,
+    max_entries: usize,
+    writers_manifest: Option<&Path>,
+) -> Result<ArtifactDiffReport> {
     if !path_a.exists() {
         bail!("artifact A does not exist: '{}'", path_a.display());
     }
     if !path_b.exists() {
         bail!("artifact B does not exist: '{}'", path_b.display());
     }
+
+    let writers = writers_manifest
+        .map(load_artifact_writers_manifest)
+        .transpose()?;
 
     let dir_a = path_a.is_dir();
     let dir_b = path_b.is_dir();
@@ -1301,7 +2028,7 @@ pub fn diff_artifacts(
     }
 
     if dir_a {
-        return diff_directories(path_a, path_b, max_entries);
+        return diff_directories(path_a, path_b, max_entries, writers.as_ref());
     }
 
     let bytes_a = fs::read(path_a)
@@ -1316,6 +2043,7 @@ pub fn diff_artifacts(
             &path_b.to_string_lossy(),
             &bytes_b,
             max_entries,
+            writers.as_ref(),
         )
     } else {
         Ok(diff_regular_files(
@@ -1324,6 +2052,7 @@ pub fn diff_artifacts(
             path_b,
             &bytes_b,
             max_entries,
+            writers.as_ref(),
         ))
     }
 }
@@ -1727,5 +2456,245 @@ mod tests {
         assert_eq!(rd_trunc.total_diffs, 3);
         assert_eq!(rd_trunc.entry_diffs.len(), 1);
         assert!(rd_trunc.truncated);
+    }
+
+    #[test]
+    fn classifies_all_eight_diff_categories_and_remediations() {
+        let dir = tempdir().unwrap();
+
+        let base_entry = ZipSpec {
+            name: "app.properties",
+            data: b"k=v\n",
+            dos_time: 0x0800,
+            dos_date: 0x5821,
+            external_attr: 0o100644 << 16,
+            deflate: true,
+        };
+        let second_entry = ZipSpec {
+            name: "other.txt",
+            data: b"ok\n",
+            ..base_entry
+        };
+
+        // 1. EntryOrder
+        let jar_a = dir.path().join("a.jar");
+        let jar_order = dir.path().join("order.jar");
+        fs::write(&jar_a, build_zip(&[base_entry, second_entry])).unwrap();
+        fs::write(&jar_order, build_zip(&[second_entry, base_entry])).unwrap();
+        let r_order = diff_artifacts(&jar_a, &jar_order, 50).unwrap();
+        assert!(r_order.categories.contains(&DiffCategory::EntryOrder));
+        assert!(r_order
+            .entry_diffs
+            .iter()
+            .all(|d| d.category == Some(DiffCategory::EntryOrder)));
+        assert_eq!(
+            r_order.remediations,
+            vec![remediation_for_category(DiffCategory::EntryOrder).to_string()]
+        );
+
+        // 2. Timestamp (ZIP mtime + Properties.store() date comment + Built-Date/ISO)
+        let jar_ts = dir.path().join("ts.jar");
+        fs::write(
+            &jar_ts,
+            build_zip(&[
+                ZipSpec {
+                    dos_time: 0x1000,
+                    ..base_entry
+                },
+                second_entry,
+            ]),
+        )
+        .unwrap();
+        let r_ts = diff_artifacts(&jar_a, &jar_ts, 50).unwrap();
+        assert_eq!(r_ts.categories, vec![DiffCategory::Timestamp]);
+
+        let props_a = dir.path().join("p_a.properties");
+        let props_b = dir.path().join("p_b.properties");
+        fs::write(
+            &props_a,
+            "#Generated\n#Thu Dec 10 04:06:21 UTC 2026\nBuilt-Date: 2026-12-10T04:06:21Z\nkey=value\n",
+        )
+        .unwrap();
+        fs::write(
+            &props_b,
+            "#Generated\n#Fri Dec 11 05:07:22 PST 2026\nBuilt-Date: 2026-12-11T05:07:22Z\nkey=value\n",
+        )
+        .unwrap();
+        let r_props_ts = diff_artifacts(&props_a, &props_b, 50).unwrap();
+        assert_eq!(r_props_ts.categories, vec![DiffCategory::Timestamp]);
+        assert_eq!(
+            r_props_ts.entry_diffs[0].category,
+            Some(DiffCategory::Timestamp)
+        );
+
+        // 3. Permissions
+        let jar_perm = dir.path().join("perm.jar");
+        fs::write(
+            &jar_perm,
+            build_zip(&[
+                ZipSpec {
+                    external_attr: 0o100755 << 16,
+                    ..base_entry
+                },
+                second_entry,
+            ]),
+        )
+        .unwrap();
+        let r_perm = diff_artifacts(&jar_a, &jar_perm, 50).unwrap();
+        assert_eq!(r_perm.categories, vec![DiffCategory::Permissions]);
+        assert_eq!(r_perm.entry_diffs[0].category, Some(DiffCategory::Permissions));
+
+        // 4. EmbeddedAbsolutePath
+        let path_a = dir.path().join("path_a.txt");
+        let path_b = dir.path().join("path_b.txt");
+        fs::write(&path_a, "source=/Users/alice/repo/Main.java\n").unwrap();
+        fs::write(&path_b, "source=/home/bob/repo/Main.java\n").unwrap();
+        let r_path = diff_artifacts(&path_a, &path_b, 50).unwrap();
+        assert_eq!(r_path.categories, vec![DiffCategory::EmbeddedAbsolutePath]);
+
+        // 5. EmbeddedHostnameOrUser
+        let host_a = dir.path().join("host_a.mf");
+        let host_b = dir.path().join("host_b.mf");
+        fs::write(&host_a, "Manifest-Version: 1.0\nBuilt-By: alice\nBuild-Host: ci-01\n").unwrap();
+        fs::write(&host_b, "Manifest-Version: 1.0\nBuilt-By: bob\nBuild-Host: ci-02\n").unwrap();
+        let r_host = diff_artifacts(&host_a, &host_b, 50).unwrap();
+        assert_eq!(
+            r_host.categories,
+            vec![DiffCategory::EmbeddedHostnameOrUser]
+        );
+
+        // 6. ReorderedLines
+        let lines_a = dir.path().join("lines_a.txt");
+        let lines_b = dir.path().join("lines_b.txt");
+        fs::write(&lines_a, "com.example.Alpha\ncom.example.Beta\ncom.example.Gamma\n").unwrap();
+        fs::write(&lines_b, "com.example.Gamma\ncom.example.Alpha\ncom.example.Beta\n").unwrap();
+        let r_lines = diff_artifacts(&lines_a, &lines_b, 50).unwrap();
+        assert_eq!(r_lines.categories, vec![DiffCategory::ReorderedLines]);
+
+        // 7. LambdaNumbering (both content and entry name)
+        let lam_a = dir.path().join("lam_a.jar");
+        let lam_b = dir.path().join("lam_b.jar");
+        fs::write(
+            &lam_a,
+            build_zip(&[
+                ZipSpec {
+                    name: "pkg/Foo$$Lambda$1.class",
+                    data: b"class Foo$$Lambda$1",
+                    ..base_entry
+                },
+                ZipSpec {
+                    name: "pkg/Dump.txt",
+                    data: b"call pkg.Foo$$Lambda$3.apply",
+                    ..base_entry
+                },
+            ]),
+        )
+        .unwrap();
+        fs::write(
+            &lam_b,
+            build_zip(&[
+                ZipSpec {
+                    name: "pkg/Foo$$Lambda$12.class",
+                    data: b"class Foo$$Lambda$12",
+                    ..base_entry
+                },
+                ZipSpec {
+                    name: "pkg/Dump.txt",
+                    data: b"call pkg.Foo$$Lambda$42.apply",
+                    ..base_entry
+                },
+            ]),
+        )
+        .unwrap();
+        let r_lam = diff_artifacts(&lam_a, &lam_b, 50).unwrap();
+        assert_eq!(r_lam.categories, vec![DiffCategory::LambdaNumbering]);
+        assert!(r_lam
+            .entry_diffs
+            .iter()
+            .all(|d| d.category == Some(DiffCategory::LambdaNumbering)));
+
+        // 8. ContentDiff
+        let raw_a = dir.path().join("raw_a.bin");
+        let raw_b = dir.path().join("raw_b.bin");
+        fs::write(&raw_a, [0x01, 0x02, 0x03, 0x04]).unwrap();
+        fs::write(&raw_b, [0x01, 0x02, 0x99, 0x04]).unwrap();
+        let r_raw = diff_artifacts(&raw_a, &raw_b, 50).unwrap();
+        assert_eq!(r_raw.categories, vec![DiffCategory::ContentDiff]);
+    }
+
+    #[test]
+    fn read_zip_entries_with_data_and_writers_manifest_attribution() {
+        let dir = tempdir().unwrap();
+
+        let jar_a = dir.path().join("app-a.jar");
+        let jar_b = dir.path().join("app-b.jar");
+        let specs_a = [
+            ZipSpec {
+                name: "com/acme/Gen.class",
+                data: b"\xCA\xFE\xBA\xBEv1",
+                dos_time: 0x0800,
+                dos_date: 0x5821,
+                external_attr: 0o100644 << 16,
+                deflate: true,
+            },
+            ZipSpec {
+                name: "META-INF/MANIFEST.MF",
+                data: b"Manifest-Version: 1.0\n",
+                dos_time: 0x0800,
+                dos_date: 0x5821,
+                external_attr: 0o100644 << 16,
+                deflate: false,
+            },
+        ];
+        let specs_b = [
+            ZipSpec {
+                data: b"\xCA\xFE\xBA\xBEv2",
+                ..specs_a[0]
+            },
+            specs_a[1],
+        ];
+        let bytes_a = build_zip(&specs_a);
+        let bytes_b = build_zip(&specs_b);
+        fs::write(&jar_a, &bytes_a).unwrap();
+        fs::write(&jar_b, &bytes_b).unwrap();
+
+        let entries_with_data = read_zip_entries_with_data(&bytes_a).unwrap();
+        assert_eq!(entries_with_data.len(), 2);
+        assert_eq!(entries_with_data[0].0.name, "com/acme/Gen.class");
+        assert_eq!(entries_with_data[0].1, b"\xCA\xFE\xBA\xBEv1");
+        assert_eq!(entries_with_data[1].0.name, "META-INF/MANIFEST.MF");
+        assert_eq!(entries_with_data[1].1, b"Manifest-Version: 1.0\n");
+
+        // Manifest format 1: artifactWriters map
+        let manifest_1 = dir.path().join("writers1.json");
+        fs::write(
+            &manifest_1,
+            r#"{"artifactWriters": {"build/classes/java/main/com/acme/Gen.class": ":compileJava"}}"#,
+        )
+        .unwrap();
+        let report_1 =
+            diff_artifacts_with_writers(&jar_a, &jar_b, 50, Some(&manifest_1)).unwrap();
+        assert_eq!(
+            report_1.writer_attribution.get("com/acme/Gen.class").map(String::as_str),
+            Some(":compileJava")
+        );
+        assert_eq!(
+            report_1.entry_diffs[0].writer_task.as_deref(),
+            Some(":compileJava")
+        );
+
+        // Manifest format 2: tasks array
+        let manifest_2 = dir.path().join("writers2.json");
+        fs::write(
+            &manifest_2,
+            r#"{"tasks": [{"taskPath": ":generateCode", "outputs": ["com/acme/Gen.class"]}]}"#,
+        )
+        .unwrap();
+        let report_2 =
+            diff_artifacts_with_writers(&jar_a, &jar_b, 50, Some(&manifest_2)).unwrap();
+        assert_eq!(
+            report_2.writer_attribution.get("com/acme/Gen.class").map(String::as_str),
+            Some(":generateCode")
+        );
     }
 }

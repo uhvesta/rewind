@@ -1,6 +1,7 @@
 package dev.rewind.agent;
 
 import dev.rewind.rt.RewindScheduler;
+import dev.rewind.rt.RewindStaticMutationTracker;
 import dev.rewind.rt.SplitMix64;
 import dev.rewind.rt.StateSnapshot;
 import org.junit.Ignore;
@@ -155,43 +156,70 @@ final class JUnit4Invoker {
     private static boolean executeRequest(Request request, boolean checkStateLeak) throws Throwable {
         JUnitCore core = new JUnitCore();
         AtomicReference<Throwable> leakFailure = new AtomicReference<>();
-        if (checkStateLeak) {
-            Map<Description, StateSnapshot> snapshots = new ConcurrentHashMap<>();
-            Set<Description> failedDescs = ConcurrentHashMap.newKeySet();
-            core.addListener(new RunListener() {
-                @Override
-                public void testStarted(Description description) {
-                    if (description.isTest()) {
+        Map<Description, StateSnapshot> snapshots = checkStateLeak ? new ConcurrentHashMap<>() : null;
+        Map<Description, RewindStaticMutationTracker.Snapshot> staticSnapshots = new ConcurrentHashMap<>();
+        Set<Description> failedDescs = checkStateLeak ? ConcurrentHashMap.newKeySet() : null;
+        core.addListener(new RunListener() {
+            @Override
+            public void testStarted(Description description) {
+                if (description.isTest()) {
+                    String testId = resolveTestId(description);
+                    RewindScheduler sched = RewindScheduler.current();
+                    if (sched != null) {
+                        sched.setCurrentTestId(testId);
+                        if (RewindScheduler.isCheckStaticMutationActive()) {
+                            RewindStaticMutationTracker.Snapshot snap = RewindStaticMutationTracker.captureSnapshot();
+                            if (sched.getSessionStaticSnapshot() == null) {
+                                sched.setSessionStaticSnapshot(snap);
+                            }
+                            staticSnapshots.put(description, snap);
+                        }
+                    }
+                    if (snapshots != null) {
                         snapshots.put(description, StateSnapshot.capture());
                     }
                 }
+            }
 
-                @Override
-                public void testFailure(Failure failure) {
-                    if (failure != null && failure.getDescription() != null) {
-                        failedDescs.add(failure.getDescription());
-                    }
+            @Override
+            public void testFailure(Failure failure) {
+                if (failedDescs != null && failure != null && failure.getDescription() != null) {
+                    failedDescs.add(failure.getDescription());
                 }
+            }
 
-                @Override
-                public void testFinished(Description description) {
-                    StateSnapshot before = description.isTest() ? snapshots.remove(description) : null;
-                    if (before != null) {
-                        String diff = before.diff(StateSnapshot.capture());
-                        if (diff != null) {
-                            RewindScheduler sched = RewindScheduler.current();
-                            if (sched != null) {
-                                sched.recordStateLeak(description.getDisplayName(), diff);
-                            }
-                            if (!failedDescs.contains(description)) {
-                                leakFailure.compareAndSet(null, new AssertionError(
-                                        "State leak detected after " + description.getDisplayName() + ": " + diff));
-                            }
+            @Override
+            public void testFinished(Description description) {
+                RewindStaticMutationTracker.Snapshot staticBefore = description.isTest()
+                        ? staticSnapshots.remove(description)
+                        : null;
+                if (staticBefore != null && RewindScheduler.isCheckStaticMutationActive()) {
+                    RewindScheduler sched = RewindScheduler.current();
+                    if (sched != null) {
+                        String testId = resolveTestId(description);
+                        List<String> mutations = RewindStaticMutationTracker.diff(
+                                staticBefore, RewindStaticMutationTracker.captureSnapshot(), testId);
+                        if (!mutations.isEmpty()) {
+                            sched.recordStaticMutation(testId, mutations);
                         }
                     }
                 }
-            });
-        }
+                StateSnapshot before = (snapshots != null && description.isTest()) ? snapshots.remove(description) : null;
+                if (before != null) {
+                    String diff = before.diff(StateSnapshot.capture());
+                    if (diff != null) {
+                        RewindScheduler sched = RewindScheduler.current();
+                        if (sched != null) {
+                            sched.recordStateLeak(description.getDisplayName(), diff);
+                        }
+                        if (failedDescs != null && !failedDescs.contains(description)) {
+                            leakFailure.compareAndSet(null, new AssertionError(
+                                    "State leak detected after " + description.getDisplayName() + ": " + diff));
+                        }
+                    }
+                }
+            }
+        });
         Result result = core.run(request);
         if (result.getFailureCount() > 0) {
             throw result.getFailures().get(0).getException();
@@ -200,6 +228,13 @@ final class JUnit4Invoker {
             throw leakFailure.get();
         }
         return result.getRunCount() > 0 || result.getIgnoreCount() > 0;
+    }
+
+    private static String resolveTestId(Description description) {
+        if (description.getClassName() != null && description.getMethodName() != null) {
+            return description.getClassName() + "#" + description.getMethodName();
+        }
+        return description.getDisplayName();
     }
 
     private static boolean hasJUnit4Tests(Class<?> clazz) {

@@ -1,19 +1,29 @@
 package dev.rewind.agent;
 
+import dev.rewind.rt.EventLog;
 import dev.rewind.rt.RewindScheduler;
 import dev.rewind.rt.RewindScheduler.Mode;
 import dev.rewind.rt.RewindScheduler.SessionConfig;
 import dev.rewind.rt.RewindScheduler.SessionResult;
 import dev.rewind.rt.RewindScheduler.Strategy;
+import dev.rewind.rt.RewindStaticMutationTracker;
 import dev.rewind.rt.SplitMix64;
 import dev.rewind.rt.StateSnapshot;
 
+import java.io.BufferedReader;
+import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.io.PrintStream;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -24,49 +34,153 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
+import java.util.TimeZone;
 
 /**
  * Standalone worker entrypoint invoked by `rewindjvm` CLI:
  * `java -javaagent:rewind-agent.jar -cp <cp> dev.rewind.agent.RewindRunner`
  * Reads REWIND_CONFIG JSON, runs ClassName#methodName (JUnit or plain), writes .worker_result.json.
+ * Supports `--server` persistent warm-worker JSON-RPC mode over stdin/stdout.
  */
 public final class RewindRunner {
+    private static final long CLASSPATH_SHUFFLE_SALT = 0x524557494E444350L;
+
+    private static final String[] PARENT_FIRST_PREFIXES = {
+            "java.",
+            "javax.",
+            "jdk.",
+            "sun.",
+            "com.sun.",
+            "org.w3c.",
+            "org.xml.",
+            "org.ietf.",
+            "dev.rewind.",
+            "org.junit.",
+            "junit.",
+            "org.opentest4j.",
+            "org.apiguardian.",
+            "org.testng.",
+            "com.beust.",
+            "net.bytebuddy.",
+            "org.mockito."
+    };
+
     private RewindRunner() {}
 
     public static void main(String[] args) {
         boolean forceJunit = false;
+        boolean serverFlag = false;
+        String cliConfigPath = null;
         String cliTarget = null;
-        for (String arg : args) {
+        String cliTargetKind = null;
+        boolean hasOneShotArg = false;
+
+        boolean cliCollectionShuffle = false;
+        boolean cliCheckStaticMutation = false;
+        boolean cliDetectPortLeaks = false;
+        boolean cliDetectCheckThenAct = false;
+        boolean cliDetectFragileAsserts = false;
+        boolean cliPassFast = false;
+        Long cliFirstConcurrentStep = null;
+        Long cliLastConcurrentStep = null;
+        String cliStrategy = null;
+
+        for (int i = 0; i < args.length; i++) {
+            String arg = args[i];
             if ("--junit".equals(arg)) {
                 forceJunit = true;
+            } else if ("--server".equals(arg)) {
+                serverFlag = true;
+            } else if ("--collection-shuffle".equals(arg)) {
+                cliCollectionShuffle = true;
+            } else if ("--check-static-mutation".equals(arg)) {
+                cliCheckStaticMutation = true;
+            } else if ("--detect-port-leaks".equals(arg)) {
+                cliDetectPortLeaks = true;
+            } else if ("--detect-check-then-act".equals(arg)) {
+                cliDetectCheckThenAct = true;
+            } else if ("--detect-fragile-asserts".equals(arg)) {
+                cliDetectFragileAsserts = true;
+            } else if ("--pass-fast".equals(arg)) {
+                cliPassFast = true;
+            } else if ("--config".equals(arg) && i + 1 < args.length) {
+                cliConfigPath = args[++i];
+                hasOneShotArg = true;
+            } else if (arg.startsWith("--config=")) {
+                cliConfigPath = arg.substring("--config=".length());
+                hasOneShotArg = true;
+            } else if ("--main".equals(arg) && i + 1 < args.length) {
+                cliTarget = args[++i];
+                cliTargetKind = "main";
+                hasOneShotArg = true;
+            } else if (("--junit5".equals(arg) || "--junit4".equals(arg) || "--testng".equals(arg))
+                    && i + 1 < args.length) {
+                cliTarget = args[++i];
+                cliTargetKind = "junit";
+                hasOneShotArg = true;
+            } else if ("--first-concurrent-step".equals(arg) && i + 1 < args.length) {
+                cliFirstConcurrentStep = Long.parseLong(args[++i]);
+            } else if (arg.startsWith("--first-concurrent-step=")) {
+                cliFirstConcurrentStep = Long.parseLong(arg.substring("--first-concurrent-step=".length()));
+            } else if ("--last-concurrent-step".equals(arg) && i + 1 < args.length) {
+                cliLastConcurrentStep = Long.parseLong(args[++i]);
+            } else if (arg.startsWith("--last-concurrent-step=")) {
+                cliLastConcurrentStep = Long.parseLong(arg.substring("--last-concurrent-step=".length()));
+            } else if ("--strategy".equals(arg) && i + 1 < args.length) {
+                cliStrategy = args[++i];
+            } else if (arg.startsWith("--strategy=")) {
+                cliStrategy = arg.substring("--strategy=".length());
             } else if (!arg.startsWith("--") && cliTarget == null) {
                 cliTarget = arg;
+                hasOneShotArg = true;
             }
         }
 
         String configPathEnv = System.getenv("REWIND_CONFIG");
+        boolean hasEnvConfig = configPathEnv != null && !configPathEnv.isBlank();
+        if (serverFlag || (!hasOneShotArg && !hasEnvConfig
+                && (parseEnvBool("REWIND_WARM_WORKER") || parseEnvBool("REWIND_JVM_WARM_WORKER")))) {
+            int code = runWarmWorkerLoop();
+            System.exit(code);
+            return;
+        }
+
         SessionConfig config;
         String target;
-        String targetKind = forceJunit ? "junit" : "auto";
+        String targetKind = forceJunit ? "junit" : (cliTargetKind != null ? cliTargetKind : "auto");
         try {
-            if (configPathEnv != null && !configPathEnv.isBlank()) {
-                String json = Files.readString(Path.of(configPathEnv), StandardCharsets.UTF_8);
-                Map<String, Object> map = parseFlatJsonObject(json);
+            String effectiveConfigPath = cliConfigPath != null && !cliConfigPath.isBlank()
+                    ? cliConfigPath
+                    : (hasEnvConfig ? configPathEnv : null);
+            if (effectiveConfigPath != null) {
+                String json = Files.readString(Path.of(effectiveConfigPath), StandardCharsets.UTF_8);
+                Map<String, Object> map = parseJsonObject(json);
                 config = buildConfig(map);
                 target = strVal(map.get("target"));
                 if (target == null && cliTarget != null) {
                     target = cliTarget;
                 }
                 String tk = strVal(map.get("targetKind"));
-                if (tk != null && !forceJunit) {
+                if (tk != null && !forceJunit && cliTargetKind == null) {
                     targetKind = tk;
                 }
             } else {
                 config = buildEnvConfig();
                 target = cliTarget;
             }
+            if (cliCollectionShuffle) config.collectionShuffle = true;
+            if (cliCheckStaticMutation) config.checkStaticMutation = true;
+            if (cliDetectPortLeaks) config.detectPortLeaks = true;
+            if (cliDetectCheckThenAct) config.detectCheckThenAct = true;
+            if (cliDetectFragileAsserts) config.detectFragileAsserts = true;
+            if (cliPassFast) config.passFast = true;
+            if (cliFirstConcurrentStep != null) config.firstConcurrentStep = cliFirstConcurrentStep;
+            if (cliLastConcurrentStep != null) config.lastConcurrentStep = cliLastConcurrentStep;
+            if (cliStrategy != null && !cliStrategy.isBlank()) config.strategy = Strategy.parse(cliStrategy);
         } catch (Throwable t) {
             System.err.println("[rewind-runner] Configuration error: " + t.getMessage());
             t.printStackTrace(System.err);
@@ -95,6 +209,286 @@ public final class RewindRunner {
             System.err.flush();
             Runtime.getRuntime().halt(exitCode);
         }
+    }
+
+    private static int runWarmWorkerLoop() {
+        PrintStream rpcOut = System.out;
+        PrintStream rpcErr = System.err;
+        InputStream rpcIn = System.in;
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(rpcIn, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                String trimmed = line.trim();
+                if (trimmed.isEmpty()) {
+                    continue;
+                }
+                Map<String, Object> req;
+                try {
+                    req = parseJsonObject(trimmed);
+                } catch (Throwable t) {
+                    writeRpcError(rpcOut, "Invalid JSON request: " + t.getMessage());
+                    continue;
+                }
+                String op = strVal(req.get("op"));
+                if ("ping".equalsIgnoreCase(op)) {
+                    rpcOut.print("{\"op\":\"pong\",\"ok\":true}\n");
+                    rpcOut.flush();
+                } else if ("shutdown".equalsIgnoreCase(op)) {
+                    rpcOut.print("{\"op\":\"shutdown\",\"ok\":true}\n");
+                    rpcOut.flush();
+                    return 0;
+                } else if ("run".equalsIgnoreCase(op)) {
+                    executeWarmRun(req, rpcOut, rpcErr);
+                } else {
+                    writeRpcError(rpcOut, "Unsupported warm worker op: " + op);
+                }
+            }
+            return 0;
+        } catch (Throwable t) {
+            t.printStackTrace(rpcErr);
+            return 1;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void executeWarmRun(Map<String, Object> req, PrintStream rpcOut, PrintStream rpcErr) {
+        Properties savedProps = new Properties();
+        savedProps.putAll(System.getProperties());
+        TimeZone savedTz = TimeZone.getDefault();
+        Locale savedLocale = Locale.getDefault();
+        ClassLoader savedTccl = Thread.currentThread().getContextClassLoader();
+
+        ParentLastUserClassLoader runLoader = null;
+        RewindScheduler sched = null;
+        SessionResult result = null;
+        Throwable failure = null;
+        String internalError = null;
+
+        try {
+            Map<String, Object> configMap;
+            Object cfgObj = req.get("config");
+            if (cfgObj instanceof Map<?, ?>) {
+                configMap = (Map<String, Object>) cfgObj;
+            } else {
+                String cfgPath = strVal(req.get("configPath"));
+                if (cfgPath != null && !cfgPath.isBlank()) {
+                    String json = Files.readString(Path.of(cfgPath), StandardCharsets.UTF_8);
+                    configMap = parseJsonObject(json);
+                } else {
+                    configMap = req;
+                }
+            }
+
+            Map<String, Object> envMap = req.get("env") instanceof Map<?, ?>
+                    ? (Map<String, Object>) req.get("env")
+                    : null;
+
+            SessionConfig config = buildConfig(configMap);
+            config.haltOnUnwindTimeout = false;
+
+            if (envMap != null) {
+                if (configMap.get("unmanagedBlockMs") == null) {
+                    String uBlock = strVal(envMap.get("REWIND_UNMANAGED_BLOCK_MS"));
+                    if (uBlock != null && !uBlock.isBlank()) {
+                        config.unmanagedBlockMs = Long.parseLong(uBlock.trim());
+                    }
+                }
+                if (configMap.get("timezone") == null) {
+                    String tz = strVal(envMap.get("TZ"));
+                    if (tz != null && !tz.isBlank()) {
+                        config.timezone = tz.trim();
+                    }
+                }
+                String granEnv = strVal(envMap.get("REWIND_GRANULARITY"));
+                if (granEnv != null && !granEnv.isBlank() && configMap.get("granularity") == null) {
+                    System.setProperty("rewind.granularity", granEnv.trim());
+                }
+            }
+
+            String gran = strVal(configMap.get("granularity"));
+            if (gran != null && !gran.isBlank()) {
+                System.setProperty("rewind.granularity", gran.trim());
+            }
+            System.setProperty("rewind.staleReads", Boolean.toString(config.staleReads));
+
+            String target = strVal(configMap.get("target"));
+            if (target == null || target.isBlank()) {
+                throw new IllegalArgumentException("Missing target in warm run request");
+            }
+            String tk = strVal(configMap.get("targetKind"));
+            String targetKind = (tk != null && !tk.isBlank()) ? tk : "auto";
+
+            boolean shuffleCp = Boolean.TRUE.equals(boolVal(configMap.get("shuffleClasspath")));
+            runLoader = new ParentLastUserClassLoader(
+                    RewindRunner.class.getClassLoader(),
+                    shuffleCp ? config.seed : null);
+
+            PrintStream sink = new PrintStream(OutputStream.nullOutputStream(), false, StandardCharsets.UTF_8);
+            System.setOut(sink);
+            System.setErr(sink);
+            Thread.currentThread().setContextClassLoader(runLoader);
+
+            sched = RewindScheduler.startSession(config);
+            try {
+                runTarget(target, targetKind);
+            } catch (Throwable t) {
+                failure = unwrap(t);
+            }
+        } catch (Throwable t) {
+            Throwable unwrapped = unwrap(t);
+            if (sched != null) {
+                failure = unwrapped;
+            } else {
+                internalError = unwrapped.getMessage() != null ? unwrapped.getMessage() : unwrapped.toString();
+            }
+        } finally {
+            if (sched != null) {
+                try {
+                    result = sched.endSession(failure);
+                } catch (Throwable endErr) {
+                    if (internalError == null) {
+                        internalError = endErr.getMessage() != null ? endErr.getMessage() : endErr.toString();
+                    }
+                }
+            }
+            RewindStaticMutationTracker.clearRegistry();
+            if (runLoader != null) {
+                try {
+                    runLoader.close();
+                } catch (IOException ignored) {
+                }
+            }
+            Thread.currentThread().setContextClassLoader(savedTccl);
+            TimeZone.setDefault(savedTz);
+            Locale.setDefault(savedLocale);
+            Properties curProps = System.getProperties();
+            curProps.clear();
+            curProps.putAll(savedProps);
+            System.setOut(rpcOut);
+            System.setErr(rpcErr);
+        }
+
+        if (result != null) {
+            String workerJson = RewindScheduler.formatWorkerResultJson(result).trim();
+            rpcOut.print("{\"op\":\"result\",\"ok\":true,\"result\":");
+            rpcOut.print(workerJson);
+            rpcOut.print("}\n");
+            rpcOut.flush();
+        } else {
+            writeRpcError(rpcOut, internalError != null ? internalError : "Warm run failed without result");
+        }
+    }
+
+    private static void writeRpcError(PrintStream rpcOut, String message) {
+        StringBuilder sb = new StringBuilder(128);
+        sb.append("{\"op\":\"result\",\"ok\":false,\"error\":");
+        EventLog.appendJsonString(sb, message != null ? message : "unknown error");
+        sb.append("}\n");
+        rpcOut.print(sb.toString());
+        rpcOut.flush();
+    }
+
+    private static final class ParentLastUserClassLoader extends URLClassLoader {
+        ParentLastUserClassLoader(ClassLoader parent, Long shuffleSeed) {
+            super(buildClasspathUrls(shuffleSeed), parent);
+        }
+
+        private static URL[] buildClasspathUrls(Long shuffleSeed) {
+            String cp = System.getProperty("java.class.path", "");
+            if (cp.isEmpty()) {
+                return new URL[0];
+            }
+            String[] rawEntries = cp.split(File.pathSeparator);
+            List<URL> nonAgent = new ArrayList<>(rawEntries.length);
+            List<Boolean> isAgent = new ArrayList<>(rawEntries.length);
+            List<URL> agentUrls = new ArrayList<>();
+            for (String entry : rawEntries) {
+                if (entry == null || entry.isEmpty()) {
+                    continue;
+                }
+                try {
+                    Path p = Path.of(entry);
+                    URL url = p.toUri().toURL();
+                    String fileName = p.getFileName() != null ? p.getFileName().toString() : "";
+                    boolean agent = fileName.startsWith("rewind-agent") && fileName.endsWith(".jar");
+                    isAgent.add(agent);
+                    if (agent) {
+                        agentUrls.add(url);
+                    } else {
+                        nonAgent.add(url);
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            if (shuffleSeed != null && nonAgent.size() > 1) {
+                SplitMix64 rng = new SplitMix64(shuffleSeed ^ CLASSPATH_SHUFFLE_SALT);
+                for (int i = nonAgent.size() - 1; i > 0; i--) {
+                    int j = rng.nextIntBound(i + 1);
+                    Collections.swap(nonAgent, i, j);
+                }
+            }
+            List<URL> merged = new ArrayList<>(nonAgent.size() + agentUrls.size());
+            int naIdx = 0;
+            int agIdx = 0;
+            for (boolean agent : isAgent) {
+                if (agent) {
+                    merged.add(agentUrls.get(agIdx++));
+                } else {
+                    merged.add(nonAgent.get(naIdx++));
+                }
+            }
+            return merged.toArray(new URL[0]);
+        }
+
+        private static boolean isParentFirst(String name) {
+            for (String prefix : PARENT_FIRST_PREFIXES) {
+                if (name.startsWith(prefix)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            synchronized (getClassLoadingLock(name)) {
+                Class<?> c = findLoadedClass(name);
+                if (c == null) {
+                    if (isParentFirst(name)) {
+                        c = super.loadClass(name, false);
+                    } else {
+                        try {
+                            c = findClass(name);
+                        } catch (ClassNotFoundException e) {
+                            c = super.loadClass(name, false);
+                        }
+                    }
+                }
+                if (resolve) {
+                    resolveClass(c);
+                }
+                return c;
+            }
+        }
+
+        @Override
+        public URL getResource(String name) {
+            if (name != null) {
+                String dotted = name.replace('/', '.');
+                if (!isParentFirst(dotted)) {
+                    URL local = findResource(name);
+                    if (local != null) {
+                        return local;
+                    }
+                }
+            }
+            return super.getResource(name);
+        }
+    }
+
+    private static ClassLoader effectiveUserLoader() {
+        ClassLoader tccl = Thread.currentThread().getContextClassLoader();
+        return tccl != null ? tccl : RewindRunner.class.getClassLoader();
     }
 
     static int endSessionSafely(RewindScheduler sched, Throwable failure) {
@@ -142,7 +536,7 @@ public final class RewindRunner {
 
     private static Class<?> loadClassOrNull(String name) {
         try {
-            return Class.forName(name, false, RewindRunner.class.getClassLoader());
+            return Class.forName(name, false, effectiveUserLoader());
         } catch (Throwable ignored) {
             return null;
         }
@@ -168,6 +562,18 @@ public final class RewindRunner {
     }
 
     private static void invokeMainMethod(Class<?> clazz, Method mainMethod, String[] args) throws Throwable {
+        RewindScheduler sched = RewindScheduler.current();
+        RewindStaticMutationTracker.Snapshot staticBefore = null;
+        String testId = clazz.getName();
+        if (sched != null) {
+            sched.setCurrentTestId(testId);
+            if (RewindScheduler.isCheckStaticMutationActive()) {
+                staticBefore = RewindStaticMutationTracker.captureSnapshot();
+                if (sched.getSessionStaticSnapshot() == null) {
+                    sched.setSessionStaticSnapshot(staticBefore);
+                }
+            }
+        }
         try {
             if ("org.testng.TestNG".equals(clazz.getName())) {
                 Class<?> listenerCls = Class.forName("org.testng.ITestListener", false, clazz.getClassLoader());
@@ -182,6 +588,14 @@ public final class RewindRunner {
             mainMethod.invoke(null, (Object) args);
         } catch (InvocationTargetException ite) {
             throw unwrap(ite);
+        } finally {
+            if (sched != null && staticBefore != null && RewindScheduler.isCheckStaticMutationActive()) {
+                List<String> mutations = RewindStaticMutationTracker.diff(
+                        staticBefore, RewindStaticMutationTracker.captureSnapshot(), testId);
+                if (!mutations.isEmpty()) {
+                    sched.recordStaticMutation(testId, mutations);
+                }
+            }
         }
     }
 
@@ -201,7 +615,7 @@ public final class RewindRunner {
         String className = hashIdx >= 0 ? target.substring(0, hashIdx) : target;
         String methodName = hashIdx >= 0 ? target.substring(hashIdx + 1) : null;
 
-        Class<?> clazz = Class.forName(className);
+        Class<?> clazz = Class.forName(className, true, effectiveUserLoader());
 
         boolean junitMode = "junit".equals(targetKind);
         if (methodName == null && !junitMode) {
@@ -355,6 +769,18 @@ public final class RewindRunner {
         List<Method> beforeEach = findLifecycleMethods(clazz, "org.junit.jupiter.api.BeforeEach");
         List<Method> afterEach = findLifecycleMethods(clazz, "org.junit.jupiter.api.AfterEach");
 
+        String testId = clazz.getName() + "#" + testMethod.getName();
+        RewindScheduler sched = RewindScheduler.current();
+        RewindStaticMutationTracker.Snapshot staticBefore = null;
+        if (sched != null) {
+            sched.setCurrentTestId(testId);
+            if (RewindScheduler.isCheckStaticMutationActive()) {
+                staticBefore = RewindStaticMutationTracker.captureSnapshot();
+                if (sched.getSessionStaticSnapshot() == null) {
+                    sched.setSessionStaticSnapshot(staticBefore);
+                }
+            }
+        }
         StateSnapshot before = checkStateLeak ? StateSnapshot.capture() : null;
         Throwable primaryFailure = null;
         try {
@@ -381,11 +807,16 @@ public final class RewindRunner {
                 }
             }
         }
+        if (sched != null && staticBefore != null && RewindScheduler.isCheckStaticMutationActive()) {
+            List<String> mutations = RewindStaticMutationTracker.diff(
+                    staticBefore, RewindStaticMutationTracker.captureSnapshot(), testId);
+            if (!mutations.isEmpty()) {
+                sched.recordStaticMutation(testId, mutations);
+            }
+        }
         if (before != null) {
             String diff = before.diff(StateSnapshot.capture());
             if (diff != null) {
-                String testId = clazz.getName() + "#" + testMethod.getName();
-                RewindScheduler sched = RewindScheduler.current();
                 if (sched != null) {
                     sched.recordStateLeak(testId, diff);
                 }
@@ -536,6 +967,9 @@ public final class RewindRunner {
         if (clockChaos != null) cfg.clockChaos = clockChaos;
 
         String clockPreset = strVal(m.get("clockEpochPreset"));
+        if (clockPreset == null || clockPreset.isBlank()) {
+            clockPreset = strVal(m.get("clockEpoch"));
+        }
         if (clockPreset != null && !clockPreset.isBlank()) cfg.clockEpochPreset = clockPreset.trim();
 
         Boolean listdirShuffle = boolVal(m.get("listdirShuffle"));
@@ -585,6 +1019,31 @@ public final class RewindRunner {
         Boolean seedEntropy = boolVal(m.get("seedEntropy"));
         if (seedEntropy != null) cfg.seedEntropy = seedEntropy;
 
+        Boolean collectionShuffle = boolVal(m.get("collectionShuffle"));
+        if (collectionShuffle != null) cfg.collectionShuffle = collectionShuffle;
+
+        Boolean checkStaticMutation = boolVal(m.get("checkStaticMutation"));
+        if (checkStaticMutation != null) cfg.checkStaticMutation = checkStaticMutation;
+
+        Boolean detectPortLeaks = boolVal(m.get("detectPortLeaks"));
+        if (detectPortLeaks != null) cfg.detectPortLeaks = detectPortLeaks;
+
+        Boolean detectCheckThenAct = boolVal(m.get("detectCheckThenAct"));
+        if (detectCheckThenAct != null) cfg.detectCheckThenAct = detectCheckThenAct;
+
+        Boolean detectFragileAsserts = boolVal(m.get("detectFragileAsserts"));
+        if (detectFragileAsserts != null) cfg.detectFragileAsserts = detectFragileAsserts;
+
+        Boolean passFast = boolVal(m.get("passFast"));
+        if (passFast != null) cfg.passFast = passFast;
+
+        Boolean recordManifest = boolVal(m.get("recordManifest"));
+        if (recordManifest == null) recordManifest = boolVal(m.get("manifest"));
+        if (recordManifest != null) cfg.recordManifest = recordManifest;
+
+        cfg.firstConcurrentStep = longVal(m.get("firstConcurrentStep"));
+        cfg.lastConcurrentStep = longVal(m.get("lastConcurrentStep"));
+
         cfg.pctHorizon = longVal(m.get("pctHorizon"));
 
         List<String> conflictSites = strListVal(m.get("conflictSites"));
@@ -628,6 +1087,9 @@ public final class RewindRunner {
         }
         if (parseEnvBool("REWIND_CLOCK_CHAOS")) cfg.clockChaos = true;
         String presetEnv = System.getenv("REWIND_CLOCK_EPOCH_PRESET");
+        if (presetEnv == null || presetEnv.isBlank()) {
+            presetEnv = System.getenv("REWIND_CLOCK_EPOCH");
+        }
         if (presetEnv != null && !presetEnv.isBlank()) cfg.clockEpochPreset = presetEnv.trim();
         if (parseEnvBool("REWIND_LISTDIR_SHUFFLE")) cfg.listdirShuffle = true;
         if (parseEnvBool("REWIND_HERMETIC_FS")) cfg.hermeticFs = true;
@@ -651,6 +1113,20 @@ public final class RewindRunner {
         if (parseEnvBool("REWIND_INTERRUPT_CHAOS")) cfg.interruptChaos = true;
         if (parseEnvBool("REWIND_CHECK_RESOURCE_LEAKS")) cfg.checkResourceLeaks = true;
         if (parseEnvBool("REWIND_SEED_ENTROPY")) cfg.seedEntropy = true;
+        if (parseEnvBool("REWIND_COLLECTION_SHUFFLE")) cfg.collectionShuffle = true;
+        if (parseEnvBool("REWIND_CHECK_STATIC_MUTATION")) cfg.checkStaticMutation = true;
+        if (parseEnvBool("REWIND_DETECT_PORT_LEAKS")) cfg.detectPortLeaks = true;
+        if (parseEnvBool("REWIND_DETECT_CHECK_THEN_ACT")) cfg.detectCheckThenAct = true;
+        if (parseEnvBool("REWIND_DETECT_FRAGILE_ASSERTS")) cfg.detectFragileAsserts = true;
+        if (parseEnvBool("REWIND_PASS_FAST")) cfg.passFast = true;
+        String firstConcEnv = System.getenv("REWIND_FIRST_CONCURRENT_STEP");
+        if (firstConcEnv != null && !firstConcEnv.isBlank()) {
+            cfg.firstConcurrentStep = Long.parseLong(firstConcEnv.trim());
+        }
+        String lastConcEnv = System.getenv("REWIND_LAST_CONCURRENT_STEP");
+        if (lastConcEnv != null && !lastConcEnv.isBlank()) {
+            cfg.lastConcurrentStep = Long.parseLong(lastConcEnv.trim());
+        }
         String pctHorizonEnv = System.getenv("REWIND_PCT_HORIZON");
         if (pctHorizonEnv != null && !pctHorizonEnv.isBlank()) {
             cfg.pctHorizon = Long.parseLong(pctHorizonEnv.trim());
@@ -699,18 +1175,29 @@ public final class RewindRunner {
     }
 
     public static Map<String, Object> parseFlatJsonObject(String json) throws IOException {
-        Map<String, Object> out = new LinkedHashMap<>();
+        return parseJsonObject(json);
+    }
+
+    public static Map<String, Object> parseJsonObject(String json) throws IOException {
         int[] pos = {0};
         skipWs(json, pos);
+        Map<String, Object> out = parseJsonObject(json, pos);
+        skipWs(json, pos);
+        return out;
+    }
+
+    private static Map<String, Object> parseJsonObject(String json, int[] pos) throws IOException {
+        Map<String, Object> out = new LinkedHashMap<>();
+        skipWs(json, pos);
         if (pos[0] >= json.length() || json.charAt(pos[0]) != '{') {
-            throw new IOException("Expected JSON object in REWIND_CONFIG");
+            throw new IOException("Expected JSON object at " + pos[0]);
         }
         pos[0]++;
         while (pos[0] < json.length()) {
             skipWs(json, pos);
             if (pos[0] < json.length() && json.charAt(pos[0]) == '}') {
                 pos[0]++;
-                break;
+                return out;
             }
             String key = parseString(json, pos);
             skipWs(json, pos);
@@ -724,9 +1211,14 @@ public final class RewindRunner {
             skipWs(json, pos);
             if (pos[0] < json.length() && json.charAt(pos[0]) == ',') {
                 pos[0]++;
+            } else if (pos[0] < json.length() && json.charAt(pos[0]) == '}') {
+                pos[0]++;
+                return out;
+            } else {
+                throw new IOException("Expected ',' or '}' in object at " + pos[0]);
             }
         }
-        return out;
+        throw new IOException("Unterminated JSON object");
     }
 
     private static void skipWs(String s, int[] pos) {
@@ -776,6 +1268,9 @@ public final class RewindRunner {
         if (c == '"') {
             return parseString(s, pos);
         }
+        if (c == '{') {
+            return parseJsonObject(s, pos);
+        }
         if (c == '[') {
             return parseArray(s, pos);
         }
@@ -798,6 +1293,9 @@ public final class RewindRunner {
             pos[0]++;
         }
         String num = s.substring(start, pos[0]);
+        if (num.indexOf('.') >= 0 || num.indexOf('e') >= 0 || num.indexOf('E') >= 0) {
+            return Double.parseDouble(num);
+        }
         if (num.startsWith("-")) {
             return Long.parseLong(num);
         }

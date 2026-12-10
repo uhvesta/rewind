@@ -45,6 +45,11 @@ abstract class RewindDiagnosePlugin @Inject constructor(
     private val listenerRegistry: BuildEventsListenerRegistry
 ) : Plugin<Project> {
 
+    private class ForkedMetadataState {
+        val hooked = AtomicBoolean(false)
+        val metadataByTaskPath = ConcurrentHashMap<String, String>()
+    }
+
     private class BuildState {
         val buildStartTimeMillis = System.currentTimeMillis()
         val hasRewindJvm = AtomicBoolean(false)
@@ -98,6 +103,7 @@ abstract class RewindDiagnosePlugin @Inject constructor(
         }
 
         val buildState = if (auditEnabled) stateFor(project.gradle) else null
+        val forkedMetadataState = forkedMetadataStateFor(project.gradle)
         if (buildState != null) {
             buildState.projectDirs.add(project.projectDir.absolutePath)
             if (project.plugins.hasPlugin("dev.rewind.jvm")) {
@@ -180,6 +186,15 @@ abstract class RewindDiagnosePlugin @Inject constructor(
             parameters.cacheFingerprintsFile.set(cacheFingerprintsFile)
             parameters.cacheFingerprintsPrevFile.set(cacheFingerprintsPrevFile)
             parameters.cacheExplainOutputFile.set(cacheExplainOutputFile)
+
+            val forkedMetadataRef = forkedMetadataState.metadataByTaskPath
+            parameters.forkedProcessMetadataJson.set(
+                project.providers.provider {
+                    forkedMetadataRef.entries
+                        .sortedBy { it.key }
+                        .map { it.value }
+                }
+            )
 
             if (buildState != null) {
                 val hasRewindJvmRef = buildState.hasRewindJvm
@@ -416,6 +431,19 @@ abstract class RewindDiagnosePlugin @Inject constructor(
             }
         }
 
+        if (!isolatedProjects && forkedMetadataState.hooked.compareAndSet(false, true)) {
+            val forkedMetadataRef = forkedMetadataState.metadataByTaskPath
+            project.gradle.taskGraph.whenReady(
+                Action<TaskExecutionGraph> {
+                    for (task in allTasks) {
+                        captureForkedProcessMetadataJson(task)?.let { json ->
+                            forkedMetadataRef[task.path] = json
+                        }
+                    }
+                }
+            )
+        }
+
         listenerRegistry.onTaskCompletion(serviceProvider)
 
         project.tasks.withType(Test::class.java).configureEach {
@@ -613,20 +641,138 @@ abstract class RewindDiagnosePlugin @Inject constructor(
     }
 
     internal companion object {
+        private fun captureForkedProcessMetadataJson(task: Task): String? {
+            if (task.name.startsWith("rewind")) return null
+            return when (task) {
+                is Test -> {
+                    val executable = runCatching { task.executable }.getOrNull()?.takeIf { it.isNotBlank() } ?: "java"
+                    val rawJvmArgs = runCatching { task.allJvmArgs }.getOrNull()
+                        ?: runCatching { task.jvmArgs.orEmpty() }.getOrDefault(emptyList())
+                    val compactJvmArgs = filterNonClasspathArgs(rawJvmArgs)
+                    val argv = (listOf(executable) + compactJvmArgs).take(MAX_FORKED_ARGV_ITEMS)
+                    val cwd = runCatching { task.workingDir.absolutePath }.getOrNull()
+                    formatForkedProcessMetadataJson(
+                        taskPath = task.path,
+                        taskType = "Test",
+                        argv = argv,
+                        cwd = cwd
+                    )
+                }
+                is JavaExec -> {
+                    val executable = runCatching { task.executable }.getOrNull()?.takeIf { it.isNotBlank() }
+                    val mainClass = runCatching { task.mainClass.orNull }.getOrNull()?.takeIf { it.isNotBlank() }
+                    val jvmArgs = filterNonClasspathArgs(
+                        runCatching { task.jvmArgs.orEmpty() }.getOrDefault(emptyList())
+                    )
+                    val appArgs = runCatching { task.args.orEmpty() }.getOrDefault(emptyList())
+                    val argv = if (executable != null || mainClass != null) {
+                        val items = ArrayList<String>()
+                        items.add(executable ?: "java")
+                        items.addAll(jvmArgs)
+                        if (mainClass != null) items.add(mainClass)
+                        items.addAll(appArgs)
+                        items.take(MAX_FORKED_ARGV_ITEMS)
+                    } else {
+                        filterNonClasspathArgs(runCatching { task.commandLine }.getOrDefault(emptyList()))
+                            .take(MAX_FORKED_ARGV_ITEMS)
+                    }
+                    val cwd = runCatching { task.workingDir.absolutePath }.getOrNull()
+                    formatForkedProcessMetadataJson(
+                        taskPath = task.path,
+                        taskType = "JavaExec",
+                        argv = argv,
+                        cwd = cwd
+                    )
+                }
+                is AbstractExecTask<*> -> {
+                    val cmd = runCatching { task.commandLine }.getOrDefault(emptyList())
+                        .mapNotNull { it?.toString() }
+                    val argv = if (cmd.isNotEmpty()) {
+                        cmd.take(MAX_FORKED_ARGV_ITEMS)
+                    } else {
+                        val exec = runCatching { task.executable }.getOrNull()?.takeIf { it.isNotBlank() }
+                        val args = runCatching { task.args.orEmpty() }.getOrDefault(emptyList())
+                            .mapNotNull { it?.toString() }
+                        (listOfNotNull(exec) + args).take(MAX_FORKED_ARGV_ITEMS)
+                    }
+                    val cwd = runCatching { task.workingDir.absolutePath }.getOrNull()
+                    val taskType = RewindDiagnoseConfigLeakAnalyzer.unwrapDecoratedClass(task.javaClass)
+                        .simpleName
+                        .ifBlank { "Exec" }
+                    formatForkedProcessMetadataJson(
+                        taskPath = task.path,
+                        taskType = taskType,
+                        argv = argv,
+                        cwd = cwd
+                    )
+                }
+                else -> null
+            }
+        }
+
+        private fun filterNonClasspathArgs(args: List<String>): List<String> {
+            val out = ArrayList<String>(args.size)
+            var skipNext = false
+            for (arg in args) {
+                if (skipNext) {
+                    skipNext = false
+                    continue
+                }
+                if (arg == "-cp" || arg == "-classpath" || arg == "--class-path") {
+                    skipNext = true
+                    continue
+                }
+                if (arg.startsWith("--class-path=") || arg.startsWith("-classpath=")) {
+                    continue
+                }
+                out.add(arg)
+            }
+            return out
+        }
+
+        private fun formatForkedProcessMetadataJson(
+            taskPath: String,
+            taskType: String,
+            argv: List<String>,
+            cwd: String?
+        ): String {
+            val sb = StringBuilder(128)
+            sb.append("{\n")
+            sb.append("  \"taskPath\": ").append(RewindDiagnoseService.jsonStringOrNull(taskPath)).append(",\n")
+            sb.append("  \"taskType\": ").append(RewindDiagnoseService.jsonStringOrNull(taskType)).append(",\n")
+            sb.append("  \"argv\": ")
+            RewindDiagnoseService.appendStringArray(sb, argv, indent = "  ")
+            sb.append(",\n")
+            sb.append("  \"cwd\": ").append(RewindDiagnoseService.jsonStringOrNull(cwd)).append("\n")
+            sb.append("}")
+            return sb.toString()
+        }
+
         internal const val SERVICE_NAME = "rewindDiagnoseService"
         private const val MAX_STACK_FRAMES = 20
+        private const val MAX_FORKED_ARGV_ITEMS = 32
         private val ORCHESTRATOR_TASK_NAMES = setOf(
             "rewindAuditBuild",
             "rewindAuditCodegen",
             "rewindCheckBuild",
-            "rewindExplainCache"
+            "rewindExplainCache",
+            "rewindStateMatrix",
+            "rewindCheckIncrementalCleanup",
+            "rewindAuditWarmLeaks"
         )
         private val buildStates: MutableMap<Gradle, BuildState> =
             Collections.synchronizedMap(WeakHashMap<Gradle, BuildState>())
+        private val forkedMetadataStates: MutableMap<Gradle, ForkedMetadataState> =
+            Collections.synchronizedMap(WeakHashMap<Gradle, ForkedMetadataState>())
 
         private fun stateFor(gradle: Gradle): BuildState =
             synchronized(buildStates) {
                 buildStates.getOrPut(gradle) { BuildState() }
+            }
+
+        private fun forkedMetadataStateFor(gradle: Gradle): ForkedMetadataState =
+            synchronized(forkedMetadataStates) {
+                forkedMetadataStates.getOrPut(gradle) { ForkedMetadataState() }
             }
 
         internal fun extractExceptionClassName(throwable: Throwable?): String? {

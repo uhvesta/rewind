@@ -151,6 +151,7 @@ pub fn execute_bisect_parallel_with_backend(
             seed: args.seed,
             strategy: args.strategy,
             depth: args.depth,
+            max_preemptions: 2,
             max_steps: args.max_steps,
             timeout_virtual: args.timeout_virtual.clone(),
             granularity: args.granularity,

@@ -77,6 +77,40 @@ abstract class RewindCheckTask : DefaultTask() {
     @get:Optional
     abstract val jvmArgs: ListProperty<String>
 
+    @get:Input
+    @get:Optional
+    abstract val collectionShuffle: Property<Boolean>
+
+    @get:Input
+    @get:Optional
+    abstract val checkStaticMutation: Property<Boolean>
+
+    @get:Input
+    @get:Optional
+    abstract val detectPortLeaks: Property<Boolean>
+
+    @get:Input
+    @get:Optional
+    abstract val detectCheckThenAct: Property<Boolean>
+
+    @get:Input
+    @get:Optional
+    abstract val detectFragileAsserts: Property<Boolean>
+
+    @get:Input
+    @get:Optional
+    abstract val shuffleClasspath: Property<Boolean>
+
+    @get:Input
+    @get:Optional
+    abstract val workerSeed: Property<Long>
+
+    @get:Internal
+    abstract val declaredTestInputsFile: RegularFileProperty
+
+    @get:Internal
+    abstract val declaredTestInputPaths: ListProperty<String>
+
     @get:Internal
     abstract val javaHomeProp: Property<String>
 
@@ -135,8 +169,45 @@ abstract class RewindCheckTask : DefaultTask() {
         }
         if (debug.get()) baseCmd.add("--debug")
         if (keepPassing.get()) baseCmd.addAll(listOf("--keep-passing", "1"))
+        if (collectionShuffle.getOrElse(false)) baseCmd.add("--collection-shuffle")
+        if (checkStaticMutation.getOrElse(false)) baseCmd.add("--check-static-mutation")
+        if (detectPortLeaks.getOrElse(false)) baseCmd.add("--detect-port-leaks")
+        if (detectCheckThenAct.getOrElse(false)) baseCmd.add("--detect-check-then-act")
+        if (detectFragileAsserts.getOrElse(false)) baseCmd.add("--detect-fragile-asserts")
+        if (shuffleClasspath.getOrElse(false)) baseCmd.add("--shuffle-classpath")
+        workerSeed.orNull?.let { baseCmd.addAll(listOf("--jvm-arg", "-Drewind.workerSeed=$it")) }
         for (arg in jvmArgs.getOrElse(emptyList())) {
             baseCmd.addAll(listOf("--jvm-arg", arg))
+        }
+
+        val configuredJavaHome = javaHomeProp.orNull?.takeIf { it.isNotBlank() }
+        val declaredInputsManifestPath: String? = if (declaredTestInputsFile.isPresent) {
+            val manifest = declaredTestInputsFile.get().asFile
+            val declaredPaths = linkedSetOf<String>()
+            fun addNormalizedPath(file: File?) {
+                if (file == null) return
+                val normalized = runCatching { file.canonicalFile.toPath().normalize().toString() }
+                    .getOrElse { file.toPath().normalize().toAbsolutePath().toString() }
+                if (normalized.isNotBlank()) {
+                    declaredPaths.add(normalized)
+                }
+            }
+            testClassesDirs.files.forEach(::addNormalizedPath)
+            testClasspath.files.forEach(::addNormalizedPath)
+            declaredTestInputPaths.getOrElse(emptyList())
+                .filter { it.isNotBlank() }
+                .forEach { addNormalizedPath(File(it)) }
+            (configuredJavaHome ?: System.getProperty("java.home"))
+                ?.takeIf { it.isNotBlank() }
+                ?.let { addNormalizedPath(File(it)) }
+            manifest.parentFile?.mkdirs()
+            manifest.writeText(
+                declaredPaths.sorted().joinToString("\n", postfix = if (declaredPaths.isEmpty()) "" else "\n")
+            )
+            baseCmd.addAll(listOf("--jvm-arg", "-Drewind.declaredTestInputs=${manifest.absolutePath}"))
+            manifest.absolutePath
+        } else {
+            null
         }
 
         val results = mutableListOf<RewindTaskSupport.TargetCheckResult>()
@@ -148,7 +219,9 @@ abstract class RewindCheckTask : DefaultTask() {
             }
             val pb = ProcessBuilder(cmd)
             pb.directory(projectDirProp.get().asFile)
-            val configuredJavaHome = javaHomeProp.orNull?.takeIf { it.isNotBlank() }
+            if (declaredInputsManifestPath != null) {
+                pb.environment()["REWIND_DECLARED_TEST_INPUTS"] = declaredInputsManifestPath
+            }
             if (configuredJavaHome != null) {
                 val env = pb.environment()
                 env["JAVA_HOME"] = configuredJavaHome

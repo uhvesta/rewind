@@ -8,14 +8,16 @@ use rewind_cli_common::cli::{
 use rewind_cli_common::commands::{
     flush_ignoring_broken_pipe, write_line_ignoring_broken_pipe, CliBackend,
 };
-use rewind_core::artifact_diff::{diff_artifacts, ArtifactDiffKind, ArtifactDiffReport, EntryDiffKind};
+use rewind_core::artifact_diff::{
+    diff_artifacts_with_writers, ArtifactDiffKind, ArtifactDiffReport, DiffCategory, EntryDiffKind,
+};
 use rewind_core::bisect::{bisect_test_order, BisectConfig, BisectOutcome, BisectReport};
 use rewind_core::runner::{execute_single_run, RunMode, RunRequest};
 use rewind_core::schema::{RuntimeKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS};
 use rewind_core::store::{resolve_store_dir, RunStore};
 use rewindjvm_cli::{JvmBackend, JvmCliExtra};
 use rewindpy_cli::{PythonBackend, PythonCliExtra};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -115,6 +117,10 @@ pub struct DiffArtifactsArgs {
     #[arg(long, default_value_t = 50, value_name = "N")]
     pub max_entries: usize,
 
+    /// Optional Gradle/build manifest (`artifactWriters`, `task-io-manifest.json`, or `hermeticity-report.json`) for task attribution.
+    #[arg(long, value_name = "PATH")]
+    pub writers: Option<PathBuf>,
+
     /// Emit machine-readable JSON including `"next"` pointers.
     #[arg(long)]
     pub json: bool,
@@ -170,6 +176,7 @@ pub fn execute_bisect_order_with_backend(
             seed: args.seed,
             strategy: args.strategy,
             depth: args.depth,
+            max_preemptions: 2,
             max_steps: args.max_steps,
             timeout_virtual: args.timeout_virtual.clone(),
             granularity: args.granularity,
@@ -412,6 +419,19 @@ fn entry_diff_label(kind: EntryDiffKind) -> &'static str {
     }
 }
 
+fn diff_category_label(cat: DiffCategory) -> &'static str {
+    match cat {
+        DiffCategory::EntryOrder => "entry_order",
+        DiffCategory::Timestamp => "timestamp",
+        DiffCategory::Permissions => "permissions",
+        DiffCategory::EmbeddedAbsolutePath => "embedded_absolute_path",
+        DiffCategory::EmbeddedHostnameOrUser => "embedded_hostname_or_user",
+        DiffCategory::ReorderedLines => "reordered_lines",
+        DiffCategory::LambdaNumbering => "lambda_numbering",
+        DiffCategory::ContentDiff => "content_diff",
+    }
+}
+
 fn build_diff_next_pointers(report: &ArtifactDiffReport) -> Vec<String> {
     match report.kind {
         ArtifactDiffKind::Identical => vec!["rewind ls".to_string()],
@@ -419,8 +439,10 @@ fn build_diff_next_pointers(report: &ArtifactDiffReport) -> Vec<String> {
         | ArtifactDiffKind::OrderOnly
         | ArtifactDiffKind::MetadataOnly
         | ArtifactDiffKind::ContentDiff => vec![
+            "rewind why-failed".to_string(),
+            "rewind verify-cache".to_string(),
+            "rewind suggest-task-annotations".to_string(),
             "rewind check-build --seeds 10".to_string(),
-            "rewind diagnose".to_string(),
         ],
     }
 }
@@ -463,6 +485,17 @@ fn write_diff_output(
                 ),
             )?;
         }
+        if keep && !report.categories.is_empty() {
+            let cat_list: Vec<&str> = report
+                .categories
+                .iter()
+                .map(|c| diff_category_label(*c))
+                .collect();
+            keep = write_line_ignoring_broken_pipe(
+                out,
+                format_args!("categories: {}", cat_list.join(", ")),
+            )?;
+        }
         if keep {
             keep = write_line_ignoring_broken_pipe(
                 out,
@@ -471,12 +504,35 @@ fn write_diff_output(
         }
         if keep {
             for d in &report.entry_diffs {
+                let cat_part = d
+                    .category
+                    .map(|c| format!(" [{}]", diff_category_label(c)))
+                    .unwrap_or_default();
+                let writer_part = d
+                    .writer_task
+                    .as_deref()
+                    .map(|w| format!(" writer={w}"))
+                    .unwrap_or_default();
                 if !write_line_ignoring_broken_pipe(
                     out,
-                    format_args!("  [{}] {}: {}", entry_diff_label(d.kind), d.path, d.detail),
+                    format_args!(
+                        "  [{}]{cat_part}{writer_part} {}: {}",
+                        entry_diff_label(d.kind),
+                        d.path,
+                        d.detail
+                    ),
                 )? {
                     keep = false;
                     break;
+                }
+                if let Some(ref rem) = d.remediation {
+                    if !write_line_ignoring_broken_pipe(
+                        out,
+                        format_args!("    remediation: {rem}"),
+                    )? {
+                        keep = false;
+                        break;
+                    }
                 }
             }
         }
@@ -499,7 +555,12 @@ fn write_diff_output(
 
 /// CLI handler for `rewind diff-artifacts`.
 pub fn handle_diff_artifacts(args: &DiffArtifactsArgs) -> Result<i32> {
-    let report = diff_artifacts(&args.path_a, &args.path_b, args.max_entries)?;
+    let report = diff_artifacts_with_writers(
+        &args.path_a,
+        &args.path_b,
+        args.max_entries,
+        args.writers.as_deref(),
+    )?;
     let next = build_diff_next_pointers(&report);
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
@@ -510,7 +571,6 @@ pub fn handle_diff_artifacts(args: &DiffArtifactsArgs) -> Result<i32> {
     } else {
         1
     };
-    let _ = json!({}); // keep serde_json usage clean if needed
     Ok(exit_code)
 }
 
@@ -690,5 +750,138 @@ mod tests {
         assert_eq!(stored_runs.len(), 1);
         assert_eq!(stored_runs[0].run_id, retained_id);
         assert_eq!(stored_runs[0].target, "test_polluter test_victim");
+    }
+
+    fn build_test_stored_zip(entries: &[(&str, &[u8], u16, u16)]) -> Vec<u8> {
+        use rewind_core::artifact_diff::crc32_ieee;
+
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (name, data, dos_time, dos_date) in entries {
+            let local_offset = out.len() as u32;
+            let crc = crc32_ieee(data);
+            let name_bytes = name.as_bytes();
+            let size = data.len() as u32;
+
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&dos_time.to_le_bytes());
+            out.extend_from_slice(&dos_date.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&dos_time.to_le_bytes());
+            cd.extend_from_slice(&dos_date.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&local_offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn diff_artifacts_writers_manifest_attribution_and_categories() {
+        let dir = tempdir().unwrap();
+        let jar_a = dir.path().join("a.jar");
+        let jar_b = dir.path().join("b.jar");
+        let manifest = dir.path().join("writers.json");
+
+        fs::write(
+            &jar_a,
+            build_test_stored_zip(&[(
+                "META-INF/build.properties",
+                b"build.dir=/Users/alice/workspace/a\n",
+                0x0800,
+                0x5821,
+            )]),
+        )
+        .unwrap();
+        fs::write(
+            &jar_b,
+            build_test_stored_zip(&[(
+                "META-INF/build.properties",
+                b"build.dir=/home/bob/ci/b\n",
+                0x0800,
+                0x5821,
+            )]),
+        )
+        .unwrap();
+        fs::write(
+            &manifest,
+            r#"{"artifactWriters": {"build/resources/main/META-INF/build.properties": ":processResources"}}"#,
+        )
+        .unwrap();
+
+        let args = DiffArtifactsArgs {
+            path_a: jar_a.clone(),
+            path_b: jar_b.clone(),
+            max_entries: 50,
+            writers: Some(manifest.clone()),
+            json: false,
+        };
+        let exit_code = handle_diff_artifacts(&args).unwrap();
+        assert_eq!(exit_code, 1);
+
+        let report =
+            diff_artifacts_with_writers(&jar_a, &jar_b, 50, Some(&manifest)).unwrap();
+        assert_eq!(report.categories, vec![DiffCategory::EmbeddedAbsolutePath]);
+        assert_eq!(
+            report.entry_diffs[0].writer_task.as_deref(),
+            Some(":processResources")
+        );
+
+        let next = build_diff_next_pointers(&report);
+        let mut text_buf = Vec::new();
+        write_diff_output(&report, &next, false, &mut text_buf).unwrap();
+        let text_out = String::from_utf8(text_buf).unwrap();
+        assert!(text_out.contains("categories: embedded_absolute_path"));
+        assert!(text_out.contains("[embedded_absolute_path]"));
+        assert!(text_out.contains("writer=:processResources"));
+        assert!(text_out.contains("remediation:"));
+        assert!(text_out.contains("next: rewind why-failed"));
+        assert!(text_out.contains("next: rewind verify-cache"));
+        assert!(text_out.contains("next: rewind suggest-task-annotations"));
+        assert!(text_out.contains("next: rewind check-build --seeds 10"));
+
+        let mut json_buf = Vec::new();
+        write_diff_output(&report, &next, true, &mut json_buf).unwrap();
+        let parsed: Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(parsed["categories"][0], "embedded_absolute_path");
+        assert_eq!(
+            parsed["writerAttribution"]["META-INF/build.properties"],
+            ":processResources"
+        );
+        assert!(parsed["next"].as_array().unwrap().len() >= 4);
     }
 }

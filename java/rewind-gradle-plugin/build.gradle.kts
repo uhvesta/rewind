@@ -32,6 +32,24 @@ val tracerSourceSet by sourceSets.creating {
     java.srcDir("src/tracer/java")
 }
 
+tasks.named<JavaCompile>(tracerSourceSet.compileJavaTaskName) {
+    options.release.set(8)
+}
+
+tasks.named<JavaCompile>("compileJava") {
+    options.release.set(11)
+}
+
+tasks.named<JavaCompile>("compileTestJava") {
+    options.release.set(11)
+}
+
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11)
+    }
+}
+
 val tracerJar by tasks.registering(Jar::class) {
     archiveFileName.set("rewind-io-tracer.jar")
     from(tracerSourceSet.output)

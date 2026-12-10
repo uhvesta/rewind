@@ -57,6 +57,24 @@ if (gradle.parent == null) {
             val applyFallback = org.gradle.api.Action<org.gradle.api.plugins.AppliedPlugin> {
                 if (!fallbackConfigured && !plugins.hasPlugin("dev.rewind.jvm")) {
                     fallbackConfigured = true
+                    fun parseStrictBool(raw: String?): Boolean? {
+                        val v = raw?.trim() ?: return null
+                        return when {
+                            v.equals("true", ignoreCase = true) -> true
+                            v.equals("false", ignoreCase = true) -> false
+                            else -> null
+                        }
+                    }
+
+                    fun appendPropIfAbsent(task: org.gradle.process.JavaForkOptions, propName: String, value: String) {
+                        val prefix = "-D$propName="
+                        if (task.jvmArgs.orEmpty().none { it.startsWith(prefix) } &&
+                            !task.systemProperties.containsKey(propName)
+                        ) {
+                            task.jvmArgs("$prefix$value")
+                        }
+                    }
+
                     // Fallback direct Test instrumentation if plugin jar was not on initscript classpath
                     val enabled = providers.gradleProperty("rewind.enabled").orNull?.toBoolean() == true
                     val agentJar = providers.gradleProperty("rewind.agentJar").orNull
@@ -70,15 +88,6 @@ if (gradle.parent == null) {
                         val defaultReuseForks = (isFast || isBalanced)
                         val defaultPreserveCache = isFast
                         val defaultAutoSeed = (isFast || isBalanced)
-
-                        fun parseStrictBool(raw: String?): Boolean? {
-                            val v = raw?.trim() ?: return null
-                            return when {
-                                v.equals("true", ignoreCase = true) -> true
-                                v.equals("false", ignoreCase = true) -> false
-                                else -> null
-                            }
-                        }
 
                         val granularity = providers.gradleProperty("rewind.granularity").orNull?.trim()?.takeIf { it.isNotEmpty() } ?: defaultGranularity
                         val recordEvents = providers.gradleProperty("rewind.recordEvents").orNull?.trim()?.takeIf { it.isNotEmpty() } ?: defaultRecordEvents
@@ -134,13 +143,22 @@ if (gradle.parent == null) {
                                 "rewind.timeoutChaos",
                                 "rewind.interruptChaos",
                                 "rewind.workerSeed",
+                                "rewind.overlapGateSeed",
+                                "rewind.collectionShuffle",
+                                "rewind.checkStaticMutation",
+                                "rewind.detectPortLeaks",
+                                "rewind.detectCheckThenAct",
+                                "rewind.detectFragileAsserts",
+                                "rewind.shuffleClasspath",
+                                "rewind.traceTaskIo",
+                                "rewind.auditConfigIo",
                                 "rewind.testngGroups",
                                 "rewind.testngExcludedGroups"
                             )
                             for (propName in optionalForwardedProps) {
                                 val value = providers.gradleProperty(propName).orNull?.trim()?.takeIf { it.isNotEmpty() }
                                 if (value != null) {
-                                    jvmArgs("-D$propName=$value")
+                                    appendPropIfAbsent(testTask, propName, value)
                                 }
                             }
                             if (autoSeed) {
@@ -181,20 +199,97 @@ if (gradle.parent == null) {
                         }
                     }
                     val workerSeedFallback = providers.gradleProperty("rewind.workerSeed").orNull?.trim()?.takeIf { it.isNotEmpty() }
-                    if (workerSeedFallback != null) {
-                        afterEvaluate {
-                            tasks.withType(org.gradle.api.tasks.testing.Test::class.java).configureEach {
-                                if (jvmArgs.orEmpty().none { it.startsWith("-Drewind.workerSeed=") } &&
-                                    !systemProperties.containsKey("rewind.workerSeed")
-                                ) {
-                                    jvmArgs("-Drewind.workerSeed=$workerSeedFallback")
+                    val overlapGateSeedFallback = providers.gradleProperty("rewind.overlapGateSeed").orNull?.trim()?.takeIf { it.isNotEmpty() }
+                    val traceTaskIoFallback = parseStrictBool(providers.gradleProperty("rewind.traceTaskIo").orNull) == true
+                    val auditConfigIoFallback = parseStrictBool(providers.gradleProperty("rewind.auditConfigIo").orNull) == true
+                    val offlineTrapFallback = parseStrictBool(providers.gradleProperty("rewind.offlineTrap").orNull) == true
+                    val fallbackBoolProps = listOf(
+                        "rewind.collectionShuffle",
+                        "rewind.checkStaticMutation",
+                        "rewind.detectPortLeaks",
+                        "rewind.detectCheckThenAct",
+                        "rewind.detectFragileAsserts",
+                        "rewind.shuffleClasspath"
+                    ).mapNotNull { propName ->
+                        providers.gradleProperty(propName).orNull?.trim()?.takeIf { it.isNotEmpty() }?.let { propName to it }
+                    }
+
+                    afterEvaluate {
+                        tasks.withType(org.gradle.api.tasks.testing.Test::class.java).configureEach {
+                            val tTask = this
+                            if (workerSeedFallback != null) {
+                                appendPropIfAbsent(tTask, "rewind.workerSeed", workerSeedFallback)
+                            }
+                            if (overlapGateSeedFallback != null) {
+                                appendPropIfAbsent(tTask, "rewind.overlapGateSeed", overlapGateSeedFallback)
+                            }
+                            for ((propName, propVal) in fallbackBoolProps) {
+                                appendPropIfAbsent(tTask, propName, propVal)
+                            }
+                            if (traceTaskIoFallback) {
+                                appendPropIfAbsent(tTask, "rewind.traceTaskIo", "true")
+                            }
+                            if (auditConfigIoFallback) {
+                                appendPropIfAbsent(tTask, "rewind.auditConfigIo", "true")
+                            }
+                            if (enabled || traceTaskIoFallback) {
+                                val testInputsFile = layout.buildDirectory
+                                    .file("reports/rewind/test-inputs/${tTask.name}.txt")
+                                    .get()
+                                    .asFile
+                                appendPropIfAbsent(tTask, "rewind.declaredTestInputs", testInputsFile.absolutePath)
+                                if (!tTask.environment.containsKey("REWIND_DECLARED_TEST_INPUTS")) {
+                                    tTask.environment("REWIND_DECLARED_TEST_INPUTS", testInputsFile.absolutePath)
+                                }
+                                val javaHomeStr = runCatching {
+                                    tTask.javaLauncher.orNull?.metadata?.installationPath?.asFile?.absolutePath
+                                }.getOrNull() ?: System.getProperty("java.home")
+                                tTask.doFirst {
+                                    val testExec = this as org.gradle.api.tasks.testing.Test
+                                    val paths = linkedSetOf<String>()
+                                    fun addNormalized(file: java.io.File?) {
+                                        if (file == null) return
+                                        val normalized = runCatching { file.canonicalFile.toPath().normalize().toString() }
+                                            .getOrElse { file.toPath().normalize().toAbsolutePath().toString() }
+                                        if (normalized.isNotBlank()) {
+                                            paths.add(normalized)
+                                        }
+                                    }
+                                    testExec.inputs.files.files.forEach(::addNormalized)
+                                    testExec.testClassesDirs.files.forEach(::addNormalized)
+                                    testExec.classpath.files.forEach(::addNormalized)
+                                    addNormalized(testExec.temporaryDir)
+                                    if (!javaHomeStr.isNullOrBlank()) {
+                                        addNormalized(java.io.File(javaHomeStr))
+                                    }
+                                    testInputsFile.parentFile?.mkdirs()
+                                    testInputsFile.writeText(
+                                        paths.sorted().joinToString("\n", postfix = if (paths.isEmpty()) "" else "\n")
+                                    )
                                 }
                             }
+                            if (offlineTrapFallback) {
+                                appendPropIfAbsent(tTask, "http.proxyHost", "127.0.0.1")
+                                appendPropIfAbsent(tTask, "http.proxyPort", "1")
+                                appendPropIfAbsent(tTask, "https.proxyHost", "127.0.0.1")
+                                appendPropIfAbsent(tTask, "https.proxyPort", "1")
+                                appendPropIfAbsent(tTask, "http.nonProxyHosts", "localhost|127.0.0.1")
+                                appendPropIfAbsent(tTask, "rewind.offlineTrap", "true")
+                            }
+                        }
+                        if (workerSeedFallback != null || offlineTrapFallback) {
                             tasks.withType(org.gradle.api.tasks.JavaExec::class.java).configureEach {
-                                if (jvmArgs.orEmpty().none { it.startsWith("-Drewind.workerSeed=") } &&
-                                    !systemProperties.containsKey("rewind.workerSeed")
-                                ) {
-                                    jvmArgs("-Drewind.workerSeed=$workerSeedFallback")
+                                val execTask = this
+                                if (workerSeedFallback != null) {
+                                    appendPropIfAbsent(execTask, "rewind.workerSeed", workerSeedFallback)
+                                }
+                                if (offlineTrapFallback) {
+                                    appendPropIfAbsent(execTask, "http.proxyHost", "127.0.0.1")
+                                    appendPropIfAbsent(execTask, "http.proxyPort", "1")
+                                    appendPropIfAbsent(execTask, "https.proxyHost", "127.0.0.1")
+                                    appendPropIfAbsent(execTask, "https.proxyPort", "1")
+                                    appendPropIfAbsent(execTask, "http.nonProxyHosts", "localhost|127.0.0.1")
+                                    appendPropIfAbsent(execTask, "rewind.offlineTrap", "true")
                                 }
                             }
                         }

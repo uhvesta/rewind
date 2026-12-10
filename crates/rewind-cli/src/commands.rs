@@ -11,8 +11,10 @@ use rewind_cli_common::commands::{
 };
 use rewind_core::events::format_event_summary;
 use rewind_core::gradle::{
-    run_gradle_check_build, run_gradle_diagnose, GradleCheckBuildParams, GradleDiagnoseParams,
+    run_gradle_check_build, run_gradle_diagnose_with_log, GradleCheckBuildParams,
+    GradleDiagnoseParams,
 };
+use rewind_core::log_signatures::SignatureCategory;
 use rewind_core::schema::{CanonicalEvent, EventKind, RunRecord, RunStatus, RuntimeKind};
 use rewind_core::store::{list_runs_across_stores, resolve_store_for_run};
 use rewind_core::where_state::reconstruct_where_from_store;
@@ -39,6 +41,10 @@ pub struct DiagnoseArgs {
     /// Optional explicit path to `failure-report.json`.
     #[arg(long, value_name = "PATH")]
     pub report: Option<PathBuf>,
+
+    /// Optional Gradle build/console log file to classify `[infra]` vs `[code]` signatures.
+    #[arg(long, value_name = "PATH")]
+    pub log: Option<PathBuf>,
 
     /// Maximum stack frames per failure.
     #[arg(long, default_value_t = 15, value_name = "N")]
@@ -259,14 +265,15 @@ pub fn infer_check_runtime(
 }
 
 pub fn handle_diagnose(args: &DiagnoseArgs) -> Result<i32> {
-    let report = run_gradle_diagnose(&GradleDiagnoseParams {
+    let params = GradleDiagnoseParams {
         project_dir: Some(args.dir.to_string_lossy().into_owned()),
         report_path: args
             .report
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned()),
         max_stack_frames: args.max_stack_frames,
-    })?;
+    };
+    let report = run_gradle_diagnose_with_log(&params, args.log.as_deref())?;
 
     let mut next = Vec::new();
     let dir_arg = if args.dir == Path::new(".") {
@@ -297,6 +304,14 @@ pub fn handle_diagnose(args: &DiagnoseArgs) -> Result<i32> {
                         task_list.join(" ")
                     ));
                 }
+            }
+        }
+    }
+
+    for fc in &report.failure_classifications {
+        for cmd in &fc.next_commands {
+            if !next.contains(cmd) {
+                next.push(cmd.clone());
             }
         }
     }
@@ -370,7 +385,35 @@ pub fn handle_diagnose(args: &DiagnoseArgs) -> Result<i32> {
                 }
             }
         }
-        if report.failed_tasks.is_empty() && report.failed_tests.is_empty() {
+        if !report.failure_classifications.is_empty() {
+            write_line_ignoring_broken_pipe(
+                &mut out,
+                format_args!(
+                    "failure classifications ({}):",
+                    report.failure_classifications.len()
+                ),
+            )?;
+            for fc in &report.failure_classifications {
+                let cat = match fc.category {
+                    SignatureCategory::Infra => "infra",
+                    SignatureCategory::Code => "code",
+                };
+                write_line_ignoring_broken_pipe(
+                    &mut out,
+                    format_args!("  - [{cat}] {}: {}", fc.label, fc.remediation),
+                )?;
+                if !fc.matched_text.is_empty() {
+                    write_line_ignoring_broken_pipe(
+                        &mut out,
+                        format_args!("    matched ({}): {}", fc.source, fc.matched_text),
+                    )?;
+                }
+            }
+        }
+        if report.failed_tasks.is_empty()
+            && report.failed_tests.is_empty()
+            && report.failure_classifications.is_empty()
+        {
             write_line_ignoring_broken_pipe(
                 &mut out,
                 format_args!("no failing tasks or tests found in {}", report.project_dir),
@@ -441,10 +484,72 @@ fn build_check_next_pointers(outcome: &CheckOutcome, store: Option<&Path>) -> Ve
             ),
             format!("rewind replay {}{sflag}", fail_rec.run_id),
             format!("rewind fork {} {step}{sflag}", fail_rec.run_id),
+            format!("rewind confirm {}{sflag}", fail_rec.run_id),
+            format!("rewind cluster{sflag}"),
         ]
     } else {
         vec![format!("rewind ls{sflag}")]
     }
+}
+
+fn write_check_strategy_and_cluster_summaries(
+    outcome: &CheckOutcome,
+    out: &mut impl Write,
+) -> Result<bool> {
+    let mut keep = true;
+    if let Some(ex) = &outcome.exhaustive {
+        keep = write_line_ignoring_broken_pipe(
+            out,
+            format_args!(
+                "exhaustive: max_preemptions={} explored={} pruned_equivalent={} pruned_preemption_bound={} exhaustive_proven={}",
+                ex.max_preemptions,
+                ex.explored,
+                ex.pruned_equivalent,
+                ex.pruned_preemption_bound,
+                ex.exhaustive_proven,
+            ),
+        )?;
+    }
+    if keep {
+        if let Some(gd) = &outcome.guided {
+            keep = write_line_ignoring_broken_pipe(
+                out,
+                format_args!(
+                    "guided: unique_edges={} (read_from={}, lock_order={}, sync_handoff={}) corpus_size={}",
+                    gd.unique_edges,
+                    gd.read_from_edges,
+                    gd.lock_order_edges,
+                    gd.sync_handoff_edges,
+                    gd.corpus_size,
+                ),
+            )?;
+        }
+    }
+    if keep {
+        if let Some(cl) = &outcome.clustering {
+            keep = write_line_ignoring_broken_pipe(
+                out,
+                format_args!("clustering: {}", cl.summary),
+            )?;
+            if keep {
+                if let Some(top) = cl.ordering_predicates.first() {
+                    keep = write_line_ignoring_broken_pipe(
+                        out,
+                        format_args!(
+                            "top ordering predicate: {} before {} (score={:.3}, P(fail|order)={:.2} vs {:.2}, support={})",
+                            top.site_a,
+                            top.site_b,
+                            top.score,
+                            top.p_fail_given_a_before_b,
+                            top.p_fail_given_b_before_a,
+                            top.support,
+                        ),
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(keep)
 }
 
 fn write_unified_check_output(
@@ -467,6 +572,9 @@ fn write_unified_check_output(
             "failed": failed_count,
             "firstFailure": first_failure,
             "analysis": outcome.analysis.as_ref(),
+            "exhaustive": outcome.exhaustive.as_ref(),
+            "guided": outcome.guided.as_ref(),
+            "clustering": outcome.clustering.as_ref(),
             "retainedPassing": &outcome.batch.retained_passing,
             "failedRuns": &outcome.batch.failed_runs,
             "next": next,
@@ -555,7 +663,7 @@ fn write_unified_check_output(
                     if let (Some(pid), Some(pstep)) =
                         (&an.passing_fork_run_id, an.passing_fork_step)
                     {
-                        let _ = write_line_ignoring_broken_pipe(
+                        keep = write_line_ignoring_broken_pipe(
                             out,
                             format_args!(
                                 "passing fork at step {pstep}: run {pid} (rewind fork {} {pstep})",
@@ -566,12 +674,21 @@ fn write_unified_check_output(
                 }
             }
         }
-        print_next_pointers(out, next)?;
+        if keep {
+            keep = write_check_strategy_and_cluster_summaries(outcome, out)?;
+        }
+        if keep {
+            print_next_pointers(out, next)?;
+        }
     } else {
-        if write_line_ignoring_broken_pipe(
+        let mut keep = write_line_ignoring_broken_pipe(
             out,
             format_args!("{total} schedules ({runtime}): {passed_count} passed, 0 failed"),
-        )? {
+        )?;
+        if keep {
+            keep = write_check_strategy_and_cluster_summaries(outcome, out)?;
+        }
+        if keep {
             print_next_pointers(out, next)?;
         }
     }
@@ -1506,5 +1623,172 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(guided.args.check.strategy, CliStrategy::Guided);
+    }
+
+    #[test]
+    fn diagnose_args_parses_log_flag() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: DiagnoseArgs,
+        }
+
+        let parsed = Wrap::try_parse_from([
+            "diagnose",
+            "--dir",
+            "demo",
+            "--log",
+            "build.log",
+            "--json",
+        ])
+        .unwrap();
+        assert_eq!(parsed.args.dir, PathBuf::from("demo"));
+        assert_eq!(parsed.args.log, Some(PathBuf::from("build.log")));
+        assert!(parsed.args.json);
+    }
+
+    #[test]
+    fn unified_check_output_formats_exhaustive_guided_clustering_and_next() {
+        use rewind_core::cluster::{ClusterReport, FailureCluster, OrderingPredicateScore};
+        use rewind_core::exhaustive::ExhaustiveReport;
+        use rewind_core::guided::GuidedReport;
+        use rewind_core::runner::CheckBatchResult;
+        use rewind_core::schema::{
+            FailureInfo, PerturbationConfig, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE,
+            DEFAULT_VIRTUAL_CPUS,
+        };
+
+        let fail_rec = RunRecord {
+            format_version: 1,
+            run_id: "fail1234".to_string(),
+            runtime: RuntimeKind::Python,
+            runtime_version: "3.12".to_string(),
+            target: "test.py::test_race".to_string(),
+            command: vec!["python".to_string()],
+            inputs_hash: "sha256:00".to_string(),
+            strategy: StrategyKind::Exhaustive,
+            seed: 0,
+            depth: 2,
+            max_steps: 1000,
+            timeout_virtual_ns: 1_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Fail,
+            exit_code: 1,
+            steps: 12,
+            virtual_time_ns: 0,
+            event_count: 4,
+            event_hash: "sha256:11".to_string(),
+            failure: Some(FailureInfo {
+                kind: "assertion_error".to_string(),
+                message: "boom".to_string(),
+                step: Some(8),
+                thread: Some("T1".to_string()),
+                location: None,
+                deadlock: None,
+                divergence: None,
+            }),
+            started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+            duration_ms: 1,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
+        };
+
+        let outcome = CheckOutcome {
+            batch: CheckBatchResult {
+                records: vec![fail_rec.clone()],
+                retained_passing: Vec::new(),
+                failed_runs: vec![fail_rec],
+            },
+            analysis: None,
+            exhaustive: Some(ExhaustiveReport {
+                max_preemptions: 1,
+                explored: 5,
+                pruned_equivalent: 2,
+                pruned_preemption_bound: 3,
+                exhaustive_proven: false,
+                budget_exhausted: false,
+                passed: 0,
+                failed: 1,
+                records: Vec::new(),
+                retained_passing: Vec::new(),
+                failed_runs: Vec::new(),
+            }),
+            guided: Some(GuidedReport {
+                total_schedules: 4,
+                passed: 3,
+                failed: 1,
+                unique_edges: 7,
+                read_from_edges: 3,
+                lock_order_edges: 2,
+                sync_handoff_edges: 2,
+                corpus_size: 4,
+                records: Vec::new(),
+                retained_passing: Vec::new(),
+                failed_runs: Vec::new(),
+            }),
+            clustering: Some(ClusterReport {
+                summary: "1 distinct bugs across 1 failing seeds".to_string(),
+                total_runs: 1,
+                passing_runs: 0,
+                failing_runs: 1,
+                distinct_bugs: 1,
+                clusters: vec![FailureCluster {
+                    cluster_id: "cluster-1".to_string(),
+                    exception_type: "AssertionError".to_string(),
+                    normalized_top_frames: vec!["test.py".to_string()],
+                    deciding_step_loc: "test.py:8".to_string(),
+                    count: 1,
+                    run_ids: vec!["fail1234".to_string()],
+                    sample_message: "boom".to_string(),
+                }],
+                ordering_predicates: vec![OrderingPredicateScore {
+                    site_a: "test.py:4".to_string(),
+                    site_b: "test.py:9".to_string(),
+                    predicate: "test.py:4 before test.py:9".to_string(),
+                    score: 1.0,
+                    p_fail_given_a_before_b: 1.0,
+                    p_fail_given_b_before_a: 0.0,
+                    a_before_b_pass: 0,
+                    a_before_b_fail: 1,
+                    b_before_a_pass: 1,
+                    b_before_a_fail: 0,
+                    support: 2,
+                }],
+            }),
+            target: "test.py::test_race".to_string(),
+        };
+
+        let next = build_check_next_pointers(&outcome, None);
+        assert!(next.iter().any(|p| p == "rewind confirm fail1234"));
+        assert!(next.iter().any(|p| p == "rewind cluster"));
+
+        let mut txt_buf = Vec::new();
+        write_unified_check_output(&outcome, RuntimeKind::Python, &next, false, &mut txt_buf)
+            .unwrap();
+        let txt = String::from_utf8(txt_buf).unwrap();
+        assert!(txt.contains("exhaustive: max_preemptions=1 explored=5 pruned_equivalent=2 pruned_preemption_bound=3 exhaustive_proven=false"));
+        assert!(txt.contains("guided: unique_edges=7"));
+        assert!(txt.contains("corpus_size=4"));
+        assert!(txt.contains("clustering: 1 distinct bugs across 1 failing seeds"));
+        assert!(txt.contains("test.py:4 before test.py:9 (score=1.000"));
+        assert!(txt.contains("next: rewind confirm fail1234"));
+        assert!(txt.contains("next: rewind cluster"));
+
+        let mut json_buf = Vec::new();
+        write_unified_check_output(&outcome, RuntimeKind::Python, &next, true, &mut json_buf)
+            .unwrap();
+        let val: Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(val["exhaustive"]["maxPreemptions"], 1);
+        assert_eq!(val["guided"]["uniqueEdges"], 7);
+        assert_eq!(val["clustering"]["distinctBugs"], 1);
     }
 }

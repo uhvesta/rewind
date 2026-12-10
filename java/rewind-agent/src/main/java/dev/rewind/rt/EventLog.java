@@ -1,7 +1,6 @@
 package dev.rewind.rt;
 
 import java.io.BufferedOutputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
@@ -10,6 +9,8 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 
 /**
@@ -91,12 +92,44 @@ public final class EventLog implements AutoCloseable {
         }
     }
 
+    private static final int DEFERRED_CHUNK_SIZE = 16384;
+    private static final int MAX_FIELD_CACHE_SIZE = 4096;
+
+    private static final byte[] SEP_STEP = "{\"step\":".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] SEP_T = ",\"t\":".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] SEP_TID = ",\"tid\":".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] SEP_LOC = ",\"loc\":".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] SEP_RES = ",\"res\":".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] SEP_DETAIL = ",\"detail\":".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] SEP_END = "}\n".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] EMPTY_JSON_STR = "\"\"".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] HEX_DIGITS = "0123456789abcdef".getBytes(StandardCharsets.US_ASCII);
+
+    private static final byte[][] KIND_BYTES;
+
+    static {
+        EventKind[] kinds = EventKind.values();
+        KIND_BYTES = new byte[kinds.length][];
+        for (int i = 0; i < kinds.length; i++) {
+            KIND_BYTES[i] = (",\"kind\":\"" + kinds[i].name() + "\",\"op\":").getBytes(StandardCharsets.US_ASCII);
+        }
+    }
+
     private final Path path;
     private OutputStream out;
-    private ByteArrayOutputStream deferredBuf;
+    private List<byte[]> deferredChunks;
+    private byte[] currentChunk;
+    private int currentChunkPos = 0;
     private final MessageDigest digest;
     private long eventCount = 0;
     private String cachedHash = null;
+
+    private byte[] scratch = new byte[1024];
+    private int scratchPos = 0;
+
+    private final HashMap<String, byte[]> opCache = new HashMap<>();
+    private final HashMap<String, byte[]> locCache = new HashMap<>();
+    private final HashMap<String, byte[]> tidCache = new HashMap<>();
 
     public EventLog(Path path) throws IOException {
         this(path, false);
@@ -105,7 +138,8 @@ public final class EventLog implements AutoCloseable {
     public EventLog(Path path, boolean deferFileWrite) throws IOException {
         this.path = path;
         if (deferFileWrite) {
-            this.deferredBuf = new ByteArrayOutputStream(4096);
+            this.deferredChunks = new ArrayList<>();
+            this.currentChunk = new byte[DEFERRED_CHUNK_SIZE];
         } else {
             Path parent = path.getParent();
             if (parent != null) {
@@ -120,42 +154,79 @@ public final class EventLog implements AutoCloseable {
         }
     }
 
-    public void append(CanonicalEvent event) throws IOException {
-        byte[] bytes = event.toCanonicalLine().getBytes(StandardCharsets.UTF_8);
+    public synchronized void append(CanonicalEvent event) throws IOException {
+        append(event.step, event.t, event.tid, event.kind, event.op, event.loc, event.res, event.detail);
+    }
+
+    public synchronized void append(
+            long step,
+            long t,
+            String tid,
+            EventKind kind,
+            String op,
+            String loc,
+            String res,
+            String detail
+    ) throws IOException {
+        scratchPos = 0;
+        writeBytes(SEP_STEP);
+        writeUnsignedLongAscii(step);
+        writeBytes(SEP_T);
+        writeUnsignedLongAscii(t);
+        writeBytes(SEP_TID);
+        writeCachedJsonString(tid, tidCache);
+        writeBytes(KIND_BYTES[kind.ordinal()]);
+        writeCachedJsonString(op, opCache);
+        writeBytes(SEP_LOC);
+        writeCachedJsonString(loc, locCache);
+        writeBytes(SEP_RES);
+        writeJsonQuotedUtf8(res);
+        writeBytes(SEP_DETAIL);
+        writeJsonQuotedUtf8(detail);
+        writeBytes(SEP_END);
+
+        int len = scratchPos;
         if (out != null) {
-            out.write(bytes);
-        } else if (deferredBuf != null) {
-            deferredBuf.write(bytes);
+            out.write(scratch, 0, len);
+        } else if (deferredChunks != null) {
+            writeDeferred(scratch, 0, len);
         }
-        digest.update(bytes);
+        digest.update(scratch, 0, len);
         eventCount++;
         cachedHash = null;
     }
 
-    public void materializeIfDeferred() throws IOException {
-        if (out == null && deferredBuf != null) {
+    public synchronized void materializeIfDeferred() throws IOException {
+        if (out == null && deferredChunks != null) {
             Path parent = path.getParent();
             if (parent != null) {
                 Files.createDirectories(parent);
             }
             out = new BufferedOutputStream(Files.newOutputStream(path), 8192);
-            deferredBuf.writeTo(out);
-            deferredBuf = null;
+            for (byte[] chunk : deferredChunks) {
+                out.write(chunk);
+            }
+            if (currentChunk != null && currentChunkPos > 0) {
+                out.write(currentChunk, 0, currentChunkPos);
+            }
+            deferredChunks = null;
+            currentChunk = null;
+            currentChunkPos = 0;
             out.flush();
         }
     }
 
-    public long getEventCount() {
+    public synchronized long getEventCount() {
         return eventCount;
     }
 
-    public void flush() throws IOException {
+    public synchronized void flush() throws IOException {
         if (out != null) {
             out.flush();
         }
     }
 
-    public String getEventHash() {
+    public synchronized String getEventHash() {
         if (cachedHash == null) {
             try {
                 MessageDigest clone = (MessageDigest) digest.clone();
@@ -168,13 +239,187 @@ public final class EventLog implements AutoCloseable {
     }
 
     @Override
-    public void close() throws IOException {
-        deferredBuf = null;
+    public synchronized void close() throws IOException {
+        deferredChunks = null;
+        currentChunk = null;
+        currentChunkPos = 0;
         if (out != null) {
             out.flush();
             out.close();
             out = null;
         }
+    }
+
+    private void writeDeferred(byte[] src, int off, int len) {
+        int remaining = len;
+        int srcPos = off;
+        while (remaining > 0) {
+            int space = currentChunk.length - currentChunkPos;
+            if (space == 0) {
+                deferredChunks.add(currentChunk);
+                currentChunk = new byte[DEFERRED_CHUNK_SIZE];
+                currentChunkPos = 0;
+                space = DEFERRED_CHUNK_SIZE;
+            }
+            int copy = Math.min(remaining, space);
+            System.arraycopy(src, srcPos, currentChunk, currentChunkPos, copy);
+            currentChunkPos += copy;
+            srcPos += copy;
+            remaining -= copy;
+        }
+    }
+
+    private void ensureScratch(int additional) {
+        int required = scratchPos + additional;
+        if (required > scratch.length) {
+            int newCap = scratch.length << 1;
+            if (newCap < required) {
+                newCap = required;
+            }
+            scratch = Arrays.copyOf(scratch, newCap);
+        }
+    }
+
+    private void writeBytes(byte[] bytes) {
+        ensureScratch(bytes.length);
+        System.arraycopy(bytes, 0, scratch, scratchPos, bytes.length);
+        scratchPos += bytes.length;
+    }
+
+    private void writeCachedJsonString(String s, HashMap<String, byte[]> cache) {
+        if (s == null || s.isEmpty()) {
+            writeBytes(EMPTY_JSON_STR);
+            return;
+        }
+        byte[] cached = cache.get(s);
+        if (cached != null) {
+            writeBytes(cached);
+            return;
+        }
+        int start = scratchPos;
+        writeJsonQuotedUtf8(s);
+        int len = scratchPos - start;
+        byte[] encoded = new byte[len];
+        System.arraycopy(scratch, start, encoded, 0, len);
+        if (cache.size() >= MAX_FIELD_CACHE_SIZE) {
+            cache.clear();
+        }
+        cache.put(s, encoded);
+    }
+
+    private void writeUnsignedLongAscii(long v) {
+        if (v == 0L) {
+            ensureScratch(1);
+            scratch[scratchPos++] = '0';
+            return;
+        }
+        ensureScratch(20);
+        int start = scratchPos;
+        if (v < 0L) {
+            long h = v >>> 1;
+            long q = h / 5L;
+            int rem = (int) (v - q * 10L);
+            scratch[scratchPos++] = (byte) ('0' + rem);
+            v = q;
+        }
+        while (v > 0L) {
+            long q = v / 10L;
+            int rem = (int) (v - q * 10L);
+            scratch[scratchPos++] = (byte) ('0' + rem);
+            v = q;
+        }
+        int lo = start;
+        int hi = scratchPos - 1;
+        while (lo < hi) {
+            byte tmp = scratch[lo];
+            scratch[lo] = scratch[hi];
+            scratch[hi] = tmp;
+            lo++;
+            hi--;
+        }
+    }
+
+    private void writeJsonQuotedUtf8(String s) {
+        if (s == null || s.isEmpty()) {
+            writeBytes(EMPTY_JSON_STR);
+            return;
+        }
+        int len = s.length();
+        ensureScratch(len + 2);
+        scratch[scratchPos++] = '"';
+        for (int i = 0; i < len; i++) {
+            char c = s.charAt(i);
+            if (c >= 0x20 && c < 0x80) {
+                if (c == '"' || c == '\\') {
+                    ensureScratch(len - i + 2);
+                    scratch[scratchPos++] = '\\';
+                    scratch[scratchPos++] = (byte) c;
+                } else {
+                    scratch[scratchPos++] = (byte) c;
+                }
+            } else if (c < 0x20) {
+                switch (c) {
+                    case '\b':
+                        ensureScratch(len - i + 2);
+                        scratch[scratchPos++] = '\\';
+                        scratch[scratchPos++] = 'b';
+                        break;
+                    case '\f':
+                        ensureScratch(len - i + 2);
+                        scratch[scratchPos++] = '\\';
+                        scratch[scratchPos++] = 'f';
+                        break;
+                    case '\n':
+                        ensureScratch(len - i + 2);
+                        scratch[scratchPos++] = '\\';
+                        scratch[scratchPos++] = 'n';
+                        break;
+                    case '\r':
+                        ensureScratch(len - i + 2);
+                        scratch[scratchPos++] = '\\';
+                        scratch[scratchPos++] = 'r';
+                        break;
+                    case '\t':
+                        ensureScratch(len - i + 2);
+                        scratch[scratchPos++] = '\\';
+                        scratch[scratchPos++] = 't';
+                        break;
+                    default:
+                        ensureScratch(len - i + 6);
+                        scratch[scratchPos++] = '\\';
+                        scratch[scratchPos++] = 'u';
+                        scratch[scratchPos++] = '0';
+                        scratch[scratchPos++] = '0';
+                        scratch[scratchPos++] = HEX_DIGITS[(c >>> 4) & 0x0F];
+                        scratch[scratchPos++] = HEX_DIGITS[c & 0x0F];
+                        break;
+                }
+            } else if (c < 0x800) {
+                ensureScratch(len - i + 2);
+                scratch[scratchPos++] = (byte) (0xC0 | (c >>> 6));
+                scratch[scratchPos++] = (byte) (0x80 | (c & 0x3F));
+            } else if (Character.isSurrogate(c)) {
+                if (Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(s.charAt(i + 1))) {
+                    int cp = Character.toCodePoint(c, s.charAt(++i));
+                    ensureScratch(len - i + 4);
+                    scratch[scratchPos++] = (byte) (0xF0 | (cp >>> 18));
+                    scratch[scratchPos++] = (byte) (0x80 | ((cp >>> 12) & 0x3F));
+                    scratch[scratchPos++] = (byte) (0x80 | ((cp >>> 6) & 0x3F));
+                    scratch[scratchPos++] = (byte) (0x80 | (cp & 0x3F));
+                } else {
+                    ensureScratch(len - i + 3);
+                    scratch[scratchPos++] = (byte) 0xEF;
+                    scratch[scratchPos++] = (byte) 0xBF;
+                    scratch[scratchPos++] = (byte) 0xBD;
+                }
+            } else {
+                ensureScratch(len - i + 3);
+                scratch[scratchPos++] = (byte) (0xE0 | (c >>> 12));
+                scratch[scratchPos++] = (byte) (0x80 | ((c >>> 6) & 0x3F));
+                scratch[scratchPos++] = (byte) (0x80 | (c & 0x3F));
+            }
+        }
+        scratch[scratchPos++] = '"';
     }
 
     public static List<CanonicalEvent> readAll(Path path) throws IOException {

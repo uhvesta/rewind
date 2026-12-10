@@ -1,12 +1,15 @@
 use crate::cli::{
-    parse_duration_ns, CheckArgs, CliCommand, EventsArgs, ForkArgs, ForkSweepArgs, LsArgs,
-    ReplayArgs, RewindCli,
+    parse_duration_ns, CheckArgs, CliCommand, CliStrategy, EventsArgs, ForkArgs, ForkSweepArgs,
+    LsArgs, ReplayArgs, RewindCli,
 };
 use anyhow::Result;
 use clap::Args;
 use rewind_core::analysis::{analyze_failure, AnalysisResult};
+use rewind_core::cluster::{cluster_runs, ClusterReport};
 use rewind_core::events::format_event_summary;
+use rewind_core::exhaustive::{execute_exhaustive_check, ExhaustiveConfig, ExhaustiveReport};
 use rewind_core::fork_sweep::{execute_fork_sweep, ForkSweepConfig, ForkSweepResult};
+use rewind_core::guided::{execute_guided_check, GuidedReport};
 use rewind_core::runner::{
     execute_check_batch_portfolio, execute_single_run, write_junit_xml, CheckBatchResult, RunMode,
     RunRequest, WorkerAdapter, DETERMINISTIC_PORTFOLIO,
@@ -17,6 +20,7 @@ use rewind_core::schema::{
 };
 use rewind_core::store::{resolve_store_dir, RunStore};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
@@ -82,6 +86,12 @@ struct CheckJsonOutput<'a> {
     failed: usize,
     first_failure: Option<&'a RunRecord>,
     analysis: Option<&'a AnalysisResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exhaustive: Option<&'a ExhaustiveReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guided: Option<&'a GuidedReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clustering: Option<&'a ClusterReport>,
     retained_passing: &'a [RunRecord],
     failed_runs: &'a [RunRecord],
 }
@@ -97,6 +107,9 @@ fn resolve_jobs(jobs: Option<usize>) -> usize {
 pub struct CheckOutcome {
     pub batch: CheckBatchResult,
     pub analysis: Option<AnalysisResult>,
+    pub exhaustive: Option<ExhaustiveReport>,
+    pub guided: Option<GuidedReport>,
+    pub clustering: Option<ClusterReport>,
     pub target: String,
 }
 
@@ -192,21 +205,57 @@ pub fn execute_check_with_backend(
         no_cache: effective_args.no_cache,
     };
 
-    let portfolio = if effective_args.uses_deterministic_portfolio() {
-        Some(DETERMINISTIC_PORTFOLIO)
+    let (batch, exhaustive, guided) = if effective_args.strategy == CliStrategy::Exhaustive {
+        let cfg = ExhaustiveConfig {
+            max_preemptions: effective_args.max_preemptions,
+            max_runs: if effective_args.seeds == 50 {
+                256
+            } else {
+                effective_args.seeds as usize
+            },
+            keep_passing: effective_args.keep_passing,
+            jobs: Some(jobs),
+            branch_probe_seeds: 4,
+        };
+        let rep = execute_exhaustive_check(&store, ctx.adapter.as_ref(), &template_req, &cfg)?;
+        let batch = CheckBatchResult {
+            records: rep.records.clone(),
+            retained_passing: rep.retained_passing.clone(),
+            failed_runs: rep.failed_runs.clone(),
+        };
+        (batch, Some(rep), None)
+    } else if effective_args.strategy == CliStrategy::Guided {
+        let rep = execute_guided_check(
+            &store,
+            ctx.adapter.as_ref(),
+            &template_req,
+            effective_args.seeds,
+            effective_args.keep_passing,
+        )?;
+        let batch = CheckBatchResult {
+            records: rep.records.clone(),
+            retained_passing: rep.retained_passing.clone(),
+            failed_runs: rep.failed_runs.clone(),
+        };
+        (batch, None, Some(rep))
     } else {
-        None
-    };
+        let portfolio = if effective_args.uses_deterministic_portfolio() {
+            Some(DETERMINISTIC_PORTFOLIO)
+        } else {
+            None
+        };
 
-    let batch = execute_check_batch_portfolio(
-        &store,
-        ctx.adapter.as_ref(),
-        &template_req,
-        effective_args.seeds,
-        Some(jobs),
-        effective_args.keep_passing,
-        portfolio,
-    )?;
+        let batch = execute_check_batch_portfolio(
+            &store,
+            ctx.adapter.as_ref(),
+            &template_req,
+            effective_args.seeds,
+            Some(jobs),
+            effective_args.keep_passing,
+            portfolio,
+        )?;
+        (batch, None, None)
+    };
 
     if let Some(junit_path) = &args.junit_xml {
         write_junit_xml(junit_path, &ctx.target, &batch.records)?;
@@ -239,9 +288,26 @@ pub fn execute_check_with_backend(
         None
     };
 
+    let clustering = if !batch.failed_runs.is_empty() {
+        let mut deciding_locs = BTreeMap::new();
+        if let Some(an) = &analysis {
+            if let Some(ev) = &an.deciding_event {
+                if !ev.loc.is_empty() {
+                    deciding_locs.insert(an.failing_run_id.clone(), ev.loc.clone());
+                }
+            }
+        }
+        Some(cluster_runs(&store, &batch.records, &deciding_locs)?)
+    } else {
+        None
+    };
+
     Ok(CheckOutcome {
         batch,
         analysis,
+        exhaustive,
+        guided,
+        clustering,
         target: ctx.target,
     })
 }
@@ -256,6 +322,9 @@ fn handle_check(args: &CheckArgs, backend: &dyn CliBackend) -> Result<i32> {
         write_check_output(
             &outcome.batch,
             outcome.analysis.as_ref(),
+            outcome.exhaustive.as_ref(),
+            outcome.guided.as_ref(),
+            outcome.clustering.as_ref(),
             backend.tool_name(),
             args.json,
             &mut out,
@@ -265,9 +334,83 @@ fn handle_check(args: &CheckArgs, backend: &dyn CliBackend) -> Result<i32> {
     Ok(if failed_count == 0 { 0 } else { 1 })
 }
 
+fn write_strategy_summaries(
+    exhaustive: Option<&ExhaustiveReport>,
+    guided: Option<&GuidedReport>,
+    out: &mut impl Write,
+    mut keep_writing: bool,
+) -> Result<bool> {
+    if keep_writing {
+        if let Some(ex) = exhaustive {
+            keep_writing = write_line_ignoring_broken_pipe(
+                out,
+                format_args!(
+                    "exhaustive (max_preemptions={}): explored={} pruned_equivalent={} pruned_bound={} exhaustive_proven={}",
+                    ex.max_preemptions,
+                    ex.explored,
+                    ex.pruned_equivalent,
+                    ex.pruned_preemption_bound,
+                    ex.exhaustive_proven,
+                ),
+            )?;
+        }
+    }
+    if keep_writing {
+        if let Some(gd) = guided {
+            keep_writing = write_line_ignoring_broken_pipe(
+                out,
+                format_args!(
+                    "guided: unique_causal_edges={} (read_from={}, lock_order={}, sync_handoff={}) corpus_size={}",
+                    gd.unique_edges,
+                    gd.read_from_edges,
+                    gd.lock_order_edges,
+                    gd.sync_handoff_edges,
+                    gd.corpus_size,
+                ),
+            )?;
+        }
+    }
+    Ok(keep_writing)
+}
+
+fn write_clustering_summary(
+    clustering: Option<&ClusterReport>,
+    out: &mut impl Write,
+    mut keep_writing: bool,
+) -> Result<bool> {
+    if keep_writing {
+        if let Some(cl) = clustering {
+            keep_writing = write_line_ignoring_broken_pipe(
+                out,
+                format_args!("clustering: {}", cl.summary),
+            )?;
+            if keep_writing {
+                if let Some(top) = cl.ordering_predicates.first() {
+                    keep_writing = write_line_ignoring_broken_pipe(
+                        out,
+                        format_args!(
+                            "top ordering predicate: {} (score={:.2}, P(fail|order)={:.2} vs {:.2}, support={})",
+                            top.predicate,
+                            top.score,
+                            top.p_fail_given_a_before_b,
+                            top.p_fail_given_b_before_a,
+                            top.support,
+                        ),
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(keep_writing)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_check_output(
     batch: &CheckBatchResult,
     analysis: Option<&AnalysisResult>,
+    exhaustive: Option<&ExhaustiveReport>,
+    guided: Option<&GuidedReport>,
+    clustering: Option<&ClusterReport>,
     tool_name: &str,
     json: bool,
     out: &mut impl Write,
@@ -284,6 +427,9 @@ fn write_check_output(
             failed: failed_count,
             first_failure,
             analysis,
+            exhaustive,
+            guided,
+            clustering,
             retained_passing: &batch.retained_passing,
             failed_runs: &batch.failed_runs,
         };
@@ -382,6 +528,8 @@ fn write_check_output(
                 }
             }
         }
+        keep_writing = write_clustering_summary(clustering, out, keep_writing)?;
+        keep_writing = write_strategy_summaries(exhaustive, guided, out, keep_writing)?;
         if keep_writing {
             write_line_ignoring_broken_pipe(
                 out,
@@ -389,10 +537,11 @@ fn write_check_output(
             )?;
         }
     } else {
-        write_line_ignoring_broken_pipe(
+        let keep_writing = write_line_ignoring_broken_pipe(
             out,
             format_args!("{total} schedules: {passed_count} passed, 0 failed"),
         )?;
+        let _ = write_strategy_summaries(exhaustive, guided, out, keep_writing)?;
     }
 
     flush_ignoring_broken_pipe(out)
@@ -1097,6 +1246,7 @@ EOF
             seed: 0,
             strategy: CliStrategy::Pct,
             depth: 3,
+            max_preemptions: 2,
             max_steps: 100,
             timeout_virtual: "10s".to_string(),
             granularity: CliGranularity::Sync,
@@ -1395,12 +1545,32 @@ EOF
             remaining_bytes: 24,
             writes: 0,
         };
-        write_check_output(&batch, None, "rewindjvm", false, &mut check_text_writer).unwrap();
+        write_check_output(
+            &batch,
+            None,
+            None,
+            None,
+            None,
+            "rewindjvm",
+            false,
+            &mut check_text_writer,
+        )
+        .unwrap();
         let mut check_json_writer = BrokenPipeAfter {
             remaining_bytes: 24,
             writes: 0,
         };
-        write_check_output(&batch, None, "rewindjvm", true, &mut check_json_writer).unwrap();
+        write_check_output(
+            &batch,
+            None,
+            None,
+            None,
+            None,
+            "rewindjvm",
+            true,
+            &mut check_json_writer,
+        )
+        .unwrap();
 
         let mut replay_writer = BrokenPipeAfter {
             remaining_bytes: 16,
@@ -1615,6 +1785,7 @@ EOF
             seed: 0,
             strategy,
             depth: 3,
+            max_preemptions: 2,
             max_steps: 100,
             timeout_virtual: "10s".to_string(),
             granularity: CliGranularity::Full,
@@ -1817,6 +1988,7 @@ EOF
             seed: 0,
             strategy: CliStrategy::Pct,
             depth: 3,
+            max_preemptions: 2,
             max_steps: 100,
             timeout_virtual: "10s".to_string(),
             granularity: CliGranularity::Full,
@@ -1850,5 +2022,267 @@ EOF
         let third = execute_check_with_backend(&make_args(true), &backend).unwrap();
         assert_eq!(third.batch.records.len(), 1);
         assert_eq!(invocations.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn check_exhaustive_guided_and_clustering_wire_outcome_and_summaries() {
+        use crate::cli::{CliGranularity, CliStrategy, PerturbationArgs};
+
+        struct OrderingAdapter;
+        impl WorkerAdapter for OrderingAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<rewind_core::runner::WorkerCommand> {
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+seed=$(sed -n 's/.*"seed": *\([0-9]*\).*/\1/p' "$cfg")
+if [ $((seed % 2)) -eq 0 ]; then
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+{"step":1,"t":1,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"Counter.java:10","res":"count","detail":""}
+{"step":2,"t":2,"tid":"T2","kind":"MEM_READ","op":"read","loc":"Counter.java:20","res":"count","detail":""}
+{"step":3,"t":3,"tid":"T0","kind":"RUN_END","op":"end","loc":"","res":"","detail":"ok"}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":3,"virtualTimeNs":3,"failure":null}
+EOF
+else
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+{"step":1,"t":1,"tid":"T2","kind":"MEM_READ","op":"read","loc":"Counter.java:20","res":"count","detail":""}
+{"step":2,"t":2,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"Counter.java:10","res":"count","detail":""}
+{"step":3,"t":3,"tid":"T0","kind":"RUN_END","op":"end","loc":"","res":"","detail":"fail"}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":3,"virtualTimeNs":3,"failure":{"kind":"assertion_failed","message":"java.lang.AssertionError: lost update\n\tat CounterTest.test(CounterTest.java:42)","step":3,"thread":"T0"}}
+EOF
+fi
+"#;
+                Ok(rewind_core::runner::WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        struct OrderingBackend;
+        impl CliBackend for OrderingBackend {
+            fn tool_name(&self) -> &'static str {
+                "rewindjvm"
+            }
+
+            fn resolve_for_check(
+                &self,
+                args: &CheckArgs,
+                _timeout_virtual_ns: u64,
+            ) -> Result<ResolvedRunContext> {
+                Ok(ResolvedRunContext {
+                    runtime: RuntimeKind::Jvm,
+                    runtime_version: "21".to_string(),
+                    target: "CounterTest".to_string(),
+                    target_kind: "junit".to_string(),
+                    preempt_on: "sync".to_string(),
+                    inputs_hash: "sha256:ordering".to_string(),
+                    virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                    timezone: DEFAULT_TIMEZONE.to_string(),
+                    locale: DEFAULT_LOCALE.to_string(),
+                    perturbations: args.resolved_perturbations(),
+                    adapter: Box::new(OrderingAdapter),
+                })
+            }
+
+            fn resolve_for_existing(
+                &self,
+                _record: &RunRecord,
+            ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+                Ok((
+                    Box::new(OrderingAdapter),
+                    "junit".to_string(),
+                    "sync".to_string(),
+                ))
+            }
+        }
+
+        let make_args = |strategy: CliStrategy, seeds: u64, max_preemptions: u32, store: PathBuf| CheckArgs {
+            seeds,
+            seed: 0,
+            strategy,
+            depth: 3,
+            max_preemptions,
+            max_steps: 100,
+            timeout_virtual: "10s".to_string(),
+            granularity: CliGranularity::Full,
+            keep_passing: 4,
+            jobs: Some(1),
+            debug: false,
+            store: Some(store),
+            json: false,
+            junit_xml: None,
+            no_analyze: true,
+            no_cache: true,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            all_deterministic: false,
+            perturbations: PerturbationArgs::default(),
+            target: vec!["CounterTest".to_string()],
+        };
+
+        // 1. Exhaustive strategy with `--max-preemptions 1` on a passing target.
+        struct PassingBackend;
+        impl CliBackend for PassingBackend {
+            fn tool_name(&self) -> &'static str {
+                "rewindjvm"
+            }
+            fn resolve_for_check(
+                &self,
+                args: &CheckArgs,
+                _timeout_virtual_ns: u64,
+            ) -> Result<ResolvedRunContext> {
+                Ok(ResolvedRunContext {
+                    runtime: RuntimeKind::Jvm,
+                    runtime_version: "21".to_string(),
+                    target: "CounterPassTest".to_string(),
+                    target_kind: "junit".to_string(),
+                    preempt_on: "sync".to_string(),
+                    inputs_hash: "sha256:passing".to_string(),
+                    virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                    timezone: DEFAULT_TIMEZONE.to_string(),
+                    locale: DEFAULT_LOCALE.to_string(),
+                    perturbations: args.resolved_perturbations(),
+                    adapter: Box::new(EchoConfigAdapter),
+                })
+            }
+            fn resolve_for_existing(
+                &self,
+                _record: &RunRecord,
+            ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+                unreachable!()
+            }
+        }
+
+        let dir_ex = TempDir::new();
+        let ex_args = make_args(CliStrategy::Exhaustive, 4, 1, dir_ex.path().join("runs"));
+        let ex_outcome = execute_check_with_backend(&ex_args, &PassingBackend).unwrap();
+        let ex_report = ex_outcome.exhaustive.as_ref().expect("exhaustive report");
+        assert_eq!(ex_report.max_preemptions, 1);
+        assert!(ex_report.explored >= 1);
+        assert!(ex_report.exhaustive_proven);
+        assert!(ex_outcome.guided.is_none());
+        assert!(ex_outcome.clustering.is_none());
+
+        let mut ex_text = Vec::new();
+        write_check_output(
+            &ex_outcome.batch,
+            ex_outcome.analysis.as_ref(),
+            ex_outcome.exhaustive.as_ref(),
+            ex_outcome.guided.as_ref(),
+            ex_outcome.clustering.as_ref(),
+            "rewindjvm",
+            false,
+            &mut ex_text,
+        )
+        .unwrap();
+        let ex_text_str = String::from_utf8(ex_text).unwrap();
+        assert!(ex_text_str.contains("exhaustive (max_preemptions=1):"));
+        assert!(ex_text_str.contains("explored="));
+        assert!(ex_text_str.contains("pruned_equivalent="));
+        assert!(ex_text_str.contains("pruned_bound="));
+        assert!(ex_text_str.contains("exhaustive_proven=true"));
+
+        let mut ex_json = Vec::new();
+        write_check_output(
+            &ex_outcome.batch,
+            ex_outcome.analysis.as_ref(),
+            ex_outcome.exhaustive.as_ref(),
+            ex_outcome.guided.as_ref(),
+            ex_outcome.clustering.as_ref(),
+            "rewindjvm",
+            true,
+            &mut ex_json,
+        )
+        .unwrap();
+        let ex_parsed: serde_json::Value = serde_json::from_slice(&ex_json).unwrap();
+        assert_eq!(ex_parsed["exhaustive"]["maxPreemptions"], 1);
+        assert!(ex_parsed.get("guided").is_none());
+        assert!(ex_parsed.get("clustering").is_none());
+
+        // 2. Guided strategy.
+        let dir_gd = TempDir::new();
+        let gd_args = make_args(CliStrategy::Guided, 4, 2, dir_gd.path().join("runs"));
+        let gd_outcome = execute_check_with_backend(&gd_args, &OrderingBackend).unwrap();
+        let gd_report = gd_outcome.guided.as_ref().expect("guided report");
+        assert!(gd_report.unique_edges >= 1);
+        assert!(gd_report.corpus_size >= 1);
+        assert!(gd_outcome.exhaustive.is_none());
+
+        let mut gd_text = Vec::new();
+        write_check_output(
+            &gd_outcome.batch,
+            gd_outcome.analysis.as_ref(),
+            gd_outcome.exhaustive.as_ref(),
+            gd_outcome.guided.as_ref(),
+            gd_outcome.clustering.as_ref(),
+            "rewindjvm",
+            false,
+            &mut gd_text,
+        )
+        .unwrap();
+        let gd_text_str = String::from_utf8(gd_text).unwrap();
+        assert!(gd_text_str.contains("guided: unique_causal_edges="));
+        assert!(gd_text_str.contains("corpus_size="));
+
+        // 3. Failure clustering and top ordering predicate summary.
+        let dir_cl = TempDir::new();
+        let cl_args = make_args(CliStrategy::Pct, 4, 2, dir_cl.path().join("runs"));
+        let cl_outcome = execute_check_with_backend(&cl_args, &OrderingBackend).unwrap();
+        assert_eq!(cl_outcome.batch.failed_runs.len(), 2);
+        let cl_report = cl_outcome.clustering.as_ref().expect("cluster report");
+        assert_eq!(cl_report.distinct_bugs, 1);
+        assert_eq!(cl_report.failing_runs, 2);
+        assert_eq!(cl_report.summary, "1 distinct bugs across 2 failing seeds");
+        assert!(!cl_report.ordering_predicates.is_empty());
+
+        let mut cl_text = Vec::new();
+        write_check_output(
+            &cl_outcome.batch,
+            cl_outcome.analysis.as_ref(),
+            cl_outcome.exhaustive.as_ref(),
+            cl_outcome.guided.as_ref(),
+            cl_outcome.clustering.as_ref(),
+            "rewindjvm",
+            false,
+            &mut cl_text,
+        )
+        .unwrap();
+        let cl_text_str = String::from_utf8(cl_text).unwrap();
+        assert!(cl_text_str.contains("1 distinct bugs across 2 failing seeds"));
+        assert!(cl_text_str.contains("top ordering predicate:"));
+
+        let mut cl_json = Vec::new();
+        write_check_output(
+            &cl_outcome.batch,
+            cl_outcome.analysis.as_ref(),
+            cl_outcome.exhaustive.as_ref(),
+            cl_outcome.guided.as_ref(),
+            cl_outcome.clustering.as_ref(),
+            "rewindjvm",
+            true,
+            &mut cl_json,
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&cl_json).unwrap();
+        assert_eq!(
+            parsed["clustering"]["summary"],
+            "1 distinct bugs across 2 failing seeds"
+        );
+        assert!(parsed.get("exhaustive").is_none());
+        assert!(parsed.get("guided").is_none());
     }
 }

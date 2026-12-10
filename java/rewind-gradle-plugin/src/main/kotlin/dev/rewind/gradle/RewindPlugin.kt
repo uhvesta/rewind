@@ -4,17 +4,54 @@ import org.gradle.api.Plugin
 import org.gradle.api.Project
 import org.gradle.api.Task
 import org.gradle.api.file.FileCollection
+import org.gradle.api.logging.Logging
 import org.gradle.api.plugins.JavaPlugin
 import org.gradle.api.plugins.JavaPluginExtension
+import org.gradle.api.provider.Property
+import org.gradle.api.provider.SetProperty
+import org.gradle.api.services.BuildService
+import org.gradle.api.services.BuildServiceParameters
 import org.gradle.api.tasks.JavaExec
 import org.gradle.api.tasks.testing.Test
 import org.gradle.api.tasks.testing.TestDescriptor
 import org.gradle.api.tasks.testing.TestListener
 import org.gradle.api.tasks.testing.TestResult
 import org.gradle.build.event.BuildEventsListenerRegistry
+import org.gradle.tooling.events.FinishEvent
+import org.gradle.tooling.events.OperationCompletionListener
+import org.gradle.tooling.events.task.TaskFailureResult
+import org.gradle.tooling.events.task.TaskFinishEvent
 import java.io.File
+import java.util.IdentityHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
+
+/**
+ * Lightweight BuildService that attributes task failures on forked `Test` and `JavaExec` tasks
+ * when external HTTP/HTTPS calls are blocked via `-Prewind.offlineTrap=true`.
+ */
+abstract class RewindOfflineTrapService :
+    BuildService<RewindOfflineTrapService.Params>,
+    OperationCompletionListener {
+
+    interface Params : BuildServiceParameters {
+        val forkedTaskPaths: SetProperty<String>
+    }
+
+    private val log = Logging.getLogger(RewindOfflineTrapService::class.java)
+
+    override fun onFinish(event: FinishEvent) {
+        if (event !is TaskFinishEvent) return
+        if (event.result !is TaskFailureResult) return
+        val taskPath = event.descriptor.taskPath
+        val tracked = parameters.forkedTaskPaths.getOrElse(emptySet())
+        if (taskPath in tracked) {
+            log.lifecycle(
+                "[rewind] offlineTrap attribution: task $taskPath failed while external HTTP/HTTPS calls were blocked via 127.0.0.1:1 (-Prewind.offlineTrap=true)."
+            )
+        }
+    }
+}
 
 /**
  * Gradle plugin `dev.rewind.jvm` providing:
@@ -35,6 +72,15 @@ abstract class RewindPlugin @Inject constructor(
                 ext.traceTaskIo.convention(rootExt.traceTaskIo)
                 ext.auditConfigIo.convention(rootExt.auditConfigIo)
                 ext.workerSeed.convention(rootExt.workerSeed)
+                ext.collectionShuffle.convention(rootExt.collectionShuffle)
+                ext.checkStaticMutation.convention(rootExt.checkStaticMutation)
+                ext.detectPortLeaks.convention(rootExt.detectPortLeaks)
+                ext.detectCheckThenAct.convention(rootExt.detectCheckThenAct)
+                ext.detectFragileAsserts.convention(rootExt.detectFragileAsserts)
+                ext.shuffleClasspath.convention(rootExt.shuffleClasspath)
+                ext.overlapGateSeed.convention(rootExt.overlapGateSeed)
+                ext.offlineTrap.convention(rootExt.offlineTrap)
+                ext.auditWarmLeaks.convention(rootExt.auditWarmLeaks)
             }
         }
         if (isRoot && parseBooleanProperty(project, "rewind.auditConfigIo") == true) {
@@ -67,30 +113,95 @@ abstract class RewindPlugin @Inject constructor(
         }
     }
 
+    private fun resolveBooleanFlag(project: Project, extProp: Property<Boolean>, propName: String): Boolean =
+        parseBooleanProperty(project, propName) ?: extProp.get()
+
+    private fun appendSystemPropertyJvmArgIfAbsent(
+        task: org.gradle.process.JavaForkOptions,
+        propName: String,
+        value: String
+    ) {
+        val prefix = "-D$propName="
+        if (task.jvmArgs.orEmpty().none { it.startsWith(prefix) } &&
+            !task.systemProperties.containsKey(propName)
+        ) {
+            task.jvmArgs("$prefix$value")
+        }
+    }
+
+    private fun configureDeclaredTestInputs(project: Project, testTask: Test) {
+        val testInputsFile = project.layout.buildDirectory
+            .file("reports/rewind/test-inputs/${testTask.name}.txt")
+            .get()
+            .asFile
+        appendSystemPropertyJvmArgIfAbsent(testTask, "rewind.declaredTestInputs", testInputsFile.absolutePath)
+        if (!testTask.environment.containsKey("REWIND_DECLARED_TEST_INPUTS")) {
+            testTask.environment("REWIND_DECLARED_TEST_INPUTS", testInputsFile.absolutePath)
+        }
+        val javaHomeStr = runCatching {
+            testTask.javaLauncher.orNull?.metadata?.installationPath?.asFile?.absolutePath
+        }.getOrNull() ?: System.getProperty("java.home")
+        testTask.doFirst {
+            val t = this as Test
+            val paths = linkedSetOf<String>()
+            fun addNormalized(file: File?) {
+                if (file == null) return
+                val normalized = runCatching { file.canonicalFile.toPath().normalize().toString() }
+                    .getOrElse { file.toPath().normalize().toAbsolutePath().toString() }
+                if (normalized.isNotBlank()) {
+                    paths.add(normalized)
+                }
+            }
+            t.inputs.files.files.forEach(::addNormalized)
+            t.testClassesDirs.files.forEach(::addNormalized)
+            t.classpath.files.forEach(::addNormalized)
+            addNormalized(t.temporaryDir)
+            if (!javaHomeStr.isNullOrBlank()) {
+                addNormalized(File(javaHomeStr))
+            }
+            testInputsFile.parentFile?.mkdirs()
+            testInputsFile.writeText(
+                paths.sorted().joinToString("\n", postfix = if (paths.isEmpty()) "" else "\n")
+            )
+        }
+    }
+
+    private fun configureOfflineTrapJvmArgs(task: org.gradle.process.JavaForkOptions) {
+        appendSystemPropertyJvmArgIfAbsent(task, "http.proxyHost", "127.0.0.1")
+        appendSystemPropertyJvmArgIfAbsent(task, "http.proxyPort", "1")
+        appendSystemPropertyJvmArgIfAbsent(task, "https.proxyHost", "127.0.0.1")
+        appendSystemPropertyJvmArgIfAbsent(task, "https.proxyPort", "1")
+        appendSystemPropertyJvmArgIfAbsent(task, "http.nonProxyHosts", "localhost|127.0.0.1")
+        appendSystemPropertyJvmArgIfAbsent(task, "rewind.offlineTrap", "true")
+    }
+
     private fun configureWorkerSeedAndTaskIoForwarding(
         project: Project,
         ext: RewindExtension,
         isolatedProjects: Boolean
     ) {
         project.afterEvaluate {
+            val enabled = isRewindEnabled(project)
             val workerSeed = localOrGradleProperty(project, "rewind.workerSeed")?.trim()?.toLongOrNull()
                 ?: ext.workerSeed.orNull
-            val traceTaskIo = parseBooleanProperty(project, "rewind.traceTaskIo") ?: ext.traceTaskIo.get()
+            val overlapGateSeed = localOrGradleProperty(project, "rewind.overlapGateSeed")?.trim()?.toLongOrNull()
+                ?: ext.overlapGateSeed.orNull
+            val traceTaskIo = resolveBooleanFlag(project, ext.traceTaskIo, "rewind.traceTaskIo")
+            val auditConfigIo = resolveBooleanFlag(project, ext.auditConfigIo, "rewind.auditConfigIo")
+            val offlineTrap = resolveBooleanFlag(project, ext.offlineTrap, "rewind.offlineTrap")
 
             if (workerSeed != null) {
                 project.tasks.withType(Test::class.java).configureEach {
-                    if (jvmArgs.orEmpty().none { it.startsWith("-Drewind.workerSeed=") } &&
-                        !systemProperties.containsKey("rewind.workerSeed")
-                    ) {
-                        jvmArgs("-Drewind.workerSeed=$workerSeed")
-                    }
+                    appendSystemPropertyJvmArgIfAbsent(this, "rewind.workerSeed", workerSeed.toString())
                 }
                 project.tasks.withType(JavaExec::class.java).configureEach {
-                    if (jvmArgs.orEmpty().none { it.startsWith("-Drewind.workerSeed=") } &&
-                        !systemProperties.containsKey("rewind.workerSeed")
-                    ) {
-                        jvmArgs("-Drewind.workerSeed=$workerSeed")
-                    }
+                    appendSystemPropertyJvmArgIfAbsent(this, "rewind.workerSeed", workerSeed.toString())
+                }
+            }
+
+            if (overlapGateSeed != null) {
+                project.tasks.withType(Test::class.java).configureEach {
+                    appendSystemPropertyJvmArgIfAbsent(this, "rewind.overlapGateSeed", overlapGateSeed.toString())
                 }
             }
 
@@ -107,6 +218,53 @@ abstract class RewindPlugin @Inject constructor(
                 }
                 project.tasks.withType(Test::class.java).configureEach {
                     configureForkedIoTracerArgs(this, ioTracerJar, taskIoDir)
+                    appendSystemPropertyJvmArgIfAbsent(this, "rewind.traceTaskIo", "true")
+                }
+            }
+
+            if (auditConfigIo) {
+                project.tasks.withType(Test::class.java).configureEach {
+                    appendSystemPropertyJvmArgIfAbsent(this, "rewind.auditConfigIo", "true")
+                }
+            }
+
+            if (enabled || traceTaskIo) {
+                project.tasks.withType(Test::class.java).configureEach {
+                    configureDeclaredTestInputs(project, this)
+                }
+            }
+
+            if (offlineTrap) {
+                project.tasks.withType(Test::class.java).configureEach {
+                    configureOfflineTrapJvmArgs(this)
+                }
+                project.tasks.withType(JavaExec::class.java).configureEach {
+                    configureOfflineTrapJvmArgs(this)
+                }
+            }
+
+            val agentBooleanFlags = listOf(
+                "rewind.collectionShuffle" to ext.collectionShuffle,
+                "rewind.checkStaticMutation" to ext.checkStaticMutation,
+                "rewind.detectPortLeaks" to ext.detectPortLeaks,
+                "rewind.detectCheckThenAct" to ext.detectCheckThenAct,
+                "rewind.detectFragileAsserts" to ext.detectFragileAsserts,
+                "rewind.shuffleClasspath" to ext.shuffleClasspath
+            )
+            val resolvedAgentBooleanFlags = agentBooleanFlags.mapNotNull { (propName, extProp) ->
+                val explicit = parseBooleanProperty(project, propName)
+                val effective = when {
+                    explicit != null -> explicit
+                    extProp.get() -> true
+                    else -> null
+                }
+                effective?.let { propName to it.toString() }
+            }
+            if (resolvedAgentBooleanFlags.isNotEmpty()) {
+                project.tasks.withType(Test::class.java).configureEach {
+                    for ((propName, value) in resolvedAgentBooleanFlags) {
+                        appendSystemPropertyJvmArgIfAbsent(this, propName, value)
+                    }
                 }
             }
         }
@@ -227,7 +385,7 @@ abstract class RewindPlugin @Inject constructor(
                     for (propName in optionalForwardedProps) {
                         val value = localOrGradleProperty(project, propName)?.trim()?.takeIf { it.isNotEmpty() }
                         if (value != null) {
-                            testTask.jvmArgs("-D$propName=$value")
+                            appendSystemPropertyJvmArgIfAbsent(testTask, propName, value)
                         }
                     }
 
@@ -371,6 +529,52 @@ abstract class RewindPlugin @Inject constructor(
             keepPassing.set(localOrGradleProperty(project, "rewind.keepPassing")?.toBoolean() ?: ext.keepPassing.get())
             targetFilter.set(localOrGradleProperty(project, "rewind.test"))
             localOrGradleProperty(project, "rewind.seed")?.toLongOrNull()?.let { baseSeed.set(it) }
+            collectionShuffle.set(
+                project.providers.provider {
+                    resolveBooleanFlag(project, ext.collectionShuffle, "rewind.collectionShuffle")
+                }
+            )
+            checkStaticMutation.set(
+                project.providers.provider {
+                    resolveBooleanFlag(project, ext.checkStaticMutation, "rewind.checkStaticMutation")
+                }
+            )
+            detectPortLeaks.set(
+                project.providers.provider {
+                    resolveBooleanFlag(project, ext.detectPortLeaks, "rewind.detectPortLeaks")
+                }
+            )
+            detectCheckThenAct.set(
+                project.providers.provider {
+                    resolveBooleanFlag(project, ext.detectCheckThenAct, "rewind.detectCheckThenAct")
+                }
+            )
+            detectFragileAsserts.set(
+                project.providers.provider {
+                    resolveBooleanFlag(project, ext.detectFragileAsserts, "rewind.detectFragileAsserts")
+                }
+            )
+            shuffleClasspath.set(
+                project.providers.provider {
+                    resolveBooleanFlag(project, ext.shuffleClasspath, "rewind.shuffleClasspath")
+                }
+            )
+            workerSeed.set(
+                project.providers.provider {
+                    localOrGradleProperty(project, "rewind.workerSeed")?.trim()?.toLongOrNull() ?: ext.workerSeed.orNull
+                }
+            )
+            declaredTestInputsFile.set(
+                project.layout.buildDirectory.file("reports/rewind/test-inputs/${preferredTestTaskName}.txt")
+            )
+            declaredTestInputPaths.set(
+                project.providers.provider {
+                    val testTask = (project.tasks.findByName(preferredTestTaskName) as? Test)
+                        ?: (project.tasks.findByName("test") as? Test)
+                        ?: (project.tasks.findByName("jvmTest") as? Test)
+                    testTask?.inputs?.files?.files?.map { it.absolutePath } ?: emptyList()
+                }
+            )
             jvmArgs.set(
                 project.providers.provider {
                     val testTask = (project.tasks.findByName(preferredTestTaskName) as? Test)
@@ -618,9 +822,87 @@ abstract class RewindPlugin @Inject constructor(
             outputs.cacheIf { false }
         }
 
+        val defaultAssembleAvailableProvider = rootProject.providers.provider {
+            if (isolatedProjects) {
+                "assemble" in rootProject.tasks.names
+            } else {
+                rootProject.allprojects.any { "assemble" in it.tasks.names }
+            }
+        }
+        val defaultClassesAvailableProvider = rootProject.providers.provider {
+            if (isolatedProjects) {
+                "classes" in rootProject.tasks.names
+            } else {
+                rootProject.allprojects.any { "classes" in it.tasks.names }
+            }
+        }
+        val cleanTaskAvailableProvider = rootProject.providers.provider {
+            if (isolatedProjects) {
+                "clean" in rootProject.tasks.names
+            } else {
+                rootProject.allprojects.any { "clean" in it.tasks.names }
+            }
+        }
+
+        rootProject.tasks.register("rewindStateMatrix", RewindStateMatrixTask::class.java) {
+            group = "verification"
+            description = "Runs target build tasks across a 6-cell state matrix (clean/incremental, cache, daemon, configuration cache)."
+            buildTasks.set(localOrGradleProperty(rootProject, "rewind.buildTasks"))
+            defaultAssembleAvailable.set(defaultAssembleAvailableProvider)
+            defaultClassesAvailable.set(defaultClassesAvailableProvider)
+            cleanTaskAvailable.set(cleanTaskAvailableProvider)
+            outputFiles.set(localOrGradleProperty(rootProject, "rewind.outputFiles"))
+            failOnViolation.set(parseBooleanProperty(rootProject, "rewind.failOnHermeticityViolation") ?: true)
+            workerSeed.set(workerSeedProvider)
+            projectRootDir.set(rootProject.layout.projectDirectory)
+            reportJson.set(rootProject.layout.buildDirectory.file("reports/rewind/state-matrix.json"))
+            initScripts.set(rootProject.gradle.startParameter.initScripts.map { it.absolutePath })
+            rootProject.gradle.gradleHomeDir?.let { gradleHomeDir.set(it) }
+            if (detectedMaxWorkers != null) {
+                maxWorkers.set(detectedMaxWorkers)
+            }
+            System.getProperty("rewind.pluginJar")?.takeIf { it.isNotBlank() }?.let { pluginJarProp.set(it) }
+            outputs.upToDateWhen { false }
+            outputs.cacheIf { false }
+        }
+
+        rootProject.tasks.register("rewindCheckIncrementalCleanup", RewindCheckIncrementalCleanupTask::class.java) {
+            group = "verification"
+            description = "Checks whether mutating declared inputs leaves stale incremental outputs compared to a clean build."
+            buildTasks.set(localOrGradleProperty(rootProject, "rewind.buildTasks"))
+            defaultAssembleAvailable.set(defaultAssembleAvailableProvider)
+            defaultClassesAvailable.set(defaultClassesAvailableProvider)
+            cleanTaskAvailable.set(cleanTaskAvailableProvider)
+            inputFile.set(localOrGradleProperty(rootProject, "rewind.inputFile"))
+            mutation.set(
+                localOrGradleProperty(rootProject, "rewind.mutation")?.trim()?.takeIf { it.isNotEmpty() } ?: "delete"
+            )
+            maxInputs.set(localOrGradleProperty(rootProject, "rewind.maxInputs")?.trim()?.toIntOrNull() ?: 3)
+            failOnViolation.set(parseBooleanProperty(rootProject, "rewind.failOnHermeticityViolation") ?: true)
+            workerSeed.set(workerSeedProvider)
+            projectRootDir.set(rootProject.layout.projectDirectory)
+            reportJson.set(rootProject.layout.buildDirectory.file("reports/rewind/incremental-cleanup.json"))
+            initScripts.set(rootProject.gradle.startParameter.initScripts.map { it.absolutePath })
+            rootProject.gradle.gradleHomeDir?.let { gradleHomeDir.set(it) }
+            if (detectedNoDaemon) {
+                noDaemon.set(true)
+            }
+            if (detectedMaxWorkers != null) {
+                maxWorkers.set(detectedMaxWorkers)
+            }
+            System.getProperty("rewind.pluginJar")?.takeIf { it.isNotBlank() }?.let { pluginJarProp.set(it) }
+            outputs.upToDateWhen { false }
+            outputs.cacheIf { false }
+        }
+
         configureHermeticityAuditing(rootProject, ext, isolatedProjects)
 
         if (isolatedProjects) {
+            rootProject.afterEvaluate {
+                if (resolveBooleanFlag(rootProject, ext.offlineTrap, "rewind.offlineTrap")) {
+                    registerOfflineTrapService(rootProject, listOf(rootProject))
+                }
+            }
             return
         }
 
@@ -639,6 +921,118 @@ abstract class RewindPlugin @Inject constructor(
                     outputs.upToDateWhen { false }
                     outputs.cacheIf { false }
                 }
+            }
+
+            if (resolveBooleanFlag(rootProject, ext.offlineTrap, "rewind.offlineTrap")) {
+                registerOfflineTrapService(rootProject, rootProject.allprojects.toList())
+            }
+
+            val overlapGateSeedVal = localOrGradleProperty(rootProject, "rewind.overlapGateSeed")?.trim()?.toLongOrNull()
+                ?: ext.overlapGateSeed.orNull
+            if (overlapGateSeedVal != null) {
+                val cliExcludedTasks = rootProject.gradle.startParameter.excludedTaskNames.toSet()
+                val allowedProjects = selectProjectsToOrder(rootProject)
+                val allowedProjectPaths = allowedProjects.map { it.path }.toSet()
+                val candidateTasks = allowedProjects.flatMap { proj ->
+                    proj.tasks.names.toList().mapNotNull { name ->
+                        val taskPath = if (proj.path == ":") ":$name" else "${proj.path}:$name"
+                        if (shouldSkipTaskForOrdering(name) || isTaskExcludedByCli(name, taskPath, cliExcludedTasks)) {
+                            null
+                        } else {
+                            runCatching { proj.tasks.getByName(name) }.getOrNull()
+                        }
+                    }
+                }.sortedBy { it.path }
+
+                if (candidateTasks.isNotEmpty()) {
+                    val timeoutMsVal = localOrGradleProperty(rootProject, "rewind.overlapGateTimeoutMs")
+                        ?.trim()?.toLongOrNull()
+                        ?: RewindOverlapGateService.DEFAULT_TIMEOUT_MS
+                    val maxWorkerCount = rootProject.gradle.startParameter.maxWorkerCount
+                    val planRef = java.util.concurrent.atomic.AtomicReference<RewindOverlapGateService.OverlapGatePlan?>(null)
+                    val gateProvider = rootProject.gradle.sharedServices.registerIfAbsent(
+                        "rewindOverlapGateService",
+                        RewindOverlapGateService::class.java
+                    ) {
+                        parameters.seed.set(overlapGateSeedVal)
+                        parameters.timeoutMs.set(timeoutMsVal)
+                        parameters.groupByTask.set(
+                            rootProject.providers.provider { planRef.get()?.groupByTask ?: emptyMap() }
+                        )
+                        parameters.groupSizeByGroup.set(
+                            rootProject.providers.provider { planRef.get()?.groupSizeByGroup ?: emptyMap() }
+                        )
+                        parameters.staggerMsByTask.set(
+                            rootProject.providers.provider { planRef.get()?.staggerMsByTask ?: emptyMap() }
+                        )
+                        parameters.reportFile.set(
+                            rootProject.layout.buildDirectory.file("reports/rewind/overlap-gate.json")
+                        )
+                    }
+                    listenerRegistry.onTaskCompletion(gateProvider)
+                    rootProject.gradle.taskGraph.whenReady(
+                        object : org.gradle.api.Action<org.gradle.api.execution.TaskExecutionGraph> {
+                            override fun execute(graph: org.gradle.api.execution.TaskExecutionGraph) {
+                                val scheduled = graph.allTasks.filter { task ->
+                                    task.project.path in allowedProjectPaths &&
+                                        !shouldSkipTaskForOrdering(task.name) &&
+                                        !isTaskExcludedByCli(task.name, task.path, cliExcludedTasks)
+                                }
+                                planRef.set(
+                                    RewindOverlapGateService.computeOverlapPlan(
+                                        scheduled,
+                                        overlapGateSeedVal,
+                                        maxWorkerCount
+                                    )
+                                )
+                            }
+                        }
+                    )
+                    for (task in candidateTasks) {
+                        val tp = task.path
+                        task.usesService(gateProvider)
+                        task.doFirst { gateProvider.get().awaitGate(tp) }
+                    }
+                }
+            }
+
+            val auditWarmLeaksEnabled = resolveBooleanFlag(rootProject, ext.auditWarmLeaks, "rewind.auditWarmLeaks")
+            if (auditWarmLeaksEnabled && !isOrchestratorInvocation(rootProject)) {
+                val loaderSeen = IdentityHashMap<ClassLoader, Boolean>()
+                val candidateLoaders = mutableListOf<ClassLoader>()
+                for (proj in rootProject.allprojects) {
+                    for (cl in RewindWarmLeakAuditor.discoverCandidateClassLoaders(proj)) {
+                        if (loaderSeen.put(cl, true) == null) {
+                            candidateLoaders.add(cl)
+                        }
+                    }
+                }
+                val daemon = RewindWarmLeakAuditor.currentDaemonIdentity()
+                val daemonKey = RewindWarmLeakAuditor.buildDaemonKey(daemon, rootProject.projectDir)
+                RewindWarmLeakAuditor.registerCandidateClassLoaders(daemonKey, candidateLoaders)
+                val initialClasses = RewindWarmLeakAuditor.discoverLoadedClasses(candidateLoaders)
+                val startSnapshot = RewindWarmLeakAuditor.snapshotClasses(initialClasses)
+                val startSnapshotJson = RewindWarmLeakAuditor.serializeSnapshotsJson(startSnapshot)
+
+                val warmProvider = rootProject.gradle.sharedServices.registerIfAbsent(
+                    "rewindWarmLeakService",
+                    RewindWarmLeakService::class.java
+                ) {
+                    parameters.startSnapshotJson.set(startSnapshotJson)
+                    parameters.rootDir.set(rootProject.layout.projectDirectory)
+                    parameters.reportFile.set(
+                        rootProject.layout.buildDirectory.file("reports/rewind/warm-leaks.json")
+                    )
+                    parameters.baselineFile.set(
+                        rootProject.layout.buildDirectory.file("reports/rewind/warm-leak-baseline.json")
+                    )
+                    parameters.failOnViolation.set(
+                        parseBooleanProperty(rootProject, "rewind.failOnHermeticityViolation")
+                            ?: ext.failOnHermeticityViolation.get()
+                    )
+                    parameters.registryKey.set(daemonKey)
+                }
+                listenerRegistry.onTaskCompletion(warmProvider)
             }
 
             val explicitSeed = taskOrderProp ?: ext.taskOrderSeed.orNull
@@ -667,23 +1061,36 @@ abstract class RewindPlugin @Inject constructor(
                 dependsOn(targetTasks)
             }
 
-            if (activeSeed == null) {
-                return@projectsEvaluated
-            }
+            if (activeSeed != null) {
+                val orderFile = rootProject.layout.buildDirectory.file("reports/rewind/task-order.txt")
+                val serviceProvider = rootProject.gradle.sharedServices.registerIfAbsent(
+                    "rewindTaskOrderService",
+                    RewindTaskOrderService::class.java
+                ) {
+                    parameters.outputFile.set(orderFile)
+                    parameters.seed.set(activeSeed)
+                    parameters.logSeedOnFailure.set(settings.autoSeed)
+                }
+                listenerRegistry.onTaskCompletion(serviceProvider)
 
-            val orderFile = rootProject.layout.buildDirectory.file("reports/rewind/task-order.txt")
-            val serviceProvider = rootProject.gradle.sharedServices.registerIfAbsent(
-                "rewindTaskOrderService",
-                RewindTaskOrderService::class.java
-            ) {
-                parameters.outputFile.set(orderFile)
-                parameters.seed.set(activeSeed)
-                parameters.logSeedOnFailure.set(settings.autoSeed)
+                applyDeterministicTaskOrder(rootProject, activeSeed, settings.preserveCache)
             }
-            listenerRegistry.onTaskCompletion(serviceProvider)
-
-            applyDeterministicTaskOrder(rootProject, activeSeed, settings.preserveCache)
         }
+    }
+
+    private fun registerOfflineTrapService(rootProject: Project, projects: List<Project>) {
+        val forkedPaths = linkedSetOf<String>()
+        for (p in projects) {
+            p.tasks.withType(Test::class.java).forEach { forkedPaths.add(it.path) }
+            p.tasks.withType(JavaExec::class.java).forEach { forkedPaths.add(it.path) }
+        }
+        val trapProvider = rootProject.gradle.sharedServices.registerIfAbsent(
+            "rewindOfflineTrapService",
+            RewindOfflineTrapService::class.java
+        ) {
+            parameters.forkedTaskPaths.set(forkedPaths)
+        }
+        listenerRegistry.onTaskCompletion(trapProvider)
     }
 
     private fun applyDeterministicTaskOrder(rootProject: Project, seed: Long, preserveCache: Boolean) {
@@ -783,6 +1190,7 @@ abstract class RewindPlugin @Inject constructor(
             "buildEnvironment", "init", "wrapper", "prepareKotlinBuildScriptModel", "kotlinDslAccessorsReport",
             "rewindTaskOrder", "rewindCheckBuild", "rewindAuditBuild", "rewindDiffArtifacts",
             "rewindExplainCache", "rewindAuditCodegen",
+            "rewindStateMatrix", "rewindCheckIncrementalCleanup", "rewindAuditWarmLeaks",
             "rewindCheck", "rewindReplay", "rewindFork"
         )
         val excludedGroups = setOf("help", "build setup", "IDE")
@@ -1066,6 +1474,20 @@ abstract class RewindPlugin @Inject constructor(
             return if (explicitlySet) workers else null
         }
 
+        internal fun isOrchestratorInvocation(rootProject: Project): Boolean {
+            return rootProject.gradle.startParameter.taskNames.any { name ->
+                val base = name.substringAfterLast(':')
+                base == "rewindAuditBuild" ||
+                    base == "rewindCheckBuild" ||
+                    base == "rewindDiffArtifacts" ||
+                    base == "rewindExplainCache" ||
+                    base == "rewindAuditCodegen" ||
+                    base == "rewindStateMatrix" ||
+                    base == "rewindCheckIncrementalCleanup" ||
+                    base == "rewindAuditWarmLeaks"
+            }
+        }
+
         internal fun isConfigurationCacheRequested(project: Project): Boolean {
             val prop = System.getProperty("org.gradle.configuration-cache")
                 ?: localOrGradleProperty(project, "org.gradle.configuration-cache")
@@ -1118,14 +1540,7 @@ abstract class RewindPlugin @Inject constructor(
             val auditTraceIo = parseBooleanProperty(rootProject, "rewind.auditTraceIo") ?: false
             val auditIncludeTestReports = parseBooleanProperty(rootProject, "rewind.auditIncludeTestReports") ?: false
             val compareDir = localOrGradleProperty(rootProject, "rewind.compareDir")?.takeIf { it.isNotBlank() }
-            val isOrchestratorInvocation = rootProject.gradle.startParameter.taskNames.any { name ->
-                val base = name.substringAfterLast(':')
-                base == "rewindAuditBuild" ||
-                    base == "rewindCheckBuild" ||
-                    base == "rewindDiffArtifacts" ||
-                    base == "rewindExplainCache" ||
-                    base == "rewindAuditCodegen"
-            }
+            val isOrchestratorInvocation = isOrchestratorInvocation(rootProject)
 
             val passiveOverlap = parseBooleanProperty(rootProject, "rewind.auditTaskOverlap") ?: ext.auditTaskOverlap.get()
             val passiveOutputs = parseBooleanProperty(rootProject, "rewind.auditOutputs") ?: ext.auditOutputs.get()

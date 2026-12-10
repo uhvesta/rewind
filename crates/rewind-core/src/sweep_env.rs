@@ -1,0 +1,497 @@
+//! Manifest-driven single-factor environment perturbation sweep.
+
+use crate::manifest::InputManifest;
+use crate::runner::{execute_single_run, RunMode, RunRequest, WorkerAdapter};
+use crate::schema::RunStatus;
+use crate::sleep_sweep::EnvOverlayAdapter;
+use crate::store::RunStore;
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::path::Path;
+
+/// Environment perturbation dimension tested in isolation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvFactorKind {
+    Timezone,
+    Locale,
+    VirtualCpus,
+    EmptyHome,
+    EmptyPath,
+    ListdirShuffle,
+}
+
+impl EnvFactorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EnvFactorKind::Timezone => "timezone",
+            EnvFactorKind::Locale => "locale",
+            EnvFactorKind::VirtualCpus => "virtual_cpus",
+            EnvFactorKind::EmptyHome => "empty_home",
+            EnvFactorKind::EmptyPath => "empty_path",
+            EnvFactorKind::ListdirShuffle => "listdir_shuffle",
+        }
+    }
+}
+
+impl fmt::Display for EnvFactorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Result of perturbing a single environment factor.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvFactorResult {
+    pub factor: EnvFactorKind,
+    pub value: String,
+    pub observed_in_manifest: bool,
+    pub run_id: String,
+    pub status: RunStatus,
+    pub flipped: bool,
+    pub failure_message: Option<String>,
+}
+
+/// Summary report returned by [`execute_sweep_env`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SweepEnvReport {
+    pub baseline_run_id: String,
+    pub baseline_status: RunStatus,
+    pub manifest_used: bool,
+    pub factors_tested: Vec<EnvFactorResult>,
+    pub flipping_factors: Vec<EnvFactorResult>,
+    pub retained_run_ids: Vec<String>,
+}
+
+fn manifest_is_empty(m: &InputManifest) -> bool {
+    m.files_read.is_empty()
+        && m.env_read.is_empty()
+        && m.clock_reads == 0
+        && m.entropy_reads == 0
+        && m.network_endpoints.is_empty()
+        && m.subprocesses.is_empty()
+        && m.modules_loaded.is_empty()
+        && m.capabilities.is_empty()
+}
+
+fn any_env_key(m: &InputManifest, keys: &[&str]) -> bool {
+    m.env_read
+        .keys()
+        .any(|k| keys.iter().any(|target| k.eq_ignore_ascii_case(target)))
+}
+
+fn any_module_contains(m: &InputManifest, needles: &[&str]) -> bool {
+    m.modules_loaded.keys().any(|mod_name| {
+        let lower = mod_name.to_ascii_lowercase();
+        needles.iter().any(|n| lower.contains(n))
+    })
+}
+
+fn any_capability_contains(m: &InputManifest, needles: &[&str]) -> bool {
+    m.capabilities.keys().any(|cap| {
+        let lower = cap.to_ascii_lowercase();
+        needles.iter().any(|n| lower.contains(n))
+    })
+}
+
+fn is_factor_observed(m: &InputManifest, factor: EnvFactorKind) -> bool {
+    match factor {
+        EnvFactorKind::Timezone => {
+            m.clock_reads > 0
+                || any_env_key(m, &["TZ", "TZDIR", "TIMEZONE"])
+                || any_module_contains(m, &["datetime", "zoneinfo", "pytz", "timezone", "java.time"])
+                || any_capability_contains(m, &["clock", "time", "timezone"])
+        }
+        EnvFactorKind::Locale => {
+            any_env_key(
+                m,
+                &[
+                    "LANG",
+                    "LC_ALL",
+                    "LC_CTYPE",
+                    "LC_TIME",
+                    "LC_NUMERIC",
+                    "LC_COLLATE",
+                    "LC_MESSAGES",
+                ],
+            ) || any_module_contains(m, &["locale", "gettext", "unicodedata", "java.util.locale", "java.text"])
+                || any_capability_contains(m, &["locale", "i18n"])
+        }
+        EnvFactorKind::VirtualCpus => {
+            any_env_key(
+                m,
+                &[
+                    "NUMBER_OF_PROCESSORS",
+                    "OMP_NUM_THREADS",
+                    "GOMAXPROCS",
+                    "RAYON_NUM_THREADS",
+                ],
+            ) || any_module_contains(
+                m,
+                &[
+                    "threading",
+                    "multiprocessing",
+                    "concurrent",
+                    "java.lang.runtime",
+                    "java.util.concurrent",
+                ],
+            ) || any_capability_contains(m, &["cpu", "thread", "concurrency", "multiprocessing"])
+        }
+        EnvFactorKind::EmptyHome => {
+            any_env_key(
+                m,
+                &[
+                    "HOME",
+                    "USERPROFILE",
+                    "XDG_CONFIG_HOME",
+                    "XDG_DATA_HOME",
+                    "XDG_CACHE_HOME",
+                ],
+            ) || any_capability_contains(m, &["home", "user_dir"])
+        }
+        EnvFactorKind::EmptyPath => {
+            !m.subprocesses.is_empty()
+                || any_env_key(m, &["PATH", "PATHEXT"])
+                || any_module_contains(m, &["subprocess", "shutil", "processbuilder"])
+                || any_capability_contains(m, &["subprocess", "exec", "process"])
+        }
+        EnvFactorKind::ListdirShuffle => {
+            !m.files_read.is_empty()
+                || any_module_contains(m, &["pathlib", "glob", "java.nio.file", "java.io.file"])
+                || any_capability_contains(m, &["fs", "listdir", "filesystem", "dir"])
+        }
+    }
+}
+
+fn standard_factor_values() -> Vec<(EnvFactorKind, &'static str)> {
+    vec![
+        (EnvFactorKind::Timezone, "America/New_York"),
+        (EnvFactorKind::Timezone, "Asia/Tokyo"),
+        (EnvFactorKind::Locale, "tr_TR.UTF-8"),
+        (EnvFactorKind::Locale, "de_DE.UTF-8"),
+        (EnvFactorKind::VirtualCpus, "1"),
+        (EnvFactorKind::VirtualCpus, "16"),
+        (EnvFactorKind::EmptyHome, ""),
+        (EnvFactorKind::EmptyPath, ""),
+        (EnvFactorKind::ListdirShuffle, "true"),
+    ]
+}
+
+/// Select single-factor perturbations from an optional [`InputManifest`].
+///
+/// When `manifest` is present and non-empty (and `all_factors` is `false`), only factors
+/// whose input channels were observed in the manifest are returned. When `manifest` is
+/// absent or empty (or `all_factors` is `true`), all standard factors are returned.
+pub fn select_factors_from_manifest(
+    manifest: Option<&InputManifest>,
+    all_factors: bool,
+) -> Vec<(EnvFactorKind, String, bool)> {
+    let fallback = match manifest {
+        None => true,
+        Some(m) => manifest_is_empty(m),
+    };
+
+    let mut out = Vec::new();
+    for (factor, val) in standard_factor_values() {
+        let observed = manifest
+            .map(|m| is_factor_observed(m, factor))
+            .unwrap_or(false);
+        if all_factors || fallback || observed {
+            out.push((factor, val.to_string(), observed));
+        }
+    }
+    out
+}
+
+/// Run a seed-0 baseline, inspect `manifest_override` or `<baseline_run_dir>/manifest.json`,
+/// execute single-factor perturbations one at a time, retain flipped runs, and clean up passing runs.
+pub fn execute_sweep_env(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    template_req: &RunRequest,
+    manifest_override: Option<&Path>,
+    all_factors: bool,
+) -> Result<SweepEnvReport> {
+    let mut baseline_req = template_req.clone();
+    baseline_req.mode = RunMode::Check;
+    baseline_req.seed = 0;
+    baseline_req.pass_fast = false;
+    baseline_req.no_cache = true;
+
+    let baseline_rec = execute_single_run(store, adapter, &baseline_req)?;
+    let baseline_dir = store.root().join(&baseline_rec.run_id);
+
+    let manifest = if let Some(path) = manifest_override {
+        Some(InputManifest::read_from_file(path)?)
+    } else {
+        let candidate = baseline_dir.join("manifest.json");
+        if candidate.is_file() {
+            Some(InputManifest::read_from_file(&candidate)?)
+        } else {
+            None
+        }
+    };
+
+    let manifest_used = manifest.as_ref().is_some_and(|m| !manifest_is_empty(m));
+    let planned = select_factors_from_manifest(manifest.as_ref(), all_factors);
+
+    let mut factors_tested = Vec::new();
+    let mut flipping_factors = Vec::new();
+    let mut retained_run_ids = vec![baseline_rec.run_id.clone()];
+
+    for (factor, value, observed_in_manifest) in planned {
+        let mut req = template_req.clone();
+        req.mode = RunMode::Check;
+        req.seed = 0;
+        req.pass_fast = false;
+        req.no_cache = true;
+
+        let mut env_overrides = Vec::new();
+        match factor {
+            EnvFactorKind::Timezone => {
+                req.timezone = value.clone();
+                env_overrides.push(("TZ".to_string(), value.clone()));
+            }
+            EnvFactorKind::Locale => {
+                req.locale = value.clone();
+                env_overrides.push(("LANG".to_string(), value.clone()));
+                env_overrides.push(("LC_ALL".to_string(), value.clone()));
+            }
+            EnvFactorKind::VirtualCpus => {
+                req.virtual_cpus = value.parse::<u32>().unwrap_or(1);
+                env_overrides.push(("REWIND_VIRTUAL_CPUS".to_string(), value.clone()));
+            }
+            EnvFactorKind::EmptyHome => {
+                env_overrides.push(("HOME".to_string(), String::new()));
+            }
+            EnvFactorKind::EmptyPath => {
+                env_overrides.push(("PATH".to_string(), String::new()));
+            }
+            EnvFactorKind::ListdirShuffle => {
+                req.perturbations.listdir_shuffle = true;
+                env_overrides.push(("REWIND_LISTDIR_SHUFFLE".to_string(), "true".to_string()));
+            }
+        }
+
+        let overlay = EnvOverlayAdapter {
+            inner: adapter,
+            env_overrides,
+        };
+        let probe_rec = execute_single_run(store, &overlay, &req)?;
+        let flipped = probe_rec.status.is_pass() != baseline_rec.status.is_pass();
+        let failure_message = probe_rec.failure.as_ref().map(|f| f.message.clone());
+
+        if flipped || !probe_rec.status.is_pass() {
+            retained_run_ids.push(probe_rec.run_id.clone());
+        } else {
+            let _ = store.delete_run(&probe_rec.run_id);
+        }
+
+        let entry = EnvFactorResult {
+            factor,
+            value,
+            observed_in_manifest,
+            run_id: probe_rec.run_id,
+            status: probe_rec.status,
+            flipped,
+            failure_message,
+        };
+
+        if flipped {
+            flipping_factors.push(entry.clone());
+        }
+        factors_tested.push(entry);
+    }
+
+    Ok(SweepEnvReport {
+        baseline_run_id: baseline_rec.run_id,
+        baseline_status: baseline_rec.status,
+        manifest_used,
+        factors_tested,
+        flipping_factors,
+        retained_run_ids,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::WorkerCommand;
+    use crate::schema::{
+        PerturbationConfig, RuntimeKind, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE,
+        DEFAULT_VIRTUAL_CPUS,
+    };
+    use tempfile::tempdir;
+
+    struct LocaleMockAdapter {
+        write_manifest: bool,
+    }
+
+    impl WorkerAdapter for LocaleMockAdapter {
+        fn build_command(
+            &self,
+            req: &RunRequest,
+            run_dir: &Path,
+            _config_path: &Path,
+        ) -> Result<WorkerCommand> {
+            let manifest_snippet = if self.write_manifest {
+                r#"
+if [ ! -f "$run_dir/manifest.json" ]; then
+  printf '%s\n' '{"schemaVersion":"rewind-manifest/v1","envRead":{"LC_ALL":"en_US.UTF-8"}}' > "$run_dir/manifest.json"
+fi
+"#
+            } else {
+                ""
+            };
+            let script = format!(
+                r#"
+run_dir="$1"
+locale="$2"
+
+{manifest_snippet}
+
+printf '%s\n' "{{\"step\":0,\"t\":0,\"tid\":\"T0\",\"kind\":\"RUN_START\",\"op\":\"start\",\"loc\":\"\",\"res\":\"\",\"detail\":\"locale=$locale\"}}" > "$run_dir/events.jsonl"
+
+if [ "$locale" = "tr_TR.UTF-8" ] || [ "$LC_ALL" = "tr_TR.UTF-8" ]; then
+  printf '%s\n' '{{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{{"kind":"assertion","message":"Turkish-I case fold bug under tr_TR.UTF-8","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}' > "$run_dir/.worker_result.json"
+  exit 1
+fi
+
+printf '%s\n' '{{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}}' > "$run_dir/.worker_result.json"
+exit 0
+"#
+            );
+
+            Ok(WorkerCommand {
+                program: "/bin/sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    script,
+                    "sh".to_string(),
+                    run_dir.display().to_string(),
+                    req.locale.clone(),
+                ],
+                env: Vec::new(),
+                cwd: None,
+            })
+        }
+    }
+
+    fn base_req() -> RunRequest {
+        RunRequest {
+            runtime: RuntimeKind::Jvm,
+            target: "LocaleBugTest".to_string(),
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 2,
+            max_steps: 1000,
+            timeout_virtual_ns: 30_000_000_000,
+            debug: false,
+            inputs_hash: "sha256:env".to_string(),
+            runtime_version: "21".to_string(),
+            unmanaged_block_ms: 2000,
+            target_kind: "junit".to_string(),
+            preempt_on: "sync".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: true,
+        }
+    }
+
+    #[test]
+    fn select_factors_filters_unobserved_and_falls_back_when_missing() {
+        // Missing manifest -> falls back to all standard factors.
+        let missing = select_factors_from_manifest(None, false);
+        assert_eq!(missing.len(), 9);
+        assert!(missing.iter().all(|(_, _, obs)| !*obs));
+
+        // Empty manifest -> falls back to all standard factors.
+        let empty = InputManifest::new();
+        assert_eq!(select_factors_from_manifest(Some(&empty), false).len(), 9);
+
+        // Manifest observing only clock_reads -> selects only Timezone.
+        let mut clock_only = InputManifest::new();
+        clock_only.clock_reads = 3;
+        let selected = select_factors_from_manifest(Some(&clock_only), false);
+        assert_eq!(selected.len(), 2);
+        assert!(selected
+            .iter()
+            .all(|(f, _, obs)| *f == EnvFactorKind::Timezone && *obs));
+
+        // all_factors=true overrides manifest filtering.
+        let all = select_factors_from_manifest(Some(&clock_only), true);
+        assert_eq!(all.len(), 9);
+        assert_eq!(
+            all.iter().filter(|(_, _, obs)| *obs).count(),
+            2
+        );
+    }
+
+    #[test]
+    fn execute_sweep_env_filters_by_manifest_and_catches_turkish_locale_flip() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+
+        let report = execute_sweep_env(
+            &store,
+            &LocaleMockAdapter {
+                write_manifest: true,
+            },
+            &base_req(),
+            None,
+            false,
+        )
+        .unwrap();
+
+        assert!(report.manifest_used);
+        // Only Locale (tr_TR.UTF-8, de_DE.UTF-8) was observed in baseline manifest.
+        assert_eq!(report.factors_tested.len(), 2);
+        assert!(report
+            .factors_tested
+            .iter()
+            .all(|f| f.factor == EnvFactorKind::Locale && f.observed_in_manifest));
+        assert_eq!(report.flipping_factors.len(), 1);
+        assert_eq!(report.flipping_factors[0].value, "tr_TR.UTF-8");
+        // Baseline + 1 flipped run retained; de_DE.UTF-8 passing run cleaned up.
+        assert_eq!(report.retained_run_ids.len(), 2);
+        assert_eq!(store.list_runs(None, None, 0).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn execute_sweep_env_falls_back_to_all_factors_when_manifest_missing() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+
+        let report = execute_sweep_env(
+            &store,
+            &LocaleMockAdapter {
+                write_manifest: false,
+            },
+            &base_req(),
+            None,
+            false,
+        )
+        .unwrap();
+
+        assert!(!report.manifest_used);
+        assert_eq!(report.factors_tested.len(), 9);
+        assert_eq!(report.flipping_factors.len(), 1);
+        assert_eq!(report.flipping_factors[0].factor, EnvFactorKind::Locale);
+        assert_eq!(report.flipping_factors[0].value, "tr_TR.UTF-8");
+    }
+}

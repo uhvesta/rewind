@@ -1,8 +1,65 @@
 use anyhow::Result;
+use rewind_core::prng::SplitMix64;
 use rewind_core::runner::{RunRequest, WorkerAdapter, WorkerCommand};
 use rewind_core::schema::{DEFAULT_LOCALE, DEFAULT_TIMEZONE};
 use std::env;
 use std::path::{Path, PathBuf};
+
+/// Salt for deterministic classpath entry shuffling (`"REWINDCP"`).
+pub const CLASSPATH_SHUFFLE_SALT: u64 = 0x5245_5749_4E44_4350;
+
+fn is_agent_entry(entry: &Path, agent_jar: &Path) -> bool {
+    if entry == agent_jar {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(entry), std::fs::canonicalize(agent_jar)) {
+        return ca == cb;
+    }
+    false
+}
+
+/// Deterministically shuffle non-agent classpath entries for `seed` while keeping `agent_jar` intact.
+pub fn shuffle_classpath_for_seed(classpath: &str, agent_jar: &Path, seed: u64) -> String {
+    let entries: Vec<PathBuf> = env::split_paths(classpath)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    if entries.is_empty() {
+        return String::new();
+    }
+
+    let mut is_agent = Vec::with_capacity(entries.len());
+    let mut non_agent = Vec::new();
+    for entry in &entries {
+        if is_agent_entry(entry, agent_jar) {
+            is_agent.push(true);
+        } else {
+            is_agent.push(false);
+            non_agent.push(entry.clone());
+        }
+    }
+
+    if non_agent.len() > 1 {
+        let mut rng = SplitMix64::new(seed ^ CLASSPATH_SHUFFLE_SALT);
+        for i in (1..non_agent.len()).rev() {
+            let j = rng.next_bound((i + 1) as u64) as usize;
+            non_agent.swap(i, j);
+        }
+    }
+
+    let mut non_agent_iter = non_agent.into_iter();
+    let mut reassembled = Vec::with_capacity(entries.len());
+    for (idx, agent_flag) in is_agent.into_iter().enumerate() {
+        if agent_flag {
+            reassembled.push(entries[idx].clone());
+        } else if let Some(next_entry) = non_agent_iter.next() {
+            reassembled.push(next_entry);
+        }
+    }
+
+    env::join_paths(reassembled)
+        .map(|os| os.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| classpath.to_string())
+}
 
 #[derive(Clone, Debug)]
 pub struct JvmWorker {
@@ -96,8 +153,13 @@ impl WorkerAdapter for JvmWorker {
         for jvm_arg in &self.jvm_args {
             args.push(jvm_arg.clone());
         }
+        let effective_cp = if req.perturbations.shuffle_classpath {
+            shuffle_classpath_for_seed(&self.classpath, &self.agent_jar, req.seed)
+        } else {
+            self.classpath.clone()
+        };
         args.push("-cp".to_string());
-        args.push(self.classpath.clone());
+        args.push(effective_cp);
         args.push("dev.rewind.agent.RewindRunner".to_string());
 
         Ok(WorkerCommand {
@@ -321,5 +383,90 @@ mod tests {
             worker.build_server_command(&req).unwrap().is_none(),
             "scrub_env must disable warm worker server command"
         );
+    }
+
+    #[test]
+    fn shuffle_classpath_for_seed_is_deterministic_and_keeps_agent_jar_intact() {
+        let agent = Path::new("/opt/rewind-agent-all.jar");
+        let cp = env::join_paths([
+            Path::new("/tmp/a.jar"),
+            Path::new("/tmp/b.jar"),
+            Path::new("/tmp/c.jar"),
+            Path::new("/tmp/d.jar"),
+            agent,
+        ])
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+        let s1_a = shuffle_classpath_for_seed(&cp, agent, 1);
+        let s1_b = shuffle_classpath_for_seed(&cp, agent, 1);
+        assert_eq!(s1_a, s1_b);
+
+        let parts_1: Vec<PathBuf> = env::split_paths(&s1_a).collect();
+        assert_eq!(parts_1.len(), 5);
+        assert_eq!(parts_1[4], agent);
+
+        let mut found_different = false;
+        for seed in 2..20u64 {
+            let shuffled = shuffle_classpath_for_seed(&cp, agent, seed);
+            let parts: Vec<PathBuf> = env::split_paths(&shuffled).collect();
+            assert_eq!(parts[4], agent);
+            if shuffled != s1_a {
+                found_different = true;
+                break;
+            }
+        }
+        assert!(found_different, "expected distinct seeds to permute non-agent entries");
+
+        assert_eq!(shuffle_classpath_for_seed("", agent, 7), "");
+        assert_eq!(
+            shuffle_classpath_for_seed("/opt/rewind-agent-all.jar", agent, 7),
+            "/opt/rewind-agent-all.jar"
+        );
+    }
+
+    #[test]
+    fn jvm_worker_shuffles_classpath_only_when_perturbation_enabled() {
+        let agent = PathBuf::from("/opt/rewind-agent-all.jar");
+        let cp = env::join_paths([
+            Path::new("/tmp/one.jar"),
+            Path::new("/tmp/two.jar"),
+            Path::new("/tmp/three.jar"),
+            Path::new("/tmp/four.jar"),
+            agent.as_path(),
+        ])
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+        let worker = JvmWorker {
+            java_exe: PathBuf::from("/usr/bin/java"),
+            agent_jar: agent.clone(),
+            classpath: cp.clone(),
+            jvm_args: Vec::new(),
+            junit_mode: false,
+            work_dir: PathBuf::from("/tmp/proj"),
+        };
+
+        let mut req = sample_req();
+        req.seed = 42;
+        let cmd_plain = worker
+            .build_command(&req, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .unwrap();
+        let cp_idx = cmd_plain.args.iter().position(|a| a == "-cp").unwrap() + 1;
+        assert_eq!(cmd_plain.args[cp_idx], cp);
+
+        req.perturbations.shuffle_classpath = true;
+        let cmd_shuffled = worker
+            .build_command(&req, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .unwrap();
+        let cp_idx_s = cmd_shuffled.args.iter().position(|a| a == "-cp").unwrap() + 1;
+        assert_eq!(
+            cmd_shuffled.args[cp_idx_s],
+            shuffle_classpath_for_seed(&cp, &agent, 42)
+        );
+        let parts: Vec<PathBuf> = env::split_paths(&cmd_shuffled.args[cp_idx_s]).collect();
+        assert_eq!(parts.last(), Some(&agent));
     }
 }

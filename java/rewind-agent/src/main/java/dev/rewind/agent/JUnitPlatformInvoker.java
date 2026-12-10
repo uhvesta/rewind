@@ -1,6 +1,7 @@
 package dev.rewind.agent;
 
 import dev.rewind.rt.RewindScheduler;
+import dev.rewind.rt.RewindStaticMutationTracker;
 import dev.rewind.rt.StateSnapshot;
 import org.junit.platform.engine.ConfigurationParameters;
 import org.junit.platform.engine.DiscoveryFilter;
@@ -11,8 +12,10 @@ import org.junit.platform.engine.ExecutionRequest;
 import org.junit.platform.engine.TestDescriptor;
 import org.junit.platform.engine.TestEngine;
 import org.junit.platform.engine.TestExecutionResult;
+import org.junit.platform.engine.TestSource;
 import org.junit.platform.engine.UniqueId;
 import org.junit.platform.engine.discovery.DiscoverySelectors;
+import org.junit.platform.engine.support.descriptor.MethodSource;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -186,12 +189,27 @@ final class JUnitPlatformInvoker {
         AtomicInteger executedOrSkipped = new AtomicInteger(0);
         AtomicReference<Throwable> firstFailure = new AtomicReference<>();
         Map<UniqueId, StateSnapshot> snapshots = checkStateLeak ? new ConcurrentHashMap<>() : null;
+        Map<UniqueId, RewindStaticMutationTracker.Snapshot> staticSnapshots = new ConcurrentHashMap<>();
 
         EngineExecutionListener listener = new EngineExecutionListener() {
             @Override
             public void executionStarted(TestDescriptor testDescriptor) {
-                if (snapshots != null && testDescriptor.isTest()) {
-                    snapshots.put(testDescriptor.getUniqueId(), StateSnapshot.capture());
+                if (testDescriptor.isTest()) {
+                    String testId = resolveTestId(testDescriptor);
+                    RewindScheduler sched = RewindScheduler.current();
+                    if (sched != null) {
+                        sched.setCurrentTestId(testId);
+                        if (RewindScheduler.isCheckStaticMutationActive()) {
+                            RewindStaticMutationTracker.Snapshot snap = RewindStaticMutationTracker.captureSnapshot();
+                            if (sched.getSessionStaticSnapshot() == null) {
+                                sched.setSessionStaticSnapshot(snap);
+                            }
+                            staticSnapshots.put(testDescriptor.getUniqueId(), snap);
+                        }
+                    }
+                    if (snapshots != null) {
+                        snapshots.put(testDescriptor.getUniqueId(), StateSnapshot.capture());
+                    }
                 }
             }
 
@@ -200,6 +218,7 @@ final class JUnitPlatformInvoker {
                 if (snapshots != null) {
                     snapshots.remove(testDescriptor.getUniqueId());
                 }
+                staticSnapshots.remove(testDescriptor.getUniqueId());
                 if (testDescriptor.isTest()
                         || (testDescriptor.isContainer() && testDescriptor.getParent().isPresent())) {
                     executedOrSkipped.incrementAndGet();
@@ -211,6 +230,9 @@ final class JUnitPlatformInvoker {
                 StateSnapshot before = (snapshots != null && testDescriptor.isTest())
                         ? snapshots.remove(testDescriptor.getUniqueId())
                         : null;
+                RewindStaticMutationTracker.Snapshot staticBefore = testDescriptor.isTest()
+                        ? staticSnapshots.remove(testDescriptor.getUniqueId())
+                        : null;
                 if (testDescriptor.isTest()) {
                     executedOrSkipped.incrementAndGet();
                 }
@@ -218,6 +240,17 @@ final class JUnitPlatformInvoker {
                     Throwable err = testExecutionResult.getThrowable()
                             .orElseGet(() -> new AssertionError("Test failed: " + testDescriptor.getDisplayName()));
                     firstFailure.compareAndSet(null, err);
+                }
+                if (staticBefore != null && RewindScheduler.isCheckStaticMutationActive()) {
+                    RewindScheduler sched = RewindScheduler.current();
+                    if (sched != null) {
+                        String testId = resolveTestId(testDescriptor);
+                        List<String> mutations = RewindStaticMutationTracker.diff(
+                                staticBefore, RewindStaticMutationTracker.captureSnapshot(), testId);
+                        if (!mutations.isEmpty()) {
+                            sched.recordStaticMutation(testId, mutations);
+                        }
+                    }
                 }
                 if (before != null) {
                     String diff = before.diff(StateSnapshot.capture());
@@ -281,12 +314,27 @@ final class JUnitPlatformInvoker {
             AtomicInteger executedOrSkipped = new AtomicInteger(0);
             AtomicReference<Throwable> firstFailure = new AtomicReference<>();
             Map<String, StateSnapshot> snapshots = checkStateLeak ? new ConcurrentHashMap<>() : null;
+            Map<String, RewindStaticMutationTracker.Snapshot> staticSnapshots = new ConcurrentHashMap<>();
 
             launcher.execute(plan, new org.junit.platform.launcher.TestExecutionListener() {
                 @Override
                 public void executionStarted(org.junit.platform.launcher.TestIdentifier testIdentifier) {
-                    if (snapshots != null && testIdentifier.isTest()) {
-                        snapshots.put(testIdentifier.getUniqueId(), StateSnapshot.capture());
+                    if (testIdentifier.isTest()) {
+                        String testId = resolveTestId(testIdentifier);
+                        RewindScheduler sched = RewindScheduler.current();
+                        if (sched != null) {
+                            sched.setCurrentTestId(testId);
+                            if (RewindScheduler.isCheckStaticMutationActive()) {
+                                RewindStaticMutationTracker.Snapshot snap = RewindStaticMutationTracker.captureSnapshot();
+                                if (sched.getSessionStaticSnapshot() == null) {
+                                    sched.setSessionStaticSnapshot(snap);
+                                }
+                                staticSnapshots.put(testIdentifier.getUniqueId(), snap);
+                            }
+                        }
+                        if (snapshots != null) {
+                            snapshots.put(testIdentifier.getUniqueId(), StateSnapshot.capture());
+                        }
                     }
                 }
 
@@ -295,6 +343,7 @@ final class JUnitPlatformInvoker {
                     if (snapshots != null) {
                         snapshots.remove(testIdentifier.getUniqueId());
                     }
+                    staticSnapshots.remove(testIdentifier.getUniqueId());
                     if (testIdentifier.isTest()
                             || (testIdentifier.isContainer() && testIdentifier.getParentId().isPresent())) {
                         executedOrSkipped.incrementAndGet();
@@ -308,6 +357,9 @@ final class JUnitPlatformInvoker {
                     StateSnapshot before = (snapshots != null && testIdentifier.isTest())
                             ? snapshots.remove(testIdentifier.getUniqueId())
                             : null;
+                    RewindStaticMutationTracker.Snapshot staticBefore = testIdentifier.isTest()
+                            ? staticSnapshots.remove(testIdentifier.getUniqueId())
+                            : null;
                     if (testIdentifier.isTest()) {
                         executedOrSkipped.incrementAndGet();
                     }
@@ -315,6 +367,17 @@ final class JUnitPlatformInvoker {
                         Throwable err = testExecutionResult.getThrowable()
                                 .orElseGet(() -> new AssertionError("Test failed: " + testIdentifier.getDisplayName()));
                         firstFailure.compareAndSet(null, err);
+                    }
+                    if (staticBefore != null && RewindScheduler.isCheckStaticMutationActive()) {
+                        RewindScheduler sched = RewindScheduler.current();
+                        if (sched != null) {
+                            String testId = resolveTestId(testIdentifier);
+                            List<String> mutations = RewindStaticMutationTracker.diff(
+                                    staticBefore, RewindStaticMutationTracker.captureSnapshot(), testId);
+                            if (!mutations.isEmpty()) {
+                                sched.recordStaticMutation(testId, mutations);
+                            }
+                        }
                     }
                     if (before != null) {
                         String diff = before.diff(StateSnapshot.capture());
@@ -338,6 +401,24 @@ final class JUnitPlatformInvoker {
             }
             return executedOrSkipped.get() > 0;
         }
+
+        private static String resolveTestId(org.junit.platform.launcher.TestIdentifier testIdentifier) {
+            Optional<TestSource> source = testIdentifier.getSource();
+            if (source.isPresent() && source.get() instanceof MethodSource) {
+                MethodSource ms = (MethodSource) source.get();
+                return ms.getClassName() + "#" + ms.getMethodName();
+            }
+            return testIdentifier.getDisplayName();
+        }
+    }
+
+    private static String resolveTestId(TestDescriptor testDescriptor) {
+        Optional<TestSource> source = testDescriptor.getSource();
+        if (source.isPresent() && source.get() instanceof MethodSource) {
+            MethodSource ms = (MethodSource) source.get();
+            return ms.getClassName() + "#" + ms.getMethodName();
+        }
+        return testDescriptor.getDisplayName();
     }
 
     private static List<Method> findMethodsByNameAnyArity(Class<?> clazz, String name) {

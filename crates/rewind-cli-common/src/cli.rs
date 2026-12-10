@@ -384,6 +384,10 @@ pub struct CheckArgs {
     #[arg(long, default_value_t = 3, env = "REWIND_DEPTH", value_name = "U32")]
     pub depth: u32,
 
+    /// Maximum context-switch preemptions for `--strategy exhaustive`.
+    #[arg(long, default_value_t = 2, value_name = "K")]
+    pub max_preemptions: u32,
+
     #[arg(long, default_value_t = 100_000, value_name = "U64")]
     pub max_steps: u64,
 
@@ -1282,8 +1286,29 @@ mod tests {
             CliCommand::Check(c) => {
                 assert!(!c.no_cache);
                 assert_eq!(c.strategy, CliStrategy::Guided);
+                assert_eq!(c.max_preemptions, 2);
                 assert_eq!(StrategyKind::from(c.strategy), StrategyKind::Guided);
                 assert!(!c.uses_deterministic_portfolio());
+            }
+            _ => panic!("expected check"),
+        }
+
+        let cli_exhaustive_k = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--strategy",
+            "exhaustive",
+            "--max-preemptions",
+            "3",
+            "--",
+            "SampleTest",
+        ])
+        .unwrap();
+        match cli_exhaustive_k.command {
+            CliCommand::Check(c) => {
+                assert_eq!(c.strategy, CliStrategy::Exhaustive);
+                assert_eq!(c.max_preemptions, 3);
+                assert_eq!(StrategyKind::from(c.strategy), StrategyKind::Exhaustive);
             }
             _ => panic!("expected check"),
         }

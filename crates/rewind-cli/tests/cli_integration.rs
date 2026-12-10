@@ -39,6 +39,33 @@ fn help_displays_four_step_workflow_and_subcommands() {
     assert!(stdout.contains("install-skills"));
     assert!(stdout.contains("uninstall-plugin"));
     assert!(stdout.contains("install-gradle"));
+    for sub in [
+        "confirm",
+        "sleep-sweep",
+        "bisect-time",
+        "sweep-env",
+        "replay-fork",
+        "cluster",
+        "scan",
+        "audit-blindspots",
+        "why-failed",
+        "audit-classpath",
+        "bisect-tasks",
+        "verify-cache",
+        "verify-inputs",
+        "verify-normalizers",
+        "fuzz-inputs",
+        "audit-relocatability",
+        "diff-build-inputs",
+        "suggest-task-annotations",
+        "bisect-change",
+        "check-history",
+    ] {
+        assert!(
+            stdout.contains(sub),
+            "rewind --help missing `{sub}`:\n{stdout}"
+        );
+    }
 }
 
 #[test]
@@ -1178,4 +1205,1109 @@ fi
             assert!(stored.contains(fid));
         }
     }
+}
+
+fn build_minimal_classfile(
+    this_class: &str,
+    methods: &[(&str, &str)],
+) -> Vec<u8> {
+    struct Cp {
+        bytes: Vec<u8>,
+        next_idx: u16,
+    }
+    impl Cp {
+        fn add_utf8(&mut self, s: &str) -> u16 {
+            let idx = self.next_idx;
+            self.next_idx += 1;
+            self.bytes.push(1u8); // CONSTANT_Utf8
+            let b = s.as_bytes();
+            self.bytes.extend_from_slice(&(b.len() as u16).to_be_bytes());
+            self.bytes.extend_from_slice(b);
+            idx
+        }
+        fn add_class(&mut self, name: &str) -> u16 {
+            let name_idx = self.add_utf8(name);
+            let idx = self.next_idx;
+            self.next_idx += 1;
+            self.bytes.push(7u8); // CONSTANT_Class
+            self.bytes.extend_from_slice(&name_idx.to_be_bytes());
+            idx
+        }
+    }
+
+    let mut cp = Cp {
+        bytes: Vec::new(),
+        next_idx: 1,
+    };
+    let this_cp = cp.add_class(this_class);
+    let super_cp = cp.add_class("java/lang/Object");
+
+    let mut method_entries = Vec::new();
+    for &(name, desc) in methods {
+        let n = cp.add_utf8(name);
+        let d = cp.add_utf8(desc);
+        method_entries.push((0x0001u16, n, d));
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&61u16.to_be_bytes());
+    out.extend_from_slice(&cp.next_idx.to_be_bytes());
+    out.extend_from_slice(&cp.bytes);
+    out.extend_from_slice(&0x0021u16.to_be_bytes());
+    out.extend_from_slice(&this_cp.to_be_bytes());
+    out.extend_from_slice(&super_cp.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes()); // interfaces_count
+    out.extend_from_slice(&0u16.to_be_bytes()); // fields_count
+    out.extend_from_slice(&(method_entries.len() as u16).to_be_bytes());
+    for (flags, n, d) in method_entries {
+        out.extend_from_slice(&flags.to_be_bytes());
+        out.extend_from_slice(&n.to_be_bytes());
+        out.extend_from_slice(&d.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes()); // attributes_count
+    }
+    out.extend_from_slice(&0u16.to_be_bytes()); // class attributes_count
+    out
+}
+
+#[test]
+fn diagnose_classifies_infra_lock_timeout_and_code_nosuchmethod_with_log() {
+    let proj = tempdir().unwrap();
+    let log_infra = proj.path().join("infra.log");
+    fs::write(
+        &log_infra,
+        "FAILURE: Build failed with an exception.\n\
+         Timeout waiting to lock artifact cache (/Users/ci/.gradle/caches).\n",
+    )
+    .unwrap();
+
+    let infra_txt = Command::new(rewind_bin())
+        .args(["diagnose", "--dir"])
+        .arg(proj.path())
+        .arg("--log")
+        .arg(&log_infra)
+        .output()
+        .unwrap();
+    assert!(infra_txt.status.success());
+    let txt = String::from_utf8_lossy(&infra_txt.stdout);
+    assert!(txt.contains("[infra] Gradle Lock Timeout"), "txt={txt}");
+    assert!(txt.contains("next: ./gradlew --stop"), "txt={txt}");
+    assert!(txt.contains("next: rewind why-failed"), "txt={txt}");
+
+    let log_code = proj.path().join("code.log");
+    fs::write(
+        &log_code,
+        "java.lang.NoSuchMethodError: 'void com.example.Helper.run(java.lang.String)'\n",
+    )
+    .unwrap();
+
+    let code_json = Command::new(rewind_bin())
+        .args(["diagnose", "--dir"])
+        .arg(proj.path())
+        .args(["--log"])
+        .arg(&log_code)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(code_json.status.success());
+    let parsed: Value = serde_json::from_slice(&code_json.stdout).unwrap();
+    assert_eq!(parsed["failure_classifications"][0]["category"], "code");
+    assert_eq!(
+        parsed["failure_classifications"][0]["id"],
+        "classpath_abi_linkage"
+    );
+    let next = parsed["next"].as_array().unwrap();
+    assert!(next
+        .iter()
+        .any(|v| v.as_str().unwrap().contains("rewind audit-classpath")));
+}
+
+#[test]
+fn diff_artifacts_classifies_properties_lambda_reordered_abs_path_and_writers() {
+    let dir = tempdir().unwrap();
+    let jar_a = dir.path().join("a.jar");
+    let jar_b = dir.path().join("b.jar");
+    let writers = dir.path().join("writers.json");
+
+    fs::write(
+        &jar_a,
+        build_stored_zip(&[
+            (
+                "META-INF/build.properties",
+                b"#Wed Dec 09 12:00:00 UTC 2026\nversion=1.0\n",
+                0x0800,
+                0x5821,
+            ),
+            ("pkg/App$$Lambda$1.class", b"class App$$Lambda$1", 0x0800, 0x5821),
+            (
+                "META-INF/services/com.acme.Spi",
+                b"com.acme.ImplB\ncom.acme.ImplA\n",
+                0x0800,
+                0x5821,
+            ),
+            (
+                "META-INF/paths.txt",
+                b"root=/Users/alice/workspace/project\n",
+                0x0800,
+                0x5821,
+            ),
+        ]),
+    )
+    .unwrap();
+
+    fs::write(
+        &jar_b,
+        build_stored_zip(&[
+            (
+                "META-INF/build.properties",
+                b"#Thu Dec 10 13:00:00 UTC 2026\nversion=1.0\n",
+                0x0800,
+                0x5821,
+            ),
+            ("pkg/App$$Lambda$12.class", b"class App$$Lambda$12", 0x0800, 0x5821),
+            (
+                "META-INF/services/com.acme.Spi",
+                b"com.acme.ImplA\ncom.acme.ImplB\n",
+                0x0800,
+                0x5821,
+            ),
+            (
+                "META-INF/paths.txt",
+                b"root=/Users/bob/workspace/project\n",
+                0x0800,
+                0x5821,
+            ),
+        ]),
+    )
+    .unwrap();
+
+    fs::write(
+        &writers,
+        serde_json::to_string_pretty(&json!({
+            "artifactWriters": {
+                "META-INF/paths.txt": ":generateManifest",
+                "META-INF/build.properties": ":writeProperties"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let txt_out = Command::new(rewind_bin())
+        .arg("diff-artifacts")
+        .arg(&jar_a)
+        .arg(&jar_b)
+        .arg("--writers")
+        .arg(&writers)
+        .output()
+        .unwrap();
+    assert_eq!(txt_out.status.code(), Some(1));
+    let txt = String::from_utf8_lossy(&txt_out.stdout);
+    assert!(txt.contains("timestamp"), "txt={txt}");
+    assert!(txt.contains("lambda_numbering"), "txt={txt}");
+    assert!(txt.contains("reordered_lines"), "txt={txt}");
+    assert!(txt.contains("embedded_absolute_path"), "txt={txt}");
+    assert!(txt.contains("writer=:generateManifest"), "txt={txt}");
+
+    let json_out = Command::new(rewind_bin())
+        .arg("diff-artifacts")
+        .arg(&jar_a)
+        .arg(&jar_b)
+        .arg("--writers")
+        .arg(&writers)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(json_out.status.code(), Some(1));
+    let parsed: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    let cats: Vec<&str> = parsed["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for expected in [
+        "timestamp",
+        "embedded_absolute_path",
+        "reordered_lines",
+        "lambda_numbering",
+    ] {
+        assert!(cats.contains(&expected), "missing {expected} in {cats:?}");
+    }
+    let diffs = parsed["entryDiffs"].as_array().unwrap();
+    assert!(diffs
+        .iter()
+        .any(|d| d["path"] == "META-INF/paths.txt" && d["writerTask"] == ":generateManifest"));
+}
+
+#[test]
+fn scan_cli_reports_java_kotlin_and_python_smells_and_next_pointers() {
+    let dir = tempdir().unwrap();
+    let java_dir = dir.path().join("src/test/java/com/acme");
+    let kt_dir = dir.path().join("src/test/kotlin/com/acme");
+    let py_dir = dir.path().join("tests");
+    fs::create_dir_all(&java_dir).unwrap();
+    fs::create_dir_all(&kt_dir).unwrap();
+    fs::create_dir_all(&py_dir).unwrap();
+
+    fs::write(
+        java_dir.join("TimerTest.java"),
+        "package com.acme;\npublic class TimerTest {\n  private static int counter = 0;\n  public void testIt() throws Exception {\n    Thread.sleep(25);\n  }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        kt_dir.join("KtFlakyTest.kt"),
+        "package com.acme\nimport kotlin.random.Random\nclass KtFlakyTest {\n  fun testRand() { val x = Random.nextInt(); Thread.sleep(10) }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        py_dir.join("test_flaky.py"),
+        "import time, random\ndef test_sleep():\n    time.sleep(0.05)\n    return random.randint(1, 10)\n",
+    )
+    .unwrap();
+
+    let out = Command::new(rewind_bin())
+        .args(["scan", "--dir"])
+        .arg(dir.path())
+        .args(["--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["filesScanned"], 3);
+    assert!(parsed["totalFindings"].as_u64().unwrap() >= 3);
+    let langs: Vec<&str> = parsed["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["language"].as_str().unwrap())
+        .collect();
+    assert!(langs.contains(&"java"));
+    assert!(langs.contains(&"kotlin"));
+    assert!(langs.contains(&"python"));
+    assert!(!parsed["next"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn audit_classpath_cli_resolves_nosuchmethoderror_across_two_jars() {
+    let dir = tempdir().unwrap();
+    let jar_old = dir.path().join("old.jar");
+    let jar_new = dir.path().join("new.jar");
+
+    let cls_old = build_minimal_classfile("com/acme/Helper", &[("ping", "()V")]);
+    let cls_new = build_minimal_classfile(
+        "com/acme/Helper",
+        &[("ping", "()V"), ("run", "(Ljava/lang/String;)V")],
+    );
+
+    fs::write(
+        &jar_old,
+        build_stored_zip(&[("com/acme/Helper.class", &cls_old, 0x0800, 0x5821)]),
+    )
+    .unwrap();
+    fs::write(
+        &jar_new,
+        build_stored_zip(&[("com/acme/Helper.class", &cls_new, 0x0800, 0x5821)]),
+    )
+    .unwrap();
+
+    let cp = std::env::join_paths([&jar_old, &jar_new])
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let out = Command::new(rewind_bin())
+        .args([
+            "audit-classpath",
+            "--cp",
+            &cp,
+            "--error",
+            "java.lang.NoSuchMethodError: 'void com.acme.Helper.run(java.lang.String)'",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["duplicates"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["resolutions"][0]["classFound"], true);
+    assert_eq!(parsed["resolutions"][0]["winnerHasMember"], false);
+    assert!(parsed["resolutions"][0]["winnerEntry"]
+        .as_str()
+        .unwrap()
+        .ends_with("old.jar"));
+    let next = parsed["next"].as_array().unwrap();
+    assert!(next[0].as_str().unwrap().starts_with("rewind diff-artifacts "));
+}
+
+#[test]
+fn why_failed_diff_build_inputs_and_suggest_task_annotations_cli_end_to_end() {
+    let proj = tempdir().unwrap();
+    let reports = proj.path().join("build/reports/rewind");
+    fs::create_dir_all(&reports).unwrap();
+
+    fs::write(
+        reports.join("failure-report.json"),
+        serde_json::to_string_pretty(&json!({
+            "schemaVersion": "rewind-diagnose/v1",
+            "status": "failed",
+            "kind": "task_failure",
+            "executedTasks": [":gen:generate", ":app:compileJava"],
+            "failedTasks": [{
+                "path": ":app:compileJava",
+                "message": "NoSuchFileException: build/generated/schema.json"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    fs::write(
+        reports.join("task-io-manifest.json"),
+        serde_json::to_string_pretty(&json!({
+            "schemaVersion": "rewind-task-io/v1",
+            "tasks": [
+                {
+                    "taskPath": ":gen:generate",
+                    "inputFiles": { "src/schema.yaml": "sha256:001" },
+                    "outputFiles": { "build/generated/schema.json": "sha256:002" }
+                },
+                {
+                    "taskPath": ":app:compileJava",
+                    "inputFiles": { "build/generated/schema.json": "sha256:002" },
+                    "outputFiles": { "build/classes/java/main": "sha256:003" }
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    fs::write(
+        reports.join("cache-fingerprints.prev.json"),
+        serde_json::to_string_pretty(&json!({
+            "schemaVersion": "rewind-cache-fingerprints/v1",
+            "tasks": [{
+                "taskPath": ":app:compileJava",
+                "hasActions": true,
+                "outcome": "EXECUTED",
+                "inputProperties": {"target": "17"},
+                "inputFiles": [
+                    {"path": "src/Main.java", "size": 100, "mtimeMillis": 1000, "sha256": "aaa"}
+                ],
+                "dependencyHashes": {"com.acme:lib:1.0": "111"},
+                "absolutePathLeaks": []
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    fs::write(
+        reports.join("cache-fingerprints.json"),
+        serde_json::to_string_pretty(&json!({
+            "schemaVersion": "rewind-cache-fingerprints/v1",
+            "tasks": [{
+                "taskPath": ":app:compileJava",
+                "hasActions": true,
+                "outcome": "EXECUTED",
+                "executionReasons": ["Input property 'target' has changed."],
+                "inputProperties": {"target": "21"},
+                "inputFiles": [
+                    {"path": "src/Main.java", "size": 120, "mtimeMillis": 2000, "sha256": "bbb"}
+                ],
+                "dependencyHashes": {"com.acme:lib:1.0": "222"},
+                "absolutePathLeaks": [{
+                    "propertyKey": "outDir",
+                    "matchedKind": "unix_home_path",
+                    "value": "/Users/dev/project/out"
+                }]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    fs::write(
+        reports.join("hermeticity-report.json"),
+        serde_json::to_string_pretty(&json!({
+            "schemaVersion": "rewind-hermeticity/v1",
+            "taskOverlaps": [],
+            "undeclaredOutputs": [{
+                "taskPath": ":gen:generate",
+                "writerTaskPath": ":gen:generate",
+                "filePath": "build/generated/schema.json",
+                "detail": "undeclared output"
+            }],
+            "cacheAudit": {
+                "notUpToDateOnRerun": []
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // why-failed
+    let wf_out = Command::new(rewind_bin())
+        .args(["why-failed", "--dir"])
+        .arg(proj.path())
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(
+        wf_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&wf_out.stderr)
+    );
+    let wf: Value = serde_json::from_slice(&wf_out.stdout).unwrap();
+    assert_eq!(wf["failedTasks"], json!([":app:compileJava"]));
+    assert_eq!(wf["missingProducers"][0]["producerTask"], ":gen:generate");
+    assert!(!wf["next"].as_array().unwrap().is_empty());
+
+    // diff-build-inputs
+    let db_out = Command::new(rewind_bin())
+        .args(["diff-build-inputs", "--dir"])
+        .arg(proj.path())
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(db_out.status.code(), Some(0));
+    let db: Value = serde_json::from_slice(&db_out.stdout).unwrap();
+    assert_eq!(db["tasksWithChanges"], 1);
+    assert_eq!(db["absolutePathLeaksCount"], 1);
+    assert!(!db["next"].as_array().unwrap().is_empty());
+
+    // suggest-task-annotations
+    let st_out = Command::new(rewind_bin())
+        .args(["suggest-task-annotations", "--dir"])
+        .arg(proj.path())
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(st_out.status.code(), Some(0));
+    let st: Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert!(st["totalSuggestions"].as_u64().unwrap() >= 2);
+    assert!(!st["next"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn cluster_replay_fork_and_audit_blindspots_cli_end_to_end() {
+    let proj = tempdir().unwrap();
+
+    // 1. cluster
+    let store_dir = proj.path().join(".rewind-rt/runs");
+    let store = RunStore::new(store_dir);
+    let make_rec = |id: &str, seed: u64, status: RunStatus, msg: Option<&str>| RunRecord {
+        format_version: 1,
+        run_id: id.to_string(),
+        runtime: RuntimeKind::Jvm,
+        runtime_version: "21".to_string(),
+        target: "com.example.RaceTest#test".to_string(),
+        command: vec!["java".to_string()],
+        inputs_hash: "sha256:00".to_string(),
+        strategy: StrategyKind::Pct,
+        seed,
+        depth: 3,
+        max_steps: 100,
+        timeout_virtual_ns: 1_000_000_000,
+        parent_run_id: None,
+        fork_from_step: None,
+        status,
+        exit_code: if status.is_pass() { 0 } else { 1 },
+        steps: 3,
+        virtual_time_ns: 0,
+        event_count: 3,
+        event_hash: format!("sha256:{id}"),
+        failure: msg.map(|m| FailureInfo {
+            kind: "exception".to_string(),
+            message: m.to_string(),
+            step: Some(2),
+            thread: Some("T1".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        }),
+        started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+        duration_ms: 1,
+        detect_external_io: false,
+        fail_on_external_io: false,
+        fault_inject: Vec::new(),
+        granularity: "full".to_string(),
+        virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+        timezone: DEFAULT_TIMEZONE.to_string(),
+        locale: DEFAULT_LOCALE.to_string(),
+        perturbations: Default::default(),
+    };
+    let fail_evs = serialize_events(&[
+        CanonicalEvent {
+            step: 0,
+            t: 0,
+            tid: "T0".to_string(),
+            kind: EventKind::RunStart,
+            op: "start".to_string(),
+            loc: String::new(),
+            res: String::new(),
+            detail: String::new(),
+        },
+        CanonicalEvent {
+            step: 1,
+            t: 10,
+            tid: "T1".to_string(),
+            kind: EventKind::MemWrite,
+            op: "put".to_string(),
+            loc: "App.java:20".to_string(),
+            res: "x".to_string(),
+            detail: String::new(),
+        },
+        CanonicalEvent {
+            step: 2,
+            t: 20,
+            tid: "T2".to_string(),
+            kind: EventKind::MemRead,
+            op: "get".to_string(),
+            loc: "App.java:10".to_string(),
+            res: "x".to_string(),
+            detail: String::new(),
+        },
+    ])
+    .unwrap();
+    let pass_evs = serialize_events(&[
+        CanonicalEvent {
+            step: 0,
+            t: 0,
+            tid: "T0".to_string(),
+            kind: EventKind::RunStart,
+            op: "start".to_string(),
+            loc: String::new(),
+            res: String::new(),
+            detail: String::new(),
+        },
+        CanonicalEvent {
+            step: 1,
+            t: 10,
+            tid: "T2".to_string(),
+            kind: EventKind::MemRead,
+            op: "get".to_string(),
+            loc: "App.java:10".to_string(),
+            res: "x".to_string(),
+            detail: String::new(),
+        },
+        CanonicalEvent {
+            step: 2,
+            t: 20,
+            tid: "T1".to_string(),
+            kind: EventKind::MemWrite,
+            op: "put".to_string(),
+            loc: "App.java:20".to_string(),
+            res: "x".to_string(),
+            detail: String::new(),
+        },
+    ])
+    .unwrap();
+
+    let (f1, d1) = store.allocate_run_dir("fail1111").unwrap();
+    fs::write(d1.join("events.jsonl"), &fail_evs).unwrap();
+    store
+        .write_run_record(&d1, &make_rec(&f1, 1, RunStatus::Fail, Some("AssertionError: bad")))
+        .unwrap();
+    let (p1, d2) = store.allocate_run_dir("pass1111").unwrap();
+    fs::write(d2.join("events.jsonl"), &pass_evs).unwrap();
+    store
+        .write_run_record(&d2, &make_rec(&p1, 2, RunStatus::Pass, None))
+        .unwrap();
+
+    let cl_out = Command::new(rewind_bin())
+        .args(["cluster", "--json"])
+        .current_dir(proj.path())
+        .output()
+        .unwrap();
+    assert!(cl_out.status.success());
+    let cl: Value = serde_json::from_slice(&cl_out.stdout).unwrap();
+    assert_eq!(cl["distinctBugs"], 1);
+    assert_eq!(cl["failingRuns"], 1);
+    assert_eq!(
+        cl["orderingPredicates"][0]["predicate"],
+        "App.java:10 before App.java:20"
+    );
+    assert!(!cl["next"].as_array().unwrap().is_empty());
+
+    // 2. replay-fork --dry-run --json
+    let xml_dir = proj.path().join("test-results");
+    fs::create_dir_all(&xml_dir).unwrap();
+    fs::write(
+        xml_dir.join("TEST-com.acme.FirstTest.xml"),
+        r#"<testsuite name="com.acme.FirstTest" tests="1" failures="0" errors="0" time="0.1" timestamp="2026-12-10T01:00:01Z" hostname="worker-a"/>"#,
+    )
+    .unwrap();
+    fs::write(
+        xml_dir.join("TEST-com.acme.SecondTest.xml"),
+        r#"<testsuite name="com.acme.SecondTest" tests="1" failures="1" errors="0" time="0.1" timestamp="2026-12-10T01:00:02Z" hostname="worker-a"/>"#,
+    )
+    .unwrap();
+
+    let rf_out = Command::new(rewind_bin())
+        .args(["replay-fork", "--junit-xml-dir"])
+        .arg(&xml_dir)
+        .args(["--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(rf_out.status.success());
+    let rf: Value = serde_json::from_slice(&rf_out.stdout).unwrap();
+    assert_eq!(rf["dryRun"], true);
+    assert_eq!(
+        rf["plan"]["orderedClasses"],
+        json!(["com.acme.FirstTest", "com.acme.SecondTest"])
+    );
+
+    // 3. audit-blindspots --manifest ... --syscall-log ... --json
+    let manifest_path = proj.path().join("manifest.json");
+    let syscall_log = proj.path().join("trace.log");
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&json!({
+            "filesRead": {
+                "config/app.yml": null
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &syscall_log,
+        format!(
+            "openat(AT_FDCWD, \"{}/config/app.yml\", O_RDONLY) = 3\n\
+             openat(AT_FDCWD, \"{}/native/secret.so\", O_RDONLY) = 4\n",
+            proj.path().display(),
+            proj.path().display()
+        ),
+    )
+    .unwrap();
+
+    let ab_out = Command::new(rewind_bin())
+        .args(["audit-blindspots", "--manifest"])
+        .arg(&manifest_path)
+        .arg("--syscall-log")
+        .arg(&syscall_log)
+        .arg("--project-root")
+        .arg(proj.path())
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(ab_out.status.code(), Some(1));
+    let ab: Value = serde_json::from_slice(&ab_out.stdout).unwrap();
+    assert_eq!(ab["coveragePct"], 50.0);
+    assert_eq!(ab["unobservedNativeOpens"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn bisect_change_cli_finds_first_bad_commit_in_temp_git_repo() {
+    let repo = tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo.path())
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    git(&["init"]);
+    git(&["config", "user.email", "ci@example.com"]);
+    git(&["config", "user.name", "CI"]);
+
+    fs::write(repo.path().join("status.txt"), "good\n").unwrap();
+    git(&["add", "status.txt"]);
+    git(&["commit", "-m", "c1: initial good"]);
+    let c1 = git(&["rev-parse", "HEAD"]);
+
+    fs::write(repo.path().join("notes.txt"), "still good\n").unwrap();
+    git(&["add", "notes.txt"]);
+    git(&["commit", "-m", "c2: docs"]);
+
+    fs::write(repo.path().join("status.txt"), "bad\n").unwrap();
+    git(&["add", "status.txt"]);
+    git(&["commit", "-m", "c3: break build"]);
+    let c3 = git(&["rev-parse", "HEAD"]);
+
+    fs::write(repo.path().join("notes.txt"), "still bad\n").unwrap();
+    git(&["add", "notes.txt"]);
+    git(&["commit", "-m", "c4: unrelated"]);
+
+    let out = Command::new(rewind_bin())
+        .args(["bisect-change", "--dir"])
+        .arg(repo.path())
+        .args(["--good", &c1, "--bad", "HEAD", "--json", "--", "grep", "-q", "good", "status.txt"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["firstBadCommit"]["sha"], c3);
+    assert_eq!(parsed["firstBadCommit"]["subject"], "c3: break build");
+    assert!(!parsed["next"].as_array().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn check_exhaustive_guided_confirm_sleep_time_and_env_sweeps_mock_python_e2e() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let proj = tempdir().unwrap();
+
+    // 1. check --strategy exhaustive --max-preemptions 1 and --strategy guided
+    let mock_search = proj.path().join("mock_search.sh");
+    fs::write(
+        &mock_search,
+        r#"#!/bin/sh
+if [ "$1" = "-c" ]; then
+  echo "3.12.0"
+  echo "1"
+  exit 0
+fi
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+strategy=$(sed -n 's/.*"strategy": *"\([^"]*\)".*/\1/p' "$cfg")
+seed=$(sed -n 's/.*"seed": *\([0-9]*\).*/\1/p' "$cfg")
+fork_step=$(sed -n 's/.*"forkFromStep": *\([0-9]*\).*/\1/p' "$cfg")
+
+printf "RWND\001\000\000\000\000\000\000\000\000\000\000\000\001\000\001\000\002\000" > "$run_dir/schedule.bin"
+
+if { [ -z "$fork_step" ] || [ "$fork_step" = "0" ]; } && [ "$strategy" = "starve" ]; then
+  cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":10,"tid":"T2","kind":"MEM_READ","op":"read","loc":"race.py:20","res":"counter","detail":""}
+{"step":2,"t":20,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"race.py:10","res":"counter","detail":""}
+EOF
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":2,"virtualTimeNs":20,"failure":{"kind":"assertion_error","message":"AssertionError: race failed","step":2,"thread":"T2","location":{"file":"race.py","line":20,"function":"test_race"},"deadlock":null,"divergence":null}}
+EOF
+  exit 1
+elif [ "$fork_step" = "1" ] && [ "$strategy" = "conflict" ]; then
+  cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":10,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"race.py:10","res":"counter","detail":""}
+{"step":2,"t":20,"tid":"T2","kind":"MEM_READ","op":"read","loc":"race.py:20","res":"counter","detail":""}
+EOF
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":2,"virtualTimeNs":20,"failure":{"kind":"assertion_error","message":"AssertionError: race failed","step":2,"thread":"T2","location":{"file":"race.py","line":20,"function":"test_race"},"deadlock":null,"divergence":null}}
+EOF
+  exit 1
+else
+  cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":10,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"race.py:10","res":"counter","detail":""}
+{"step":2,"t":20,"tid":"T2","kind":"MEM_READ","op":"read","loc":"race.py:20","res":"counter","detail":""}
+EOF
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":2,"virtualTimeNs":20,"failure":null}
+EOF
+  exit 0
+fi
+"#,
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&mock_search).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&mock_search, perms).unwrap();
+
+    let ex_out = Command::new(rewind_bin())
+        .args([
+            "check",
+            "--runtime",
+            "python",
+            "--python",
+        ])
+        .arg(&mock_search)
+        .args([
+            "--strategy",
+            "exhaustive",
+            "--max-preemptions",
+            "1",
+            "--seeds",
+            "6",
+            "--no-analyze",
+            "--",
+            "race.py::test_race",
+        ])
+        .current_dir(proj.path())
+        .output()
+        .unwrap();
+    assert_eq!(ex_out.status.code(), Some(1));
+    let ex_txt = String::from_utf8_lossy(&ex_out.stdout);
+    assert!(ex_txt.contains("exhaustive: max_preemptions=1"), "ex_txt={ex_txt}");
+    assert!(ex_txt.contains("pruned_preemption_bound="), "ex_txt={ex_txt}");
+    assert!(ex_txt.contains("clustering: 1 distinct bugs across"), "ex_txt={ex_txt}");
+    assert!(ex_txt.contains("next: rewind confirm "), "ex_txt={ex_txt}");
+    assert!(ex_txt.contains("next: rewind cluster"), "ex_txt={ex_txt}");
+
+    let gd_out = Command::new(rewind_bin())
+        .args([
+            "check",
+            "--runtime",
+            "python",
+            "--python",
+        ])
+        .arg(&mock_search)
+        .args([
+            "--strategy",
+            "guided",
+            "--seeds",
+            "8",
+            "--no-analyze",
+            "--json",
+            "--",
+            "race.py::test_race",
+        ])
+        .current_dir(proj.path())
+        .output()
+        .unwrap();
+    assert_eq!(gd_out.status.code(), Some(1));
+    let gd_json: Value = serde_json::from_slice(&gd_out.stdout).unwrap();
+    assert!(gd_json["guided"]["uniqueEdges"].as_u64().unwrap() >= 1);
+    assert!(gd_json["guided"]["corpusSize"].as_u64().unwrap() >= 1);
+    assert_eq!(gd_json["clustering"]["distinctBugs"], 1);
+    let gd_next = gd_json["next"].as_array().unwrap();
+    assert!(gd_next.iter().any(|v| v.as_str().unwrap().starts_with("rewind confirm ")));
+    assert!(gd_next.iter().any(|v| v.as_str().unwrap() == "rewind cluster"));
+
+    // 2. confirm on a seeded parent run with candidate race
+    let store = RunStore::new(proj.path().join(".rewind-rt/runs"));
+    let (conf_id, conf_dir) = store.allocate_run_dir("conf1234").unwrap();
+    Schedule::new(
+        0,
+        vec![
+            ScheduleStep { thread_id: 1, kind: DecisionKind::Run, clock_advance_ns: None },
+            ScheduleStep { thread_id: 2, kind: DecisionKind::Run, clock_advance_ns: None },
+        ],
+    )
+    .write_to_file(&conf_dir.join("schedule.bin"))
+    .unwrap();
+    let conf_evs = serialize_events(&[
+        CanonicalEvent {
+            step: 0, t: 0, tid: "T0".to_string(), kind: EventKind::RunStart,
+            op: "start".to_string(), loc: String::new(), res: String::new(), detail: String::new(),
+        },
+        CanonicalEvent {
+            step: 1, t: 10, tid: "T1".to_string(), kind: EventKind::MemWrite,
+            op: "write".to_string(), loc: "race.py:10".to_string(), res: "counter".to_string(), detail: String::new(),
+        },
+        CanonicalEvent {
+            step: 2, t: 20, tid: "T2".to_string(), kind: EventKind::MemRead,
+            op: "read".to_string(), loc: "race.py:20".to_string(), res: "counter".to_string(), detail: String::new(),
+        },
+    ])
+    .unwrap();
+    fs::write(conf_dir.join("events.jsonl"), &conf_evs).unwrap();
+    store
+        .write_run_record(
+            &conf_dir,
+            &RunRecord {
+                format_version: 1,
+                run_id: conf_id.clone(),
+                runtime: RuntimeKind::Python,
+                runtime_version: "3.12.0".to_string(),
+                target: "race.py::test_race".to_string(),
+                command: vec![mock_search.to_string_lossy().into_owned()],
+                inputs_hash: "sha256:00".to_string(),
+                strategy: StrategyKind::Pct,
+                seed: 0,
+                depth: 3,
+                max_steps: 100,
+                timeout_virtual_ns: 1_000_000_000,
+                parent_run_id: None,
+                fork_from_step: None,
+                status: RunStatus::Pass,
+                exit_code: 0,
+                steps: 2,
+                virtual_time_ns: 20,
+                event_count: 3,
+                event_hash: compute_event_hash(&conf_evs),
+                failure: None,
+                started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+                duration_ms: 1,
+                detect_external_io: false,
+                fail_on_external_io: false,
+                fault_inject: Vec::new(),
+                granularity: "full".to_string(),
+                virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                timezone: DEFAULT_TIMEZONE.to_string(),
+                locale: DEFAULT_LOCALE.to_string(),
+                perturbations: Default::default(),
+            },
+        )
+        .unwrap();
+
+    let conf_out = Command::new(rewind_bin())
+        .args(["confirm", &conf_id, "--attempts", "4", "--python"])
+        .arg(&mock_search)
+        .arg("--json")
+        .current_dir(proj.path())
+        .output()
+        .unwrap();
+    assert_eq!(conf_out.status.code(), Some(1));
+    let conf_json: Value = serde_json::from_slice(&conf_out.stdout).unwrap();
+    assert_eq!(conf_json["confirmedCount"], 1);
+
+    // 3. sleep-sweep
+    let mock_sleep = proj.path().join("mock_sleep.sh");
+    fs::write(
+        &mock_sleep,
+        r#"#!/bin/sh
+if [ "$1" = "-c" ]; then
+  echo "3.12.0"
+  echo "1"
+  exit 0
+fi
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":10,"tid":"T0","kind":"SLEEP","op":"time.sleep","loc":"timing.py:12","res":"","detail":"delta_ns=5000000"}
+EOF
+printf "RWND\001\000\000\000\000\000\000\000\000\000\000\000\001\000" > "$run_dir/schedule.bin"
+if [ "$REWIND_SLEEP_SCALE" = "0x" ]; then
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":10,"failure":{"kind":"assertion_error","message":"sleep skipped race","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+  exit 1
+else
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":10,"failure":null}
+EOF
+  exit 0
+fi
+"#,
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&mock_sleep).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&mock_sleep, perms).unwrap();
+
+    let ss_out = Command::new(rewind_bin())
+        .args(["sleep-sweep", "--runtime", "python", "--python"])
+        .arg(&mock_sleep)
+        .args(["--json", "--", "timing.py::test_wait"])
+        .current_dir(proj.path())
+        .output()
+        .unwrap();
+    assert_eq!(ss_out.status.code(), Some(1));
+    let ss_json: Value = serde_json::from_slice(&ss_out.stdout).unwrap();
+    assert_eq!(ss_json["flippingSites"].as_array().unwrap().len(), 1);
+    assert_eq!(ss_json["flippingSites"][0]["loc"], "timing.py:12");
+
+    // 4. bisect-time
+    let mock_time = proj.path().join("mock_time.sh");
+    fs::write(
+        &mock_time,
+        r#"#!/bin/sh
+if [ "$1" = "-c" ]; then
+  echo "3.12.0"
+  echo "1"
+  exit 0
+fi
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+EOF
+epoch_ms="${REWIND_CLOCK_EPOCH_MS:-0}"
+if [ "$epoch_ms" -ge 1750000000000 ]; then
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{"kind":"assertion_error","message":"expired cert","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+  exit 1
+else
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}
+EOF
+  exit 0
+fi
+"#,
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&mock_time).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&mock_time, perms).unwrap();
+
+    let bt_out = Command::new(rewind_bin())
+        .args([
+            "bisect-time",
+            "--from-epoch",
+            "2024-01-01",
+            "--to-epoch",
+            "2026-01-01",
+            "--tolerance-ms",
+            "86400000",
+            "--runtime",
+            "python",
+            "--python",
+        ])
+        .arg(&mock_time)
+        .args(["--json", "--", "cert.py::test_expiry"])
+        .current_dir(proj.path())
+        .output()
+        .unwrap();
+    assert_eq!(bt_out.status.code(), Some(1));
+    let bt_json: Value = serde_json::from_slice(&bt_out.stdout).unwrap();
+    assert_eq!(bt_json["transitionFound"], true);
+    assert!(bt_json["firstFailEpochMs"].as_i64().unwrap() >= 1_750_000_000_000);
+
+    // 5. sweep-env
+    let mock_env = proj.path().join("mock_env.sh");
+    fs::write(
+        &mock_env,
+        r#"#!/bin/sh
+if [ "$1" = "-c" ]; then
+  echo "3.12.0"
+  echo "1"
+  exit 0
+fi
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+EOF
+if [ "$LC_ALL" = "tr_TR.UTF-8" ]; then
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{"kind":"assertion_error","message":"Turkish-I case fold failure","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+  exit 1
+else
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}
+EOF
+  exit 0
+fi
+"#,
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&mock_env).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&mock_env, perms).unwrap();
+
+    let se_out = Command::new(rewind_bin())
+        .args(["sweep-env", "--all-factors", "--runtime", "python", "--python"])
+        .arg(&mock_env)
+        .args(["--json", "--", "locale.py::test_upper"])
+        .current_dir(proj.path())
+        .output()
+        .unwrap();
+    assert_eq!(se_out.status.code(), Some(1));
+    let se_json: Value = serde_json::from_slice(&se_out.stdout).unwrap();
+    assert!(se_json["flippingFactors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["value"] == "tr_TR.UTF-8"));
 }

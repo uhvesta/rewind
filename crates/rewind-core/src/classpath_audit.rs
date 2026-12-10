@@ -1,0 +1,1522 @@
+use crate::artifact_diff::read_zip_entries_with_data;
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
+
+const CLASSFILE_MAGIC: u32 = 0xCAFE_BABE;
+
+fn sha256_prefixed(data: &[u8]) -> String {
+    format!("sha256:{}", hex::encode(Sha256::digest(data)))
+}
+
+struct ClassReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ClassReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn read_u8(&mut self) -> Result<u8> {
+        let b = *self
+            .bytes
+            .get(self.pos)
+            .ok_or_else(|| anyhow::anyhow!("truncated .class u8 at offset {}", self.pos))?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn read_u16(&mut self) -> Result<u16> {
+        let slice = self
+            .bytes
+            .get(self.pos..self.pos + 2)
+            .ok_or_else(|| anyhow::anyhow!("truncated .class u16 at offset {}", self.pos))?;
+        self.pos += 2;
+        Ok(u16::from_be_bytes([slice[0], slice[1]]))
+    }
+
+    fn read_u32(&mut self) -> Result<u32> {
+        let slice = self
+            .bytes
+            .get(self.pos..self.pos + 4)
+            .ok_or_else(|| anyhow::anyhow!("truncated .class u32 at offset {}", self.pos))?;
+        self.pos += 4;
+        Ok(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| anyhow::anyhow!("class file length overflow"))?;
+        let slice = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or_else(|| anyhow::anyhow!("truncated .class bytes at offset {}", self.pos))?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn skip(&mut self, len: usize) -> Result<()> {
+        let _ = self.read_bytes(len)?;
+        Ok(())
+    }
+}
+
+fn decode_mutf8(bytes: &[u8]) -> String {
+    if !bytes.windows(2).any(|w| w == [0xC0, 0x80]) {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut normalized = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == 0xC0 && bytes[i + 1] == 0x80 {
+            normalized.push(0);
+            i += 2;
+        } else {
+            normalized.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&normalized).into_owned()
+}
+
+#[derive(Clone, Debug)]
+enum CpEntry {
+    Unused,
+    Utf8(String),
+    Class(u16),
+    Other,
+}
+
+/// Method or field signature extracted from a JVM `.class` file.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberSignature {
+    pub name: String,
+    pub descriptor: String,
+    pub access_flags: u16,
+}
+
+/// Parsed metadata and member ABI surface from a JVM `.class` binary.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedClassFile {
+    pub minor_version: u16,
+    pub major_version: u16,
+    pub access_flags: u16,
+    pub this_class: String,
+    pub super_class: Option<String>,
+    pub interfaces: Vec<String>,
+    pub fields: Vec<MemberSignature>,
+    pub methods: Vec<MemberSignature>,
+}
+
+fn resolve_utf8(cp: &[CpEntry], idx: u16) -> Result<String> {
+    match cp.get(usize::from(idx)) {
+        Some(CpEntry::Utf8(s)) => Ok(s.clone()),
+        _ => bail!("constant pool index {idx} is not CONSTANT_Utf8"),
+    }
+}
+
+fn resolve_class_name(cp: &[CpEntry], idx: u16) -> Result<String> {
+    match cp.get(usize::from(idx)) {
+        Some(CpEntry::Class(name_idx)) => resolve_utf8(cp, *name_idx),
+        _ => bail!("constant pool index {idx} is not CONSTANT_Class"),
+    }
+}
+
+fn parse_members(reader: &mut ClassReader<'_>, cp: &[CpEntry]) -> Result<Vec<MemberSignature>> {
+    let count = reader.read_u16()? as usize;
+    let mut members = Vec::with_capacity(count);
+    for _ in 0..count {
+        let access_flags = reader.read_u16()?;
+        let name_idx = reader.read_u16()?;
+        let desc_idx = reader.read_u16()?;
+        let name = resolve_utf8(cp, name_idx)?;
+        let descriptor = resolve_utf8(cp, desc_idx)?;
+        let attrs_count = reader.read_u16()? as usize;
+        for _ in 0..attrs_count {
+            let _attr_name_idx = reader.read_u16()?;
+            let attr_len = reader.read_u32()? as usize;
+            reader.skip(attr_len)?;
+        }
+        members.push(MemberSignature {
+            name,
+            descriptor,
+            access_flags,
+        });
+    }
+    Ok(members)
+}
+
+/// Parse a JVM `.class` binary into [`ParsedClassFile`].
+pub fn parse_class_file(bytes: &[u8]) -> Result<ParsedClassFile> {
+    let mut reader = ClassReader::new(bytes);
+    let magic = reader.read_u32()?;
+    if magic != CLASSFILE_MAGIC {
+        bail!("invalid .class magic {magic:#010x} (expected 0xCAFEBABE)");
+    }
+
+    let minor_version = reader.read_u16()?;
+    let major_version = reader.read_u16()?;
+    let cp_count = reader.read_u16()? as usize;
+    if cp_count == 0 {
+        bail!("invalid constant_pool_count=0");
+    }
+
+    let mut cp = vec![CpEntry::Unused; cp_count];
+    let mut idx = 1usize;
+    while idx < cp_count {
+        let tag = reader.read_u8()?;
+        match tag {
+            1 => {
+                let len = reader.read_u16()? as usize;
+                let raw = reader.read_bytes(len)?;
+                cp[idx] = CpEntry::Utf8(decode_mutf8(raw));
+                idx += 1;
+            }
+            3 | 4 => {
+                reader.skip(4)?;
+                cp[idx] = CpEntry::Other;
+                idx += 1;
+            }
+            5 | 6 => {
+                // CONSTANT_Long and CONSTANT_Double occupy two constant pool slots per JVMS §4.4.5.
+                reader.skip(8)?;
+                cp[idx] = CpEntry::Other;
+                idx += 2;
+            }
+            7 => {
+                let name_idx = reader.read_u16()?;
+                cp[idx] = CpEntry::Class(name_idx);
+                idx += 1;
+            }
+            8 | 16 | 19 | 20 => {
+                reader.skip(2)?;
+                cp[idx] = CpEntry::Other;
+                idx += 1;
+            }
+            9 | 10 | 11 | 12 | 17 | 18 => {
+                reader.skip(4)?;
+                cp[idx] = CpEntry::Other;
+                idx += 1;
+            }
+            15 => {
+                reader.skip(3)?;
+                cp[idx] = CpEntry::Other;
+                idx += 1;
+            }
+            other => bail!("unsupported constant pool tag {other} at index {idx}"),
+        }
+    }
+
+    let access_flags = reader.read_u16()?;
+    let this_idx = reader.read_u16()?;
+    let super_idx = reader.read_u16()?;
+    let this_class = resolve_class_name(&cp, this_idx)?;
+    let super_class = if super_idx == 0 {
+        None
+    } else {
+        Some(resolve_class_name(&cp, super_idx)?)
+    };
+
+    let iface_count = reader.read_u16()? as usize;
+    let mut interfaces = Vec::with_capacity(iface_count);
+    for _ in 0..iface_count {
+        let iface_idx = reader.read_u16()?;
+        interfaces.push(resolve_class_name(&cp, iface_idx)?);
+    }
+
+    let fields = parse_members(&mut reader, &cp)?;
+    let methods = parse_members(&mut reader, &cp)?;
+
+    Ok(ParsedClassFile {
+        minor_version,
+        major_version,
+        access_flags,
+        this_class,
+        super_class,
+        interfaces,
+        fields,
+        methods,
+    })
+}
+
+/// One copy of a resource or `.class` file on the JVM classpath.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClasspathCopy {
+    pub classpath_index: usize,
+    pub classpath_entry: String,
+    pub sha256: String,
+    pub size: usize,
+}
+
+/// Method/field ABI differences for one shadowed `.class` copy relative to the classpath winner.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AbiCopyDiff {
+    pub classpath_entry: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_methods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_methods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_fields: Vec<String>,
+}
+
+/// Summary of ABI differences across duplicate `.class` copies on a classpath.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AbiDiff {
+    pub winner_entry: String,
+    pub diffs: Vec<AbiCopyDiff>,
+}
+
+/// A `.class` or non-`META-INF/` resource present on two or more classpath entries.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClasspathDuplicate {
+    pub resource_path: String,
+    pub is_class: bool,
+    pub bytes_differ: bool,
+    pub winner: ClasspathCopy,
+    pub shadowed: Vec<ClasspathCopy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abi_diff: Option<AbiDiff>,
+}
+
+#[derive(Clone)]
+struct ScannedCopy {
+    classpath_index: usize,
+    classpath_entry: String,
+    sha256: String,
+    bytes: Vec<u8>,
+}
+
+fn is_archive_candidate(path: &Path, bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
+        return true;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "jar" | "zip" | "war"))
+        .unwrap_or(false)
+}
+
+fn should_skip_resource(norm_path: &str) -> bool {
+    norm_path.is_empty()
+        || norm_path.ends_with('/')
+        || norm_path == "META-INF"
+        || norm_path.starts_with("META-INF/")
+}
+
+fn scan_classpath(entries: &[PathBuf]) -> Result<BTreeMap<String, Vec<ScannedCopy>>> {
+    let mut index: BTreeMap<String, Vec<ScannedCopy>> = BTreeMap::new();
+
+    for (cp_idx, entry) in entries.iter().enumerate() {
+        if !entry.exists() {
+            continue;
+        }
+        let cp_label = entry.to_string_lossy().into_owned();
+        if entry.is_dir() {
+            let mut files: Vec<(String, PathBuf)> = Vec::new();
+            for item in WalkDir::new(entry).follow_links(false) {
+                let item = item.with_context(|| {
+                    format!("failed walking classpath directory '{}'", entry.display())
+                })?;
+                if !item.file_type().is_file() {
+                    continue;
+                }
+                let rel = item.path().strip_prefix(entry).with_context(|| {
+                    format!("failed stripping prefix '{}'", entry.display())
+                })?;
+                let norm = rel.to_string_lossy().replace('\\', "/");
+                if should_skip_resource(&norm) {
+                    continue;
+                }
+                files.push((norm, item.path().to_path_buf()));
+            }
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            for (norm, full_path) in files {
+                let bytes = fs::read(&full_path).with_context(|| {
+                    format!("failed to read classpath file '{}'", full_path.display())
+                })?;
+                let sha256 = sha256_prefixed(&bytes);
+                index.entry(norm).or_default().push(ScannedCopy {
+                    classpath_index: cp_idx,
+                    classpath_entry: cp_label.clone(),
+                    sha256,
+                    bytes,
+                });
+            }
+        } else if entry.is_file() {
+            let raw = fs::read(entry)
+                .with_context(|| format!("failed to read classpath archive '{}'", entry.display()))?;
+            if !is_archive_candidate(entry, &raw) {
+                continue;
+            }
+            let zip_entries = read_zip_entries_with_data(&raw).with_context(|| {
+                format!("failed to parse classpath archive '{}'", entry.display())
+            })?;
+            let mut seen_in_jar = BTreeSet::new();
+            for (info, data) in zip_entries {
+                let norm = info.name.replace('\\', "/");
+                if should_skip_resource(&norm) || !seen_in_jar.insert(norm.clone()) {
+                    continue;
+                }
+                let sha256 = info
+                    .content_sha256
+                    .unwrap_or_else(|| sha256_prefixed(&data));
+                index.entry(norm).or_default().push(ScannedCopy {
+                    classpath_index: cp_idx,
+                    classpath_entry: cp_label.clone(),
+                    sha256,
+                    bytes: data,
+                });
+            }
+        }
+    }
+
+    Ok(index)
+}
+
+fn member_sets(parsed: &ParsedClassFile) -> (BTreeSet<String>, BTreeSet<String>) {
+    let methods = parsed
+        .methods
+        .iter()
+        .map(|m| format!("{}{}", m.name, m.descriptor))
+        .collect();
+    let fields = parsed
+        .fields
+        .iter()
+        .map(|f| format!("{}:{}", f.name, f.descriptor))
+        .collect();
+    (methods, fields)
+}
+
+fn compute_abi_diff(copies: &[ScannedCopy]) -> Option<AbiDiff> {
+    let winner = copies.first()?;
+    let winner_parsed = parse_class_file(&winner.bytes).ok()?;
+    let (win_methods, win_fields) = member_sets(&winner_parsed);
+
+    let mut diffs = Vec::new();
+    for copy in copies.iter().skip(1) {
+        let Ok(other_parsed) = parse_class_file(&copy.bytes) else {
+            continue;
+        };
+        let (other_methods, other_fields) = member_sets(&other_parsed);
+        let missing_methods: Vec<String> = other_methods.difference(&win_methods).cloned().collect();
+        let extra_methods: Vec<String> = win_methods.difference(&other_methods).cloned().collect();
+        let missing_fields: Vec<String> = other_fields.difference(&win_fields).cloned().collect();
+        let extra_fields: Vec<String> = win_fields.difference(&other_fields).cloned().collect();
+
+        if !missing_methods.is_empty()
+            || !extra_methods.is_empty()
+            || !missing_fields.is_empty()
+            || !extra_fields.is_empty()
+        {
+            diffs.push(AbiCopyDiff {
+                classpath_entry: copy.classpath_entry.clone(),
+                missing_methods,
+                extra_methods,
+                missing_fields,
+                extra_fields,
+            });
+        }
+    }
+
+    if diffs.is_empty() {
+        None
+    } else {
+        Some(AbiDiff {
+            winner_entry: winner.classpath_entry.clone(),
+            diffs,
+        })
+    }
+}
+
+fn to_classpath_copy(c: &ScannedCopy) -> ClasspathCopy {
+    ClasspathCopy {
+        classpath_index: c.classpath_index,
+        classpath_entry: c.classpath_entry.clone(),
+        sha256: c.sha256.clone(),
+        size: c.bytes.len(),
+    }
+}
+
+fn duplicates_from_index(index: &BTreeMap<String, Vec<ScannedCopy>>) -> Vec<ClasspathDuplicate> {
+    let mut duplicates = Vec::new();
+    for (resource_path, copies) in index {
+        if copies.len() < 2 {
+            continue;
+        }
+        let is_class = resource_path.ends_with(".class");
+        let first_sha = &copies[0].sha256;
+        let bytes_differ = copies.iter().skip(1).any(|c| &c.sha256 != first_sha);
+        let abi_diff = if is_class && bytes_differ {
+            compute_abi_diff(copies)
+        } else {
+            None
+        };
+        duplicates.push(ClasspathDuplicate {
+            resource_path: resource_path.clone(),
+            is_class,
+            bytes_differ,
+            winner: to_classpath_copy(&copies[0]),
+            shadowed: copies.iter().skip(1).map(to_classpath_copy).collect(),
+            abi_diff,
+        });
+    }
+    duplicates
+}
+
+/// Scan classpath JARs/ZIPs and directories and report duplicate `.class` files and non-`META-INF/` resources.
+pub fn detect_classpath_duplicates(entries: &[PathBuf]) -> Result<Vec<ClasspathDuplicate>> {
+    let index = scan_classpath(entries)?;
+    Ok(duplicates_from_index(&index))
+}
+
+/// Kind of JVM linkage error or member lookup query.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkageErrorKind {
+    NoSuchMethodError,
+    NoSuchFieldError,
+    ClassNotFoundException,
+    NoClassDefFoundError,
+    MemberLookup,
+}
+
+/// Structured query parsed from a JVM linkage exception or `ClassName#member` string.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkageQuery {
+    pub raw: String,
+    pub kind: LinkageErrorKind,
+    pub class_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_descriptor: Option<String>,
+}
+
+fn normalize_binary_class_name(raw: &str) -> String {
+    let mut s = raw.trim().trim_end_matches(".class");
+    if s.starts_with('L') && s.ends_with(';') && s.len() > 2 && s.contains('/') {
+        s = &s[1..s.len() - 1];
+    }
+    s.replace('/', ".")
+}
+
+fn java_type_to_descriptor(ty: &str) -> String {
+    let mut t = ty.trim();
+    let mut array_dims = 0usize;
+    while let Some(stripped) = t.strip_suffix("[]") {
+        array_dims += 1;
+        t = stripped.trim();
+    }
+    let base = match t {
+        "void" => "V".to_string(),
+        "boolean" => "Z".to_string(),
+        "byte" => "B".to_string(),
+        "short" => "S".to_string(),
+        "char" => "C".to_string(),
+        "int" => "I".to_string(),
+        "long" => "J".to_string(),
+        "float" => "F".to_string(),
+        "double" => "D".to_string(),
+        other => format!("L{};", other.replace('.', "/")),
+    };
+    format!("{}{}", "[".repeat(array_dims), base)
+}
+
+fn parse_method_target(target: &str) -> Option<(String, String, Option<String>)> {
+    let trimmed = target.trim().trim_matches('\'').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(paren_idx) = trimmed.find('(') {
+        let before_paren = trimmed[..paren_idx].trim();
+        let after_paren = &trimmed[paren_idx..];
+
+        // Java 14+ friendly format: "<retType> <pkg.Class.method>(<arg1>, <arg2>)"
+        if let Some((ret_part, cls_and_method)) = before_paren.rsplit_once(char::is_whitespace) {
+            let ret_type = ret_part.split_whitespace().last().unwrap_or(ret_part);
+            let (cls, method) = cls_and_method.rsplit_once('.')?;
+            let args_inner = after_paren
+                .strip_prefix('(')
+                .and_then(|s| s.split(')').next())
+                .unwrap_or("")
+                .trim();
+            let args_desc: String = if args_inner.is_empty() {
+                String::new()
+            } else {
+                args_inner
+                    .split(',')
+                    .map(|a| java_type_to_descriptor(a.trim()))
+                    .collect()
+            };
+            let desc = format!("({args_desc}){}", java_type_to_descriptor(ret_type));
+            return Some((
+                normalize_binary_class_name(cls),
+                method.to_string(),
+                Some(desc),
+            ));
+        }
+
+        // Classic JVM format: "com.example.Foo.bar(Ljava/lang/String;)V"
+        let (cls, method) = before_paren.rsplit_once('.')?;
+        let desc = after_paren
+            .split_whitespace()
+            .next()
+            .map(str::to_string);
+        return Some((normalize_binary_class_name(cls), method.to_string(), desc));
+    }
+
+    let (cls, method) = trimmed.rsplit_once('.')?;
+    Some((
+        normalize_binary_class_name(cls),
+        method.to_string(),
+        None,
+    ))
+}
+
+fn parse_field_target(target: &str) -> Option<(String, String)> {
+    let trimmed = target.trim();
+    if let Some(rest) = trimmed.strip_prefix("Class ") {
+        if let Some((cls_part, field_part)) = rest.split_once(" does not have member field ") {
+            let cls = cls_part.trim().trim_matches('\'');
+            let field_raw = field_part.trim().trim_matches('\'');
+            let field_name = field_raw
+                .split_whitespace()
+                .last()
+                .unwrap_or(field_raw)
+                .to_string();
+            return Some((normalize_binary_class_name(cls), field_name));
+        }
+    }
+
+    let token = trimmed.split_whitespace().next()?.trim_matches('\'');
+    let (cls, field) = token.rsplit_once('.')?;
+    Some((normalize_binary_class_name(cls), field.to_string()))
+}
+
+fn after_marker<'a>(raw: &'a str, marker: &str) -> Option<&'a str> {
+    let pos = raw.find(marker)?;
+    Some(raw[pos + marker.len()..].trim())
+}
+
+/// Parse a JVM linkage error message or `ClassName#member` query string.
+pub fn parse_linkage_error(raw: &str) -> Option<LinkageQuery> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(rest) = after_marker(trimmed, "NoSuchMethodError:") {
+        let (class_name, member_name, member_descriptor) = parse_method_target(rest)?;
+        return Some(LinkageQuery {
+            raw: trimmed.to_string(),
+            kind: LinkageErrorKind::NoSuchMethodError,
+            class_name,
+            member_name: Some(member_name),
+            member_descriptor,
+        });
+    }
+
+    if let Some(rest) = after_marker(trimmed, "NoSuchFieldError:") {
+        let (class_name, member_name) = parse_field_target(rest)?;
+        return Some(LinkageQuery {
+            raw: trimmed.to_string(),
+            kind: LinkageErrorKind::NoSuchFieldError,
+            class_name,
+            member_name: Some(member_name),
+            member_descriptor: None,
+        });
+    }
+
+    if let Some(rest) = after_marker(trimmed, "ClassNotFoundException:") {
+        let token = rest
+            .split_whitespace()
+            .next()?
+            .trim_end_matches([',', ':', ')']);
+        if token.is_empty() {
+            return None;
+        }
+        return Some(LinkageQuery {
+            raw: trimmed.to_string(),
+            kind: LinkageErrorKind::ClassNotFoundException,
+            class_name: normalize_binary_class_name(token),
+            member_name: None,
+            member_descriptor: None,
+        });
+    }
+
+    if let Some(rest) = after_marker(trimmed, "NoClassDefFoundError:") {
+        let cleaned = rest
+            .strip_prefix("Could not initialize class ")
+            .unwrap_or(rest)
+            .trim();
+        let token = cleaned
+            .split_whitespace()
+            .next()?
+            .trim_end_matches([',', ':', ')']);
+        if token.is_empty() {
+            return None;
+        }
+        return Some(LinkageQuery {
+            raw: trimmed.to_string(),
+            kind: LinkageErrorKind::NoClassDefFoundError,
+            class_name: normalize_binary_class_name(token),
+            member_name: None,
+            member_descriptor: None,
+        });
+    }
+
+    if let Some((cls_part, member_part)) = trimmed.split_once('#') {
+        let cls_clean = cls_part.trim();
+        let member_clean = member_part.trim();
+        if cls_clean.is_empty() || member_clean.is_empty() {
+            return None;
+        }
+        let (member_name, member_descriptor) = if let Some(paren_idx) = member_clean.find('(') {
+            let name = member_clean[..paren_idx].trim().to_string();
+            let desc_raw = member_clean[paren_idx..].trim();
+            let desc = if desc_raw.contains(';') || desc_raw.ends_with(')') || desc_raw.len() <= 3 {
+                desc_raw.to_string()
+            } else if let Some(close_idx) = desc_raw.find(')') {
+                let args = &desc_raw[1..close_idx];
+                let ret = desc_raw[close_idx + 1..].trim();
+                let args_desc: String = if args.trim().is_empty() {
+                    String::new()
+                } else {
+                    args.split(',')
+                        .map(|a| java_type_to_descriptor(a.trim()))
+                        .collect()
+                };
+                if ret.is_empty() {
+                    format!("({args_desc})")
+                } else {
+                    format!("({args_desc}){}", java_type_to_descriptor(ret))
+                }
+            } else {
+                desc_raw.to_string()
+            };
+            (name, Some(desc))
+        } else {
+            (member_clean.to_string(), None)
+        };
+
+        return Some(LinkageQuery {
+            raw: trimmed.to_string(),
+            kind: LinkageErrorKind::MemberLookup,
+            class_name: normalize_binary_class_name(cls_clean),
+            member_name: Some(member_name),
+            member_descriptor,
+        });
+    }
+
+    None
+}
+
+/// Details about one classpath entry containing a queried class.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassOccurrence {
+    pub classpath_index: usize,
+    pub classpath_entry: String,
+    pub is_winner: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_member: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matching_members: Vec<String>,
+}
+
+/// Resolution result for a single linkage error or `ClassName#member` query.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkageResolution {
+    pub query: LinkageQuery,
+    pub class_found: bool,
+    pub occurrences: Vec<ClassOccurrence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winner_entry: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winner_has_member: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries_with_member: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries_without_member: Vec<String>,
+    pub diagnosis: String,
+}
+
+/// Complete classpath duplicate and linkage resolution audit report.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClasspathAuditReport {
+    pub entries_scanned: usize,
+    pub resources_indexed: usize,
+    pub duplicates: Vec<ClasspathDuplicate>,
+    pub resolutions: Vec<LinkageResolution>,
+}
+
+fn match_member_in_class(
+    parsed: &ParsedClassFile,
+    kind: LinkageErrorKind,
+    member_name: &str,
+    member_desc: Option<&str>,
+) -> (bool, Vec<String>) {
+    let mut matches = Vec::new();
+    let check_methods = matches!(
+        kind,
+        LinkageErrorKind::NoSuchMethodError | LinkageErrorKind::MemberLookup
+    );
+    let check_fields = matches!(
+        kind,
+        LinkageErrorKind::NoSuchFieldError | LinkageErrorKind::MemberLookup
+    );
+
+    if check_methods {
+        for m in &parsed.methods {
+            if m.name != member_name {
+                continue;
+            }
+            if let Some(desc) = member_desc {
+                let desc_ok = if desc.ends_with(')') {
+                    m.descriptor.starts_with(desc)
+                } else {
+                    m.descriptor == desc
+                };
+                if !desc_ok {
+                    continue;
+                }
+            }
+            matches.push(format!("{}{}", m.name, m.descriptor));
+        }
+    }
+
+    if check_fields {
+        for f in &parsed.fields {
+            if f.name == member_name {
+                matches.push(format!("{}:{}", f.name, f.descriptor));
+            }
+        }
+    }
+
+    (!matches.is_empty(), matches)
+}
+
+fn resolve_query(
+    query: LinkageQuery,
+    index: &BTreeMap<String, Vec<ScannedCopy>>,
+    entries_scanned: usize,
+) -> LinkageResolution {
+    let resource_path = format!("{}.class", query.class_name.replace('.', "/"));
+    let Some(copies) = index.get(&resource_path) else {
+        return LinkageResolution {
+            diagnosis: format!(
+                "Class '{}' not found on any of the {} scanned classpath entry/entries.",
+                query.class_name, entries_scanned
+            ),
+            query,
+            class_found: false,
+            occurrences: Vec::new(),
+            winner_entry: None,
+            winner_has_member: None,
+            entries_with_member: Vec::new(),
+            entries_without_member: Vec::new(),
+            
+        };
+    };
+
+    let mut occurrences = Vec::with_capacity(copies.len());
+    let mut entries_with_member = Vec::new();
+    let mut entries_without_member = Vec::new();
+    let mut winner_has_member = None;
+
+    for (idx, copy) in copies.iter().enumerate() {
+        let is_winner = idx == 0;
+        let (has_member, matching_members) = if let Some(ref member_name) = query.member_name {
+            match parse_class_file(&copy.bytes) {
+                Ok(parsed) => {
+                    let (found, matched) = match_member_in_class(
+                        &parsed,
+                        query.kind,
+                        member_name,
+                        query.member_descriptor.as_deref(),
+                    );
+                    if found {
+                        entries_with_member.push(copy.classpath_entry.clone());
+                    } else {
+                        entries_without_member.push(copy.classpath_entry.clone());
+                    }
+                    if is_winner {
+                        winner_has_member = Some(found);
+                    }
+                    (Some(found), matched)
+                }
+                Err(_) => {
+                    entries_without_member.push(copy.classpath_entry.clone());
+                    if is_winner {
+                        winner_has_member = Some(false);
+                    }
+                    (Some(false), Vec::new())
+                }
+            }
+        } else {
+            (None, Vec::new())
+        };
+
+        occurrences.push(ClassOccurrence {
+            classpath_index: copy.classpath_index,
+            classpath_entry: copy.classpath_entry.clone(),
+            is_winner,
+            has_member,
+            matching_members,
+        });
+    }
+
+    let winner_entry = copies.first().map(|c| c.classpath_entry.clone());
+    let member_label = match (&query.member_name, &query.member_descriptor) {
+        (Some(name), Some(desc)) => format!("{name}{desc}"),
+        (Some(name), None) => name.clone(),
+        (None, _) => String::new(),
+    };
+
+    let diagnosis = if query.member_name.is_none() {
+        let locations: Vec<&str> = copies.iter().map(|c| c.classpath_entry.as_str()).collect();
+        format!(
+            "Class '{}' IS present on classpath (winner: '{}'; all locations: [{}]). Check dynamic classloader/context or missing transitive dependencies.",
+            query.class_name,
+            winner_entry.as_deref().unwrap_or(""),
+            locations.join(", ")
+        )
+    } else if winner_has_member == Some(false) && !entries_with_member.is_empty() {
+        format!(
+            "Shadowing conflict: '{}' is loaded from winner '{}' which LACKS '{}', shadowing [{}] which HAS it.",
+            query.class_name,
+            winner_entry.as_deref().unwrap_or(""),
+            member_label,
+            entries_with_member.join(", ")
+        )
+    } else if winner_has_member == Some(true) {
+        format!(
+            "Class '{}' winner '{}' CONTAINS '{}' (check runtime classpath ordering or descriptor).",
+            query.class_name,
+            winner_entry.as_deref().unwrap_or(""),
+            member_label
+        )
+    } else {
+        let locations: Vec<&str> = copies.iter().map(|c| c.classpath_entry.as_str()).collect();
+        format!(
+            "Class '{}' found in [{}], but NONE contain '{}'.",
+            query.class_name,
+            locations.join(", "),
+            member_label
+        )
+    };
+
+    LinkageResolution {
+        query,
+        class_found: true,
+        occurrences,
+        winner_entry,
+        winner_has_member,
+        entries_with_member,
+        entries_without_member,
+        diagnosis,
+    }
+}
+
+/// Audit a JVM classpath for duplicates, ABI drift, and linkage error resolution.
+pub fn audit_classpath(entries: &[PathBuf], queries: &[String]) -> Result<ClasspathAuditReport> {
+    let index = scan_classpath(entries)?;
+    let duplicates = duplicates_from_index(&index);
+
+    let mut resolutions = Vec::new();
+    for raw in queries {
+        let query = parse_linkage_error(raw).unwrap_or_else(|| LinkageQuery {
+            raw: raw.trim().to_string(),
+            kind: LinkageErrorKind::ClassNotFoundException,
+            class_name: normalize_binary_class_name(raw),
+            member_name: None,
+            member_descriptor: None,
+        });
+        resolutions.push(resolve_query(query, &index, entries.len()));
+    }
+
+    Ok(ClasspathAuditReport {
+        entries_scanned: entries.len(),
+        resources_indexed: index.len(),
+        duplicates,
+        resolutions,
+    })
+}
+
+fn collect_jars_in_dir(dir: &Path, out: &mut Vec<PathBuf>) {
+    if !dir.is_dir() {
+        return;
+    }
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut jars = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                if ext.eq_ignore_ascii_case("jar") {
+                    jars.push(path);
+                }
+            }
+        }
+    }
+    jars.sort();
+    out.extend(jars);
+}
+
+fn collect_module_classpath(module_dir: &Path, dirs: &mut Vec<PathBuf>, jars: &mut Vec<PathBuf>) {
+    const CLASS_DIRS: &[&str] = &[
+        "build/classes/java/main",
+        "build/classes/java/test",
+        "build/classes/kotlin/main",
+        "build/classes/kotlin/test",
+        "build/classes/scala/main",
+        "build/classes/scala/test",
+        "build/resources/main",
+        "build/resources/test",
+        "target/classes",
+        "target/test-classes",
+    ];
+    for rel in CLASS_DIRS {
+        let cand = module_dir.join(rel);
+        if cand.is_dir() {
+            dirs.push(cand);
+        }
+    }
+
+    for jar_dir in [
+        "build/libs",
+        "target",
+        "target/dependency",
+        "libs",
+        "lib",
+    ] {
+        collect_jars_in_dir(&module_dir.join(jar_dir), jars);
+    }
+}
+
+/// Discover standard Gradle/Maven compiled classes and JAR directories under `project_dir`.
+pub fn discover_project_classpath(project_dir: &Path) -> Vec<PathBuf> {
+    if !project_dir.is_dir() {
+        return Vec::new();
+    }
+
+    let mut dirs = Vec::new();
+    let mut jars = Vec::new();
+    collect_module_classpath(project_dir, &mut dirs, &mut jars);
+
+    if let Ok(entries) = fs::read_dir(project_dir) {
+        let mut subdirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|name| {
+                            !name.starts_with('.')
+                                && !matches!(name, "build" | "target" | "node_modules" | "libs" | "lib")
+                        })
+                        .unwrap_or(false)
+            })
+            .collect();
+        subdirs.sort();
+        for sub in subdirs {
+            collect_module_classpath(&sub, &mut dirs, &mut jars);
+        }
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for path in dirs.into_iter().chain(jars) {
+        if seen.insert(path.clone()) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::artifact_diff::crc32_ieee;
+    use tempfile::tempdir;
+
+    struct MemberSpec<'a> {
+        access_flags: u16,
+        name: &'a str,
+        descriptor: &'a str,
+    }
+
+    /// Build a valid JVM `.class` binary (major 61 / Java 17) including Long & Double CP entries
+    /// to verify 2-slot constant pool parsing.
+    fn build_minimal_class(
+        this_class: &str,
+        super_class: &str,
+        interfaces: &[&str],
+        fields: &[MemberSpec<'_>],
+        methods: &[MemberSpec<'_>],
+        include_wide_cp_slots: bool,
+    ) -> Vec<u8> {
+        struct CpBuilder {
+            bytes: Vec<u8>,
+            next_idx: u16,
+        }
+        impl CpBuilder {
+            fn add_utf8(&mut self, s: &str) -> u16 {
+                let idx = self.next_idx;
+                self.next_idx += 1;
+                self.bytes.push(1u8); // CONSTANT_Utf8
+                let b = s.as_bytes();
+                self.bytes.extend_from_slice(&(b.len() as u16).to_be_bytes());
+                self.bytes.extend_from_slice(b);
+                idx
+            }
+            fn add_class(&mut self, name: &str) -> u16 {
+                let name_idx = self.add_utf8(name);
+                let idx = self.next_idx;
+                self.next_idx += 1;
+                self.bytes.push(7u8); // CONSTANT_Class
+                self.bytes.extend_from_slice(&name_idx.to_be_bytes());
+                idx
+            }
+        }
+
+        let mut cp = CpBuilder {
+            bytes: Vec::new(),
+            next_idx: 1,
+        };
+
+        if include_wide_cp_slots {
+            // CONSTANT_Long (tag 5) consumes 2 CP indices!
+            cp.bytes.push(5u8);
+            cp.bytes.extend_from_slice(&42i64.to_be_bytes());
+            cp.next_idx += 2;
+            // CONSTANT_Double (tag 6) consumes 2 CP indices!
+            cp.bytes.push(6u8);
+            cp.bytes.extend_from_slice(&3.14f64.to_bits().to_be_bytes());
+            cp.next_idx += 2;
+        }
+
+        let this_cp = cp.add_class(this_class);
+        let super_cp = cp.add_class(super_class);
+
+        let mut iface_cps = Vec::new();
+        for iface in interfaces {
+            iface_cps.push(cp.add_class(iface));
+        }
+
+        let mut field_entries = Vec::new();
+        for f in fields {
+            let n = cp.add_utf8(f.name);
+            let d = cp.add_utf8(f.descriptor);
+            field_entries.push((f.access_flags, n, d));
+        }
+
+        let mut method_entries = Vec::new();
+        for m in methods {
+            let n = cp.add_utf8(m.name);
+            let d = cp.add_utf8(m.descriptor);
+            method_entries.push((m.access_flags, n, d));
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&CLASSFILE_MAGIC.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes()); // minor
+        out.extend_from_slice(&61u16.to_be_bytes()); // major (Java 17)
+        out.extend_from_slice(&cp.next_idx.to_be_bytes()); // constant_pool_count
+        out.extend_from_slice(&cp.bytes);
+
+        out.extend_from_slice(&0x0021u16.to_be_bytes()); // ACC_PUBLIC | ACC_SUPER
+        out.extend_from_slice(&this_cp.to_be_bytes());
+        out.extend_from_slice(&super_cp.to_be_bytes());
+
+        out.extend_from_slice(&(iface_cps.len() as u16).to_be_bytes());
+        for ic in iface_cps {
+            out.extend_from_slice(&ic.to_be_bytes());
+        }
+
+        out.extend_from_slice(&(field_entries.len() as u16).to_be_bytes());
+        for (flags, n, d) in field_entries {
+            out.extend_from_slice(&flags.to_be_bytes());
+            out.extend_from_slice(&n.to_be_bytes());
+            out.extend_from_slice(&d.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes()); // attributes_count
+        }
+
+        out.extend_from_slice(&(method_entries.len() as u16).to_be_bytes());
+        for (flags, n, d) in method_entries {
+            out.extend_from_slice(&flags.to_be_bytes());
+            out.extend_from_slice(&n.to_be_bytes());
+            out.extend_from_slice(&d.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes()); // attributes_count
+        }
+
+        out.extend_from_slice(&0u16.to_be_bytes()); // class attributes_count
+        out
+    }
+
+    fn build_stored_jar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data) in entries {
+            let crc = crc32_ieee(data);
+            let lfh_off = out.len() as u32;
+            let nb = name.as_bytes();
+
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // stored
+            out.extend_from_slice(&0x0800u16.to_le_bytes());
+            out.extend_from_slice(&0x5821u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(nb);
+            out.extend_from_slice(data);
+
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&0x031Eu16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0x0800u16.to_le_bytes());
+            cd.extend_from_slice(&0x5821u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&lfh_off.to_le_bytes());
+            cd.extend_from_slice(nb);
+        }
+        let cd_off = out.len() as u32;
+        let cd_sz = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_sz.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn parses_class_file_with_long_and_double_two_slot_cp_entries() {
+        let bytes = build_minimal_class(
+            "com/example/Widget",
+            "java/lang/Object",
+            &["java/io/Serializable"],
+            &[MemberSpec {
+                access_flags: 0x0019, // public static final
+                name: "VERSION",
+                descriptor: "I",
+            }],
+            &[
+                MemberSpec {
+                    access_flags: 0x0001,
+                    name: "<init>",
+                    descriptor: "()V",
+                },
+                MemberSpec {
+                    access_flags: 0x0001,
+                    name: "render",
+                    descriptor: "(Ljava/lang/String;)I",
+                },
+            ],
+            true,
+        );
+        let parsed = parse_class_file(&bytes).unwrap();
+        assert_eq!(parsed.major_version, 61);
+        assert_eq!(parsed.this_class, "com/example/Widget");
+        assert_eq!(parsed.super_class.as_deref(), Some("java/lang/Object"));
+        assert_eq!(parsed.interfaces, vec!["java/io/Serializable"]);
+        assert_eq!(parsed.fields.len(), 1);
+        assert_eq!(parsed.fields[0].name, "VERSION");
+        assert_eq!(parsed.fields[0].descriptor, "I");
+        assert_eq!(parsed.methods.len(), 2);
+        assert_eq!(parsed.methods[1].name, "render");
+        assert_eq!(parsed.methods[1].descriptor, "(Ljava/lang/String;)I");
+    }
+
+    #[test]
+    fn parses_all_linkage_error_formats() {
+        let q1 = parse_linkage_error(
+            "java.lang.NoSuchMethodError: com.example.Service.run(Ljava/lang/String;)V",
+        )
+        .unwrap();
+        assert_eq!(q1.kind, LinkageErrorKind::NoSuchMethodError);
+        assert_eq!(q1.class_name, "com.example.Service");
+        assert_eq!(q1.member_name.as_deref(), Some("run"));
+        assert_eq!(
+            q1.member_descriptor.as_deref(),
+            Some("(Ljava/lang/String;)V")
+        );
+
+        let q2 = parse_linkage_error(
+            "Exception in thread \"main\" java.lang.NoSuchMethodError: 'void com.example.Service.run(java.lang.String, int)'",
+        )
+        .unwrap();
+        assert_eq!(q2.kind, LinkageErrorKind::NoSuchMethodError);
+        assert_eq!(q2.class_name, "com.example.Service");
+        assert_eq!(q2.member_name.as_deref(), Some("run"));
+        assert_eq!(
+            q2.member_descriptor.as_deref(),
+            Some("(Ljava/lang/String;I)V")
+        );
+
+        let q3 = parse_linkage_error("java.lang.NoSuchFieldError: com.example.Service.FLAG")
+            .unwrap();
+        assert_eq!(q3.kind, LinkageErrorKind::NoSuchFieldError);
+        assert_eq!(q3.class_name, "com.example.Service");
+        assert_eq!(q3.member_name.as_deref(), Some("FLAG"));
+
+        let q4 = parse_linkage_error(
+            "java.lang.NoSuchFieldError: Class com.example.Service does not have member field 'int FLAG'",
+        )
+        .unwrap();
+        assert_eq!(q4.kind, LinkageErrorKind::NoSuchFieldError);
+        assert_eq!(q4.class_name, "com.example.Service");
+        assert_eq!(q4.member_name.as_deref(), Some("FLAG"));
+
+        let q5 = parse_linkage_error("java.lang.ClassNotFoundException: com.example.Missing")
+            .unwrap();
+        assert_eq!(q5.kind, LinkageErrorKind::ClassNotFoundException);
+        assert_eq!(q5.class_name, "com.example.Missing");
+
+        let q6 = parse_linkage_error("java.lang.NoClassDefFoundError: com/example/Missing")
+            .unwrap();
+        assert_eq!(q6.kind, LinkageErrorKind::NoClassDefFoundError);
+        assert_eq!(q6.class_name, "com.example.Missing");
+
+        let q7 = parse_linkage_error("com.example.Service#run").unwrap();
+        assert_eq!(q7.kind, LinkageErrorKind::MemberLookup);
+        assert_eq!(q7.class_name, "com.example.Service");
+        assert_eq!(q7.member_name.as_deref(), Some("run"));
+    }
+
+    #[test]
+    fn detects_duplicates_abi_diff_and_resolves_linkage_errors_across_jars() {
+        let dir = tempdir().unwrap();
+
+        // Older v1 JAR (winner on classpath, lacks newMethod and NEW_FIELD)
+        let cls_v1 = build_minimal_class(
+            "com/acme/Api",
+            "java/lang/Object",
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0019,
+                name: "OLD_FIELD",
+                descriptor: "I",
+            }],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "oldMethod",
+                descriptor: "()V",
+            }],
+            true,
+        );
+
+        // Newer v2 JAR (shadowed on classpath, has newMethod and NEW_FIELD)
+        let cls_v2 = build_minimal_class(
+            "com/acme/Api",
+            "java/lang/Object",
+            &[],
+            &[
+                MemberSpec {
+                    access_flags: 0x0019,
+                    name: "OLD_FIELD",
+                    descriptor: "I",
+                },
+                MemberSpec {
+                    access_flags: 0x0019,
+                    name: "NEW_FIELD",
+                    descriptor: "Ljava/lang/String;",
+                },
+            ],
+            &[
+                MemberSpec {
+                    access_flags: 0x0001,
+                    name: "oldMethod",
+                    descriptor: "()V",
+                },
+                MemberSpec {
+                    access_flags: 0x0001,
+                    name: "newMethod",
+                    descriptor: "(I)Ljava/lang/String;",
+                },
+            ],
+            false,
+        );
+
+        let jar_v1 = dir.path().join("api-1.0.jar");
+        let jar_v2 = dir.path().join("api-2.0.jar");
+        fs::write(
+            &jar_v1,
+            build_stored_jar(&[
+                ("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\n"),
+                ("com/acme/Api.class", &cls_v1),
+                ("config.properties", b"mode=v1\n"),
+            ]),
+        )
+        .unwrap();
+        fs::write(
+            &jar_v2,
+            build_stored_jar(&[
+                ("META-INF/MANIFEST.MF", b"Manifest-Version: 2.0\n"),
+                ("com/acme/Api.class", &cls_v2),
+                ("config.properties", b"mode=v2\n"),
+            ]),
+        )
+        .unwrap();
+
+        let entries = vec![jar_v1.clone(), jar_v2.clone()];
+        let dups = detect_classpath_duplicates(&entries).unwrap();
+        // META-INF/MANIFEST.MF must be excluded!
+        assert_eq!(dups.len(), 2);
+        assert_eq!(dups[0].resource_path, "com/acme/Api.class");
+        assert!(dups[0].is_class);
+        assert!(dups[0].bytes_differ);
+        assert_eq!(dups[0].winner.classpath_entry, jar_v1.to_string_lossy());
+        assert_eq!(dups[0].shadowed.len(), 1);
+        assert_eq!(dups[0].shadowed[0].classpath_entry, jar_v2.to_string_lossy());
+
+        let abi = dups[0].abi_diff.as_ref().expect("expected ABI diff");
+        assert_eq!(abi.diffs[0].missing_methods, vec!["newMethod(I)Ljava/lang/String;"]);
+        assert_eq!(
+            abi.diffs[0].missing_fields,
+            vec!["NEW_FIELD:Ljava/lang/String;"]
+        );
+
+        assert_eq!(dups[1].resource_path, "config.properties");
+        assert!(!dups[1].is_class);
+        assert!(dups[1].bytes_differ);
+
+        let queries = vec![
+            "java.lang.NoSuchMethodError: 'java.lang.String com.acme.Api.newMethod(int)'".to_string(),
+            "java.lang.NoSuchFieldError: com.acme.Api.NEW_FIELD".to_string(),
+            "java.lang.ClassNotFoundException: com.acme.DoesNotExist".to_string(),
+            "com.acme.Api#oldMethod".to_string(),
+        ];
+        let report = audit_classpath(&entries, &queries).unwrap();
+        assert_eq!(report.resolutions.len(), 4);
+
+        // NoSuchMethodError resolution pinpoints jar_v1 lacks it while jar_v2 has it
+        let r_method = &report.resolutions[0];
+        assert!(r_method.class_found);
+        assert_eq!(r_method.winner_has_member, Some(false));
+        assert_eq!(r_method.entries_with_member, vec![jar_v2.to_string_lossy()]);
+        assert_eq!(r_method.entries_without_member, vec![jar_v1.to_string_lossy()]);
+        assert!(r_method.diagnosis.contains("Shadowing conflict"));
+
+        // NoSuchFieldError resolution pinpoints jar_v1 lacks it while jar_v2 has it
+        let r_field = &report.resolutions[1];
+        assert!(r_field.class_found);
+        assert_eq!(r_field.winner_has_member, Some(false));
+        assert_eq!(r_field.entries_with_member, vec![jar_v2.to_string_lossy()]);
+
+        // ClassNotFoundException reports class missing everywhere
+        let r_cnf = &report.resolutions[2];
+        assert!(!r_cnf.class_found);
+        assert!(r_cnf.occurrences.is_empty());
+
+        // MemberLookup finds oldMethod in both JARs
+        let r_lookup = &report.resolutions[3];
+        assert_eq!(r_lookup.winner_has_member, Some(true));
+        assert_eq!(r_lookup.entries_with_member.len(), 2);
+    }
+
+    #[test]
+    fn discovers_gradle_and_maven_project_classpath() {
+        let dir = tempdir().unwrap();
+        let gradle_classes = dir.path().join("build/classes/java/main");
+        let gradle_libs = dir.path().join("build/libs");
+        let sub_classes = dir.path().join("submod/target/classes");
+        fs::create_dir_all(&gradle_classes).unwrap();
+        fs::create_dir_all(&gradle_libs).unwrap();
+        fs::create_dir_all(&sub_classes).unwrap();
+        let lib_jar = gradle_libs.join("app.jar");
+        fs::write(&lib_jar, b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0").unwrap();
+
+        let discovered = discover_project_classpath(dir.path());
+        assert!(discovered.contains(&gradle_classes));
+        assert!(discovered.contains(&sub_classes));
+        assert!(discovered.contains(&lib_jar));
+    }
+
+    #[test]
+    fn scans_directories_and_resolves_no_class_def_found_error() {
+        let dir = tempdir().unwrap();
+        let classes_dir = dir.path().join("classes");
+        fs::create_dir_all(classes_dir.join("com/acme")).unwrap();
+        let cls_dir_bytes = build_minimal_class(
+            "com/acme/Helper",
+            "java/lang/Object",
+            &[],
+            &[],
+            &[MemberSpec {
+                access_flags: 0x0001,
+                name: "help",
+                descriptor: "()V",
+            }],
+            false,
+        );
+        fs::write(classes_dir.join("com/acme/Helper.class"), &cls_dir_bytes).unwrap();
+
+        let jar_bytes = build_stored_jar(&[("com/acme/Helper.class", &cls_dir_bytes)]);
+        let helper_jar = dir.path().join("helper.jar");
+        fs::write(&helper_jar, jar_bytes).unwrap();
+
+        let entries = vec![classes_dir.clone(), helper_jar.clone()];
+        let report = audit_classpath(
+            &entries,
+            &["java.lang.NoClassDefFoundError: com/acme/Helper".to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(report.duplicates.len(), 1);
+        assert_eq!(report.duplicates[0].resource_path, "com/acme/Helper.class");
+        assert!(!report.duplicates[0].bytes_differ);
+        assert!(report.duplicates[0].abi_diff.is_none());
+
+        assert_eq!(report.resolutions.len(), 1);
+        assert!(report.resolutions[0].class_found);
+        assert_eq!(report.resolutions[0].occurrences.len(), 2);
+        assert_eq!(
+            report.resolutions[0].winner_entry.as_deref(),
+            Some(classes_dir.to_string_lossy().as_ref())
+        );
+    }
+}

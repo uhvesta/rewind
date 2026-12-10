@@ -33,8 +33,37 @@ public final class RewindAgent {
             PosixFilePermissions.fromString("rwx------");
     private static final Set<PosixFilePermission> FILE_PERMS =
             PosixFilePermissions.fromString("rw-------");
+    private static volatile String cachedFingerprint;
 
     private RewindAgent() {}
+
+    public static String getAgentFingerprint() {
+        String cached = cachedFingerprint;
+        if (cached != null) {
+            return cached;
+        }
+        String fp = computeAgentFingerprint();
+        cachedFingerprint = fp;
+        return fp;
+    }
+
+    private static String computeAgentFingerprint() {
+        try {
+            java.security.CodeSource cs = RewindAgent.class.getProtectionDomain().getCodeSource();
+            if (cs != null && cs.getLocation() != null) {
+                URI location = cs.getLocation().toURI();
+                if ("file".equalsIgnoreCase(location.getScheme())) {
+                    File agentFile = new File(location);
+                    if (agentFile.isFile()) {
+                        return sha256Hex(agentFile.toPath());
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // Fall back cleanly when running unpacked or from a non-file code source.
+        }
+        return "dev-v1";
+    }
 
     public static void premain(String agentArgs, Instrumentation inst) {
         try {

@@ -1,0 +1,1074 @@
+package dev.rewind.gradle
+
+import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.ListProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.Internal
+import org.gradle.api.tasks.Optional
+import org.gradle.api.tasks.OutputFile
+import org.gradle.api.tasks.TaskAction
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.nio.file.FileVisitResult
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.security.MessageDigest
+
+/**
+ * Executes target build tasks across a 6-cell state matrix covering:
+ * 1) clean vs incremental, 2) build cache off vs store vs hit,
+ * 3) no-daemon vs daemon, 4) configuration cache off vs store vs reuse.
+ */
+abstract class RewindStateMatrixTask : DefaultTask() {
+    @get:Input
+    @get:Optional
+    abstract val buildTasks: Property<String>
+
+    @get:Input
+    abstract val defaultAssembleAvailable: Property<Boolean>
+
+    @get:Input
+    abstract val defaultClassesAvailable: Property<Boolean>
+
+    @get:Input
+    abstract val cleanTaskAvailable: Property<Boolean>
+
+    @get:Input
+    @get:Optional
+    abstract val outputFiles: Property<String>
+
+    @get:Input
+    abstract val failOnViolation: Property<Boolean>
+
+    @get:Input
+    @get:Optional
+    abstract val maxWorkers: Property<Int>
+
+    @get:Input
+    @get:Optional
+    abstract val workerSeed: Property<Long>
+
+    @get:Internal
+    abstract val initScripts: ListProperty<String>
+
+    @get:Internal
+    abstract val pluginJarProp: Property<String>
+
+    @get:Internal
+    abstract val gradleHomeDir: DirectoryProperty
+
+    @get:Internal
+    abstract val projectRootDir: DirectoryProperty
+
+    @get:OutputFile
+    abstract val reportJson: RegularFileProperty
+
+    private data class MatrixCellSpec(
+        val cellId: String,
+        val clean: Boolean,
+        val buildCache: Boolean,
+        val daemon: Boolean,
+        val configurationCache: Boolean,
+        val clearConfigurationCache: Boolean
+    )
+
+    private data class MatrixCellResult(
+        val spec: MatrixCellSpec,
+        val passed: Boolean,
+        val exitCode: Int,
+        val durationMs: Long,
+        val outputsSignatureSha256: String,
+        val outputFilesMap: Map<String, String>,
+        val ccOutcome: String,
+        val cacheHitTasks: List<String>,
+        val errorSummary: String?
+    )
+
+    private data class MatrixOutputVariant(
+        val variantIndex: Int,
+        val cells: MutableList<String>,
+        val outputsSignatureSha256: String,
+        val files: Map<String, String>
+    )
+
+    private data class AxisFlip(
+        val axis: String,
+        val baselineCell: String,
+        val comparedCell: String,
+        val passFailFlipped: Boolean,
+        val outputHashFlipped: Boolean,
+        val differingArtifacts: List<String>
+    )
+
+    @TaskAction
+    fun runStateMatrix() {
+        val parsedTasks = RewindCheckBuildTask.parseBuildTasks(buildTasks.orNull)
+        val tasks = when {
+            parsedTasks.isNotEmpty() -> parsedTasks
+            defaultAssembleAvailable.getOrElse(false) -> listOf("assemble")
+            defaultClassesAvailable.getOrElse(false) -> listOf("classes")
+            else -> throw GradleException(
+                "rewindStateMatrix requires -Prewind.buildTasks=<task1,task2,...> " +
+                    "(no 'assemble' or 'classes' task found)."
+            )
+        }
+
+        val rootDir = projectRootDir.get().asFile
+        val reportFile = reportJson.get().asFile
+        val gradleCmd = RewindTaskSupport.resolveGradleCommand(rootDir, gradleHomeDir.orNull?.asFile)
+        val explicitPatterns = RewindCheckBuildTask.parseBuildTasks(outputFiles.orNull)
+        val hasCleanTask = cleanTaskAvailable.getOrElse(true)
+        val ws = workerSeed.orNull
+
+        val tempWorkDir = Files.createTempDirectory("rewind-state-matrix-").toFile()
+        try {
+            val localCacheDir = File(tempWorkDir, "local-build-cache").apply { mkdirs() }
+            val cacheInitScript = File(tempWorkDir, "rewind-matrix-cache.init.gradle")
+            val escapedCachePath = localCacheDir.absolutePath
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+            cacheInitScript.writeText(
+                """
+                gradle.settingsEvaluated { settings ->
+                    settings.buildCache {
+                        local {
+                            enabled = true
+                            directory = new File("$escapedCachePath")
+                        }
+                    }
+                }
+                """.trimIndent() + "\n"
+            )
+
+            val cellSpecs = listOf(
+                MatrixCellSpec(
+                    cellId = "clean_nocache_nodaemon_nocc",
+                    clean = true,
+                    buildCache = false,
+                    daemon = false,
+                    configurationCache = false,
+                    clearConfigurationCache = false
+                ),
+                MatrixCellSpec(
+                    cellId = "incremental_nocache_nodaemon_nocc",
+                    clean = false,
+                    buildCache = false,
+                    daemon = false,
+                    configurationCache = false,
+                    clearConfigurationCache = false
+                ),
+                MatrixCellSpec(
+                    cellId = "clean_cache_store_daemon_nocc",
+                    clean = true,
+                    buildCache = true,
+                    daemon = true,
+                    configurationCache = false,
+                    clearConfigurationCache = false
+                ),
+                MatrixCellSpec(
+                    cellId = "clean_cache_hit_daemon_nocc",
+                    clean = true,
+                    buildCache = true,
+                    daemon = true,
+                    configurationCache = false,
+                    clearConfigurationCache = false
+                ),
+                MatrixCellSpec(
+                    cellId = "clean_nocache_daemon_cc_store",
+                    clean = true,
+                    buildCache = false,
+                    daemon = true,
+                    configurationCache = true,
+                    clearConfigurationCache = true
+                ),
+                MatrixCellSpec(
+                    cellId = "clean_nocache_daemon_cc_reuse",
+                    clean = true,
+                    buildCache = false,
+                    daemon = true,
+                    configurationCache = true,
+                    clearConfigurationCache = false
+                )
+            )
+
+            val allInitScripts = initScripts.getOrElse(emptyList()) + listOf(cacheInitScript.absolutePath)
+            val cellResults = mutableListOf<MatrixCellResult>()
+
+            for (spec in cellSpecs) {
+                if (spec.clearConfigurationCache) {
+                    File(rootDir, ".gradle/configuration-cache").deleteRecursively()
+                }
+                if (spec.clean && !hasCleanTask) {
+                    RewindMatrixAndCleanupSupport.deleteBuildDirectories(rootDir)
+                }
+
+                val cellTasks = if (spec.clean && hasCleanTask) {
+                    listOf("clean") + tasks
+                } else {
+                    tasks
+                }
+
+                val cmd = RewindTaskSupport.buildChildGradleBaseCommand(
+                    gradleCmd = gradleCmd,
+                    tasks = cellTasks,
+                    initScripts = allInitScripts,
+                    pluginJar = pluginJarProp.orNull,
+                    noDaemon = !spec.daemon,
+                    maxWorkers = maxWorkers.orNull,
+                    workerSeed = ws
+                ) + listOf(
+                    if (spec.buildCache) "--build-cache" else "--no-build-cache",
+                    if (spec.daemon) "--daemon" else "--no-daemon",
+                    if (spec.configurationCache) "--configuration-cache" else "--no-configuration-cache",
+                    "-Prewind.preserveCache=true",
+                    "-Prewind.autoSeed=false",
+                    "--console=plain"
+                )
+
+                val startNs = System.nanoTime()
+                val proc = ProcessBuilder(cmd)
+                    .directory(rootDir)
+                    .redirectErrorStream(true)
+                    .start()
+                val output = proc.inputStream.bufferedReader().readText()
+                val exitCode = proc.waitFor()
+                val durationMs = (System.nanoTime() - startNs) / 1_000_000L
+                val passed = exitCode == 0
+                val errorSummary = if (passed) null else RewindTaskSupport.extractFailureLine(output)
+
+                val filesMap = RewindMatrixAndCleanupSupport.hashBuildOutputs(rootDir, explicitPatterns)
+                val sigSha = RewindMatrixAndCleanupSupport.signatureSha256(filesMap)
+                val ccOutcome = parseCcOutcome(spec.configurationCache, output)
+                val cacheHits = parseCacheHitTasks(output)
+
+                cellResults.add(
+                    MatrixCellResult(
+                        spec = spec,
+                        passed = passed,
+                        exitCode = exitCode,
+                        durationMs = durationMs,
+                        outputsSignatureSha256 = sigSha,
+                        outputFilesMap = filesMap,
+                        ccOutcome = ccOutcome,
+                        cacheHitTasks = cacheHits,
+                        errorSummary = errorSummary
+                    )
+                )
+                logger.lifecycle(
+                    "[rewind] rewindStateMatrix cell=${spec.cellId} -> ${if (passed) "PASS" else "FAIL"} " +
+                        "(files=${filesMap.size}, cc=$ccOutcome, cacheHits=${cacheHits.size})"
+                )
+            }
+
+            val variantsBySig = LinkedHashMap<String, MatrixOutputVariant>()
+            for (r in cellResults) {
+                val existing = variantsBySig[r.outputsSignatureSha256]
+                if (existing != null) {
+                    existing.cells.add(r.spec.cellId)
+                } else {
+                    variantsBySig[r.outputsSignatureSha256] = MatrixOutputVariant(
+                        variantIndex = variantsBySig.size,
+                        cells = mutableListOf(r.spec.cellId),
+                        outputsSignatureSha256 = r.outputsSignatureSha256,
+                        files = r.outputFilesMap
+                    )
+                }
+            }
+            val outputVariants = variantsBySig.values.toList()
+
+            val byId = cellResults.associateBy { it.spec.cellId }
+            val axisFlips = listOf(
+                computeAxisFlip(
+                    axis = "clean_vs_incremental",
+                    baseline = byId.getValue("clean_nocache_nodaemon_nocc"),
+                    compared = byId.getValue("incremental_nocache_nodaemon_nocc")
+                ),
+                computeAxisFlip(
+                    axis = "build_cache",
+                    baseline = byId.getValue("clean_cache_store_daemon_nocc"),
+                    compared = byId.getValue("clean_cache_hit_daemon_nocc")
+                ),
+                computeAxisFlip(
+                    axis = "daemon",
+                    baseline = byId.getValue("clean_nocache_nodaemon_nocc"),
+                    compared = byId.getValue("clean_cache_store_daemon_nocc")
+                ),
+                computeConfigCacheAxisFlip(
+                    noCcCell = byId.getValue("clean_cache_store_daemon_nocc"),
+                    ccStoreCell = byId.getValue("clean_nocache_daemon_cc_store"),
+                    ccReuseCell = byId.getValue("clean_nocache_daemon_cc_reuse")
+                )
+            )
+
+            val anyCellFailed = cellResults.any { !it.passed }
+            val status = when {
+                anyCellFailed -> "failed"
+                outputVariants.size > 1 -> "state_matrix_drift"
+                else -> "clean"
+            }
+
+            reportFile.parentFile.mkdirs()
+            reportFile.writeText(
+                RewindJson.write(
+                    linkedMapOf(
+                        "schemaVersion" to "rewind-state-matrix/v1",
+                        "status" to status,
+                        "buildTasks" to tasks,
+                        "anyCellFailed" to anyCellFailed,
+                        "outputVariantCount" to outputVariants.size,
+                        "cells" to cellResults.map { r ->
+                            linkedMapOf(
+                                "cellId" to r.spec.cellId,
+                                "clean" to r.spec.clean,
+                                "buildCache" to r.spec.buildCache,
+                                "daemon" to r.spec.daemon,
+                                "configurationCache" to r.spec.configurationCache,
+                                "passed" to r.passed,
+                                "exitCode" to r.exitCode,
+                                "durationMs" to r.durationMs,
+                                "outputsSignatureSha256" to r.outputsSignatureSha256,
+                                "outputFileCount" to r.outputFilesMap.size,
+                                "ccOutcome" to r.ccOutcome,
+                                "cacheHitTasks" to r.cacheHitTasks,
+                                "errorSummary" to r.errorSummary
+                            )
+                        },
+                        "outputVariants" to outputVariants.map { v ->
+                            linkedMapOf(
+                                "variantIndex" to v.variantIndex,
+                                "cells" to v.cells,
+                                "outputsSignatureSha256" to v.outputsSignatureSha256,
+                                "fileCount" to v.files.size,
+                                "files" to v.files
+                            )
+                        },
+                        "axisFlips" to axisFlips.map { f ->
+                            linkedMapOf(
+                                "axis" to f.axis,
+                                "baselineCell" to f.baselineCell,
+                                "comparedCell" to f.comparedCell,
+                                "passFailFlipped" to f.passFailFlipped,
+                                "outputHashFlipped" to f.outputHashFlipped,
+                                "differingArtifacts" to f.differingArtifacts
+                            )
+                        }
+                    )
+                )
+            )
+
+            logger.lifecycle(
+                "[rewind] rewindStateMatrix summary: status=$status, cells=${cellResults.size}, " +
+                    "failedCells=${cellResults.count { !it.passed }}, outputVariants=${outputVariants.size}"
+            )
+            logger.lifecycle("[rewind] State matrix report: file://${reportFile.absolutePath}")
+
+            if (failOnViolation.getOrElse(true) && (anyCellFailed || outputVariants.size > 1)) {
+                throw GradleException(
+                    "rewindStateMatrix detected build inconsistency (status=$status, " +
+                        "failedCells=${cellResults.count { !it.passed }}, outputVariants=${outputVariants.size}). " +
+                        "Report: file://${reportFile.absolutePath}"
+                )
+            }
+        } finally {
+            tempWorkDir.deleteRecursively()
+        }
+    }
+
+    private fun computeAxisFlip(
+        axis: String,
+        baseline: MatrixCellResult,
+        compared: MatrixCellResult
+    ): AxisFlip {
+        val diffArtifacts = diffFileMaps(baseline.outputFilesMap, compared.outputFilesMap)
+        return AxisFlip(
+            axis = axis,
+            baselineCell = baseline.spec.cellId,
+            comparedCell = compared.spec.cellId,
+            passFailFlipped = baseline.passed != compared.passed,
+            outputHashFlipped = baseline.outputsSignatureSha256 != compared.outputsSignatureSha256,
+            differingArtifacts = diffArtifacts
+        )
+    }
+
+    private fun computeConfigCacheAxisFlip(
+        noCcCell: MatrixCellResult,
+        ccStoreCell: MatrixCellResult,
+        ccReuseCell: MatrixCellResult
+    ): AxisFlip {
+        val storeVsReuse = computeAxisFlip("configuration_cache", ccStoreCell, ccReuseCell)
+        if (storeVsReuse.passFailFlipped || storeVsReuse.outputHashFlipped) {
+            return storeVsReuse
+        }
+        val noCcVsStore = computeAxisFlip("configuration_cache", noCcCell, ccStoreCell)
+        if (noCcVsStore.passFailFlipped || noCcVsStore.outputHashFlipped) {
+            return noCcVsStore
+        }
+        return storeVsReuse
+    }
+
+    private fun diffFileMaps(a: Map<String, String>, b: Map<String, String>): List<String> {
+        return (a.keys + b.keys)
+            .toSortedSet()
+            .filter { k -> a[k] != b[k] }
+    }
+
+    private fun parseCcOutcome(ccEnabled: Boolean, output: String): String {
+        if (!ccEnabled) return "disabled"
+        return when {
+            output.contains("Configuration cache entry reused.") -> "reused"
+            output.contains("Configuration cache entry stored.") -> "stored"
+            output.contains("Configuration cache problems found") -> "problems"
+            output.contains("Configuration cache entry discarded") -> "discarded"
+            output.contains("Calculating task graph as no cached configuration is available") -> "miss"
+            else -> "unknown"
+        }
+    }
+
+    private fun parseCacheHitTasks(output: String): List<String> {
+        val hits = sortedSetOf<String>()
+        for (line in output.lines()) {
+            val trimmed = line.trim()
+            if (trimmed.startsWith("> Task ") && trimmed.endsWith(" FROM-CACHE")) {
+                val taskPath = trimmed
+                    .removePrefix("> Task ")
+                    .removeSuffix(" FROM-CACHE")
+                    .trim()
+                if (taskPath.isNotEmpty()) {
+                    hits.add(taskPath)
+                }
+            }
+        }
+        return hits.toList()
+    }
+}
+
+/**
+ * Checks whether deleting or renaming declared task inputs causes stale leftover files in
+ * incremental `build/` outputs compared to a fresh clean build (`rewindCheckIncrementalCleanup`).
+ */
+abstract class RewindCheckIncrementalCleanupTask : DefaultTask() {
+    @get:Input
+    @get:Optional
+    abstract val buildTasks: Property<String>
+
+    @get:Input
+    abstract val defaultAssembleAvailable: Property<Boolean>
+
+    @get:Input
+    abstract val defaultClassesAvailable: Property<Boolean>
+
+    @get:Input
+    abstract val cleanTaskAvailable: Property<Boolean>
+
+    @get:Input
+    @get:Optional
+    abstract val inputFile: Property<String>
+
+    @get:Input
+    abstract val mutation: Property<String>
+
+    @get:Input
+    abstract val maxInputs: Property<Int>
+
+    @get:Input
+    abstract val failOnViolation: Property<Boolean>
+
+    @get:Input
+    @get:Optional
+    abstract val noDaemon: Property<Boolean>
+
+    @get:Input
+    @get:Optional
+    abstract val maxWorkers: Property<Int>
+
+    @get:Input
+    @get:Optional
+    abstract val workerSeed: Property<Long>
+
+    @get:Internal
+    abstract val initScripts: ListProperty<String>
+
+    @get:Internal
+    abstract val pluginJarProp: Property<String>
+
+    @get:Internal
+    abstract val gradleHomeDir: DirectoryProperty
+
+    @get:Internal
+    abstract val projectRootDir: DirectoryProperty
+
+    @get:OutputFile
+    abstract val reportJson: RegularFileProperty
+
+    private data class TestedInputRecord(
+        val inputPath: String,
+        val incPassed: Boolean,
+        val incExitCode: Int,
+        val cleanPassed: Boolean,
+        val cleanExitCode: Int,
+        val findingCount: Int,
+        val incErrorSummary: String?,
+        val cleanErrorSummary: String?
+    )
+
+    private data class CleanupFinding(
+        val kind: String = "missing_incremental_cleanup",
+        val mutatedInput: String,
+        val mutation: String,
+        val artifactPath: String,
+        val staleInIncremental: Boolean,
+        val missingInIncremental: Boolean,
+        val cleanSha256: String?,
+        val incrementalSha256: String?,
+        val summaryKinds: List<String>,
+        val detail: String,
+        val remediation: String
+    )
+
+    @TaskAction
+    fun runCheckIncrementalCleanup() {
+        val parsedTasks = RewindCheckBuildTask.parseBuildTasks(buildTasks.orNull)
+        val tasks = when {
+            parsedTasks.isNotEmpty() -> parsedTasks
+            defaultAssembleAvailable.getOrElse(false) -> listOf("assemble")
+            defaultClassesAvailable.getOrElse(false) -> listOf("classes")
+            else -> throw GradleException(
+                "rewindCheckIncrementalCleanup requires -Prewind.buildTasks=<task1,task2,...> " +
+                    "(no 'assemble' or 'classes' task found)."
+            )
+        }
+
+        val effectiveMutation = mutation.getOrElse("delete").trim().lowercase()
+        if (effectiveMutation != "delete" && effectiveMutation != "rename") {
+            throw GradleException(
+                "rewind.mutation must be 'delete' or 'rename', got '$effectiveMutation'"
+            )
+        }
+        val effectiveMaxInputs = maxInputs.getOrElse(3).coerceAtLeast(1)
+        val rootDir = projectRootDir.get().asFile
+        val reportFile = reportJson.get().asFile
+        val gradleCmd = RewindTaskSupport.resolveGradleCommand(rootDir, gradleHomeDir.orNull?.asFile)
+
+        val tempWorkDir = Files.createTempDirectory("rewind-inc-cleanup-").toFile()
+        try {
+            val captureDir = File(tempWorkDir, "baseline-capture")
+            val sourceCopyDir = File(tempWorkDir, "clean-source")
+            RewindMatrixAndCleanupSupport.copyWorkspace(
+                srcDir = rootDir,
+                destDir = sourceCopyDir,
+                excludeBuildAndGradle = true
+            )
+
+            val explicitInputRaw = inputFile.orNull?.trim()?.takeIf { it.isNotEmpty() }
+            val manifest = if (explicitInputRaw == null) {
+                val probeDir = File(tempWorkDir, "probe-manifest")
+                RewindMatrixAndCleanupSupport.copyWorkspace(
+                    srcDir = sourceCopyDir,
+                    destDir = probeDir,
+                    excludeBuildAndGradle = true
+                )
+                val probeRes = runBuild(
+                    gradleCmd = gradleCmd,
+                    workDir = probeDir,
+                    tasks = tasks,
+                    extraArgs = listOf("-Prewind.auditCaptureDir=${captureDir.absolutePath}")
+                )
+                if (!probeRes.first) {
+                    val errLine = probeRes.third ?: "exitCode=${probeRes.second}"
+                    writeReport(
+                        reportFile = reportFile,
+                        status = "baseline_failed",
+                        tasks = tasks,
+                        mutation = effectiveMutation,
+                        testedInputs = emptyList(),
+                        findings = emptyList()
+                    )
+                    throw GradleException(
+                        "rewindCheckIncrementalCleanup baseline build failed ($errLine). " +
+                            "Report: file://${reportFile.absolutePath}"
+                    )
+                }
+                val manifestFile = File(captureDir, "task-io-manifest.json")
+                if (manifestFile.isFile) {
+                    runCatching {
+                        val obj = RewindJson.asObject(RewindJson.parse(manifestFile.readText()))
+                        RewindHermeticityAuditor.deserializeTaskManifest(RewindJson.asArray(obj["tasks"]))
+                    }.getOrDefault(emptyList())
+                } else {
+                    emptyList()
+                }
+            } else {
+                emptyList()
+            }
+
+            val candidates = selectCandidateInputs(
+                rootDir = rootDir,
+                baselineDir = sourceCopyDir,
+                explicitInput = explicitInputRaw,
+                manifest = manifest,
+                maxInputs = effectiveMaxInputs
+            )
+
+            val testedInputs = mutableListOf<TestedInputRecord>()
+            val findings = mutableListOf<CleanupFinding>()
+
+            candidates.forEachIndexed { idx, relInput ->
+                val incDir = File(tempWorkDir, "inc-$idx")
+                val cleanDir = File(tempWorkDir, "clean-$idx")
+                RewindMatrixAndCleanupSupport.copyWorkspace(
+                    srcDir = sourceCopyDir,
+                    destDir = incDir,
+                    excludeBuildAndGradle = true
+                )
+                RewindMatrixAndCleanupSupport.copyWorkspace(
+                    srcDir = sourceCopyDir,
+                    destDir = cleanDir,
+                    excludeBuildAndGradle = true
+                )
+
+                // Run the baseline build directly inside incDir so Gradle's executionHistory
+                // keeps identical project/workspace paths for the subsequent incremental build.
+                val incBaselineRes = runBuild(gradleCmd, incDir, tasks)
+                if (!incBaselineRes.first) {
+                    val errLine = incBaselineRes.third ?: "exitCode=${incBaselineRes.second}"
+                    writeReport(
+                        reportFile = reportFile,
+                        status = "baseline_failed",
+                        tasks = tasks,
+                        mutation = effectiveMutation,
+                        testedInputs = testedInputs,
+                        findings = findings
+                    )
+                    throw GradleException(
+                        "rewindCheckIncrementalCleanup baseline build failed ($errLine). " +
+                            "Report: file://${reportFile.absolutePath}"
+                    )
+                }
+
+                applyMutation(incDir, relInput, effectiveMutation)
+                applyMutation(cleanDir, relInput, effectiveMutation)
+
+                val incRes = runBuild(gradleCmd, incDir, tasks)
+                val cleanRes = runBuild(gradleCmd, cleanDir, tasks)
+
+                val inputFindings = mutableListOf<CleanupFinding>()
+                if (incRes.first && cleanRes.first) {
+                    val cleanSnap = File(tempWorkDir, "snap-clean-$idx")
+                    val incSnap = File(tempWorkDir, "snap-inc-$idx")
+                    RewindMatrixAndCleanupSupport.snapshotBuildOutputs(cleanDir, cleanSnap)
+                    RewindMatrixAndCleanupSupport.snapshotBuildOutputs(incDir, incSnap)
+
+                    val diffs = RewindArtifactAuditor.diffDirectories(
+                        baselineDir = cleanSnap,
+                        comparedDir = incSnap,
+                        baselineLabel = "clean",
+                        comparedLabel = "incremental",
+                        includeTestReports = false
+                    )
+
+                    for (diff in diffs) {
+                        val staleInInc = diff.baselineSha256 == null && diff.comparedSha256 != null
+                        val missingInInc = diff.baselineSha256 != null && diff.comparedSha256 == null
+                        val detail = when {
+                            staleInInc ->
+                                "After $effectiveMutation of input '$relInput', stale artifact '${diff.artifactPath}' " +
+                                    "remained in incremental build/ outputs but was absent in a fresh clean build."
+                            missingInInc ->
+                                "After $effectiveMutation of input '$relInput', artifact '${diff.artifactPath}' " +
+                                    "was present in clean build/ outputs but missing after incremental build."
+                            else ->
+                                "After $effectiveMutation of input '$relInput', artifact '${diff.artifactPath}' " +
+                                    "differed between incremental and clean builds (${diff.summaryKinds.joinToString(", ")})."
+                        }
+                        inputFindings.add(
+                            CleanupFinding(
+                                kind = "missing_incremental_cleanup",
+                                mutatedInput = relInput,
+                                mutation = effectiveMutation,
+                                artifactPath = diff.artifactPath,
+                                staleInIncremental = staleInInc,
+                                missingInIncremental = missingInInc,
+                                cleanSha256 = diff.baselineSha256,
+                                incrementalSha256 = diff.comparedSha256,
+                                summaryKinds = diff.summaryKinds,
+                                detail = detail,
+                                remediation = "Ensure the producing task removes stale outputs when inputs are " +
+                                    "deleted/renamed (use @OutputDirectory / @OutputFiles cleanly or Gradle Worker/IncrementalTaskInputs cleanup)."
+                            )
+                        )
+                    }
+                }
+
+                findings.addAll(inputFindings)
+                testedInputs.add(
+                    TestedInputRecord(
+                        inputPath = relInput,
+                        incPassed = incRes.first,
+                        incExitCode = incRes.second,
+                        cleanPassed = cleanRes.first,
+                        cleanExitCode = cleanRes.second,
+                        findingCount = inputFindings.size,
+                        incErrorSummary = incRes.third,
+                        cleanErrorSummary = cleanRes.third
+                    )
+                )
+                logger.lifecycle(
+                    "[rewind] rewindCheckIncrementalCleanup input='$relInput' ($effectiveMutation) -> " +
+                        "inc=${if (incRes.first) "PASS" else "FAIL"}, " +
+                        "clean=${if (cleanRes.first) "PASS" else "FAIL"}, " +
+                        "findings=${inputFindings.size}"
+                )
+            }
+
+            val anyMismatchFailure = testedInputs.any { it.incPassed != it.cleanPassed }
+            val status = when {
+                findings.isNotEmpty() -> "missing_incremental_cleanup"
+                anyMismatchFailure -> "failed"
+                else -> "clean"
+            }
+
+            writeReport(
+                reportFile = reportFile,
+                status = status,
+                tasks = tasks,
+                mutation = effectiveMutation,
+                testedInputs = testedInputs,
+                findings = findings
+            )
+
+            logger.lifecycle(
+                "[rewind] rewindCheckIncrementalCleanup summary: status=$status, " +
+                    "testedInputs=${testedInputs.size}, findings=${findings.size}"
+            )
+            logger.lifecycle("[rewind] Incremental cleanup report: file://${reportFile.absolutePath}")
+
+            if (failOnViolation.getOrElse(true) && (findings.isNotEmpty() || anyMismatchFailure)) {
+                throw GradleException(
+                    "rewindCheckIncrementalCleanup detected ${findings.size} missing incremental cleanup finding(s). " +
+                        "Report: file://${reportFile.absolutePath}"
+                )
+            }
+        } finally {
+            tempWorkDir.deleteRecursively()
+        }
+    }
+
+    private fun selectCandidateInputs(
+        rootDir: File,
+        baselineDir: File,
+        explicitInput: String?,
+        manifest: List<RewindHermeticityAuditor.TaskIoManifestEntry>,
+        maxInputs: Int
+    ): List<String> {
+        val rawExplicit = explicitInput?.trim()?.takeIf { it.isNotEmpty() }
+        if (rawExplicit != null) {
+            val f = File(rawExplicit)
+            val rel = if (f.isAbsolute) {
+                val rootCanon = rootDir.canonicalFile.toPath().normalize()
+                val fCanon = f.canonicalFile.toPath().normalize()
+                if (fCanon.startsWith(rootCanon)) {
+                    rootCanon.relativize(fCanon).toString().replace(File.separatorChar, '/')
+                } else {
+                    throw GradleException("rewind.inputFile '$rawExplicit' must be inside project root '${rootDir.absolutePath}'.")
+                }
+            } else {
+                rawExplicit.replace('\\', '/').trimStart('/')
+            }
+            val target = File(baselineDir, rel)
+            if (!target.isFile) {
+                throw GradleException("rewind.inputFile '$rel' does not exist as a regular file.")
+            }
+            return listOf(rel)
+        }
+
+        val candidates = LinkedHashSet<String>()
+        val nonTestEntries = manifest.filter { it.hasActions && !it.isTestTask }
+            .ifEmpty { manifest }
+        for (entry in nonTestEntries) {
+            for (relRaw in entry.inputFiles.keys) {
+                val norm = relRaw.replace('\\', '/').trimStart('/')
+                if (norm.isEmpty()) continue
+                if (norm.startsWith("build/") || norm.contains("/build/") ||
+                    norm.startsWith(".gradle/") || norm.startsWith(".git/")
+                ) {
+                    continue
+                }
+                if (File(baselineDir, norm).isFile) {
+                    candidates.add(norm)
+                }
+            }
+        }
+
+        return candidates
+            .sortedWith(
+                compareBy<String> { isCodeFile(it) }
+                    .thenBy { it }
+            )
+            .take(maxInputs)
+    }
+
+    private fun isCodeFile(relPath: String): Boolean {
+        val ext = relPath.substringAfterLast('.', "").lowercase()
+        return ext in CODE_EXTENSIONS
+    }
+
+    private fun applyMutation(projectDir: File, relInput: String, mutation: String) {
+        val target = File(projectDir, relInput)
+        if (!target.exists()) return
+        if (mutation == "delete") {
+            target.delete()
+        } else if (mutation == "rename") {
+            val renamed = File(target.parentFile, "${target.name}.renamed")
+            target.renameTo(renamed)
+        }
+    }
+
+    private fun runBuild(
+        gradleCmd: String,
+        workDir: File,
+        tasks: List<String>,
+        extraArgs: List<String> = emptyList()
+    ): Triple<Boolean, Int, String?> {
+        val cmd = RewindTaskSupport.buildChildGradleBaseCommand(
+            gradleCmd = gradleCmd,
+            tasks = tasks,
+            initScripts = initScripts.getOrElse(emptyList()),
+            pluginJar = pluginJarProp.orNull,
+            // Force --no-daemon so .gradle/executionHistory locks flush cleanly before workspace copying.
+            noDaemon = true,
+            maxWorkers = maxWorkers.orNull,
+            workerSeed = workerSeed.orNull
+        ) + listOf(
+            "--no-build-cache",
+            "--no-configuration-cache",
+            "-Prewind.preserveCache=true",
+            "-Prewind.autoSeed=false",
+            "--console=plain"
+        ) + extraArgs
+
+        val proc = ProcessBuilder(cmd)
+            .directory(workDir)
+            .redirectErrorStream(true)
+            .start()
+        val output = proc.inputStream.bufferedReader().readText()
+        val exitCode = proc.waitFor()
+        val passed = exitCode == 0
+        val errorSummary = if (passed) null else RewindTaskSupport.extractFailureLine(output)
+        return Triple(passed, exitCode, errorSummary)
+    }
+
+    private fun writeReport(
+        reportFile: File,
+        status: String,
+        tasks: List<String>,
+        mutation: String,
+        testedInputs: List<TestedInputRecord>,
+        findings: List<CleanupFinding>
+    ) {
+        reportFile.parentFile.mkdirs()
+        reportFile.writeText(
+            RewindJson.write(
+                linkedMapOf(
+                    "schemaVersion" to "rewind-incremental-cleanup/v1",
+                    "status" to status,
+                    "buildTasks" to tasks,
+                    "mutation" to mutation,
+                    "findingCount" to findings.size,
+                    "testedInputs" to testedInputs.map { t ->
+                        linkedMapOf(
+                            "inputPath" to t.inputPath,
+                            "incPassed" to t.incPassed,
+                            "incExitCode" to t.incExitCode,
+                            "cleanPassed" to t.cleanPassed,
+                            "cleanExitCode" to t.cleanExitCode,
+                            "findingCount" to t.findingCount,
+                            "incErrorSummary" to t.incErrorSummary,
+                            "cleanErrorSummary" to t.cleanErrorSummary
+                        )
+                    },
+                    "findings" to findings.map { f ->
+                        linkedMapOf(
+                            "kind" to f.kind,
+                            "mutatedInput" to f.mutatedInput,
+                            "mutation" to f.mutation,
+                            "artifactPath" to f.artifactPath,
+                            "staleInIncremental" to f.staleInIncremental,
+                            "missingInIncremental" to f.missingInIncremental,
+                            "cleanSha256" to f.cleanSha256,
+                            "incrementalSha256" to f.incrementalSha256,
+                            "summaryKinds" to f.summaryKinds,
+                            "detail" to f.detail,
+                            "remediation" to f.remediation
+                        )
+                    }
+                )
+            )
+        )
+    }
+
+    private companion object {
+        private val CODE_EXTENSIONS = setOf("java", "kt", "kts", "groovy", "scala", "class")
+    }
+}
+
+internal object RewindMatrixAndCleanupSupport {
+    private val ALWAYS_SKIPPED_DIRS = setOf(".git", ".rewind", ".rewind-rt")
+
+    internal fun deleteBuildDirectories(rootDir: File) {
+        val rootPath = rootDir.canonicalFile.toPath().normalize()
+        if (!Files.isDirectory(rootPath)) return
+        val toDelete = mutableListOf<File>()
+        Files.walkFileTree(rootPath, object : SimpleFileVisitor<Path>() {
+            override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                val name = dir.fileName?.toString().orEmpty()
+                if (dir != rootPath && (name in ALWAYS_SKIPPED_DIRS || name == ".gradle")) {
+                    return FileVisitResult.SKIP_SUBTREE
+                }
+                if (dir != rootPath && name == "build") {
+                    toDelete.add(dir.toFile())
+                    return FileVisitResult.SKIP_SUBTREE
+                }
+                return FileVisitResult.CONTINUE
+            }
+        })
+        for (dir in toDelete) {
+            dir.deleteRecursively()
+        }
+    }
+
+    internal fun hashBuildOutputs(
+        rootDir: File,
+        explicitPatterns: List<String>
+    ): Map<String, String> {
+        val rootPath = rootDir.canonicalFile.toPath().normalize()
+        if (!Files.isDirectory(rootPath)) return emptyMap()
+        val collected = mutableListOf<Pair<String, File>>()
+        Files.walkFileTree(rootPath, object : SimpleFileVisitor<Path>() {
+            override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                val name = dir.fileName?.toString().orEmpty()
+                if (dir != rootPath && (name in ALWAYS_SKIPPED_DIRS || name == ".gradle")) {
+                    return FileVisitResult.SKIP_SUBTREE
+                }
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                if (!attrs.isRegularFile) return FileVisitResult.CONTINUE
+                val rel = rootPath.relativize(file).toString().replace(File.separatorChar, '/')
+                if (!isUnderBuildDir(rel)) return FileVisitResult.CONTINUE
+                if (RewindArtifactAuditor.isExcludedArtifactPath(rel, includeTestReports = false)) {
+                    return FileVisitResult.CONTINUE
+                }
+                if (explicitPatterns.isNotEmpty() &&
+                    !RewindArtifactAuditor.matchesAnyPattern(rel, explicitPatterns)
+                ) {
+                    return FileVisitResult.CONTINUE
+                }
+                collected.add(rel to file.toFile())
+                return FileVisitResult.CONTINUE
+            }
+        })
+
+        val out = LinkedHashMap<String, String>()
+        for ((rel, file) in collected.sortedBy { it.first }) {
+            out[rel] = RewindArtifactAuditor.sha256(file)
+        }
+        return out
+    }
+
+    internal fun snapshotBuildOutputs(projectDir: File, destSnapDir: File) {
+        destSnapDir.deleteRecursively()
+        destSnapDir.mkdirs()
+        val rootPath = projectDir.canonicalFile.toPath().normalize()
+        if (!Files.isDirectory(rootPath)) return
+        Files.walkFileTree(rootPath, object : SimpleFileVisitor<Path>() {
+            override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                val name = dir.fileName?.toString().orEmpty()
+                if (dir != rootPath && (name in ALWAYS_SKIPPED_DIRS || name == ".gradle")) {
+                    return FileVisitResult.SKIP_SUBTREE
+                }
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                if (!attrs.isRegularFile) return FileVisitResult.CONTINUE
+                val rel = rootPath.relativize(file).toString().replace(File.separatorChar, '/')
+                if (!isUnderBuildDir(rel)) return FileVisitResult.CONTINUE
+                if (RewindArtifactAuditor.isExcludedArtifactPath(rel, includeTestReports = false)) {
+                    return FileVisitResult.CONTINUE
+                }
+                val dest = File(destSnapDir, rel)
+                dest.parentFile.mkdirs()
+                Files.copy(file, dest.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                return FileVisitResult.CONTINUE
+            }
+        })
+    }
+
+    internal fun copyWorkspace(
+        srcDir: File,
+        destDir: File,
+        excludeBuildAndGradle: Boolean
+    ) {
+        destDir.deleteRecursively()
+        destDir.mkdirs()
+        val srcRoot = srcDir.canonicalFile.toPath().normalize()
+        val dstRoot = destDir.canonicalFile.toPath().normalize()
+        Files.walkFileTree(srcRoot, object : SimpleFileVisitor<Path>() {
+            override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                val name = dir.fileName?.toString().orEmpty()
+                if (dir != srcRoot) {
+                    if (name in ALWAYS_SKIPPED_DIRS) {
+                        return FileVisitResult.SKIP_SUBTREE
+                    }
+                    if (excludeBuildAndGradle && (name == ".gradle" || name == "build")) {
+                        return FileVisitResult.SKIP_SUBTREE
+                    }
+                }
+                val rel = srcRoot.relativize(dir)
+                Files.createDirectories(dstRoot.resolve(rel))
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                val rel = srcRoot.relativize(file)
+                val target = dstRoot.resolve(rel)
+                Files.createDirectories(target.parent)
+                Files.copy(
+                    file,
+                    target,
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.COPY_ATTRIBUTES
+                )
+                return FileVisitResult.CONTINUE
+            }
+        })
+    }
+
+    internal fun signatureSha256(filesMap: Map<String, String>): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        for ((rel, hash) in filesMap.entries.sortedBy { it.key }) {
+            digest.update("$rel=$hash\n".toByteArray(StandardCharsets.UTF_8))
+        }
+        val bytes = digest.digest()
+        val hexChars = CharArray(bytes.size * 2)
+        val digits = "0123456789abcdef"
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            hexChars[i * 2] = digits[v ushr 4]
+            hexChars[i * 2 + 1] = digits[v and 0x0F]
+        }
+        return "sha256:" + String(hexChars)
+    }
+
+    private fun isUnderBuildDir(relPath: String): Boolean {
+        return relPath.startsWith("build/") || relPath.contains("/build/")
+    }
+}

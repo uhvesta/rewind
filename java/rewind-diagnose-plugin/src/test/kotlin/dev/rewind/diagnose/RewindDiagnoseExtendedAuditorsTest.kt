@@ -1040,6 +1040,227 @@ class RewindDiagnoseExtendedAuditorsTest {
         assertNotEquals(hashV1, changedDeps[0]["currentSha256"])
     }
 
+    @Test
+    fun `hang analyzer detects AB-BA monitor deadlock, ReentrantLock parking cycle, non-cyclic blocks, and live thread dumps`() {
+        // 1. AB-BA monitor deadlock (including HotSpot footer that must not corrupt parsed threads)
+        val abBaDump = """
+            Full thread dump OpenJDK 64-Bit Server VM (17.0.5+8 mixed mode):
+
+            "Thread-B" #22 prio=5 os_prio=0 tid=0x0000000100002000 nid=0x2 waiting for monitor entry [0x000000016b000000]
+               java.lang.Thread.State: BLOCKED (on object monitor)
+            	at app.DeadlockDemo.stepB(DeadlockDemo.java:24)
+            	- waiting to lock <0x0000000700001111> (a java.lang.Object)
+            	- locked <0x0000000700002222> (a java.lang.Object)
+
+            "Thread-A" #21 prio=5 os_prio=0 tid=0x0000000100001000 nid=0x1 waiting for monitor entry [0x000000016a000000]
+               java.lang.Thread.State: BLOCKED (on object monitor)
+            	at app.DeadlockDemo.stepA(DeadlockDemo.java:14)
+            	- waiting to lock <0x0000000700002222> (a java.lang.Object)
+            	- locked <0x0000000700001111> (a java.lang.Object)
+
+            "Thread-Observer" #23 prio=5 os_prio=0 tid=0x0000000100003000 nid=0x3 waiting for monitor entry [0x000000016c000000]
+               java.lang.Thread.State: BLOCKED (on object monitor)
+            	at app.DeadlockDemo.observe(DeadlockDemo.java:35)
+            	- waiting to lock <0x0000000700001111> (a java.lang.Object)
+
+            Found one Java-level deadlock:
+            =============================
+            "Thread-B":
+              waiting to lock monitor 0x0000000100009000 (object 0x0000000700001111, a java.lang.Object),
+              which is held by "Thread-A"
+            "Thread-A":
+              waiting to lock monitor 0x0000000100008000 (object 0x0000000700002222, a java.lang.Object),
+              which is held by "Thread-B"
+        """.trimIndent()
+
+        val abBa = RewindDiagnoseHangAnalyzer.analyzeThreadDump(abBaDump)
+        assertTrue(abBa.hungOnLockCycle)
+        assertEquals(3, abBa.threadCount)
+        assertEquals(3, abBa.blockedThreads.size)
+        assertEquals(1, abBa.deadlockCycles.size)
+        val cycleEdges = abBa.deadlockCycles[0].edges
+        assertEquals(listOf("Thread-A", "Thread-B"), cycleEdges.map { it.threadName })
+        assertEquals("0x0000000700002222", cycleEdges[0].waitingOnLock)
+        assertEquals("java.lang.Object", cycleEdges[0].lockType)
+        assertEquals("app.DeadlockDemo.stepA(DeadlockDemo.java:14)", cycleEdges[0].topFrame)
+        assertEquals(listOf("0x0000000700001111"), cycleEdges[0].heldLocks)
+
+        val parsedAbBaJson = parseJsonObject(abBa.toJson())
+        assertEquals(true, parsedAbBaJson["hungOnLockCycle"])
+        assertEquals(3L, parsedAbBaJson["threadCount"])
+
+        // 2. ReentrantLock parking + Locked ownable synchronizers deadlock
+        val reentrantDump = """
+            "LockWorker-1" #31 prio=5 tid=0x1 nid=0x1 waiting on condition
+               java.lang.Thread.State: WAITING (parking)
+            	at jdk.internal.misc.Unsafe.park(Native Method)
+            	- parking to wait for  <0x00000007aaaa0002> (a java.util.concurrent.locks.ReentrantLock${'$'}NonfairSync)
+            	at java.util.concurrent.locks.LockSupport.park(LockSupport.java:211)
+            	at app.LockCycle.work1(LockCycle.java:18)
+
+               Locked ownable synchronizers:
+            	- <0x00000007aaaa0001> (a java.util.concurrent.locks.ReentrantLock${'$'}NonfairSync)
+
+            "LockWorker-2" #32 prio=5 tid=0x2 nid=0x2 waiting on condition
+               java.lang.Thread.State: WAITING (parking)
+            	at jdk.internal.misc.Unsafe.park(Native Method)
+            	- parking to wait for  <0x00000007aaaa0001> (a java.util.concurrent.locks.ReentrantLock${'$'}NonfairSync)
+            	at java.util.concurrent.locks.LockSupport.park(LockSupport.java:211)
+            	at app.LockCycle.work2(LockCycle.java:29)
+
+               Locked ownable synchronizers:
+            	- <0x00000007aaaa0002> (a java.util.concurrent.locks.ReentrantLock${'$'}NonfairSync)
+        """.trimIndent()
+
+        val reentrant = RewindDiagnoseHangAnalyzer.analyzeThreadDump(reentrantDump)
+        assertTrue(reentrant.hungOnLockCycle)
+        assertEquals(2, reentrant.threadCount)
+        assertEquals(2, reentrant.blockedThreads.size)
+        assertEquals(1, reentrant.deadlockCycles.size)
+        assertEquals(listOf("LockWorker-1", "LockWorker-2"), reentrant.deadlockCycles[0].edges.map { it.threadName })
+
+        // 3. Non-cyclic blocked dump (holder is RUNNABLE, waiters blocked without cycle)
+        val nonCyclicDump = """
+            "Holder" #41 prio=5 tid=0x11 nid=0x11 runnable
+               java.lang.Thread.State: RUNNABLE
+            	at app.SlowWork.compute(SlowWork.java:10)
+            	- locked <0x00000007bbbb1111> (a java.lang.Object)
+
+            "Waiter-1" #42 prio=5 tid=0x12 nid=0x12 waiting for monitor entry
+               java.lang.Thread.State: BLOCKED (on object monitor)
+            	at app.SlowWork.read(SlowWork.java:20)
+            	- waiting to lock <0x00000007bbbb1111> (a java.lang.Object)
+
+            "Waiter-2" #43 prio=5 tid=0x13 nid=0x13 waiting for monitor entry
+               java.lang.Thread.State: BLOCKED (on object monitor)
+            	at app.SlowWork.read(SlowWork.java:21)
+            	- waiting to lock <0x00000007bbbb1111> (a java.lang.Object)
+        """.trimIndent()
+
+        val nonCyclic = RewindDiagnoseHangAnalyzer.analyzeThreadDump(nonCyclicDump)
+        assertFalse(nonCyclic.hungOnLockCycle)
+        assertEquals(3, nonCyclic.threadCount)
+        assertEquals(2, nonCyclic.blockedThreads.size)
+        assertTrue(nonCyclic.deadlockCycles.isEmpty())
+        assertTrue(nonCyclic.summary.contains("2 blocked thread(s)"))
+
+        // 4. Extract embedded dump from noisy logs + waiting to re-lock in wait()
+        val noisyLog = """
+            2026-12-10T04:00:00Z [INFO] Build started
+            2026-12-10T04:00:01Z [WARN] Still running...
+            $abBaDump
+            FAILURE: Build failed with an exception.
+        """.trimIndent()
+        val extracted = RewindDiagnoseHangAnalyzer.extractThreadDumpFromLogs(noisyLog)
+        assertNotNull(extracted)
+        val extractedAnalysis = RewindDiagnoseHangAnalyzer.analyzeThreadDump(extracted!!)
+        assertTrue(extractedAnalysis.hungOnLockCycle)
+        assertEquals(1, extractedAnalysis.deadlockCycles.size)
+
+        // 5. Live thread dump capture
+        val liveText = RewindDiagnoseHangAnalyzer.formatLiveThreadDumpText()
+        assertTrue(liveText.contains("java.lang.Thread.State:"), liveText)
+        val liveAnalysis = RewindDiagnoseHangAnalyzer.captureLiveThreadDump()
+        assertTrue(liveAnalysis.threadCount > 0)
+        assertTrue(liveAnalysis.threads.isNotEmpty())
+        assertTrue(liveAnalysis.summary.isNotBlank())
+        val liveJson = parseJsonObject(liveAnalysis.toJson())
+        assertEquals(liveAnalysis.threadCount.toLong(), liveJson["threadCount"])
+    }
+
+    @Test
+    fun `failure-report populates hangAnalysis when failure contains timeout or deadlock thread dump`(@TempDir projectDir: File) {
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"hang-analysis-test\"\n")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                id("dev.rewind.diagnose")
+            }
+            tasks.register("deadlockDumpFail") {
+                doLast {
+                    val dump = ${"\"\"\""}
+                        Task timed out after 5000ms. Full thread dump Java HotSpot(TM) 64-Bit Server VM:
+                        "Worker-A" #10 prio=5 tid=0x1 nid=0x1 waiting for monitor entry
+                           java.lang.Thread.State: BLOCKED (on object monitor)
+                        ${"\t"}at sample.Hang.a(Hang.java:11)
+                        ${"\t"}- waiting to lock <0x0000000711112222> (a java.lang.Object)
+                        ${"\t"}- locked <0x0000000733334444> (a java.lang.Object)
+
+                        "Worker-B" #11 prio=5 tid=0x2 nid=0x2 waiting for monitor entry
+                           java.lang.Thread.State: BLOCKED (on object monitor)
+                        ${"\t"}at sample.Hang.b(Hang.java:22)
+                        ${"\t"}- waiting to lock <0x0000000733334444> (a java.lang.Object)
+                        ${"\t"}- locked <0x0000000711112222> (a java.lang.Object)
+                    ${"\"\"\""}.trimIndent()
+                    throw org.gradle.api.GradleException(dump)
+                }
+            }
+            tasks.register("workspaceDumpFail") {
+                doLast {
+                    throw org.gradle.api.GradleException("normal task failure with workspace threaddump")
+                }
+            }
+            """.trimIndent()
+        )
+
+        val reportFile = File(projectDir, "build/reports/rewind/failure-report.json")
+        val embeddedRes = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("deadlockDumpFail")
+            .buildAndFail()
+
+        assertTrue(reportFile.isFile, embeddedRes.output)
+        val embeddedJson = parseJsonObject(reportFile.readText())
+        assertEquals("rewind-diagnose/v1", embeddedJson["schemaVersion"])
+        @Suppress("UNCHECKED_CAST")
+        val hangAnalysis = embeddedJson["hangAnalysis"] as? Map<String, Any?>
+        assertNotNull(hangAnalysis, "Expected hangAnalysis for embedded deadlock dump: $embeddedJson")
+        assertEquals(true, hangAnalysis!!["hungOnLockCycle"])
+        assertEquals(2L, hangAnalysis["threadCount"])
+        @Suppress("UNCHECKED_CAST")
+        val cycles = hangAnalysis["deadlockCycles"] as List<Map<String, Any?>>
+        assertEquals(1, cycles.size)
+        @Suppress("UNCHECKED_CAST")
+        val edges = cycles[0]["edges"] as List<Map<String, Any?>>
+        assertEquals(listOf("Worker-A", "Worker-B"), edges.map { it["threadName"] })
+
+        // Also verify workspace threaddump*.txt pickup
+        assertTrue(reportFile.delete())
+        File(projectDir, "threaddump-worker.txt").writeText(
+            """
+            "LockThread-1" #50 prio=5 tid=0x5 nid=0x5 waiting on condition
+               java.lang.Thread.State: WAITING (parking)
+            	at jdk.internal.misc.Unsafe.park(Native Method)
+            	- parking to wait for  <0x0000000799990002> (a java.util.concurrent.locks.ReentrantLock${'$'}NonfairSync)
+
+               Locked ownable synchronizers:
+            	- <0x0000000799990001> (a java.util.concurrent.locks.ReentrantLock${'$'}NonfairSync)
+
+            "LockThread-2" #51 prio=5 tid=0x6 nid=0x6 waiting on condition
+               java.lang.Thread.State: WAITING (parking)
+            	at jdk.internal.misc.Unsafe.park(Native Method)
+            	- parking to wait for  <0x0000000799990001> (a java.util.concurrent.locks.ReentrantLock${'$'}NonfairSync)
+
+               Locked ownable synchronizers:
+            	- <0x0000000799990002> (a java.util.concurrent.locks.ReentrantLock${'$'}NonfairSync)
+            """.trimIndent()
+        )
+        val workspaceRes = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("workspaceDumpFail")
+            .buildAndFail()
+
+        assertTrue(reportFile.isFile, workspaceRes.output)
+        val workspaceJson = parseJsonObject(reportFile.readText())
+        @Suppress("UNCHECKED_CAST")
+        val wsHang = workspaceJson["hangAnalysis"] as? Map<String, Any?>
+        assertNotNull(wsHang, "Expected hangAnalysis from workspace threaddump*.txt: $workspaceJson")
+        assertEquals(true, wsHang!!["hungOnLockCycle"])
+        assertEquals(2L, wsHang["threadCount"])
+    }
+
     private fun writeMinimalJar(target: File, markerContent: String) {
         JarOutputStream(target.outputStream()).use { jar ->
             jar.putNextEntry(JarEntry("com/acme/HelperMarker.txt"))

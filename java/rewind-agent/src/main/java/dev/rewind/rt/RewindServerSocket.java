@@ -17,16 +17,16 @@ public class RewindServerSocket extends ServerSocket {
 
     public RewindServerSocket(int port) throws IOException {
         super(RewindHooks.auditServerSocketCtorPort(port, null));
-        RewindHooks.onServerSocketCreated(this);
+        RewindHooks.onServerSocketCreated(this, port);
     }
 
     public RewindServerSocket(int port, int backlog) throws IOException {
         super(RewindHooks.auditServerSocketCtorPort(port, null), backlog);
-        RewindHooks.onServerSocketCreated(this);
+        RewindHooks.onServerSocketCreated(this, port);
     }
 
     public RewindServerSocket(int port, int backlog, InetAddress bindAddr) throws IOException {
         super(RewindHooks.auditServerSocketCtorPort(port, bindAddr), backlog, bindAddr);
-        RewindHooks.onServerSocketCreated(this);
+        RewindHooks.onServerSocketCreated(this, port);
     }
 }

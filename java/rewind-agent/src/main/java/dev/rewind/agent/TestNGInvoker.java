@@ -1,6 +1,7 @@
 package dev.rewind.agent;
 
 import dev.rewind.rt.RewindScheduler;
+import dev.rewind.rt.RewindStaticMutationTracker;
 import dev.rewind.rt.StateSnapshot;
 import dev.rewind.testng.RewindTestNGListener;
 import org.testng.IConfigurationListener;
@@ -202,13 +203,15 @@ final class TestNGInvoker {
 
     private static final class PendingLeak {
         final StateSnapshot baseline;
+        final RewindStaticMutationTracker.Snapshot staticBaseline;
         String testId;
         int expectedAfterMethods;
         boolean testInvoked;
         boolean hadFailure;
 
-        PendingLeak(StateSnapshot baseline) {
+        PendingLeak(StateSnapshot baseline, RewindStaticMutationTracker.Snapshot staticBaseline) {
             this.baseline = baseline;
+            this.staticBaseline = staticBaseline;
         }
     }
 
@@ -228,13 +231,30 @@ final class TestNGInvoker {
             this.checkStateLeak = checkStateLeak;
         }
 
+        private static RewindStaticMutationTracker.Snapshot captureStaticBaseline(boolean trackStatic) {
+            if (!trackStatic) {
+                return null;
+            }
+            RewindStaticMutationTracker.Snapshot snap = RewindStaticMutationTracker.captureSnapshot();
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null && sched.getSessionStaticSnapshot() == null) {
+                sched.setSessionStaticSnapshot(snap);
+            }
+            return snap;
+        }
+
         @Override
         public void beforeInvocation(IInvokedMethod method, ITestResult testResult) {
-            if (!checkStateLeak || method == null || testResult == null) {
+            if (method == null || testResult == null) {
                 return;
             }
+            boolean trackStatic = RewindScheduler.isCheckStaticMutationActive();
+            boolean trackAny = checkStateLeak || trackStatic;
             ITestNGMethod tm = method.getTestMethod();
             if (tm.isBeforeMethodConfiguration()) {
+                if (!trackAny) {
+                    return;
+                }
                 PendingLeak existing = pendingLeak.get();
                 if (existing != null) {
                     if (existing.testInvoked) {
@@ -242,10 +262,23 @@ final class TestNGInvoker {
                     }
                     pendingLeak.remove();
                 }
-                pendingLeak.set(new PendingLeak(StateSnapshot.capture()));
+                pendingLeak.set(new PendingLeak(
+                        checkStateLeak ? StateSnapshot.capture() : null,
+                        captureStaticBaseline(trackStatic)));
                 return;
             }
             if (method.isTestMethod()) {
+                String className = (testResult.getTestClass() != null && testResult.getTestClass().getName() != null)
+                        ? testResult.getTestClass().getName()
+                        : tm.getRealClass().getName();
+                String testId = className + "#" + tm.getMethodName();
+                RewindScheduler sched = RewindScheduler.current();
+                if (sched != null) {
+                    sched.setCurrentTestId(testId);
+                }
+                if (!trackAny) {
+                    return;
+                }
                 PendingLeak current = pendingLeak.get();
                 if (current != null && (current.testInvoked || current.hadFailure)) {
                     if (current.testInvoked) {
@@ -255,13 +288,12 @@ final class TestNGInvoker {
                     current = null;
                 }
                 if (current == null) {
-                    current = new PendingLeak(StateSnapshot.capture());
+                    current = new PendingLeak(
+                            checkStateLeak ? StateSnapshot.capture() : null,
+                            captureStaticBaseline(trackStatic));
                     pendingLeak.set(current);
                 }
-                String className = (testResult.getTestClass() != null && testResult.getTestClass().getName() != null)
-                        ? testResult.getTestClass().getName()
-                        : tm.getRealClass().getName();
-                current.testId = className + "#" + tm.getMethodName();
+                current.testId = testId;
                 current.expectedAfterMethods = RewindTestNGListener.countApplicableAfterMethods(
                         testResult.getTestClass(), tm);
                 current.testInvoked = true;
@@ -270,7 +302,7 @@ final class TestNGInvoker {
 
         @Override
         public void afterInvocation(IInvokedMethod method, ITestResult testResult) {
-            if (!checkStateLeak || method == null || testResult == null) {
+            if (method == null || testResult == null) {
                 return;
             }
             PendingLeak current = pendingLeak.get();
@@ -348,27 +380,35 @@ final class TestNGInvoker {
 
         @Override
         public void onFinish(ITestContext context) {
-            if (checkStateLeak) {
-                PendingLeak current = pendingLeak.get();
-                if (current != null) {
-                    if (current.testInvoked) {
-                        finalizeLeak(current, null);
-                    }
-                    pendingLeak.remove();
+            PendingLeak current = pendingLeak.get();
+            if (current != null) {
+                if (current.testInvoked) {
+                    finalizeLeak(current, null);
                 }
+                pendingLeak.remove();
             }
         }
 
         private void finalizeLeak(PendingLeak state, ITestResult resultToMark) {
-            if (state == null || state.baseline == null) {
+            if (state == null) {
+                return;
+            }
+            String testId = state.testId != null ? state.testId : "unknown";
+            RewindScheduler sched = RewindScheduler.current();
+            if (state.staticBaseline != null && RewindScheduler.isCheckStaticMutationActive() && sched != null) {
+                List<String> mutations = RewindStaticMutationTracker.diff(
+                        state.staticBaseline, RewindStaticMutationTracker.captureSnapshot(), testId);
+                if (!mutations.isEmpty()) {
+                    sched.recordStaticMutation(testId, mutations);
+                }
+            }
+            if (!checkStateLeak || state.baseline == null) {
                 return;
             }
             String diff = state.baseline.diff(StateSnapshot.capture());
             if (diff == null) {
                 return;
             }
-            String testId = state.testId != null ? state.testId : "unknown";
-            RewindScheduler sched = RewindScheduler.current();
             if (sched != null) {
                 sched.recordStateLeak(testId, diff);
             }

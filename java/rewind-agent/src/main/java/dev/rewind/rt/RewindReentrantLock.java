@@ -187,6 +187,10 @@ public class RewindReentrantLock extends ReentrantLock {
         if (!RewindScheduler.isActive()) {
             return "";
         }
+        String compiledLoc = RewindLoc.consume();
+        if (compiledLoc != null && !compiledLoc.isEmpty()) {
+            return compiledLoc;
+        }
         return STACK_WALKER.walk(frames -> frames
                 .filter(f -> {
                     String cls = f.getClassName();

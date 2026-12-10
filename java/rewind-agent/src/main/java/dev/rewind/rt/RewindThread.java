@@ -7,6 +7,7 @@ public class RewindThread extends Thread {
 
     private volatile boolean virtualThread = false;
     private volatile boolean internalJvmBypass = false;
+    private String callLoc = "";
 
     public RewindThread() {
         super();
@@ -58,6 +59,14 @@ public class RewindThread extends Thread {
 
     public void setInternalJvmBypass(boolean internalJvmBypass) {
         this.internalJvmBypass = internalJvmBypass;
+    }
+
+    public String getCallLoc() {
+        return callLoc;
+    }
+
+    public void setCallLoc(String callLoc) {
+        this.callLoc = callLoc == null ? "" : callLoc;
     }
 
     @Override
