@@ -1086,6 +1086,11 @@ fn has_embedded_absolute_path(fragments: &[String]) -> bool {
     let home_env = std::env::var("HOME")
         .ok()
         .filter(|h| h.len() >= 4 && (h.starts_with('/') || h.contains(":\\")));
+    let tmp_envs: Vec<String> = ["TMPDIR", "TEST_TMPDIR"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .filter(|v| v.len() >= 4 && (v.starts_with('/') || v.contains(":\\")))
+        .collect();
     let userprofile_env = std::env::var("USERPROFILE")
         .ok()
         .filter(|h| h.len() >= 4 && h.contains(":\\"));
@@ -1094,6 +1099,8 @@ fn has_embedded_absolute_path(fragments: &[String]) -> bool {
         if frag.contains("/Users/")
             || frag.contains("/home/")
             || frag.contains("/var/")
+            || frag.contains("/tmp/")
+            || frag.contains("/private/tmp/")
             || lower.contains("c:\\users\\")
             || frag.contains("$HOME")
         {
@@ -1101,6 +1108,11 @@ fn has_embedded_absolute_path(fragments: &[String]) -> bool {
         }
         if let Some(ref home) = home_env {
             if frag.contains(home.as_str()) {
+                return true;
+            }
+        }
+        for tmp in &tmp_envs {
+            if frag.contains(tmp.as_str()) {
                 return true;
             }
         }
