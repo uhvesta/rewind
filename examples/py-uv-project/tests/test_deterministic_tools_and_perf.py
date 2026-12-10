@@ -465,7 +465,7 @@ def test_collection_shuffle_sets_permuted_dicts_preserved_and_replay_parity(tmp_
         return {
             "set_iter": [x for x in s],
             "list_s": list(raw_s),
-            "tuple_s": list(tuple(raw_s)),
+            "tuple_s": list(tuple(s)),
             "iter_s": list(iter(raw_s)),
             "enum_s": [x for _, x in enumerate(raw_s)],
             "frozenset_iter": [x for x in fs],

@@ -1,6 +1,6 @@
 use crate::cli::{
-    parse_duration_ns, CheckArgs, CliCommand, CliStrategy, EventsArgs, ForkArgs, ForkSweepArgs,
-    LsArgs, ReplayArgs, RewindCli,
+    parse_duration_ns, resolve_wall_timeout_ms, CheckArgs, CliCommand, CliStrategy, EventsArgs,
+    ForkArgs, ForkSweepArgs, LsArgs, ReplayArgs, RewindCli,
 };
 use anyhow::Result;
 use clap::Args;
@@ -20,7 +20,7 @@ use rewind_core::schema::{
 };
 use rewind_core::store::{resolve_store_dir, RunStore};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
@@ -82,6 +82,7 @@ fn dispatch(cmd: CliCommand, backend: &dyn CliBackend) -> Result<i32> {
 #[serde(rename_all = "camelCase")]
 struct CheckJsonOutput<'a> {
     total_schedules: usize,
+    distinct_schedules: usize,
     passed: usize,
     failed: usize,
     first_failure: Option<&'a RunRecord>,
@@ -96,6 +97,15 @@ struct CheckJsonOutput<'a> {
     failed_runs: &'a [RunRecord],
 }
 
+pub fn count_distinct_schedules(records: &[RunRecord]) -> usize {
+    records
+        .iter()
+        .map(|r| r.event_hash.as_str())
+        .filter(|h| !h.is_empty())
+        .collect::<HashSet<&str>>()
+        .len()
+}
+
 fn resolve_jobs(jobs: Option<usize>) -> usize {
     jobs.filter(|&n| n > 0).unwrap_or_else(|| {
         std::thread::available_parallelism()
@@ -106,6 +116,7 @@ fn resolve_jobs(jobs: Option<usize>) -> usize {
 
 pub struct CheckOutcome {
     pub batch: CheckBatchResult,
+    pub distinct_schedules: usize,
     pub analysis: Option<AnalysisResult>,
     pub exhaustive: Option<ExhaustiveReport>,
     pub guided: Option<GuidedReport>,
@@ -116,6 +127,7 @@ pub struct CheckOutcome {
 pub struct ReplayOutcome {
     pub parent_run_id: String,
     pub parent_failure_step: Option<u64>,
+    pub parent_replayable: Option<bool>,
     pub run: RunRecord,
     pub identical: bool,
     pub store_dir: PathBuf,
@@ -138,6 +150,7 @@ pub fn execute_check_with_backend(
     backend: &dyn CliBackend,
 ) -> Result<CheckOutcome> {
     let timeout_virtual_ns = parse_duration_ns(&args.timeout_virtual)?;
+    let wall_timeout_ms = resolve_wall_timeout_ms(args.wall_timeout.as_deref())?;
     let effective_args = args.with_resolved_perturbations();
     let mut ctx = backend.resolve_for_check(&effective_args, timeout_virtual_ns)?;
     if effective_args.all_deterministic {
@@ -203,6 +216,7 @@ pub fn execute_check_with_backend(
         last_concurrent_step: None,
         pass_fast: false,
         no_cache: effective_args.no_cache,
+        wall_timeout_ms,
     };
 
     let (batch, exhaustive, guided) = if effective_args.strategy == CliStrategy::Exhaustive {
@@ -302,8 +316,11 @@ pub fn execute_check_with_backend(
         None
     };
 
+    let distinct_schedules = count_distinct_schedules(&batch.records);
+
     Ok(CheckOutcome {
         batch,
+        distinct_schedules,
         analysis,
         exhaustive,
         guided,
@@ -416,13 +433,22 @@ fn write_check_output(
     out: &mut impl Write,
 ) -> Result<()> {
     let total = batch.records.len();
+    let distinct = count_distinct_schedules(&batch.records);
     let failed_count = batch.failed_runs.len();
     let passed_count = total - failed_count;
     let first_failure = batch.failed_runs.first();
+    let has_non_replayable = batch.failed_runs.iter().any(|r| !r.is_replayable())
+        || batch.records.iter().any(|r| !r.is_replayable());
+    let non_replayable_note = if has_non_replayable {
+        " (non-replayable: unmanaged block)"
+    } else {
+        ""
+    };
 
     if json {
         let payload = CheckJsonOutput {
             total_schedules: total,
+            distinct_schedules: distinct,
             passed: passed_count,
             failed: failed_count,
             first_failure,
@@ -441,7 +467,7 @@ fn write_check_output(
         let mut keep_writing = write_line_ignoring_broken_pipe(
             out,
             format_args!(
-                "{total} schedules: {passed_count} passed, {failed_count} failed (first failure: seed {}, run {})",
+                "{total} schedules ({distinct} distinct): {passed_count} passed, {failed_count} failed (first failure: seed {}, run {}){non_replayable_note}",
                 fail_rec.seed, fail_rec.run_id
             ),
         )?;
@@ -539,7 +565,9 @@ fn write_check_output(
     } else {
         let keep_writing = write_line_ignoring_broken_pipe(
             out,
-            format_args!("{total} schedules: {passed_count} passed, 0 failed"),
+            format_args!(
+                "{total} schedules ({distinct} distinct): {passed_count} passed, 0 failed{non_replayable_note}"
+            ),
         )?;
         let _ = write_strategy_summaries(exhaustive, guided, out, keep_writing)?;
     }
@@ -568,6 +596,7 @@ pub fn execute_replay_with_backend(
         Some(dur) => parse_duration_ns(dur)?,
         None => parent.timeout_virtual_ns,
     };
+    let wall_timeout_ms = resolve_wall_timeout_ms(args.wall_timeout.as_deref())?;
 
     let req = RunRequest {
         runtime: parent.runtime,
@@ -622,6 +651,7 @@ pub fn execute_replay_with_backend(
         last_concurrent_step: None,
         pass_fast: false,
         no_cache: false,
+        wall_timeout_ms,
     };
 
     let rec = execute_single_run(store, adapter.as_ref(), &req)?;
@@ -638,6 +668,7 @@ pub fn execute_replay_with_backend(
     Ok(ReplayOutcome {
         parent_run_id: parent.run_id.clone(),
         parent_failure_step,
+        parent_replayable: parent.replayable,
         run: rec,
         identical,
         store_dir: store.root().to_path_buf(),
@@ -661,11 +692,27 @@ fn handle_replay(args: &ReplayArgs, backend: &dyn CliBackend) -> Result<i32> {
     {
         let stdout = std::io::stdout();
         let mut out = stdout.lock();
-        write_replay_output(&outcome.parent_run_id, rec, identical, args.json, &mut out)?;
+        write_replay_output(
+            &outcome.parent_run_id,
+            outcome.parent_replayable,
+            rec,
+            identical,
+            args.json,
+            &mut out,
+        )?;
     }
     if !args.json && !identical && rec.status != RunStatus::Divergence {
         if let Some(failure) = &rec.failure {
-            eprintln!("replay error (run {}): {}", rec.run_id, failure.message);
+            let non_replayable_note =
+                if !rec.is_replayable() || outcome.parent_replayable == Some(false) {
+                    " (non-replayable: unmanaged block)"
+                } else {
+                    ""
+                };
+            eprintln!(
+                "replay error (run {}): {}{non_replayable_note}",
+                rec.run_id, failure.message
+            );
         }
     }
 
@@ -680,11 +727,17 @@ fn handle_replay(args: &ReplayArgs, backend: &dyn CliBackend) -> Result<i32> {
 
 fn write_replay_output(
     parent_run_id: &str,
+    parent_replayable: Option<bool>,
     rec: &RunRecord,
     identical: bool,
     json: bool,
     out: &mut impl Write,
 ) -> Result<()> {
+    let non_replayable_note = if !rec.is_replayable() || parent_replayable == Some(false) {
+        " (non-replayable: unmanaged block)"
+    } else {
+        ""
+    };
     if json {
         let payload = ReplayJsonOutput {
             identical,
@@ -699,7 +752,7 @@ fn write_replay_output(
         write_line_ignoring_broken_pipe(
             out,
             format_args!(
-                "identical: {} events over {} steps (run {}, {})",
+                "identical: {} events over {} steps (run {}, {}){non_replayable_note}",
                 rec.event_count, rec.steps, rec.run_id, rec.event_hash
             ),
         )?;
@@ -708,16 +761,21 @@ fn write_replay_output(
             write_line_ignoring_broken_pipe(
                 out,
                 format_args!(
-                    "divergence at step {} (run {}): expected [{}], actual [{}]",
+                    "divergence at step {} (run {}): expected [{}], actual [{}]{non_replayable_note}",
                     div.step, rec.run_id, div.expected, div.actual
                 ),
             )?;
         } else {
             write_line_ignoring_broken_pipe(
                 out,
-                format_args!("divergence detected (run {})", rec.run_id),
+                format_args!("divergence detected (run {}){non_replayable_note}", rec.run_id),
             )?;
         }
+    } else if !non_replayable_note.is_empty() {
+        write_line_ignoring_broken_pipe(
+            out,
+            format_args!("replay status {} (run {}){non_replayable_note}", rec.status, rec.run_id),
+        )?;
     }
 
     flush_ignoring_broken_pipe(out)
@@ -754,6 +812,7 @@ pub fn execute_fork_with_backend(
         Some(dur) => parse_duration_ns(dur)?,
         None => parent.timeout_virtual_ns,
     };
+    let wall_timeout_ms = resolve_wall_timeout_ms(args.wall_timeout.as_deref())?;
 
     let req = RunRequest {
         runtime: parent.runtime,
@@ -809,6 +868,7 @@ pub fn execute_fork_with_backend(
         last_concurrent_step: None,
         pass_fast: false,
         no_cache: false,
+        wall_timeout_ms,
     };
 
     let rec = execute_single_run(store, adapter.as_ref(), &req)?;
@@ -882,6 +942,7 @@ pub fn execute_fork_sweep_with_backend(
         Some(dur) => Some(parse_duration_ns(dur)?),
         None => None,
     };
+    let wall_timeout_ms = resolve_wall_timeout_ms(args.wall_timeout.as_deref())?;
     let granularity = args
         .granularity
         .map(|g| g.as_str().to_string())
@@ -911,6 +972,7 @@ pub fn execute_fork_sweep_with_backend(
         timeout_virtual_ns,
         debug: args.debug,
         unmanaged_block_ms: unmanaged_block_ms_from_env(),
+        wall_timeout_ms,
     };
 
     let result = execute_fork_sweep(store, adapter.as_ref(), parent, &parent_dir, &cfg)?;
@@ -1249,6 +1311,7 @@ EOF
             max_preemptions: 2,
             max_steps: 100,
             timeout_virtual: "10s".to_string(),
+            wall_timeout: None,
             granularity: CliGranularity::Sync,
             keep_passing: 1,
             jobs: Some(1),
@@ -1288,6 +1351,9 @@ EOF
                 detect_check_then_act: true,
                 detect_fragile_asserts: true,
                 shuffle_classpath: true,
+                step_cost_ns: None,
+                sleep_jitter_pct: None,
+                fail_on_unmanaged: false,
             },
             target: vec!["tests/test_net.py::test_fetch".to_string()],
         };
@@ -1329,6 +1395,9 @@ EOF
             detect_check_then_act: true,
             detect_fragile_asserts: true,
             shuffle_classpath: true,
+            step_cost_ns: None,
+            sleep_jitter_pct: None,
+            fail_on_unmanaged: false,
         };
         assert_eq!(parent.perturbations, expected_perturbations);
 
@@ -1375,6 +1444,7 @@ EOF
             debug: false,
             max_steps: None,
             timeout_virtual: None,
+            wall_timeout: None,
             granularity: None,
             json: false,
         };
@@ -1390,6 +1460,7 @@ EOF
             depth: None,
             max_steps: None,
             timeout_virtual: None,
+            wall_timeout: None,
             granularity: None,
             debug: false,
             store: Some(store_path.clone()),
@@ -1510,6 +1581,7 @@ EOF
             virtual_cpus: DEFAULT_VIRTUAL_CPUS,
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
             perturbations: PerturbationConfig::default(),
         };
         let mut ls_writer = BrokenPipeAfter {
@@ -1576,11 +1648,11 @@ EOF
             remaining_bytes: 16,
             writes: 0,
         };
-        write_replay_output("run001", &rec, true, false, &mut replay_writer).unwrap();
-        write_replay_output("run001", &rec, true, true, &mut replay_writer).unwrap();
+        write_replay_output("run001", Some(true), &rec, true, false, &mut replay_writer).unwrap();
+        write_replay_output("run001", Some(true), &rec, true, true, &mut replay_writer).unwrap();
         let mut div_rec = fail_rec.clone();
         div_rec.status = RunStatus::Divergence;
-        write_replay_output("run001", &div_rec, false, false, &mut replay_writer).unwrap();
+        write_replay_output("run001", Some(true), &div_rec, false, false, &mut replay_writer).unwrap();
 
         let mut fork_writer = BrokenPipeAfter {
             remaining_bytes: 16,
@@ -1696,6 +1768,7 @@ EOF
                 virtual_cpus: DEFAULT_VIRTUAL_CPUS,
                 timezone: DEFAULT_TIMEZONE.to_string(),
                 locale: DEFAULT_LOCALE.to_string(),
+                replayable: Some(true),
                 perturbations: PerturbationConfig::default(),
             };
             store.write_run_record(&parent_dir, &parent).unwrap();
@@ -1714,6 +1787,7 @@ EOF
                 depth: None,
                 max_steps: None,
                 timeout_virtual: None,
+                wall_timeout: None,
                 granularity: Some(CliGranularity::Full),
                 debug: false,
                 store: Some(PathBuf::from(store.root())),
@@ -1788,6 +1862,7 @@ EOF
             max_preemptions: 2,
             max_steps: 100,
             timeout_virtual: "10s".to_string(),
+            wall_timeout: None,
             granularity: CliGranularity::Full,
             keep_passing: 6,
             jobs: Some(1),
@@ -1991,6 +2066,7 @@ EOF
             max_preemptions: 2,
             max_steps: 100,
             timeout_virtual: "10s".to_string(),
+            wall_timeout: None,
             granularity: CliGranularity::Full,
             keep_passing: 1,
             jobs: Some(1),
@@ -2117,6 +2193,7 @@ fi
             max_preemptions,
             max_steps: 100,
             timeout_virtual: "10s".to_string(),
+            wall_timeout: None,
             granularity: CliGranularity::Full,
             keep_passing: 4,
             jobs: Some(1),
@@ -2284,5 +2361,80 @@ fi
         );
         assert!(parsed.get("exhaustive").is_none());
         assert!(parsed.get("guided").is_none());
+    }
+
+    #[test]
+    fn check_and_replay_outputs_include_distinct_schedules_and_non_replayable_notes() {
+        let mut rec1 = RunRecord {
+            format_version: 1,
+            run_id: "r1".to_string(),
+            runtime: RuntimeKind::Jvm,
+            runtime_version: "21".to_string(),
+            target: "T".to_string(),
+            command: vec![],
+            inputs_hash: "sha256:in".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual_ns: 1_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Pass,
+            exit_code: 0,
+            steps: 5,
+            virtual_time_ns: 0,
+            event_count: 5,
+            event_hash: "sha256:h1".to_string(),
+            failure: None,
+            started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+            duration_ms: 1,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: vec![],
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            perturbations: PerturbationConfig::default(),
+        };
+        let mut rec2 = rec1.clone();
+        rec2.run_id = "r2".to_string();
+        rec2.seed = 1;
+        // Same event_hash as rec1 => still 1 distinct schedule so far.
+        let mut rec3 = rec1.clone();
+        rec3.run_id = "r3".to_string();
+        rec3.seed = 2;
+        rec3.status = RunStatus::Fail;
+        rec3.event_hash = "sha256:h2".to_string();
+        rec3.replayable = Some(false);
+
+        let batch = CheckBatchResult {
+            records: vec![rec1.clone(), rec2, rec3.clone()],
+            retained_passing: vec![rec1.clone()],
+            failed_runs: vec![rec3.clone()],
+        };
+        assert_eq!(count_distinct_schedules(&batch.records), 2);
+
+        let mut text_buf = Vec::new();
+        write_check_output(&batch, None, None, None, None, "rewindjvm", false, &mut text_buf)
+            .unwrap();
+        let text = String::from_utf8(text_buf).unwrap();
+        assert!(text.contains("3 schedules (2 distinct): 2 passed, 1 failed"), "text: {text}");
+        assert!(text.contains("(non-replayable: unmanaged block)"), "text: {text}");
+
+        let mut json_buf = Vec::new();
+        write_check_output(&batch, None, None, None, None, "rewindjvm", true, &mut json_buf)
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(val["totalSchedules"], 3);
+        assert_eq!(val["distinctSchedules"], 2);
+
+        let mut replay_buf = Vec::new();
+        rec1.replayable = Some(false);
+        write_replay_output("r1", Some(false), &rec1, true, false, &mut replay_buf).unwrap();
+        let replay_txt = String::from_utf8(replay_buf).unwrap();
+        assert!(replay_txt.contains("(non-replayable: unmanaged block)"), "replay: {replay_txt}");
     }
 }

@@ -902,6 +902,7 @@ def test_settrace_fallback_monitor_backend_and_python310_floor(
 
         mon = RewindMonitor(
             sched,
+            preempt_on="line",
             granularity="full",
             include_paths=[Path(__file__).resolve().parent],
             project_root=project_root,

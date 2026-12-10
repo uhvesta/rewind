@@ -167,6 +167,30 @@ pub fn feed_perturbations(hasher: &mut Sha256, perturbations: &PerturbationConfi
         hasher.update([u8::from(perturbations.shuffle_classpath)]);
         hasher.update(b"\0");
     }
+    if perturbations.step_cost_ns.is_some()
+        || perturbations.sleep_jitter_pct.is_some()
+        || perturbations.fail_on_unmanaged
+    {
+        hasher.update(b"perturbations-v5\0");
+        match perturbations.step_cost_ns {
+            Some(cost) => {
+                hasher.update(b"1:");
+                hasher.update(cost.to_le_bytes());
+            }
+            None => hasher.update(b"0"),
+        }
+        hasher.update(b"\0");
+        match perturbations.sleep_jitter_pct {
+            Some(pct) => {
+                hasher.update(b"1:");
+                hasher.update(pct.to_le_bytes());
+            }
+            None => hasher.update(b"0"),
+        }
+        hasher.update(b"\0");
+        hasher.update([u8::from(perturbations.fail_on_unmanaged)]);
+        hasher.update(b"\0");
+    }
 }
 
 fn is_excluded_py_dir(entry: &DirEntry) -> bool {
@@ -815,6 +839,41 @@ mod tests {
                 "shuffle_classpath",
                 PerturbationConfig {
                     shuffle_classpath: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "step_cost_ns",
+                PerturbationConfig {
+                    step_cost_ns: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "step_cost_ns_nonzero",
+                PerturbationConfig {
+                    step_cost_ns: Some(1_000_000),
+                    ..Default::default()
+                },
+            ),
+            (
+                "sleep_jitter_pct",
+                PerturbationConfig {
+                    sleep_jitter_pct: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "sleep_jitter_pct_nonzero",
+                PerturbationConfig {
+                    sleep_jitter_pct: Some(25),
+                    ..Default::default()
+                },
+            ),
+            (
+                "fail_on_unmanaged",
+                PerturbationConfig {
+                    fail_on_unmanaged: true,
                     ..Default::default()
                 },
             ),

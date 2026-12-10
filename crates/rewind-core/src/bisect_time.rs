@@ -464,6 +464,7 @@ fi
             last_concurrent_step: None,
             pass_fast: false,
             no_cache: true,
+            wall_timeout_ms: crate::schema::DEFAULT_WALL_TIMEOUT_MS,
         }
     }
 

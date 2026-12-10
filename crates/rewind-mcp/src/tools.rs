@@ -98,6 +98,20 @@ pub fn tool_definitions() -> Value {
             "type": "integer",
             "minimum": 0,
             "description": "Opt-in: deterministically shuffle test execution order using this seed."
+        },
+        "step_cost_ns": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Opt-in: advance virtual clock by this many nanoseconds per scheduling step."
+        },
+        "sleep_jitter_pct": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Opt-in: apply deterministic +/- percentage jitter to sleep durations."
+        },
+        "wall_timeout": {
+            "type": "string",
+            "description": "Wall-clock watchdog timeout per worker run (e.g. `5000`, `10s`, `2m`)."
         }
     }) {
         Value::Object(map) => map,
@@ -131,6 +145,7 @@ pub fn tool_definitions() -> Value {
         ("detect_check_then_act", "Opt-in: detect check-then-act TOCTOU patterns on concurrent collections and state."),
         ("detect_fragile_asserts", "Opt-in: detect fragile assertions sensitive to ordering, timing, or formatting."),
         ("shuffle_classpath", "Opt-in: deterministically shuffle classpath/module discovery order across seeds."),
+        ("fail_on_unmanaged", "Opt-in: fail runs that encounter unmanaged blocking operations."),
         ("all_deterministic", "Opt-in: enable all zero-false-positive deterministic strategies (`pct`, `wakeup`, `pct-sync`, `conflict`, `starve`) and spec-legal detectors (`--spurious-wakeups`, `--stale-reads`, `--listdir-shuffle`, `--detect-lock-cycles`, `--detect-races`, `--check-state-leak`, `--collection-shuffle`, `--check-static-mutation`, `--detect-port-leaks`, `--detect-check-then-act`), excluding adversarial fault-injection modes."),
     ] {
         check_props.insert(
@@ -530,6 +545,10 @@ struct CheckParams {
     detect_check_then_act: Option<bool>,
     detect_fragile_asserts: Option<bool>,
     shuffle_classpath: Option<bool>,
+    step_cost_ns: Option<u64>,
+    sleep_jitter_pct: Option<u32>,
+    fail_on_unmanaged: Option<bool>,
+    wall_timeout: Option<String>,
     all_deterministic: Option<bool>,
 }
 
@@ -875,6 +894,24 @@ fn build_check_args(runtime: RuntimeKind, p: CheckParams) -> Result<Vec<String>>
     if p.shuffle_classpath.unwrap_or(false) {
         args.push("--shuffle-classpath".to_string());
     }
+    if let Some(ns) = p.step_cost_ns {
+        args.push("--step-cost-ns".to_string());
+        args.push(ns.to_string());
+    }
+    if let Some(pct) = p.sleep_jitter_pct {
+        args.push("--sleep-jitter-pct".to_string());
+        args.push(pct.to_string());
+    }
+    if p.fail_on_unmanaged.unwrap_or(false) {
+        args.push("--fail-on-unmanaged".to_string());
+    }
+    if let Some(wt) = p.wall_timeout {
+        let trimmed = wt.trim();
+        if !trimmed.is_empty() {
+            args.push("--wall-timeout".to_string());
+            args.push(trimmed.to_string());
+        }
+    }
 
     args.push("--".to_string());
     args.push(p.target);
@@ -1181,6 +1218,7 @@ mod tests {
             virtual_cpus: DEFAULT_VIRTUAL_CPUS,
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
             perturbations: PerturbationConfig::default(),
         }
     }
@@ -1505,6 +1543,9 @@ mod tests {
 
         assert_eq!(props["max_preemptions"]["type"], "integer");
         assert_eq!(props["max_preemptions"]["minimum"], 0);
+        assert_eq!(props["step_cost_ns"]["type"], "integer");
+        assert_eq!(props["sleep_jitter_pct"]["type"], "integer");
+        assert_eq!(props["wall_timeout"]["type"], "string");
         for bool_prop in [
             "no_cache",
             "collection_shuffle",
@@ -1513,6 +1554,7 @@ mod tests {
             "detect_check_then_act",
             "detect_fragile_asserts",
             "shuffle_classpath",
+            "fail_on_unmanaged",
         ] {
             assert_eq!(props[bool_prop]["type"], "boolean", "prop {bool_prop}");
             assert_eq!(props[bool_prop]["default"], false, "default {bool_prop}");
@@ -1542,7 +1584,11 @@ mod tests {
             "detect_port_leaks": true,
             "detect_check_then_act": true,
             "detect_fragile_asserts": true,
-            "shuffle_classpath": true
+            "shuffle_classpath": true,
+            "step_cost_ns": 1500,
+            "sleep_jitter_pct": 20,
+            "fail_on_unmanaged": true,
+            "wall_timeout": "15s"
         }))
         .unwrap_or_else(|_| unreachable!());
 
@@ -1565,6 +1611,13 @@ mod tests {
                 "--detect-check-then-act",
                 "--detect-fragile-asserts",
                 "--shuffle-classpath",
+                "--step-cost-ns",
+                "1500",
+                "--sleep-jitter-pct",
+                "20",
+                "--fail-on-unmanaged",
+                "--wall-timeout",
+                "15s",
                 "--",
                 "dev.rewind.examples.CounterTest#counterBuggy",
             ]

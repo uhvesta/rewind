@@ -252,7 +252,7 @@ pub fn infer_check_runtime(
     if python.python.is_some()
         || python.venv.is_some()
         || !matches!(python.runner, rewindpy_cli::project::RunnerMode::Auto)
-        || !matches!(python.preempt_on, rewindpy_cli::project::PreemptOn::Line)
+        || !matches!(python.preempt_on, rewindpy_cli::project::PreemptOn::SharedOp)
     {
         return RuntimeKind::Python;
     }
@@ -560,14 +560,23 @@ fn write_unified_check_output(
     out: &mut impl Write,
 ) -> Result<()> {
     let total = outcome.batch.records.len();
+    let distinct = outcome.distinct_schedules;
     let failed_count = outcome.batch.failed_runs.len();
     let passed_count = total - failed_count;
     let first_failure = outcome.batch.failed_runs.first();
+    let has_non_replayable = outcome.batch.failed_runs.iter().any(|r| !r.is_replayable())
+        || outcome.batch.records.iter().any(|r| !r.is_replayable());
+    let non_replayable_note = if has_non_replayable {
+        " (non-replayable: unmanaged block)"
+    } else {
+        ""
+    };
 
     if json_mode {
         let val = json!({
             "runtime": runtime.to_string(),
             "totalSchedules": total,
+            "distinctSchedules": distinct,
             "passed": passed_count,
             "failed": failed_count,
             "firstFailure": first_failure,
@@ -587,7 +596,7 @@ fn write_unified_check_output(
         let mut keep = write_line_ignoring_broken_pipe(
             out,
             format_args!(
-                "{total} schedules ({runtime}): {passed_count} passed, {failed_count} failed (first failure: seed {}, run {})",
+                "{total} schedules ({distinct} distinct, {runtime}): {passed_count} passed, {failed_count} failed (first failure: seed {}, run {}){non_replayable_note}",
                 fail_rec.seed, fail_rec.run_id
             ),
         )?;
@@ -683,7 +692,9 @@ fn write_unified_check_output(
     } else {
         let mut keep = write_line_ignoring_broken_pipe(
             out,
-            format_args!("{total} schedules ({runtime}): {passed_count} passed, 0 failed"),
+            format_args!(
+                "{total} schedules ({distinct} distinct, {runtime}): {passed_count} passed, 0 failed{non_replayable_note}"
+            ),
         )?;
         if keep {
             keep = write_check_strategy_and_cluster_summaries(outcome, out)?;
@@ -955,6 +966,12 @@ fn finish_replay(outcome: &ReplayOutcome, store_arg: Option<&Path>, json_mode: b
 
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
+    let non_replayable_note =
+        if !rec.is_replayable() || outcome.parent_replayable == Some(false) {
+            " (non-replayable: unmanaged block)"
+        } else {
+            ""
+        };
     if json_mode {
         let val = json!({
             "identical": identical,
@@ -972,7 +989,7 @@ fn finish_replay(outcome: &ReplayOutcome, store_arg: Option<&Path>, json_mode: b
             write_line_ignoring_broken_pipe(
                 &mut out,
                 format_args!(
-                    "identical: {} events over {} steps (run {}, {})",
+                    "identical: {} events over {} steps (run {}, {}){non_replayable_note}",
                     rec.event_count, rec.steps, rec.run_id, rec.event_hash
                 ),
             )?;
@@ -981,18 +998,26 @@ fn finish_replay(outcome: &ReplayOutcome, store_arg: Option<&Path>, json_mode: b
                 write_line_ignoring_broken_pipe(
                     &mut out,
                     format_args!(
-                        "divergence at step {} (run {}): expected [{}], actual [{}]",
+                        "divergence at step {} (run {}): expected [{}], actual [{}]{non_replayable_note}",
                         div.step, rec.run_id, div.expected, div.actual
                     ),
                 )?;
             } else {
                 write_line_ignoring_broken_pipe(
                     &mut out,
-                    format_args!("divergence detected (run {})", rec.run_id),
+                    format_args!("divergence detected (run {}){non_replayable_note}", rec.run_id),
                 )?;
             }
         } else if let Some(failure) = &rec.failure {
-            eprintln!("replay error (run {}): {}", rec.run_id, failure.message);
+            eprintln!(
+                "replay error (run {}): {}{non_replayable_note}",
+                rec.run_id, failure.message
+            );
+        } else if !non_replayable_note.is_empty() {
+            write_line_ignoring_broken_pipe(
+                &mut out,
+                format_args!("replay status {} (run {}){non_replayable_note}", rec.status, rec.run_id),
+            )?;
         }
         print_next_pointers(&mut out, &next)?;
     }
@@ -1539,6 +1564,32 @@ mod tests {
             ),
             RuntimeKind::Jvm
         );
+        // Default PythonCliExtra (SharedOp) must NOT force Python on a plain JVM target
+        assert_eq!(
+            infer_check_runtime(
+                RuntimeChoice::Auto,
+                &["CounterTest".to_string()],
+                &jvm,
+                &PythonCliExtra::default(),
+                empty_dir.path()
+            ),
+            RuntimeKind::Jvm
+        );
+        // Explicit `--preempt-on line` still infers Python
+        let py_line = PythonCliExtra {
+            preempt_on: rewindpy_cli::project::PreemptOn::Line,
+            ..PythonCliExtra::default()
+        };
+        assert_eq!(
+            infer_check_runtime(
+                RuntimeChoice::Auto,
+                &["CustomTarget".to_string()],
+                &jvm,
+                &py_line,
+                empty_dir.path()
+            ),
+            RuntimeKind::Python
+        );
     }
 
     #[test]
@@ -1699,6 +1750,7 @@ mod tests {
             virtual_cpus: DEFAULT_VIRTUAL_CPUS,
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
             perturbations: PerturbationConfig::default(),
         };
 
@@ -1708,6 +1760,7 @@ mod tests {
                 retained_passing: Vec::new(),
                 failed_runs: vec![fail_rec],
             },
+            distinct_schedules: 1,
             analysis: None,
             exhaustive: Some(ExhaustiveReport {
                 max_preemptions: 1,
@@ -1787,8 +1840,10 @@ mod tests {
         write_unified_check_output(&outcome, RuntimeKind::Python, &next, true, &mut json_buf)
             .unwrap();
         let val: Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(val["distinctSchedules"], 1);
         assert_eq!(val["exhaustive"]["maxPreemptions"], 1);
         assert_eq!(val["guided"]["uniqueEdges"], 7);
         assert_eq!(val["clustering"]["distinctBugs"], 1);
+        assert!(txt.contains("1 schedules (1 distinct, python): 0 passed, 1 failed"));
     }
 }

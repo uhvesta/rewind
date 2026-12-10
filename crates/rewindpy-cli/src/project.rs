@@ -13,8 +13,11 @@ pub enum RunnerMode {
     Script,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 pub enum PreemptOn {
+    #[default]
+    #[value(name = "shared-op", alias = "shared_op")]
+    SharedOp,
     Line,
     Instruction,
 }
@@ -22,6 +25,7 @@ pub enum PreemptOn {
 impl PreemptOn {
     pub fn as_str(self) -> &'static str {
         match self {
+            PreemptOn::SharedOp => "shared-op",
             PreemptOn::Line => "line",
             PreemptOn::Instruction => "instruction",
         }

@@ -175,6 +175,18 @@ pub struct PerturbationArgs {
     /// Deterministically shuffle classpath/module discovery order across seeds.
     #[arg(long)]
     pub shuffle_classpath: bool,
+
+    /// Advance virtual clock by this many nanoseconds per scheduling step.
+    #[arg(long, value_name = "NS")]
+    pub step_cost_ns: Option<u64>,
+
+    /// Apply deterministic +/- percentage jitter to sleep durations.
+    #[arg(long, value_name = "PCT")]
+    pub sleep_jitter_pct: Option<u32>,
+
+    /// Fail runs that encounter unmanaged blocking operations.
+    #[arg(long)]
+    pub fail_on_unmanaged: bool,
 }
 
 impl PerturbationArgs {
@@ -206,6 +218,9 @@ impl PerturbationArgs {
             detect_check_then_act: self.detect_check_then_act,
             detect_fragile_asserts: self.detect_fragile_asserts,
             shuffle_classpath: self.shuffle_classpath,
+            step_cost_ns: self.step_cost_ns,
+            sleep_jitter_pct: self.sleep_jitter_pct,
+            fail_on_unmanaged: self.fail_on_unmanaged,
         }
     }
 }
@@ -309,6 +324,18 @@ pub struct CommonPerturbationArgs {
     /// Deterministically shuffle classpath/module discovery order across seeds.
     #[arg(long)]
     pub shuffle_classpath: bool,
+
+    /// Advance virtual clock by this many nanoseconds per scheduling step.
+    #[arg(long, value_name = "NS")]
+    pub step_cost_ns: Option<u64>,
+
+    /// Apply deterministic +/- percentage jitter to sleep durations.
+    #[arg(long, value_name = "PCT")]
+    pub sleep_jitter_pct: Option<u32>,
+
+    /// Fail runs that encounter unmanaged blocking operations.
+    #[arg(long)]
+    pub fail_on_unmanaged: bool,
 }
 
 impl CommonPerturbationArgs {
@@ -340,6 +367,9 @@ impl CommonPerturbationArgs {
             detect_check_then_act: self.detect_check_then_act,
             detect_fragile_asserts: self.detect_fragile_asserts,
             shuffle_classpath: self.shuffle_classpath,
+            step_cost_ns: self.step_cost_ns,
+            sleep_jitter_pct: self.sleep_jitter_pct,
+            fail_on_unmanaged: self.fail_on_unmanaged,
         }
     }
 }
@@ -393,6 +423,10 @@ pub struct CheckArgs {
 
     #[arg(long, default_value = "30s", value_name = "DUR")]
     pub timeout_virtual: String,
+
+    /// Wall-clock watchdog timeout per worker run (ms or duration like `10s`, `2m`).
+    #[arg(long, env = "REWIND_WALL_TIMEOUT_MS", value_name = "MS_OR_DUR")]
+    pub wall_timeout: Option<String>,
 
     #[arg(long, value_enum, default_value_t = CliGranularity::Full, env = "REWIND_GRANULARITY")]
     pub granularity: CliGranularity,
@@ -504,6 +538,10 @@ pub struct ReplayArgs {
     #[arg(long, value_name = "DUR")]
     pub timeout_virtual: Option<String>,
 
+    /// Wall-clock watchdog timeout per worker run (ms or duration like `10s`, `2m`).
+    #[arg(long, env = "REWIND_WALL_TIMEOUT_MS", value_name = "MS_OR_DUR")]
+    pub wall_timeout: Option<String>,
+
     #[arg(long, value_enum)]
     pub granularity: Option<CliGranularity>,
 
@@ -537,6 +575,10 @@ pub struct ForkArgs {
 
     #[arg(long, value_name = "DUR")]
     pub timeout_virtual: Option<String>,
+
+    /// Wall-clock watchdog timeout per worker run (ms or duration like `10s`, `2m`).
+    #[arg(long, env = "REWIND_WALL_TIMEOUT_MS", value_name = "MS_OR_DUR")]
+    pub wall_timeout: Option<String>,
 
     #[arg(long, value_enum)]
     pub granularity: Option<CliGranularity>,
@@ -612,6 +654,10 @@ pub struct ForkSweepArgs {
     /// Override virtual timeout (defaults to parent run's timeoutVirtualNs).
     #[arg(long, value_name = "DUR")]
     pub timeout_virtual: Option<String>,
+
+    /// Wall-clock watchdog timeout per worker run (ms or duration like `10s`, `2m`).
+    #[arg(long, env = "REWIND_WALL_TIMEOUT_MS", value_name = "MS_OR_DUR")]
+    pub wall_timeout: Option<String>,
 
     /// Override instrumentation granularity (`full` or `sync`).
     #[arg(long, value_enum)]
@@ -704,6 +750,29 @@ pub fn parse_duration_ns(input: &str) -> Result<u64> {
 
     val.checked_mul(mult)
         .ok_or_else(|| anyhow::anyhow!("duration overflow in '{input}'"))
+}
+
+/// Parse a wall-clock timeout string (`"5000"` or `"10s"`) into positive milliseconds.
+pub fn parse_wall_timeout_ms(raw: &str) -> Result<u64> {
+    rewind_core::runner::parse_wall_timeout_ms_str(raw).ok_or_else(|| {
+        anyhow::anyhow!(
+            "invalid wall-clock timeout '{raw}' (expected positive ms or duration with ns/us/ms/s/m/h)"
+        )
+    })
+}
+
+/// Resolve effective wall-clock timeout in milliseconds from CLI flag, `REWIND_WALL_TIMEOUT_MS`,
+/// or `DEFAULT_WALL_TIMEOUT_MS`.
+pub fn resolve_wall_timeout_ms(flag: Option<&str>) -> Result<u64> {
+    if let Some(raw) = flag {
+        return parse_wall_timeout_ms(raw);
+    }
+    if let Ok(raw) = std::env::var("REWIND_WALL_TIMEOUT_MS") {
+        if !raw.trim().is_empty() {
+            return parse_wall_timeout_ms(&raw);
+        }
+    }
+    Ok(rewind_core::schema::DEFAULT_WALL_TIMEOUT_MS)
 }
 
 #[cfg(test)]
@@ -947,6 +1016,9 @@ mod tests {
                         detect_check_then_act: true,
                         detect_fragile_asserts: true,
                         shuffle_classpath: true,
+                        step_cost_ns: None,
+                        sleep_jitter_pct: None,
+                        fail_on_unmanaged: false,
                     }
                 );
 
@@ -975,6 +1047,9 @@ mod tests {
                     detect_check_then_act: true,
                     detect_fragile_asserts: true,
                     shuffle_classpath: true,
+                    step_cost_ns: None,
+                    sleep_jitter_pct: None,
+                    fail_on_unmanaged: false,
                 };
                 assert_eq!(common.to_perturbation_args(Some(12345)).to_config(), cfg);
             }
@@ -1350,5 +1425,110 @@ mod tests {
         assert!(!resolved.shuffle_classpath);
         assert!(!resolved.timeout_chaos);
         assert!(!resolved.interrupt_chaos);
+    }
+
+    #[test]
+    fn check_parses_step_cost_sleep_jitter_fail_on_unmanaged_and_wall_timeout() {
+        let cli_ms = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--step-cost-ns",
+            "2500",
+            "--sleep-jitter-pct",
+            "25",
+            "--fail-on-unmanaged",
+            "--wall-timeout",
+            "5000",
+            "--",
+            "SampleTest",
+        ])
+        .unwrap();
+        match cli_ms.command {
+            CliCommand::Check(c) => {
+                let cfg = c.perturbations.to_config();
+                assert_eq!(cfg.step_cost_ns, Some(2500));
+                assert_eq!(cfg.sleep_jitter_pct, Some(25));
+                assert!(cfg.fail_on_unmanaged);
+                assert_eq!(c.wall_timeout.as_deref(), Some("5000"));
+                assert_eq!(
+                    resolve_wall_timeout_ms(c.wall_timeout.as_deref()).unwrap(),
+                    5000
+                );
+            }
+            _ => panic!("expected check"),
+        }
+
+        let cli_dur = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindpy",
+            "check",
+            "--wall-timeout",
+            "10s",
+            "--",
+            "tests/test_a.py",
+        ])
+        .unwrap();
+        match cli_dur.command {
+            CliCommand::Check(c) => {
+                assert_eq!(c.wall_timeout.as_deref(), Some("10s"));
+                assert_eq!(
+                    resolve_wall_timeout_ms(c.wall_timeout.as_deref()).unwrap(),
+                    10_000
+                );
+            }
+            _ => panic!("expected check"),
+        }
+
+        let replay_cli = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "replay",
+            "abcd1234",
+            "--wall-timeout",
+            "2m",
+        ])
+        .unwrap();
+        match replay_cli.command {
+            CliCommand::Replay(r) => {
+                assert_eq!(resolve_wall_timeout_ms(r.wall_timeout.as_deref()).unwrap(), 120_000);
+            }
+            _ => panic!("expected replay"),
+        }
+
+        let fork_cli = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "fork",
+            "abcd1234",
+            "3",
+            "--wall-timeout",
+            "500ms",
+        ])
+        .unwrap();
+        match fork_cli.command {
+            CliCommand::Fork(f) => {
+                assert_eq!(resolve_wall_timeout_ms(f.wall_timeout.as_deref()).unwrap(), 500);
+            }
+            _ => panic!("expected fork"),
+        }
+
+        let sweep_cli = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "fork-sweep",
+            "abcd1234",
+            "--from",
+            "1",
+            "--to",
+            "5",
+            "--wall-timeout",
+            "15s",
+        ])
+        .unwrap();
+        match sweep_cli.command {
+            CliCommand::ForkSweep(fs) => {
+                assert_eq!(resolve_wall_timeout_ms(fs.wall_timeout.as_deref()).unwrap(), 15_000);
+            }
+            _ => panic!("expected fork-sweep"),
+        }
+
+        assert!(parse_wall_timeout_ms("0").is_err());
+        assert!(parse_wall_timeout_ms("bogus").is_err());
     }
 }

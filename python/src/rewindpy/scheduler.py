@@ -10,6 +10,7 @@ import math
 import os
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import sysconfig
@@ -104,6 +105,28 @@ def resolve_clock_epoch_preset(preset: str | None) -> int:
     return CLOCK_EPOCH_PRESETS[key]
 
 
+def resolve_base_wall_epoch_ns(preset: str | None) -> int:
+    """Resolve base wall-clock epoch in ns from preset or REWIND_CLOCK_EPOCH_* env vars."""
+    has_preset = preset is not None and bool(str(preset).strip())
+    if has_preset:
+        resolve_clock_epoch_preset(preset)
+
+    for env_key, mult in (
+        ("REWIND_CLOCK_EPOCH_NS", 1),
+        ("REWIND_CLOCK_EPOCH_MS", 1_000_000),
+        ("REWIND_VIRTUAL_EPOCH_MS", 1_000_000),
+    ):
+        raw = _orig.orig_environ_get(os.environ, env_key)
+        if raw is not None and raw.strip():
+            try:
+                return int(raw.strip()) * mult
+            except ValueError:
+                pass
+
+    preset_or_env = preset if has_preset else _orig.orig_environ_get(os.environ, "REWIND_CLOCK_EPOCH_PRESET")
+    return resolve_clock_epoch_preset(preset_or_env)
+
+
 def _is_within_root(real_path: str, real_root: str) -> bool:
     if real_root == "/":
         return True
@@ -119,6 +142,8 @@ def _safe_repr(obj: Any) -> str:
 
 
 _active_scheduler: RewindScheduler | None = None
+_active_process_watchdog: ProcessWatchdog | None = None
+_INTERNAL_OS_IDENTS: set[int] = set()
 
 
 def get_active_scheduler() -> RewindScheduler | None:
@@ -128,6 +153,191 @@ def get_active_scheduler() -> RewindScheduler | None:
 def _set_active_scheduler(sched: RewindScheduler | None) -> None:
     global _active_scheduler
     _active_scheduler = sched
+
+
+def get_active_process_watchdog() -> ProcessWatchdog | None:
+    return _active_process_watchdog
+
+
+def set_active_process_watchdog(watchdog: ProcessWatchdog | None) -> None:
+    global _active_process_watchdog
+    _active_process_watchdog = watchdog
+
+
+def register_internal_os_thread(ident: int) -> None:
+    """Register an internal runtime OS thread ident to exclude from unmanaged detection."""
+    _INTERNAL_OS_IDENTS.add(ident)
+
+
+def unregister_internal_os_thread(ident: int) -> None:
+    """Unregister an internal runtime OS thread ident."""
+    _INTERNAL_OS_IDENTS.discard(ident)
+
+
+def is_internal_os_thread(os_ident: int) -> bool:
+    """Return True if os_ident belongs to a registered internal runtime OS thread."""
+    return os_ident in _INTERNAL_OS_IDENTS
+
+
+def resolve_wall_timeout_ms(*, default_ms: int = 0) -> int:
+    """Resolve wall-clock timeout in milliseconds from REWIND_WALL_TIMEOUT_MS."""
+    raw = _orig.orig_environ_get(os.environ, "REWIND_WALL_TIMEOUT_MS")
+    if raw is None or not raw.strip():
+        return max(0, int(default_ms))
+    s = raw.strip()
+    if s == "0":
+        return 0
+    try:
+        return max(0, int(s))
+    except ValueError:
+        return max(0, int(default_ms))
+
+
+def resolve_parent_pid(*, fallback_ppid: int | None = None) -> int | None:
+    """Resolve parent PID to watch from REWIND_PARENT_PID or fallback_ppid."""
+    raw = _orig.orig_environ_get(os.environ, "REWIND_PARENT_PID")
+    if raw is not None:
+        s = raw.strip()
+        if s == "0":
+            return None
+        if s:
+            try:
+                pid = int(s)
+                if pid > 0:
+                    return pid
+            except ValueError:
+                pass
+    if fallback_ppid is not None and fallback_ppid > 1:
+        return int(fallback_ppid)
+    return None
+
+
+def should_watch_stdin_eof(*, default_piped: bool = False) -> bool:
+    """Determine whether stdin EOF should be monitored via REWIND_STDIN_SENTINEL or piped FIFO detection."""
+    raw = _orig.orig_environ_get(os.environ, "REWIND_STDIN_SENTINEL")
+    if raw is not None and raw.strip():
+        s = raw.strip().lower()
+        if s in ("1", "true", "yes"):
+            return True
+        if s in ("0", "false", "no"):
+            return False
+    if default_piped:
+        try:
+            if sys.stdin is not None and not sys.stdin.isatty():
+                st = _orig.orig_os_fstat(sys.stdin.fileno())
+                return stat.S_ISFIFO(st.st_mode)
+        except Exception:
+            return False
+    return False
+
+
+class ProcessWatchdog:
+    """Daemon-free internal OS watchdog that enforces parent liveness, stdin EOF, and wall-clock ceiling."""
+
+    def __init__(
+        self,
+        *,
+        parent_pids: tuple[int, ...] = (),
+        wall_timeout_ms: int = 0,
+        watch_stdin: bool = False,
+    ) -> None:
+        self._parent_pids: tuple[int, ...] = tuple(
+            dict.fromkeys(int(p) for p in parent_pids if p and int(p) > 0)
+        )
+        self.wall_timeout_s: float = wall_timeout_ms / 1000.0 if wall_timeout_ms > 0 else 0.0
+        stdin_fd: int | None = None
+        if watch_stdin:
+            try:
+                fd = sys.stdin.fileno()
+                if fd >= 0:
+                    stdin_fd = fd
+            except (OSError, ValueError, AttributeError):
+                stdin_fd = None
+        self._stdin_fd: int | None = stdin_fd
+        self._initial_ppid: int = _orig.orig_os_getppid()
+        self._stop = _orig.orig_Event()
+        self._done = _orig.orig_Event()
+        self._started: bool = False
+        if self._parent_pids or self.wall_timeout_s > 0 or self._stdin_fd is not None:
+            self._started = True
+            _orig.orig_start_new_thread(self._run, ())
+        else:
+            self._done.set()
+
+    def _is_parent_dead(self) -> bool:
+        if not self._parent_pids:
+            return False
+        if _orig.orig_os_getppid() != self._initial_ppid:
+            return True
+        for ppid in self._parent_pids:
+            try:
+                _orig.orig_os_kill(ppid, 0)
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                pass
+            except OSError:
+                pass
+        return False
+
+    def _is_stdin_eof(self) -> bool:
+        if self._stdin_fd is None:
+            return False
+        try:
+            readable, _, _ = _orig.orig_select_select([self._stdin_fd], [], [], 0)
+            if readable:
+                data = _orig.orig_os_read(self._stdin_fd, 1)
+                if data == b"":
+                    return True
+        except (OSError, ValueError):
+            return False
+        return False
+
+    def _trigger_exit_if_active(self) -> None:
+        if not self._stop.is_set():
+            os._exit(137)
+
+    def _run(self) -> None:
+        ident = _orig.orig_get_ident()
+        register_internal_os_thread(ident)
+        try:
+            start_mono = _orig.orig_monotonic()
+            last_parent_check = start_mono
+            poll_sec = 0.5
+            if 0 < self.wall_timeout_s < 2.0:
+                poll_sec = min(poll_sec, max(0.02, self.wall_timeout_s / 4.0))
+            if self._stdin_fd is not None:
+                poll_sec = min(poll_sec, 0.1)
+
+            if self._is_parent_dead() or self._is_stdin_eof():
+                self._trigger_exit_if_active()
+                return
+            if self.wall_timeout_s > 0 and (_orig.orig_monotonic() - start_mono) > self.wall_timeout_s:
+                self._trigger_exit_if_active()
+                return
+
+            while not self._stop.wait(poll_sec):
+                now_mono = _orig.orig_monotonic()
+                if self.wall_timeout_s > 0 and (now_mono - start_mono) > self.wall_timeout_s:
+                    self._trigger_exit_if_active()
+                    return
+                if self._is_stdin_eof():
+                    self._trigger_exit_if_active()
+                    return
+                if (now_mono - last_parent_check) >= 0.5:
+                    last_parent_check = now_mono
+                    if self._is_parent_dead():
+                        self._trigger_exit_if_active()
+                        return
+        finally:
+            unregister_internal_os_thread(ident)
+            self._done.set()
+
+    def stop(self) -> None:
+        """Signal watchdog thread to stop and wait briefly for cleanup."""
+        self._stop.set()
+        if self._started:
+            self._done.wait(timeout=0.5)
 
 
 @dataclass
@@ -150,6 +360,7 @@ class ManagedThread:
     consecutive_steps: int = 0
     consecutive_sync_steps: int = 0
     in_selector_yield: bool = False
+    yielded_by_watchdog: bool = False
     daemon: bool = False
     vc: list[int] = field(default_factory=list)
     exit_vc: list[int] = field(default_factory=list)
@@ -343,6 +554,9 @@ class RewindScheduler:
         record_manifest: bool = True,
         temp_tracker: TempPathTracker | None = None,
         test_id: str | None = None,
+        step_cost_ns: int | None = None,
+        sleep_jitter_pct: int | None = None,
+        fail_on_unmanaged: bool = False,
     ) -> None:
         self.mode = "run" if mode == "check" else mode
         norm_strategy = str(strategy or "pct").strip().lower() or "pct"
@@ -454,6 +668,18 @@ class RewindScheduler:
         self.record_manifest: bool = bool(record_manifest)
         self.temp_tracker: TempPathTracker | None = temp_tracker
         self.test_id: str | None = test_id
+        if step_cost_ns is not None and int(step_cost_ns) < 0:
+            raise ValueError("step_cost_ns must be >= 0")
+        self.step_cost_ns: int = int(step_cost_ns) if step_cost_ns is not None else 0
+        if sleep_jitter_pct is not None and int(sleep_jitter_pct) < 0:
+            raise ValueError("sleep_jitter_pct must be >= 0")
+        self.sleep_jitter_pct: int = int(sleep_jitter_pct) if sleep_jitter_pct is not None else 0
+        self.fail_on_unmanaged: bool = bool(fail_on_unmanaged)
+        self.had_unmanaged: bool = False
+        self.replayable: bool = True
+        self._timing_margin_woke: bool = False
+        self._timing_margin_threads: list[str] = []
+        self._owned_process_watchdog: ProcessWatchdog | None = None
         self.manifest: ManifestRecorder | None = (
             ManifestRecorder(project_root=self.project_root, run_dir=self.schedule_writer.path.parent)
             if self.record_manifest
@@ -498,7 +724,7 @@ class RewindScheduler:
         self.virtual_time_ns: int = 0
         self._clock_read_offset_ns: int = 0
         self._consecutive_time_polls: int = 0
-        self.base_wall_epoch_ns: int = resolve_clock_epoch_preset(self.clock_epoch_preset)
+        self.base_wall_epoch_ns: int = resolve_base_wall_epoch_ns(self.clock_epoch_preset)
         self._wall_clock_skew_ns: int = 0
         self._wall_clock_reads: int = 0
         self._clock_jumped: bool = bool(self.clock_epoch_preset)
@@ -509,6 +735,7 @@ class RewindScheduler:
         self._abort_requested: bool = False
         self._finished: bool = False
         self._last_step_wall_ns: int = _orig.orig_monotonic_ns()
+        self._progress_counter: int = 0
 
         # Outcome tracking
         self.result_status: str | None = None
@@ -665,6 +892,7 @@ class RewindScheduler:
         return (
             self._sched_lock_owner_tid == ident
             or ident == self.watchdog_ident
+            or ident in _INTERNAL_OS_IDENTS
             or not self.active
             or self.finished
         )
@@ -673,6 +901,18 @@ class RewindScheduler:
         if self.check_resource_leaks:
             self._baseline_fds = self._snapshot_open_fds()
         _set_active_scheduler(self)
+        if get_active_process_watchdog() is None:
+            env_ppid = resolve_parent_pid()
+            env_wall_ms = resolve_wall_timeout_ms(default_ms=0)
+            env_watch_stdin = should_watch_stdin_eof(default_piped=False)
+            if env_ppid is not None or env_wall_ms > 0 or env_watch_stdin:
+                pw = ProcessWatchdog(
+                    parent_pids=(env_ppid,) if env_ppid is not None else (),
+                    wall_timeout_ms=env_wall_ms,
+                    watch_stdin=env_watch_stdin,
+                )
+                self._owned_process_watchdog = pw
+                set_active_process_watchdog(pw)
         self.event_writer.emit(
             step=0,
             t=0,
@@ -697,15 +937,18 @@ class RewindScheduler:
         self._last_step_wall_ns = _orig.orig_monotonic_ns()
         if self.unmanaged_block_ms > 0:
             self._watchdog_started = True
-            _thread.start_new_thread(self._watchdog_loop, ())
+            _orig.orig_start_new_thread(self._watchdog_loop, ())
 
     def _watchdog_loop(self) -> None:
-        self.watchdog_ident = _orig.orig_get_ident()
+        ident = _orig.orig_get_ident()
+        self.watchdog_ident = ident
+        register_internal_os_thread(ident)
         try:
             poll_sec = min(0.05, max(0.01, self.unmanaged_block_ms / 4000.0))
             threshold_ns = self.unmanaged_block_ms * 1_000_000
             last_active_tid: int | None = None
             last_frame_sig: tuple[Any, int] | None = None
+            last_progress: int = self._progress_counter
             while not self._watchdog_stop.wait(poll_sec):
                 with self._sched_lock:
                     if self._finished or self._abort_requested or self._active_tid is None:
@@ -735,6 +978,14 @@ class RewindScheduler:
                     if active_tid != last_active_tid:
                         last_active_tid = active_tid
                         last_frame_sig = frame_sig
+                        last_progress = self._progress_counter
+                        self._last_step_wall_ns = now_ns
+                        continue
+
+                    cur_progress = self._progress_counter
+                    if cur_progress != last_progress:
+                        last_progress = cur_progress
+                        last_frame_sig = frame_sig
                         self._last_step_wall_ns = now_ns
                         continue
 
@@ -748,6 +999,37 @@ class RewindScheduler:
                         continue
                     loc_str = mt.loc if mt else ""
                     loc_info = self._sample_frame_location(active_os_tid, loc_str)
+                    others = [
+                        t
+                        for t in sorted(self._threads.values(), key=lambda x: x.tid)
+                        if t.state == "runnable" and t.tid != active_tid and not t.yielded_by_watchdog
+                    ]
+                    if not self.fail_on_unmanaged and others:
+                        self.had_unmanaged = True
+                        self.replayable = False
+                        chosen = max(others, key=lambda t: (t.prio, -t.tid))
+                        ev_loc = f"{loc_info.file}:{loc_info.line}" if loc_info else loc_str
+                        self.event_writer.emit(
+                            step=self.current_step,
+                            t=self.virtual_time_ns,
+                            tid=f"T{active_tid}",
+                            kind="UNMANAGED",
+                            op="blocking",
+                            loc=ev_loc,
+                            res=chosen.name,
+                            detail="watchdog_handoff",
+                        )
+                        if mt is not None:
+                            mt.yielded_by_watchdog = True
+                            self._demote_pct_priority_locked(mt)
+                        self._active_tid = chosen.tid
+                        self._last_step_wall_ns = now_ns
+                        last_active_tid = chosen.tid
+                        last_frame_sig = None
+                        last_progress = self._progress_counter
+                        chosen.cond.notify()
+                        continue
+
                     elapsed_ms = elapsed_ns // 1_000_000
                     self._trigger_unmanaged_locked(
                         kind="unmanaged_blocking",
@@ -768,6 +1050,7 @@ class RewindScheduler:
                     self._emergency_flush_and_halt()
                 return
         finally:
+            unregister_internal_os_thread(ident)
             self._watchdog_done.set()
 
     def _sample_frame_location(self, os_ident: int | None, fallback_loc: str) -> LocationInfo | None:
@@ -825,6 +1108,8 @@ class RewindScheduler:
                 failure=self.failure_info,
                 first_concurrent_step=self.first_concurrent_step,
                 last_concurrent_step=self.last_concurrent_step,
+                had_unmanaged=True,
+                replayable=False,
             )
             write_worker_result(self.schedule_writer.path.parent / ".worker_result.json", res)
         except Exception:
@@ -841,6 +1126,8 @@ class RewindScheduler:
         message: str,
         detail: str,
     ) -> None:
+        self.had_unmanaged = True
+        self.replayable = False
         if self._abort_requested:
             return
         loc_str = f"{loc_info.file}:{loc_info.line}" if loc_info else ""
@@ -879,11 +1166,21 @@ class RewindScheduler:
                 detail=f"os_ident={os_ident}",
             )
 
+    def _stop_owned_process_watchdog(self) -> None:
+        wd = self._owned_process_watchdog
+        if wd is None:
+            return
+        self._owned_process_watchdog = None
+        if get_active_process_watchdog() is wd:
+            set_active_process_watchdog(None)
+        wd.stop()
+
     def finish(self, exc: BaseException | None = None) -> tuple[str, int, FailureInfo | None, str, int]:
         """Finalize run, wake remaining threads, flush artifacts, and return outcome tuple."""
         self._watchdog_stop.set()
         if self._watchdog_started and _orig.orig_get_ident() != self.watchdog_ident:
             self._watchdog_done.wait(timeout=0.5)
+        self._stop_owned_process_watchdog()
 
         with self._sched_lock:
             aborted_early = self._abort_requested
@@ -936,6 +1233,36 @@ class RewindScheduler:
                         self._check_orphan_asyncio_tasks_impl(loop)
 
             status = self.result_status or "error"
+            if status != "pass" and self._timing_margin_woke:
+                if self.failure_info is None:
+                    self.failure_info = FailureInfo(
+                        kind=status,
+                        message="Run failed after step-cost virtual time woke a timer",
+                        step=self.current_step,
+                        thread="T0",
+                    )
+                if not self.failure_info.detail:
+                    self.failure_info.detail = "timing_margin"
+                elif "timing_margin" not in self.failure_info.detail:
+                    self.failure_info.detail = f"{self.failure_info.detail};timing_margin"
+                meta = dict(self.failure_info.metadata) if self.failure_info.metadata else {}
+                tags = list(meta.get("tags", [])) if isinstance(meta.get("tags"), list) else []
+                if "timing_margin" not in tags:
+                    tags.append("timing_margin")
+                meta["timing_margin"] = True
+                meta["tags"] = tags
+                meta["woke_threads"] = list(self._timing_margin_threads)
+                self.failure_info.metadata = meta
+                self.event_writer.emit(
+                    step=self.current_step,
+                    t=self.virtual_time_ns,
+                    tid="T0",
+                    kind="STEP",
+                    op="step_cost.timing_margin",
+                    loc="",
+                    res="timing_margin",
+                    detail=f"step_cost_ns={self.step_cost_ns}",
+                )
             if status == "pass" and self._fragile_asserts:
                 for f_loc, (elapsed, threshold, margin_pct) in sorted(self._fragile_asserts.items()):
                     self.event_writer.emit(
@@ -977,6 +1304,7 @@ class RewindScheduler:
                     pass
             return status, exit_code, self.failure_info, event_hash, event_count
         finally:
+            self._stop_owned_process_watchdog()
             _set_active_scheduler(None)
 
     def _build_exception_failure(self, exc: BaseException, tid_name: str) -> FailureInfo:
@@ -1015,6 +1343,9 @@ class RewindScheduler:
 
     def is_managed_os_thread(self, os_ident: int) -> bool:
         return os_ident in self._os_to_managed
+
+    def is_internal_os_thread(self, os_ident: int) -> bool:
+        return os_ident in _INTERNAL_OS_IDENTS
 
     def next_thread_hash_id(self) -> int:
         with self._sched_lock:
@@ -1312,7 +1643,7 @@ class RewindScheduler:
         is_sync: bool | None = None,
     ) -> None:
         if is_sync is None:
-            is_sync = not (kind == "STEP" and op in ("line", "instr"))
+            is_sync = not (kind == "STEP" and op in ("line", "instr", "shared_op", "shared-op"))
         with self._sched_lock:
             caller = self._require_caller_locked()
             if loc:
@@ -1510,6 +1841,158 @@ class RewindScheduler:
             self._last_step_wall_ns = _orig.orig_monotonic_ns()
             return chosen_idx
 
+    def resolve_sleep_scale(self, seconds: float, loc: str) -> tuple[float, bool]:
+        """Resolve optional per-site sleep scaling from REWIND_SLEEP_SCALE_* env vars.
+
+        Returns ``(scaled_seconds, is_never)``.
+        """
+        if seconds <= 0:
+            return (seconds, False)
+        factor_raw = _orig.orig_environ_get(os.environ, "REWIND_SLEEP_SCALE_FACTOR")
+        if factor_raw is None or not factor_raw.strip():
+            factor_raw = _orig.orig_environ_get(os.environ, "REWIND_SLEEP_SCALE")
+        if factor_raw is None or not factor_raw.strip():
+            return (seconds, False)
+
+        site_raw = _orig.orig_environ_get(os.environ, "REWIND_SLEEP_SCALE_SITE")
+        if site_raw is None or not site_raw.strip():
+            site_raw = _orig.orig_environ_get(os.environ, "REWIND_SLEEP_SITE")
+        if site_raw is not None and site_raw.strip():
+            eff_loc = loc.replace("\\", "/") if loc else ""
+            sites = [s.strip().replace("\\", "/") for s in site_raw.split(",") if s.strip()]
+            if not eff_loc or not any(site in eff_loc for site in sites):
+                return (seconds, False)
+
+        fstr = factor_raw.strip().lower()
+        if fstr in ("never", "inf", "infinity", "+inf"):
+            return (float("inf"), True)
+        if fstr.endswith("x"):
+            fstr = fstr[:-1].strip()
+        try:
+            scale = float(fstr)
+        except ValueError:
+            return (seconds, False)
+        if math.isinf(scale) and scale > 0:
+            return (float("inf"), True)
+        if math.isnan(scale) or scale < 0:
+            return (seconds, False)
+        if scale == 0.0:
+            return (0.0, False)
+        return (seconds * scale, False)
+
+    def _compute_sleep_jitter_ns_locked(self, duration_ns: int) -> int:
+        if self.sleep_jitter_pct <= 0 or duration_ns <= 0:
+            return 0
+        return self._clock_rng.next_bound(max(1, (duration_ns * self.sleep_jitter_pct) // 100))
+
+    def _compute_scaled_sleep_locked(self, seconds: float, loc: str) -> tuple[bool, int, int]:
+        scaled_seconds, is_never = self.resolve_sleep_scale(seconds, loc)
+        if is_never:
+            return (True, 0, 0)
+        if scaled_seconds <= 0:
+            return (False, 0, 0)
+        duration_ns = max(1, int(scaled_seconds * 1_000_000_000))
+        jitter_ns = self._compute_sleep_jitter_ns_locked(duration_ns)
+        return (False, duration_ns, jitter_ns)
+
+    def _record_timing_margin_threads_locked(self, *threads: ManagedThread) -> None:
+        self._timing_margin_woke = True
+        for wt in threads:
+            if wt.name not in self._timing_margin_threads:
+                self._timing_margin_threads.append(wt.name)
+
+    def advance_step_cost_for_asyncio(self, had_ready: bool = False) -> None:
+        """Advance virtual time by step_cost_ns for an asyncio event-loop step."""
+        if self.step_cost_ns <= 0 or self._should_bypass_sync():
+            return
+        with self._sched_lock:
+            if self._abort_requested or self._finished:
+                return
+            self.virtual_time_ns += self.step_cost_ns
+            if self.virtual_time_ns > self.timeout_virtual_ns:
+                caller = self.get_managed_thread()
+                if caller is not None:
+                    self._abort_virtual_timeout_locked(self.current_step, caller, caller.loc)
+            woken_sleep, woken_timed = self._wake_expired_timers_locked()
+            if had_ready and (woken_sleep or woken_timed):
+                self._record_timing_margin_threads_locked(*woken_sleep, *woken_timed)
+
+    def note_timing_margin_asyncio(self, label: str = "asyncio") -> None:
+        """Record that step-cost advancement woke an asyncio timer while other tasks were ready."""
+        if self._should_bypass_sync():
+            return
+        with self._sched_lock:
+            if self._abort_requested or self._finished:
+                return
+            self._timing_margin_woke = True
+            eff_label = label or "asyncio"
+            if eff_label not in self._timing_margin_threads:
+                self._timing_margin_threads.append(eff_label)
+
+    def prepare_asyncio_sleep(self, delay: float, *, op: str = "asyncio.sleep", loc: str = "") -> float:
+        """Apply sleep scaling/jitter, emit canonical SLEEP event, and return effective delay in seconds."""
+        if delay <= 0:
+            return 0.0
+        if self._should_bypass_sync():
+            return float(delay)
+        with self._sched_lock:
+            if self._abort_requested or self._finished:
+                return float(delay)
+            caller = self.get_managed_thread()
+            tid_name = caller.name if caller is not None else "T0"
+            eff_loc = loc or (caller.loc if caller is not None else "")
+            is_never, duration_ns, jitter_ns = self._compute_scaled_sleep_locked(delay, eff_loc)
+            if is_never:
+                self.event_writer.emit(
+                    step=self.current_step,
+                    t=self.virtual_time_ns,
+                    tid=tid_name,
+                    kind="SLEEP",
+                    op=op,
+                    loc=eff_loc,
+                    res="duration_ns=never",
+                    detail="scale=never",
+                )
+                return (max(self.timeout_virtual_ns, self.virtual_time_ns) + 1_000_000_000) / 1_000_000_000.0
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=tid_name,
+                kind="SLEEP",
+                op=op,
+                loc=eff_loc,
+                res=f"duration_ns={duration_ns}",
+                detail=f"delta_ns={duration_ns} jitter_ns={jitter_ns}",
+            )
+            return (duration_ns + jitter_ns) / 1_000_000_000.0
+
+    def permute_asyncio_timers(self, handles: list[Any], loc: str = "") -> list[Any]:
+        """Deterministically shuffle expired asyncio timer handles using _clock_rng."""
+        if len(handles) <= 1 or self._should_bypass_sync():
+            return list(handles)
+        with self._sched_lock:
+            if self._abort_requested or self._finished:
+                return list(handles)
+            out = list(handles)
+            for i in range(len(out) - 1, 0, -1):
+                j = self._clock_rng.next_bound(i + 1)
+                if i != j:
+                    out[i], out[j] = out[j], out[i]
+            caller = self.get_managed_thread()
+            tid_name = caller.name if caller is not None else "T0"
+            eff_loc = loc or (caller.loc if caller is not None else "")
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=tid_name,
+                kind="STEP",
+                op="asyncio.timer_order",
+                loc=eff_loc,
+                res=f"count={len(out)}",
+                detail="",
+            )
+            return out
+
     def sleep(self, seconds: float, loc: str = "") -> None:
         with self._sched_lock:
             caller = self._require_caller_locked()
@@ -1528,8 +2011,38 @@ class RewindScheduler:
             )
             return
 
-        duration_ns = int(seconds * 1_000_000_000)
-        jitter_ns = self._clock_rng.next_bound(max(1, duration_ns // 4))
+        is_never, duration_ns, jitter_ns = self._compute_scaled_sleep_locked(seconds, caller.loc)
+        if is_never:
+            self._consecutive_time_polls = 0
+            caller.state = "sleeping"
+            caller.wake_time_ns = max(self.timeout_virtual_ns, self.virtual_time_ns) + 1_000_000_000
+            self.event_writer.emit(
+                step=self.current_step,
+                t=self.virtual_time_ns,
+                tid=caller.name,
+                kind="SLEEP",
+                op="sleep",
+                loc=caller.loc,
+                res="duration_ns=never",
+                detail="scale=never",
+            )
+            self._schedule_decision_locked(
+                caller=caller,
+                decision_kind=DECISION_YIELD,
+                op="sleep",
+                loc=caller.loc,
+            )
+            return
+
+        if duration_ns <= 0:
+            self._schedule_decision_locked(
+                caller=caller,
+                decision_kind=DECISION_YIELD,
+                op="sleep.zero",
+                loc=caller.loc,
+            )
+            return
+
         wake_ns = self.virtual_time_ns + duration_ns + jitter_ns
 
         self._consecutive_time_polls = 0
@@ -1543,7 +2056,7 @@ class RewindScheduler:
             op="sleep",
             loc=caller.loc,
             res=f"duration_ns={duration_ns}",
-            detail=f"jitter_ns={jitter_ns}",
+            detail=f"delta_ns={duration_ns} jitter_ns={jitter_ns}",
         )
         self._schedule_decision_locked(
             caller=caller,
@@ -4819,6 +5332,12 @@ class RewindScheduler:
         caller = self.get_managed_thread()
         if caller is None:
             raise RewindAbortError()
+        if caller.yielded_by_watchdog:
+            caller.yielded_by_watchdog = False
+            while self._active_tid != caller.tid and not self._abort_requested:
+                caller.cond.wait()
+            if self._abort_requested:
+                raise RewindAbortError()
         caller.in_selector_yield = False
         return caller
 
@@ -5029,6 +5548,16 @@ class RewindScheduler:
             runnable = [caller]
         else:
             runnable = [t for t in sorted(self._threads.values(), key=lambda x: x.tid) if t.state == "runnable"]
+        if self.step_cost_ns > 0:
+            had_other_runnable = bool(runnable)
+            self.virtual_time_ns += self.step_cost_ns
+            if self.virtual_time_ns > self.timeout_virtual_ns:
+                self._abort_virtual_timeout_locked(step, caller, loc)
+            woken_sleep, woken_timed = self._wake_expired_timers_locked()
+            if had_other_runnable and (woken_sleep or woken_timed):
+                self._record_timing_margin_threads_locked(*woken_sleep, *woken_timed)
+            if woken_sleep or woken_timed:
+                runnable = [t for t in sorted(self._threads.values(), key=lambda x: x.tid) if t.state == "runnable"]
         actual_kind = decision_kind
         clock_delta_ns: int | None = None
 
@@ -5195,18 +5724,23 @@ class RewindScheduler:
             t.cond.notify_all()
         raise RewindAbortError()
 
-    def _wake_expired_timers_locked(self) -> None:
-        for t in self._threads.values():
+    def _wake_expired_timers_locked(self) -> tuple[list[ManagedThread], list[ManagedThread]]:
+        woken_sleep: list[ManagedThread] = []
+        woken_timed: list[ManagedThread] = []
+        for t in sorted(self._threads.values(), key=lambda x: x.tid):
             if t.state == "sleeping" and t.wake_time_ns is not None and t.wake_time_ns <= self.virtual_time_ns:
                 t.state = "runnable"
                 t.wake_time_ns = None
                 t.in_selector_yield = False
+                woken_sleep.append(t)
             elif t.state == "blocked" and t.deadline_ns is not None and t.deadline_ns <= self.virtual_time_ns:
                 t.state = "runnable"
                 t.timed_out = True
                 t.deadline_ns = None
                 t.blocked_res = ""
                 t.in_selector_yield = False
+                woken_timed.append(t)
+        return woken_sleep, woken_timed
 
     def _abort_virtual_timeout_locked(self, step: int, caller: ManagedThread, loc: str) -> None:
         self.event_writer.emit(
@@ -5266,6 +5800,10 @@ class RewindScheduler:
         is_sync: bool = True,
         is_conflict: bool = False,
     ) -> ManagedThread:
+        if len(runnable) > 1:
+            non_wd = [t for t in runnable if not t.yielded_by_watchdog]
+            if non_wd:
+                runnable = non_wd
         if self.strategy == "random":
             if len(runnable) == 1:
                 return runnable[0]

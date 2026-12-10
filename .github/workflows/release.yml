@@ -106,6 +106,186 @@ jobs:
           mkdir -p dist
           uv build python/ --wheel --out-dir dist/
 
+      - name: Run Python unit/integration suite
+        if: steps.version.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          (cd examples/py-uv-project && uv run pytest -v -k "not buggy")
+
+      - name: End-to-end Python & JVM smoke + replay-under-CPU-load
+        if: steps.version.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          bazel build --jobs=2 -c opt //crates/rewind-cli:rewind
+          REWIND_BIN="${PWD}/bazel-bin/crates/rewind-cli/rewind"
+          AGENT_JAR="${PWD}/java/rewind-agent/build/libs/rewind-agent-all.jar"
+
+          SMOKE_TMP="$(mktemp -d)"
+          LOAD_PIDS=()
+          cleanup() {
+            for pid in "${LOAD_PIDS[@]:-}"; do
+              kill "${pid}" 2>/dev/null || true
+              wait "${pid}" 2>/dev/null || true
+            done
+            rm -rf "${SMOKE_TMP}"
+          }
+          trap cleanup EXIT
+
+          INIT_SCRIPT="${SMOKE_TMP}/cp-init.gradle.kts"
+          cat > "${INIT_SCRIPT}" <<'EOF'
+          gradle.projectsEvaluated {
+              val root = gradle.rootProject
+              root.tasks.register("printRewindTestCp") {
+                  doLast {
+                      val ss = root.extensions.getByType(org.gradle.api.tasks.SourceSetContainer::class.java)
+                      val testSs = ss.getByName("test")
+                      val cp = (testSs.output.classesDirs.files + testSs.runtimeClasspath.files)
+                          .filter { it.exists() }
+                          .distinctBy { it.absolutePath }
+                          .joinToString(java.io.File.pathSeparator) { it.absolutePath }
+                      println("REWIND_CP=${cp}")
+                  }
+              }
+          }
+          EOF
+
+          (cd examples/jvm-gradle-project && ./gradlew --no-daemon --max-workers=2 --init-script "${INIT_SCRIPT}" testClasses printRewindTestCp -q) > "${SMOKE_TMP}/gradle_cp.txt"
+          JVM_CP="$(grep '^REWIND_CP=' "${SMOKE_TMP}/gradle_cp.txt" | head -n 1 | cut -d= -f2-)"
+          if [[ -z "${JVM_CP}" ]]; then
+            echo "Failed to resolve JVM test runtime classpath" >&2
+            exit 1
+          fi
+
+          # Spawn background CPU load workers to verify deterministic execution & replay under host load.
+          for _ in 1 2 3 4; do
+            python3 -c 'import time
+          deadline = time.monotonic() + 180
+          x = 1
+          while time.monotonic() < deadline:
+              x = (x * 3 + 1) & 0xffffffff' &
+            LOAD_PIDS+=("$!")
+          done
+
+          # 1) Python smoke: buggy test catches failure + bit-identical replay
+          PY_STORE="${SMOKE_TMP}/py-store"
+          set +e
+          (cd examples/py-uv-project && "${REWIND_BIN}" check --no-cache --keep-passing 1 --store "${PY_STORE}" --seeds 20 --jobs 2 --json tests/test_counter.py::test_counter_buggy) > "${SMOKE_TMP}/py_buggy.json"
+          PY_BUGGY_RC=$?
+          set -e
+          if [[ "${PY_BUGGY_RC}" -eq 0 ]]; then
+            echo "Expected Python buggy check to exit non-zero" >&2
+            exit 1
+          fi
+          PY_BUGGY_RUN_ID="$(python3 - "${SMOKE_TMP}/py_buggy.json" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1]))
+          assert data["totalSchedules"] >= 1, data
+          if "distinctSchedules" in data:
+              assert data["distinctSchedules"] >= 1, data
+          assert data["failed"] >= 1, data
+          assert data["passed"] + data["failed"] == data["totalSchedules"], data
+          ff = data["firstFailure"]
+          assert ff["runId"] and ff["eventHash"], ff
+          print(ff["runId"])
+          PY
+          )"
+          (cd examples/py-uv-project && "${REWIND_BIN}" replay --store "${PY_STORE}" --json "${PY_BUGGY_RUN_ID}") > "${SMOKE_TMP}/py_buggy_replay.json"
+          python3 - "${SMOKE_TMP}/py_buggy.json" "${SMOKE_TMP}/py_buggy_replay.json" <<'PY'
+          import json, sys
+          chk = json.load(open(sys.argv[1]))
+          rep = json.load(open(sys.argv[2]))
+          ff = chk["firstFailure"]
+          assert rep["identical"] is True, rep
+          assert rep["parentRunId"] == ff["runId"], rep
+          assert rep["run"]["eventHash"] == ff["eventHash"], rep
+          PY
+
+          # 2) Python smoke: fixed test passes cleanly + bit-identical replay
+          (cd examples/py-uv-project && "${REWIND_BIN}" check --no-cache --keep-passing 1 --store "${PY_STORE}" --seeds 20 --jobs 2 --json tests/test_counter.py::test_counter_fixed) > "${SMOKE_TMP}/py_fixed.json"
+          PY_FIXED_RUN_ID="$(python3 - "${SMOKE_TMP}/py_fixed.json" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1]))
+          assert data["totalSchedules"] == 20, data
+          if "distinctSchedules" in data:
+              assert data["distinctSchedules"] >= 1, data
+          assert data["failed"] == 0, data
+          assert data["passed"] == 20, data
+          rp = data["retainedPassing"][0]
+          assert rp["runId"] and rp["eventHash"], rp
+          print(rp["runId"])
+          PY
+          )"
+          (cd examples/py-uv-project && "${REWIND_BIN}" replay --store "${PY_STORE}" --json "${PY_FIXED_RUN_ID}") > "${SMOKE_TMP}/py_fixed_replay.json"
+          python3 - "${SMOKE_TMP}/py_fixed.json" "${SMOKE_TMP}/py_fixed_replay.json" <<'PY'
+          import json, sys
+          chk = json.load(open(sys.argv[1]))
+          rep = json.load(open(sys.argv[2]))
+          rp = chk["retainedPassing"][0]
+          assert rep["identical"] is True, rep
+          assert rep["parentRunId"] == rp["runId"], rep
+          assert rep["run"]["eventHash"] == rp["eventHash"], rep
+          PY
+
+          # 3) JVM smoke: buggy test catches failure + bit-identical replay
+          JVM_STORE="${SMOKE_TMP}/jvm-store"
+          set +e
+          "${REWIND_BIN}" check --no-cache --keep-passing 1 --junit --cp "${JVM_CP}" --agent-jar "${AGENT_JAR}" --store "${JVM_STORE}" --seeds 20 --jobs 2 --json dev.rewind.examples.CounterTest#counterBuggy > "${SMOKE_TMP}/jvm_buggy.json"
+          JVM_BUGGY_RC=$?
+          set -e
+          if [[ "${JVM_BUGGY_RC}" -eq 0 ]]; then
+            echo "Expected JVM buggy check to exit non-zero" >&2
+            exit 1
+          fi
+          JVM_BUGGY_RUN_ID="$(python3 - "${SMOKE_TMP}/jvm_buggy.json" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1]))
+          assert data["totalSchedules"] >= 1, data
+          if "distinctSchedules" in data:
+              assert data["distinctSchedules"] >= 1, data
+          assert data["failed"] >= 1, data
+          assert data["passed"] + data["failed"] == data["totalSchedules"], data
+          ff = data["firstFailure"]
+          assert ff["runId"] and ff["eventHash"], ff
+          print(ff["runId"])
+          PY
+          )"
+          "${REWIND_BIN}" replay --cp "${JVM_CP}" --agent-jar "${AGENT_JAR}" --store "${JVM_STORE}" --json "${JVM_BUGGY_RUN_ID}" > "${SMOKE_TMP}/jvm_buggy_replay.json"
+          python3 - "${SMOKE_TMP}/jvm_buggy.json" "${SMOKE_TMP}/jvm_buggy_replay.json" <<'PY'
+          import json, sys
+          chk = json.load(open(sys.argv[1]))
+          rep = json.load(open(sys.argv[2]))
+          ff = chk["firstFailure"]
+          assert rep["identical"] is True, rep
+          assert rep["parentRunId"] == ff["runId"], rep
+          assert rep["run"]["eventHash"] == ff["eventHash"], rep
+          PY
+
+          # 4) JVM smoke: fixed test passes cleanly + bit-identical replay
+          "${REWIND_BIN}" check --no-cache --keep-passing 1 --junit --cp "${JVM_CP}" --agent-jar "${AGENT_JAR}" --store "${JVM_STORE}" --seeds 20 --jobs 2 --json dev.rewind.examples.CounterTest#counterFixed > "${SMOKE_TMP}/jvm_fixed.json"
+          JVM_FIXED_RUN_ID="$(python3 - "${SMOKE_TMP}/jvm_fixed.json" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1]))
+          assert data["totalSchedules"] == 20, data
+          if "distinctSchedules" in data:
+              assert data["distinctSchedules"] >= 1, data
+          assert data["failed"] == 0, data
+          assert data["passed"] == 20, data
+          rp = data["retainedPassing"][0]
+          assert rp["runId"] and rp["eventHash"], rp
+          print(rp["runId"])
+          PY
+          )"
+          "${REWIND_BIN}" replay --cp "${JVM_CP}" --agent-jar "${AGENT_JAR}" --store "${JVM_STORE}" --json "${JVM_FIXED_RUN_ID}" > "${SMOKE_TMP}/jvm_fixed_replay.json"
+          python3 - "${SMOKE_TMP}/jvm_fixed.json" "${SMOKE_TMP}/jvm_fixed_replay.json" <<'PY'
+          import json, sys
+          chk = json.load(open(sys.argv[1]))
+          rep = json.load(open(sys.argv[2]))
+          rp = chk["retainedPassing"][0]
+          assert rep["identical"] is True, rep
+          assert rep["parentRunId"] == rp["runId"], rep
+          assert rep["run"]["eventHash"] == rp["eventHash"], rep
+          PY
+
       - name: Cross-compile release binaries & package artifacts
         if: steps.version.outputs.skip != 'true'
         env:

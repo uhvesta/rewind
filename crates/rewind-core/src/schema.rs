@@ -231,6 +231,14 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+fn default_some_true() -> Option<bool> {
+    Some(true)
+}
+
+fn is_none_or_true(v: &Option<bool>) -> bool {
+    v.unwrap_or(true)
+}
+
 /// Deterministic virtual-clock epoch preset for boundary/overflow testing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -324,6 +332,12 @@ pub struct PerturbationConfig {
     pub detect_fragile_asserts: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub shuffle_classpath: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_cost_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleep_jitter_pct: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fail_on_unmanaged: bool,
 }
 
 impl PerturbationConfig {
@@ -354,6 +368,9 @@ impl PerturbationConfig {
             && !self.detect_check_then_act
             && !self.detect_fragile_asserts
             && !self.shuffle_classpath
+            && self.step_cost_ns.is_none()
+            && self.sleep_jitter_pct.is_none()
+            && !self.fail_on_unmanaged
     }
 }
 
@@ -368,6 +385,7 @@ fn is_default_granularity(g: &str) -> bool {
 pub const DEFAULT_VIRTUAL_CPUS: u32 = 4;
 pub const DEFAULT_TIMEZONE: &str = "UTC";
 pub const DEFAULT_LOCALE: &str = "ROOT";
+pub const DEFAULT_WALL_TIMEOUT_MS: u64 = 120_000;
 
 pub fn default_virtual_cpus() -> u32 {
     DEFAULT_VIRTUAL_CPUS
@@ -421,8 +439,16 @@ pub struct RunRecord {
     pub timezone: String,
     #[serde(default = "default_locale")]
     pub locale: String,
+    #[serde(default = "default_some_true", skip_serializing_if = "is_none_or_true")]
+    pub replayable: Option<bool>,
     #[serde(flatten, default)]
     pub perturbations: PerturbationConfig,
+}
+
+impl RunRecord {
+    pub fn is_replayable(&self) -> bool {
+        self.replayable.unwrap_or(true)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -510,6 +536,12 @@ pub struct WorkerConfig {
     pub detect_fragile_asserts: bool,
     #[serde(default)]
     pub shuffle_classpath: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_cost_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleep_jitter_pct: Option<u32>,
+    #[serde(default)]
+    pub fail_on_unmanaged: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub pass_fast: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -540,6 +572,14 @@ pub struct WorkerResult {
     pub had_unmanaged: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub had_external_io: bool,
+    #[serde(default = "default_some_true", skip_serializing_if = "is_none_or_true")]
+    pub replayable: Option<bool>,
+}
+
+impl WorkerResult {
+    pub fn is_replayable(&self) -> bool {
+        self.replayable.unwrap_or(true)
+    }
 }
 
 #[cfg(test)]
@@ -610,12 +650,15 @@ mod tests {
         assert_eq!(rec.virtual_cpus, 4);
         assert_eq!(rec.timezone, "UTC");
         assert_eq!(rec.locale, "ROOT");
+        assert_eq!(rec.replayable, Some(true));
+        assert!(rec.is_replayable());
 
         let reserialized = serde_json::to_string(&rec).unwrap();
         assert!(!reserialized.contains("detectExternalIo"));
         assert!(!reserialized.contains("failOnExternalIo"));
         assert!(!reserialized.contains("faultInject"));
         assert!(!reserialized.contains("granularity"));
+        assert!(!reserialized.contains("replayable"));
         assert!(reserialized.contains("\"virtualCpus\":4"));
         assert!(reserialized.contains("\"timezone\":\"UTC\""));
         assert!(reserialized.contains("\"locale\":\"ROOT\""));
@@ -624,15 +667,20 @@ mod tests {
         rec_with_flags.detect_external_io = true;
         rec_with_flags.fail_on_external_io = true;
         rec_with_flags.fault_inject = vec!["net-error".to_string(), "proc-latency".to_string()];
+        rec_with_flags.replayable = Some(false);
+        assert!(!rec_with_flags.is_replayable());
 
         let json_with_flags = serde_json::to_string(&rec_with_flags).unwrap();
         assert!(json_with_flags.contains("\"detectExternalIo\":true"));
         assert!(json_with_flags.contains("\"failOnExternalIo\":true"));
         assert!(json_with_flags.contains("\"faultInject\":[\"net-error\",\"proc-latency\"]"));
+        assert!(json_with_flags.contains("\"replayable\":false"));
 
         let roundtrip: RunRecord = serde_json::from_str(&json_with_flags).unwrap();
         assert!(roundtrip.detect_external_io);
         assert!(roundtrip.fail_on_external_io);
+        assert_eq!(roundtrip.replayable, Some(false));
+        assert!(!roundtrip.is_replayable());
         assert_eq!(
             roundtrip.fault_inject,
             vec!["net-error".to_string(), "proc-latency".to_string()]
@@ -665,6 +713,9 @@ mod tests {
             "detectCheckThenAct",
             "detectFragileAsserts",
             "shuffleClasspath",
+            "stepCostNs",
+            "sleepJitterPct",
+            "failOnUnmanaged",
         ] {
             assert!(
                 !reserialized.contains(key),
@@ -729,6 +780,9 @@ mod tests {
             detect_check_then_act: true,
             detect_fragile_asserts: true,
             shuffle_classpath: true,
+            step_cost_ns: Some(250_000),
+            sleep_jitter_pct: Some(25),
+            fail_on_unmanaged: true,
         };
         assert!(!rec.perturbations.is_default());
 
@@ -758,6 +812,9 @@ mod tests {
         assert_eq!(val["detectCheckThenAct"], true);
         assert_eq!(val["detectFragileAsserts"], true);
         assert_eq!(val["shuffleClasspath"], true);
+        assert_eq!(val["stepCostNs"], 250_000);
+        assert_eq!(val["sleepJitterPct"], 25);
+        assert_eq!(val["failOnUnmanaged"], true);
 
         let decoded: RunRecord = serde_json::from_value(val).unwrap();
         assert_eq!(decoded.perturbations, rec.perturbations);
@@ -825,6 +882,9 @@ mod tests {
         assert!(!cfg.detect_check_then_act);
         assert!(!cfg.detect_fragile_asserts);
         assert!(!cfg.shuffle_classpath);
+        assert_eq!(cfg.step_cost_ns, None);
+        assert_eq!(cfg.sleep_jitter_pct, None);
+        assert!(!cfg.fail_on_unmanaged);
         assert!(!cfg.pass_fast);
         assert_eq!(cfg.first_concurrent_step, None);
         assert_eq!(cfg.last_concurrent_step, None);
@@ -832,6 +892,8 @@ mod tests {
         assert!(cfg.conflict_sites.is_empty());
 
         let default_json = serde_json::to_string(&cfg).unwrap();
+        assert!(!default_json.contains("stepCostNs"));
+        assert!(!default_json.contains("sleepJitterPct"));
         assert!(!default_json.contains("passFast"));
         assert!(!default_json.contains("firstConcurrentStep"));
         assert!(!default_json.contains("lastConcurrentStep"));
@@ -857,6 +919,9 @@ mod tests {
         cfg.detect_check_then_act = true;
         cfg.detect_fragile_asserts = true;
         cfg.shuffle_classpath = true;
+        cfg.step_cost_ns = Some(500_000);
+        cfg.sleep_jitter_pct = Some(15);
+        cfg.fail_on_unmanaged = true;
         cfg.pass_fast = true;
         cfg.first_concurrent_step = Some(10);
         cfg.last_concurrent_step = Some(42);
@@ -889,6 +954,9 @@ mod tests {
         assert_eq!(val["detectCheckThenAct"], true);
         assert_eq!(val["detectFragileAsserts"], true);
         assert_eq!(val["shuffleClasspath"], true);
+        assert_eq!(val["stepCostNs"], 500_000);
+        assert_eq!(val["sleepJitterPct"], 15);
+        assert_eq!(val["failOnUnmanaged"], true);
         assert_eq!(val["passFast"], true);
         assert_eq!(val["firstConcurrentStep"], 10);
         assert_eq!(val["lastConcurrentStep"], 42);
@@ -916,6 +984,9 @@ mod tests {
         assert!(decoded.detect_check_then_act);
         assert!(decoded.detect_fragile_asserts);
         assert!(decoded.shuffle_classpath);
+        assert_eq!(decoded.step_cost_ns, Some(500_000));
+        assert_eq!(decoded.sleep_jitter_pct, Some(15));
+        assert!(decoded.fail_on_unmanaged);
         assert!(decoded.pass_fast);
         assert_eq!(decoded.first_concurrent_step, Some(10));
         assert_eq!(decoded.last_concurrent_step, Some(42));
@@ -939,6 +1010,8 @@ mod tests {
         assert_eq!(res.last_concurrent_step, None);
         assert!(!res.had_unmanaged);
         assert!(!res.had_external_io);
+        assert_eq!(res.replayable, Some(true));
+        assert!(res.is_replayable());
 
         let default_json = serde_json::to_string(&res).unwrap();
         for omitted in [
@@ -946,6 +1019,7 @@ mod tests {
             "lastConcurrentStep",
             "hadUnmanaged",
             "hadExternalIo",
+            "replayable",
         ] {
             assert!(
                 !default_json.contains(omitted),
@@ -957,18 +1031,23 @@ mod tests {
         res.last_concurrent_step = Some(11);
         res.had_unmanaged = true;
         res.had_external_io = true;
+        res.replayable = Some(false);
+        assert!(!res.is_replayable());
 
         let val = serde_json::to_value(&res).unwrap();
         assert_eq!(val["firstConcurrentStep"], 3);
         assert_eq!(val["lastConcurrentStep"], 11);
         assert_eq!(val["hadUnmanaged"], true);
         assert_eq!(val["hadExternalIo"], true);
+        assert_eq!(val["replayable"], false);
 
         let roundtrip: WorkerResult = serde_json::from_value(val).unwrap();
         assert_eq!(roundtrip.first_concurrent_step, Some(3));
         assert_eq!(roundtrip.last_concurrent_step, Some(11));
         assert!(roundtrip.had_unmanaged);
         assert!(roundtrip.had_external_io);
+        assert_eq!(roundtrip.replayable, Some(false));
+        assert!(!roundtrip.is_replayable());
     }
 
     #[test]

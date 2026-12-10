@@ -12,9 +12,17 @@ import unittest
 from pathlib import Path
 from typing import Any, Callable
 
+from . import _orig
 from .patch import install_patches
 from .protocol import FailureInfo, WorkerConfig, WorkerResult, read_worker_config, write_worker_result
 from .runtime import RewindSession, RewindUnsupportedPythonError, ensure_supported_python
+from .scheduler import (
+    ProcessWatchdog,
+    resolve_parent_pid,
+    resolve_wall_timeout_ms,
+    set_active_process_watchdog,
+    should_watch_stdin_eof,
+)
 
 
 def _load_module_from_path(file_path: Path) -> Any:
@@ -278,6 +286,9 @@ def execute_worker_config(cfg: WorkerConfig, *, write_result: bool = True) -> Wo
         first_concurrent_step=cfg.first_concurrent_step,
         last_concurrent_step=cfg.last_concurrent_step,
         record_manifest=cfg.record_manifest,
+        step_cost_ns=cfg.step_cost_ns,
+        sleep_jitter_pct=cfg.sleep_jitter_pct,
+        fail_on_unmanaged=cfg.fail_on_unmanaged,
         test_id=cfg.target,
     )
     had_order_env = "REWIND_TEST_ORDER_SEED" in os.environ
@@ -303,7 +314,20 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     cfg = read_worker_config(config_path)
-    result = execute_worker_config(cfg, write_result=True)
+    ppid = resolve_parent_pid(fallback_ppid=_orig.orig_os_getppid())
+    wall_ms = resolve_wall_timeout_ms(default_ms=120_000)
+    watch_stdin = should_watch_stdin_eof(default_piped=True)
+    pw = ProcessWatchdog(
+        parent_pids=(ppid,) if ppid is not None else (),
+        wall_timeout_ms=wall_ms,
+        watch_stdin=watch_stdin,
+    )
+    set_active_process_watchdog(pw)
+    try:
+        result = execute_worker_config(cfg, write_result=True)
+    finally:
+        pw.stop()
+        set_active_process_watchdog(None)
     return result.exit_code
 
 

@@ -206,6 +206,9 @@ fn extract_exception_type(failure: Option<&FailureInfo>, fallback_status: &str) 
     let Some(f) = failure else {
         return fallback_status.to_string();
     };
+    if f.kind == "timing_margin" {
+        return "timing_margin".to_string();
+    }
     let first_line = f.message.lines().next().unwrap_or("").trim();
     if let Some((head, _)) = first_line.split_once(':') {
         let candidate = head.trim();
@@ -564,6 +567,7 @@ mod tests {
             virtual_cpus: DEFAULT_VIRTUAL_CPUS,
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
             perturbations: PerturbationConfig::default(),
         };
         store.write_run_record(&dir, &rec).unwrap();
@@ -773,5 +777,19 @@ mod tests {
         assert_eq!(ab.b_before_a_pass, 0);
         assert_eq!(ab.b_before_a_fail, 3);
         assert_eq!(ab.support, 6);
+
+        let tm_failure = FailureInfo {
+            kind: "timing_margin".to_string(),
+            message: "AssertionError: expected fast response".to_string(),
+            step: Some(1),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        };
+        assert_eq!(
+            extract_exception_type(Some(&tm_failure), "fail"),
+            "timing_margin"
+        );
     }
 }

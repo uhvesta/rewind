@@ -17,6 +17,12 @@ from .patch import install_patches, is_patched, uninstall_patches
 from .prng import python_hash_seed
 from .protocol import FailureInfo, WorkerConfig, WorkerResult, read_worker_config, write_worker_result
 from .runtime import ensure_supported_python
+from .scheduler import (
+    ProcessWatchdog,
+    resolve_parent_pid,
+    resolve_wall_timeout_ms,
+    set_active_process_watchdog,
+)
 from .worker import execute_worker_config
 
 
@@ -179,9 +185,19 @@ def _execute_forked(cfg: WorkerConfig, extra_env: dict[str, str], out_stream: Te
 
     if pid == 0:
         exit_code = 1
+        set_active_process_watchdog(None)
+        child_pw: ProcessWatchdog | None = None
         try:
             if hasattr(threading, "_active_limbo_lock"):
                 threading._active_limbo_lock = _orig.orig_RLock()  # type: ignore[attr-defined]
+            child_pw = ProcessWatchdog(
+                parent_pids=tuple(
+                    p for p in (resolve_parent_pid(), _orig.orig_os_getppid()) if p and p > 0
+                ),
+                wall_timeout_ms=resolve_wall_timeout_ms(default_ms=120_000),
+                watch_stdin=False,
+            )
+            set_active_process_watchdog(child_pw)
             install_patches(
                 virtual_cpus=cfg.virtual_cpus,
                 timezone=cfg.timezone,
@@ -203,6 +219,12 @@ def _execute_forked(cfg: WorkerConfig, extra_env: dict[str, str], out_stream: Te
                 pass
             exit_code = 1
         finally:
+            if child_pw is not None:
+                try:
+                    child_pw.stop()
+                except BaseException:
+                    pass
+            set_active_process_watchdog(None)
             try:
                 sys.stdout.flush()
                 sys.stderr.flush()
@@ -273,6 +295,8 @@ def _execute_subprocess(
     sub_env.update(extra_env)
     sub_env["REWIND_CONFIG"] = str(cfg_path)
     sub_env["PYTHONHASHSEED"] = str(python_hash_seed(cfg.seed))
+    sub_env.setdefault("REWIND_PARENT_PID", str(os.getpid()))
+    sub_env["REWIND_STDIN_SENTINEL"] = "0"
     cwd = str((cfg.project_root or default_root).resolve())
 
     with (
@@ -283,6 +307,7 @@ def _execute_subprocess(
             [sys.executable, "-m", "rewindpy.worker"],
             env=sub_env,
             cwd=cwd,
+            stdin=_orig.orig_DEVNULL,
             stdout=log_out,
             stderr=log_err,
         )
@@ -397,11 +422,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Disable os.fork() and use in-process or subprocess fallback.",
     )
     args = parser.parse_args(argv)
-    return serve(
-        target_hints=args.target_hints,
-        project_root=args.project_root,
-        allow_fork=not args.no_fork,
+    ppid = resolve_parent_pid(fallback_ppid=_orig.orig_os_getppid())
+    pw = ProcessWatchdog(
+        parent_pids=(ppid,) if ppid is not None else (),
+        wall_timeout_ms=resolve_wall_timeout_ms(default_ms=0),
+        watch_stdin=False,
     )
+    set_active_process_watchdog(pw)
+    try:
+        return serve(
+            target_hints=args.target_hints,
+            project_root=args.project_root,
+            allow_fork=not args.no_fork,
+        )
+    finally:
+        pw.stop()
+        set_active_process_watchdog(None)
 
 
 if __name__ == "__main__":

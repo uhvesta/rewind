@@ -459,6 +459,7 @@ mod tests {
             virtual_cpus: DEFAULT_VIRTUAL_CPUS,
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
             perturbations: PerturbationConfig::default(),
         }
     }

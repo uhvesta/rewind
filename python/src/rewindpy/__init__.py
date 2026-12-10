@@ -9,7 +9,7 @@ from typing import Any, Callable, TypeVar, overload
 
 from .patch import install_patches, iter_shuffled
 from .prng import SplitMix64
-from .protocol import VALID_STRATEGIES
+from .protocol import VALID_STRATEGIES, normalize_preempt_on
 from .runtime import RewindSession, RewindUnsupportedPythonError, ensure_supported_python
 
 F = TypeVar("F", bound=Callable[..., Any])
@@ -28,7 +28,7 @@ def check(
     depth: int = 3,
     max_steps: int = 100_000,
     timeout_virtual_ns: int = 30_000_000_000,
-    preempt_on: str = "line",
+    preempt_on: str = "shared-op",
     detect_external_io: bool = False,
     fail_on_external_io: bool = False,
     fault_inject: list[str] | tuple[str, ...] | None = None,
@@ -61,6 +61,9 @@ def check(
     first_concurrent_step: int | None = None,
     last_concurrent_step: int | None = None,
     record_manifest: bool = True,
+    step_cost_ns: int | None = None,
+    sleep_jitter_pct: int | None = None,
+    fail_on_unmanaged: bool = False,
 ) -> Callable[[F], F]: ...
 
 
@@ -73,7 +76,7 @@ def check(
     depth: int = 3,
     max_steps: int = 100_000,
     timeout_virtual_ns: int = 30_000_000_000,
-    preempt_on: str = "line",
+    preempt_on: str = "shared-op",
     detect_external_io: bool = False,
     fail_on_external_io: bool = False,
     fault_inject: list[str] | tuple[str, ...] | None = None,
@@ -106,6 +109,9 @@ def check(
     first_concurrent_step: int | None = None,
     last_concurrent_step: int | None = None,
     record_manifest: bool = True,
+    step_cost_ns: int | None = None,
+    sleep_jitter_pct: int | None = None,
+    fail_on_unmanaged: bool = False,
 ) -> Any:
     """Decorator/marker configuring deterministic rewind exploration for a test function."""
     norm_strategy = str(strategy or "pct").strip().lower() or "pct"
@@ -113,12 +119,17 @@ def check(
         raise ValueError(
             f"Unsupported strategy {norm_strategy!r}; expected one of {', '.join(VALID_STRATEGIES)}"
         )
+    norm_preempt_on = normalize_preempt_on(preempt_on)
     if pct_horizon is not None and int(pct_horizon) < 1:
         raise ValueError("pct_horizon must be >= 1")
     if first_concurrent_step is not None and int(first_concurrent_step) < 0:
         raise ValueError("first_concurrent_step must be >= 0")
     if last_concurrent_step is not None and int(last_concurrent_step) < 0:
         raise ValueError("last_concurrent_step must be >= 0")
+    if step_cost_ns is not None and int(step_cost_ns) < 0:
+        raise ValueError("step_cost_ns must be >= 0")
+    if sleep_jitter_pct is not None and int(sleep_jitter_pct) < 0:
+        raise ValueError("sleep_jitter_pct must be >= 0")
     cfg = {
         "seeds": seeds,
         "seed": seed,
@@ -126,7 +137,7 @@ def check(
         "depth": depth,
         "max_steps": max_steps,
         "timeout_virtual_ns": timeout_virtual_ns,
-        "preempt_on": preempt_on,
+        "preempt_on": norm_preempt_on,
         "detect_external_io": detect_external_io,
         "fail_on_external_io": fail_on_external_io,
         "fault_inject": list(fault_inject) if fault_inject else [],
@@ -159,6 +170,9 @@ def check(
         "first_concurrent_step": int(first_concurrent_step) if first_concurrent_step is not None else None,
         "last_concurrent_step": int(last_concurrent_step) if last_concurrent_step is not None else None,
         "record_manifest": record_manifest,
+        "step_cost_ns": int(step_cost_ns) if step_cost_ns is not None else None,
+        "sleep_jitter_pct": int(sleep_jitter_pct) if sleep_jitter_pct is not None else None,
+        "fail_on_unmanaged": bool(fail_on_unmanaged),
     }
 
     def decorator(fn: F) -> F:

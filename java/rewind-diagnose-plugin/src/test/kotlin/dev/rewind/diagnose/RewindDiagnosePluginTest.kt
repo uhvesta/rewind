@@ -1,5 +1,7 @@
 package dev.rewind.diagnose
 
+import org.gradle.api.tasks.testing.Test as GradleTestTask
+import org.gradle.testfixtures.ProjectBuilder
 import org.gradle.testkit.runner.GradleRunner
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -1273,6 +1275,128 @@ class RewindDiagnosePluginTest {
         val summary = json["summary"] as Map<String, Any?>
         assertEquals(0L, summary["configLeaks"])
         assertEquals(0L, summary["totalFindings"])
+    }
+
+    @Test
+    fun `auditConfigLeaks ignores Rewind injected properties and JavaToolchain properties while catching real leaks`(@TempDir projectDir: File) {
+        val pbProject = ProjectBuilder.builder().withProjectDir(projectDir).build()
+        val fakeJdkDir = File(System.getProperty("user.home"), ".gradle/jdks/temurin-17")
+        val fakeManifest = File(projectDir, "build/reports/rewind/test-inputs/integrationTest.txt").apply {
+            parentFile.mkdirs()
+            writeText("/tmp/in\n")
+        }
+        val fakeIoOut = File(projectDir, "build/reports/rewind/task-io/integrationTest.json").apply {
+            parentFile.mkdirs()
+            writeText("{}\n")
+        }
+        val fakeTracerJar = File(projectDir, "build/rewind/rewind-io-tracer.jar").apply {
+            parentFile.mkdirs()
+            writeText("jar")
+        }
+
+        val testTask = pbProject.tasks.register("integrationTest", GradleTestTask::class.java) {
+            jvmArgs(
+                "-Xbootclasspath/a:${fakeTracerJar.absolutePath}",
+                "-Drewind.declaredTestInputs=${fakeManifest.absolutePath}",
+                "-Drewind.taskIoOutput=${fakeIoOut.absolutePath}",
+                "-Drewind.taskIoManifest=${fakeIoOut.absolutePath}"
+            )
+            systemProperty("rewind.declaredTestInputs", fakeManifest.absolutePath)
+            systemProperty("rewind.taskIoOutput", fakeIoOut.absolutePath)
+            inputs.property("rewind.declaredTestInputs", fakeManifest.absolutePath)
+            inputs.property("rewind.taskIoOutput", fakeIoOut.absolutePath)
+            inputs.property("javaLauncher", "DefaultJavaLauncher(${fakeJdkDir.absolutePath})")
+            inputs.property("javaLauncher.metadata.installationPath", pbProject.layout.projectDirectory.dir(fakeJdkDir.absolutePath))
+            inputs.property("metadata.installationPath", fakeJdkDir.absolutePath)
+            inputs.property("javaCompiler", "DefaultJavaCompiler(${fakeJdkDir.absolutePath})")
+            inputs.property("javaCompiler.metadata.installationPath", fakeJdkDir.absolutePath)
+        }.get()
+
+        val cleanPropsFindings = RewindDiagnoseConfigLeakAnalyzer.inspectTaskInputProperties(testTask, projectDir)
+        val cleanNormalizerFindings = RewindDiagnoseConfigLeakAnalyzer.inspectTaskInputNormalizersAndValues(testTask, projectDir)
+        assertTrue(cleanPropsFindings.isEmpty(), "Expected no property leak findings: $cleanPropsFindings")
+        assertTrue(cleanNormalizerFindings.isEmpty(), "Expected no normalizer/value leak findings: $cleanNormalizerFindings")
+
+        val sanitizedExecArgs = RewindCacheExplainAnalyzer.sanitizeForLeakCheck(
+            "[-Xbootclasspath/a:${fakeTracerJar.absolutePath}, -Drewind.declaredTestInputs=${fakeManifest.absolutePath}, -Drewind.taskIoOutput=${fakeIoOut.absolutePath}]",
+            isTestTask = false
+        )
+        assertFalse(sanitizedExecArgs.contains(projectDir.absolutePath.replace('\\', '/')), "sanitized=$sanitizedExecArgs")
+
+        // Real leak alongside Rewind flags must still be detected
+        testTask.inputs.property("userLeak", projectDir.absolutePath)
+        testTask.jvmArgs("-Duser.bad=/tmp/real-user-leak")
+        val realFindings = RewindDiagnoseConfigLeakAnalyzer.inspectTaskInputProperties(testTask, projectDir)
+        val flaggedKeys = realFindings.mapNotNull { it.propertyKey }.toSet()
+        assertTrue("userLeak" in flaggedKeys, "Expected userLeak in $realFindings")
+        assertTrue(
+            "systemProperties" in flaggedKeys || "allJvmArgs" in flaggedKeys || "jvmArgs" in flaggedKeys,
+            "Expected systemProperties/jvmArgs leak in $realFindings"
+        )
+        assertFalse("rewind.declaredTestInputs" in flaggedKeys, "Unexpected rewind key in $realFindings")
+        assertFalse("javaLauncher.metadata.installationPath" in flaggedKeys, "Unexpected toolchain key in $realFindings")
+    }
+
+    @Test
+    fun `auditConfigLeaks on Java project with toolchain reports clean with zero false positives`(@TempDir projectDir: File) {
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"toolchain-config-leaks\"\n")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+                id("dev.rewind.diagnose")
+            }
+            java {
+                toolchain {
+                    languageVersion.set(JavaLanguageVersion.of(17))
+                }
+            }
+            repositories {
+                mavenCentral()
+            }
+            dependencies {
+                testImplementation("org.junit.jupiter:junit-jupiter:5.11.3")
+                testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+            }
+            tasks.test {
+                useJUnitPlatform()
+            }
+            """.trimIndent()
+        )
+        File(projectDir, "src/main/java/sample/App.java").apply {
+            parentFile.mkdirs()
+            writeText("package sample; public class App { public int v() { return 1; } }\n")
+        }
+        File(projectDir, "src/test/java/sample/AppTest.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package sample;
+                import org.junit.jupiter.api.Test;
+                import static org.junit.jupiter.api.Assertions.assertEquals;
+                public class AppTest {
+                    @Test
+                    void ok() {
+                        assertEquals(1, new App().v());
+                    }
+                }
+                """.trimIndent()
+            )
+        }
+
+        val result = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("jar", "test", "-Prewind.auditConfigLeaks=true")
+            .build()
+
+        val hermeticityFile = File(projectDir, "build/reports/rewind/hermeticity-report.json")
+        assertTrue(hermeticityFile.isFile, "Expected hermeticity-report.json\n${result.output}")
+        val json = parseJsonObject(hermeticityFile.readText())
+        assertEquals("clean", json["status"], "Expected clean status on toolchain Java build: $json")
+        @Suppress("UNCHECKED_CAST")
+        val configLeaks = json["configLeaks"] as List<Map<String, Any?>>
+        assertTrue(configLeaks.isEmpty(), "Expected zero configLeaks on toolchain Java build: $configLeaks")
     }
 
     @Test

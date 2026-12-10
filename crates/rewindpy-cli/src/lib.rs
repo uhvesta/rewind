@@ -27,7 +27,7 @@ pub struct PythonCliExtra {
     #[arg(long, global = true, value_enum, default_value_t = RunnerMode::Auto)]
     pub runner: RunnerMode,
 
-    #[arg(long, global = true, value_enum, default_value_t = PreemptOn::Line)]
+    #[arg(long, global = true, value_enum, default_value_t = PreemptOn::SharedOp)]
     pub preempt_on: PreemptOn,
 }
 
@@ -37,8 +37,18 @@ impl Default for PythonCliExtra {
             python: None,
             venv: None,
             runner: RunnerMode::Auto,
-            preempt_on: PreemptOn::Line,
+            preempt_on: PreemptOn::SharedOp,
         }
+    }
+}
+
+fn resolve_preempt_on(cli: PreemptOn, pyproject_preempt_on: Option<&str>) -> String {
+    match cli {
+        PreemptOn::SharedOp => pyproject_preempt_on
+            .map(str::to_string)
+            .unwrap_or_else(|| "shared-op".to_string()),
+        PreemptOn::Line => "line".to_string(),
+        PreemptOn::Instruction => "instruction".to_string(),
     }
 }
 
@@ -75,14 +85,10 @@ impl CliBackend for PythonBackend {
         let target_kind =
             classify_target_kind(self.extra.runner, &proj.tool_config, &proj.project_root, &target);
 
-        let preempt_on = match self.extra.preempt_on {
-            PreemptOn::Line => proj
-                .tool_config
-                .preempt_on
-                .clone()
-                .unwrap_or_else(|| "line".to_string()),
-            PreemptOn::Instruction => "instruction".to_string(),
-        };
+        let preempt_on = resolve_preempt_on(
+            self.extra.preempt_on,
+            proj.tool_config.preempt_on.as_deref(),
+        );
 
         let perturbations = args.resolved_perturbations();
         let inputs_hash = hash_python_inputs_with_config(
@@ -135,7 +141,10 @@ impl CliBackend for PythonBackend {
             &proj.project_root,
             &record.target,
         );
-        let preempt_on = self.extra.preempt_on.as_str().to_string();
+        let preempt_on = resolve_preempt_on(
+            self.extra.preempt_on,
+            proj.tool_config.preempt_on.as_deref(),
+        );
 
         let python_exe = if self.extra.python.is_none() && self.extra.venv.is_none() {
             if let Some(cmd_py) = record.command.first() {
@@ -160,5 +169,149 @@ impl CliBackend for PythonBackend {
         };
 
         Ok((Box::new(adapter), target_kind, preempt_on))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Debug, Parser)]
+    struct Wrap {
+        #[command(flatten)]
+        extra: PythonCliExtra,
+    }
+
+    #[test]
+    fn preempt_on_defaults_to_shared_op_and_explicit_overrides_pyproject() {
+        let def = PythonCliExtra::default();
+        assert_eq!(def.preempt_on, PreemptOn::SharedOp);
+        assert_eq!(def.preempt_on.as_str(), "shared-op");
+
+        let parsed_default = Wrap::try_parse_from(["rewindpy"]).unwrap();
+        assert_eq!(parsed_default.extra.preempt_on, PreemptOn::SharedOp);
+        assert_eq!(
+            resolve_preempt_on(parsed_default.extra.preempt_on, None),
+            "shared-op"
+        );
+        assert_eq!(
+            resolve_preempt_on(parsed_default.extra.preempt_on, Some("line")),
+            "line"
+        );
+
+        let parsed_line = Wrap::try_parse_from(["rewindpy", "--preempt-on", "line"]).unwrap();
+        assert_eq!(parsed_line.extra.preempt_on, PreemptOn::Line);
+        assert_eq!(
+            resolve_preempt_on(parsed_line.extra.preempt_on, Some("instruction")),
+            "line"
+        );
+
+        let parsed_instr =
+            Wrap::try_parse_from(["rewindpy", "--preempt-on", "instruction"]).unwrap();
+        assert_eq!(parsed_instr.extra.preempt_on, PreemptOn::Instruction);
+        assert_eq!(
+            resolve_preempt_on(parsed_instr.extra.preempt_on, Some("line")),
+            "instruction"
+        );
+
+        let parsed_shared =
+            Wrap::try_parse_from(["rewindpy", "--preempt-on", "shared-op"]).unwrap();
+        assert_eq!(parsed_shared.extra.preempt_on, PreemptOn::SharedOp);
+        let parsed_alias =
+            Wrap::try_parse_from(["rewindpy", "--preempt-on", "shared_op"]).unwrap();
+        assert_eq!(parsed_alias.extra.preempt_on, PreemptOn::SharedOp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_for_existing_respects_pyproject_preempt_on_and_allows_cli_override() {
+        use rewind_core::schema::{
+            PerturbationConfig, RunStatus, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE,
+            DEFAULT_VIRTUAL_CPUS,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rewindpy_existing_preempt_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::write(
+            dir.join("pyproject.toml"),
+            "[tool.rewindpy]\npreempt_on = \"line\"\n",
+        )
+        .unwrap();
+        let test_file = dir.join("tests/test_a.py");
+        std::fs::write(&test_file, "def test_x(): pass\n").unwrap();
+
+        let fake_py = dir.join("fake_python.sh");
+        std::fs::write(&fake_py, "#!/bin/sh\necho '3.12.0'\necho '1'\n").unwrap();
+        let mut perms = std::fs::metadata(&fake_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_py, perms).unwrap();
+
+        let record = RunRecord {
+            format_version: 1,
+            run_id: "rec001".to_string(),
+            runtime: RuntimeKind::Python,
+            runtime_version: "3.12.0".to_string(),
+            target: format!("{}::test_x", test_file.display()),
+            command: Vec::new(),
+            inputs_hash: "sha256:00".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual_ns: 1_000_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Pass,
+            exit_code: 0,
+            steps: 1,
+            virtual_time_ns: 0,
+            event_count: 1,
+            event_hash: "sha256:11".to_string(),
+            failure: None,
+            started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+            duration_ms: 1,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            perturbations: PerturbationConfig::default(),
+        };
+
+        let backend_default = PythonBackend {
+            extra: PythonCliExtra {
+                python: Some(fake_py.clone()),
+                ..PythonCliExtra::default()
+            },
+        };
+        let (_adapter, target_kind, preempt_on) =
+            backend_default.resolve_for_existing(&record).unwrap();
+        assert_eq!(target_kind, "pytest");
+        assert_eq!(preempt_on, "line");
+
+        let backend_override = PythonBackend {
+            extra: PythonCliExtra {
+                python: Some(fake_py),
+                preempt_on: PreemptOn::Instruction,
+                ..PythonCliExtra::default()
+            },
+        };
+        let (_adapter, _target_kind, preempt_override) =
+            backend_override.resolve_for_existing(&record).unwrap();
+        assert_eq!(preempt_override, "instruction");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

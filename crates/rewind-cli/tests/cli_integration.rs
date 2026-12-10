@@ -231,6 +231,7 @@ fn ls_where_and_events_auto_resolve_gradle_store_and_emit_pointers() {
         virtual_cpus: DEFAULT_VIRTUAL_CPUS,
         timezone: DEFAULT_TIMEZONE.to_string(),
         locale: DEFAULT_LOCALE.to_string(),
+        replayable: Some(true),
         perturbations: Default::default(),
     };
     store.write_run_record(&run_dir, &rec).unwrap();
@@ -637,6 +638,7 @@ fi
         virtual_cpus: DEFAULT_VIRTUAL_CPUS,
         timezone: DEFAULT_TIMEZONE.to_string(),
         locale: DEFAULT_LOCALE.to_string(),
+        replayable: Some(true),
         perturbations: Default::default(),
     };
     store.write_run_record(&run_dir, &rec).unwrap();
@@ -831,6 +833,7 @@ fn diff_runs_cli_auto_resolves_cross_store_and_emits_context_and_pointers() {
         virtual_cpus: DEFAULT_VIRTUAL_CPUS,
         timezone: DEFAULT_TIMEZONE.to_string(),
         locale: DEFAULT_LOCALE.to_string(),
+        replayable: Some(true),
         perturbations: Default::default(),
     };
     let mut rec_b = rec_a.clone();
@@ -1036,6 +1039,7 @@ fi
         virtual_cpus: DEFAULT_VIRTUAL_CPUS,
         timezone: DEFAULT_TIMEZONE.to_string(),
         locale: DEFAULT_LOCALE.to_string(),
+        replayable: Some(true),
         perturbations: Default::default(),
     };
     store.write_run_record(&orig_dir, &rec).unwrap();
@@ -1738,6 +1742,7 @@ fn cluster_replay_fork_and_audit_blindspots_cli_end_to_end() {
         virtual_cpus: DEFAULT_VIRTUAL_CPUS,
         timezone: DEFAULT_TIMEZONE.to_string(),
         locale: DEFAULT_LOCALE.to_string(),
+        replayable: Some(true),
         perturbations: Default::default(),
     };
     let fail_evs = serialize_events(&[
@@ -2143,6 +2148,7 @@ fi
                 virtual_cpus: DEFAULT_VIRTUAL_CPUS,
                 timezone: DEFAULT_TIMEZONE.to_string(),
                 locale: DEFAULT_LOCALE.to_string(),
+                replayable: Some(true),
                 perturbations: Default::default(),
             },
         )

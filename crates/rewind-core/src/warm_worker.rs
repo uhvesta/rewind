@@ -1,18 +1,23 @@
-use crate::cache::{is_clean_deterministic_pass, CachedPassResult, CACHE_FORMAT_VERSION};
+use crate::cache::{is_replayable_deterministic_pass, CachedPassResult, CACHE_FORMAT_VERSION};
 use crate::runner::{
-    build_worker_env_map, check_result_cache, execute_single_run_detailed, finalize_worker_run,
-    prepare_run, RunRequest, SingleRunOutcome, WorkerAdapter, WorkerCommand,
+    build_worker_env_map, check_result_cache, effective_wall_timeout_ms,
+    execute_single_run_detailed, finalize_worker_run, prepare_run, wall_timeout_ms_from_env,
+    ChildKillGuard, RunRequest, SingleRunOutcome, WorkerAdapter, WorkerCommand,
 };
-use crate::schema::{RunStatus, WorkerConfig, WorkerResult};
+use crate::schema::{
+    FailureInfo, RunStatus, WorkerConfig, WorkerResult, DEFAULT_WALL_TIMEOUT_MS,
+};
 use crate::store::RunStore;
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{mpsc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Newline-delimited JSON-RPC request sent to a persistent warm worker process.
@@ -32,6 +37,7 @@ pub enum WarmWorkerRequest {
 pub struct WarmWorkerPoolConfig {
     pub max_workers: usize,
     pub verify_sample_interval: Option<usize>,
+    pub wall_timeout_ms: u64,
 }
 
 impl Default for WarmWorkerPoolConfig {
@@ -39,6 +45,35 @@ impl Default for WarmWorkerPoolConfig {
         Self {
             max_workers: 4,
             verify_sample_interval: Some(20),
+            wall_timeout_ms: DEFAULT_WALL_TIMEOUT_MS,
+        }
+    }
+}
+
+/// Error returned by [`WarmWorkerClient::run_with_timeout`] distinguishing wall-clock
+/// timeouts from transport/protocol failures.
+#[derive(Debug)]
+pub enum WarmRunError {
+    Timeout(u64),
+    Transport(anyhow::Error),
+}
+
+impl fmt::Display for WarmRunError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WarmRunError::Timeout(ms) => {
+                write!(f, "warm worker exceeded wall-clock timeout of {ms}ms")
+            }
+            WarmRunError::Transport(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for WarmRunError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            WarmRunError::Timeout(_) => None,
+            WarmRunError::Transport(err) => Some(err.as_ref()),
         }
     }
 }
@@ -54,14 +89,21 @@ pub struct WarmWorkerStats {
 
 /// Client managing a single persistent warm worker process over stdin/stdout JSON lines.
 pub struct WarmWorkerClient {
-    child: Option<Child>,
-    stdin: Option<ChildStdin>,
-    stdout: Option<BufReader<ChildStdout>>,
+    guard: ChildKillGuard,
+    stdout_rx: mpsc::Receiver<std::io::Result<Option<String>>>,
+    reader_thread: Option<JoinHandle<()>>,
+    wall_timeout_ms: u64,
 }
 
 impl WarmWorkerClient {
-    /// Spawn a persistent warm worker from `cmd` and perform the `ping` handshake.
+    /// Spawn a persistent warm worker from `cmd_spec` and perform the `ping` handshake.
     pub fn spawn(cmd_spec: &WorkerCommand) -> Result<Self> {
+        Self::spawn_with_timeout(cmd_spec, wall_timeout_ms_from_env())
+    }
+
+    /// Spawn a persistent warm worker from `cmd_spec` with an explicit wall-clock timeout.
+    pub fn spawn_with_timeout(cmd_spec: &WorkerCommand, wall_timeout_ms: u64) -> Result<Self> {
+        let effective_timeout_ms = effective_wall_timeout_ms(wall_timeout_ms);
         let mut cmd = Command::new(&cmd_spec.program);
         cmd.args(&cmd_spec.args)
             .stdin(Stdio::piped())
@@ -70,6 +112,17 @@ impl WarmWorkerClient {
         if let Some(cwd) = &cmd_spec.cwd {
             cmd.current_dir(cwd);
         }
+        let has_parent_pid = cmd_spec.env.iter().any(|(k, _)| k == "REWIND_PARENT_PID");
+        let has_wall_timeout = cmd_spec
+            .env
+            .iter()
+            .any(|(k, _)| k == "REWIND_WALL_TIMEOUT_MS");
+        if !has_parent_pid {
+            cmd.env("REWIND_PARENT_PID", std::process::id().to_string());
+        }
+        if !has_wall_timeout {
+            cmd.env("REWIND_WALL_TIMEOUT_MS", effective_timeout_ms.to_string());
+        }
         for (k, v) in &cmd_spec.env {
             cmd.env(k, v);
         }
@@ -77,19 +130,42 @@ impl WarmWorkerClient {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn warm worker '{}'", cmd_spec.program))?;
-        let stdin = child
-            .stdin
-            .take()
-            .context("warm worker stdin was not piped")?;
-        let stdout = child
-            .stdout
-            .take()
-            .context("warm worker stdout was not piped")?;
+        let stdout = child.stdout.take();
+        let guard = ChildKillGuard::from_child(child);
+        let stdout = stdout.context("warm worker stdout was not piped")?;
+
+        let (tx, rx) = mpsc::channel();
+        let reader_thread = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = tx.send(Ok(None));
+                        break;
+                    }
+                    Ok(_) => {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty()
+                            && tx.send(Ok(Some(trimmed.to_string()))).is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
 
         let mut client = Self {
-            child: Some(child),
-            stdin: Some(stdin),
-            stdout: Some(BufReader::new(stdout)),
+            guard,
+            stdout_rx: rx,
+            reader_thread: Some(reader_thread),
+            wall_timeout_ms: effective_timeout_ms,
         };
         client.ping()?;
         Ok(client)
@@ -97,8 +173,8 @@ impl WarmWorkerClient {
 
     fn send_request(&mut self, req: &WarmWorkerRequest) -> Result<()> {
         let stdin = self
-            .stdin
-            .as_mut()
+            .guard
+            .stdin_mut()
             .context("warm worker stdin is closed")?;
         let mut line = serde_json::to_string(req)?;
         line.push('\n');
@@ -107,21 +183,25 @@ impl WarmWorkerClient {
         Ok(())
     }
 
-    fn read_non_empty_line(&mut self) -> Result<String> {
-        let stdout = self
-            .stdout
-            .as_mut()
-            .context("warm worker stdout is closed")?;
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = stdout.read_line(&mut line)?;
-            if n == 0 {
-                bail!("warm worker closed stdout unexpectedly (EOF)");
-            }
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                return Ok(trimmed.to_string());
+    fn read_non_empty_line_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> std::result::Result<String, WarmRunError> {
+        match self.stdout_rx.recv_timeout(timeout) {
+            Ok(Ok(Some(line))) => Ok(line),
+            Ok(Ok(None)) => Err(WarmRunError::Transport(anyhow::anyhow!(
+                "warm worker closed stdout unexpectedly (EOF)"
+            ))),
+            Ok(Err(e)) => Err(WarmRunError::Transport(
+                anyhow::Error::new(e).context("failed reading warm worker stdout"),
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(WarmRunError::Transport(
+                anyhow::anyhow!("warm worker stdout reader disconnected"),
+            )),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.guard.kill_and_reap();
+                let timeout_ms = timeout.as_millis().min(u64::MAX as u128) as u64;
+                Err(WarmRunError::Timeout(timeout_ms))
             }
         }
     }
@@ -129,7 +209,9 @@ impl WarmWorkerClient {
     /// Send `{"op":"ping"}` and validate a `pong` / `ready` / `{"ok":true}` handshake reply.
     pub fn ping(&mut self) -> Result<()> {
         self.send_request(&WarmWorkerRequest::Ping)?;
-        let line = self.read_non_empty_line()?;
+        let line = self
+            .read_non_empty_line_timeout(Duration::from_millis(self.wall_timeout_ms))
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         if line.eq_ignore_ascii_case("pong") || line.eq_ignore_ascii_case("ready") {
             return Ok(());
         }
@@ -151,19 +233,22 @@ impl WarmWorkerClient {
         Ok(())
     }
 
-    /// Send a `Run` request and decode the resulting `WorkerResult` line.
-    pub fn run(
+    /// Send a `Run` request and decode the resulting `WorkerResult` line with an explicit timeout.
+    pub fn run_with_timeout(
         &mut self,
         config: &WorkerConfig,
         env: &BTreeMap<String, String>,
-    ) -> Result<WorkerResult> {
+        timeout: Duration,
+    ) -> std::result::Result<WorkerResult, WarmRunError> {
         self.send_request(&WarmWorkerRequest::Run {
             config: config.clone(),
             env: env.clone(),
-        })?;
-        let line = self.read_non_empty_line()?;
+        })
+        .map_err(WarmRunError::Transport)?;
+        let line = self.read_non_empty_line_timeout(timeout)?;
         let val: serde_json::Value = serde_json::from_str(&line)
-            .with_context(|| format!("invalid warm worker result JSON: {line}"))?;
+            .with_context(|| format!("invalid warm worker result JSON: {line}"))
+            .map_err(WarmRunError::Transport)?;
         if val
             .get("op")
             .and_then(|v| v.as_str())
@@ -172,36 +257,59 @@ impl WarmWorkerClient {
             let inner = val
                 .get("result")
                 .cloned()
-                .context("warm worker result wrapper missing 'result' field")?;
-            serde_json::from_value(inner).context("failed to decode wrapped WorkerResult")
+                .context("warm worker result wrapper missing 'result' field")
+                .map_err(WarmRunError::Transport)?;
+            serde_json::from_value(inner)
+                .context("failed to decode wrapped WorkerResult")
+                .map_err(WarmRunError::Transport)
         } else {
-            serde_json::from_value(val).context("failed to decode WorkerResult")
+            serde_json::from_value(val)
+                .context("failed to decode WorkerResult")
+                .map_err(WarmRunError::Transport)
         }
     }
 
-    fn shutdown_inner(&mut self) {
-        let Some(mut child) = self.child.take() else {
-            return;
-        };
-        if let Some(mut stdin) = self.stdin.take() {
-            if let Ok(mut line) = serde_json::to_string(&WarmWorkerRequest::Shutdown) {
-                line.push('\n');
-                let _ = stdin.write_all(line.as_bytes());
-                let _ = stdin.flush();
-            }
-            drop(stdin);
-        }
-        drop(self.stdout.take());
+    /// Send a `Run` request and decode the resulting `WorkerResult` line.
+    pub fn run(
+        &mut self,
+        config: &WorkerConfig,
+        env: &BTreeMap<String, String>,
+    ) -> Result<WorkerResult> {
+        self.run_with_timeout(config, env, Duration::from_millis(self.wall_timeout_ms))
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    }
 
-        for _ in 0..20 {
-            match child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                Err(_) => break,
+    fn shutdown_inner(&mut self) {
+        if self.guard.has_child() {
+            if let Some(stdin) = self.guard.stdin_mut() {
+                if let Ok(mut line) = serde_json::to_string(&WarmWorkerRequest::Shutdown) {
+                    line.push('\n');
+                    let _ = stdin.write_all(line.as_bytes());
+                    let _ = stdin.flush();
+                }
             }
+            self.guard.close_stdin();
+
+            let mut exited = false;
+            for _ in 0..20 {
+                match self.guard.try_wait() {
+                    Ok(Some(_)) => {
+                        exited = true;
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    Err(_) => break,
+                }
+            }
+            if !exited {
+                self.guard.kill_and_reap();
+            }
+        } else {
+            self.guard.close_stdin();
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        if let Some(handle) = self.reader_thread.take() {
+            let _ = handle.join();
+        }
     }
 
     /// Gracefully shut down the warm worker process.
@@ -320,7 +428,8 @@ impl WarmWorkerPool {
         };
 
         if should_spawn {
-            match WarmWorkerClient::spawn(&self.server_cmd) {
+            match WarmWorkerClient::spawn_with_timeout(&self.server_cmd, self.config.wall_timeout_ms)
+            {
                 Ok(client) => CheckoutOutcome::Client(client),
                 Err(_) => {
                     self.release_slot(None);
@@ -372,10 +481,55 @@ impl WarmWorkerPool {
         let env = build_worker_env_map(req, &self.server_cmd.env);
         let started_at_utc = Utc::now().to_rfc3339();
         let timer = Instant::now();
+        let wall_timeout_ms = effective_wall_timeout_ms(self.config.wall_timeout_ms);
 
-        let worker_result = match client.run(&prepared.worker_config, &env) {
+        let worker_result = match client.run_with_timeout(
+            &prepared.worker_config,
+            &env,
+            Duration::from_millis(wall_timeout_ms),
+        ) {
             Ok(res) => res,
-            Err(_) => {
+            Err(WarmRunError::Timeout(timeout_ms)) => {
+                drop(client);
+                self.release_slot(None);
+                self.warm_runs.fetch_add(1, Ordering::Relaxed);
+                let duration_ms = timer.elapsed().as_millis() as u64;
+                let timeout_result = WorkerResult {
+                    status: RunStatus::Timeout,
+                    exit_code: 124,
+                    steps: 0,
+                    virtual_time_ns: 0,
+                    event_count: None,
+                    event_hash: None,
+                    failure: Some(FailureInfo {
+                        kind: "wall_timeout".to_string(),
+                        message: format!(
+                            "warm worker exceeded wall-clock timeout of {timeout_ms}ms"
+                        ),
+                        step: None,
+                        thread: None,
+                        location: None,
+                        deadlock: None,
+                        divergence: None,
+                    }),
+                    first_concurrent_step: None,
+                    last_concurrent_step: None,
+                    had_unmanaged: false,
+                    had_external_io: false,
+                    replayable: Some(true),
+                };
+                return finalize_worker_run(
+                    store,
+                    req,
+                    prepared,
+                    self.server_command_vec(),
+                    started_at_utc,
+                    duration_ms,
+                    timeout_result,
+                    None,
+                );
+            }
+            Err(WarmRunError::Transport(_)) => {
                 drop(client);
                 self.release_slot(None);
                 let _ = store.delete_run(&prepared.run_id);
@@ -427,13 +581,14 @@ impl WarmWorkerPool {
             let _ = store.delete_run(&fresh_outcome.record.run_id);
 
             if let Some((cache, cache_key)) = cache_info {
-                if is_clean_deterministic_pass(
+                if is_replayable_deterministic_pass(
                     warm_outcome.record.status,
                     warm_outcome.record.failure.is_some(),
                     &warm_outcome.record.event_hash,
                     None,
                     had_unmanaged_flag,
                     had_external_io_flag,
+                    warm_outcome.record.replayable,
                 ) {
                     let entry = CachedPassResult {
                         format_version: CACHE_FORMAT_VERSION,
@@ -511,6 +666,7 @@ mod tests {
             last_concurrent_step: None,
             pass_fast: false,
             no_cache: false,
+            wall_timeout_ms: DEFAULT_WALL_TIMEOUT_MS,
         }
     }
 
@@ -643,6 +799,9 @@ h = "sha256:" + hashlib.sha256(ev.encode("utf-8")).hexdigest()
             detect_check_then_act: false,
             detect_fragile_asserts: false,
             shuffle_classpath: false,
+            step_cost_ns: None,
+            sleep_jitter_pct: None,
+            fail_on_unmanaged: false,
             pass_fast: true,
             first_concurrent_step: Some(2),
             last_concurrent_step: Some(8),
@@ -719,6 +878,7 @@ for line in sys.stdin:
             WarmWorkerPoolConfig {
                 max_workers: 1,
                 verify_sample_interval: None,
+                ..WarmWorkerPoolConfig::default()
             },
         );
 
@@ -788,6 +948,7 @@ for line in sys.stdin:
             WarmWorkerPoolConfig {
                 max_workers: 1,
                 verify_sample_interval: None,
+                ..WarmWorkerPoolConfig::default()
             },
         );
 
@@ -855,6 +1016,7 @@ for line in sys.stdin:
                 WarmWorkerPoolConfig {
                     max_workers: 1,
                     verify_sample_interval: Some(2),
+                    ..WarmWorkerPoolConfig::default()
                 },
             );
 
@@ -905,6 +1067,7 @@ for line in sys.stdin:
                 WarmWorkerPoolConfig {
                     max_workers: 1,
                     verify_sample_interval: Some(2),
+                    ..WarmWorkerPoolConfig::default()
                 },
             );
 
@@ -985,5 +1148,94 @@ for line in sys.stdin:
             .collect();
         assert_eq!(pids.len(), 4);
         assert!(pids.windows(2).all(|w| w[0] == w[1]));
+    }
+
+    #[test]
+    fn warm_worker_receives_watchdog_env_and_kills_hung_worker_on_wall_timeout() {
+        let Some(py) = python_bin() else {
+            return;
+        };
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let env_log = dir.path().join("warm_env.txt");
+        let env_log_str = env_log.to_string_lossy().replace('\\', "\\\\");
+
+        let server_script = format!(
+            r#"
+import sys, json, pathlib, os, time, hashlib
+env_log = pathlib.Path("{env_log_str}")
+for line in sys.stdin:
+    msg = json.loads(line.strip())
+    op = msg.get("op")
+    if op == "ping":
+        env_log.write_text(
+            f"PARENT_PID={{os.environ.get('REWIND_PARENT_PID', '')}}\n"
+            f"WALL_TIMEOUT_MS={{os.environ.get('REWIND_WALL_TIMEOUT_MS', '')}}\n"
+        )
+        print(json.dumps({{"op": "pong"}}), flush=True)
+    elif op == "run":
+        cfg = msg["config"]
+        if cfg["seed"] == 1:
+            time.sleep(30)
+        run_dir = pathlib.Path(cfg["runDir"])
+        ev = json.dumps({{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}}, separators=(",", ":")) + "\n"
+        h = "sha256:" + hashlib.sha256(ev.encode("utf-8")).hexdigest()
+        (run_dir / "events.jsonl").write_text(ev, encoding="utf-8")
+        print(json.dumps({{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"eventCount":1,"eventHash":h,"failure":None}}), flush=True)
+    elif op == "shutdown":
+        break
+"#
+        );
+
+        let adapter = MockWarmAdapter {
+            python: py,
+            server_script,
+            oneshot_script: standard_oneshot_script(),
+            enable_server: true,
+        };
+        let server_cmd = adapter.build_server_command(&sample_req(0)).unwrap().unwrap();
+        let pool = WarmWorkerPool::new(
+            server_cmd,
+            WarmWorkerPoolConfig {
+                max_workers: 1,
+                verify_sample_interval: None,
+                wall_timeout_ms: 150,
+            },
+        );
+
+        let mut req0 = sample_req(0);
+        req0.wall_timeout_ms = 150;
+        req0.no_cache = true;
+        let out0 = pool.execute_run(&store, &adapter, &req0, 0).unwrap();
+        assert_eq!(out0.record.status, RunStatus::Pass);
+
+        let captured_env = fs::read_to_string(&env_log).unwrap();
+        assert!(
+            captured_env.contains(&format!("PARENT_PID={}", std::process::id())),
+            "env:\n{captured_env}"
+        );
+        assert!(
+            captured_env.contains("WALL_TIMEOUT_MS=150"),
+            "env:\n{captured_env}"
+        );
+
+        // Seed 1 hangs for 30s; must be killed quickly and return Timeout(wall_timeout) without fallback.
+        let mut req1 = sample_req(1);
+        req1.wall_timeout_ms = 150;
+        req1.no_cache = true;
+        let start = Instant::now();
+        let out1 = pool.execute_run(&store, &adapter, &req1, 1).unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "warm wall timeout took too long: {elapsed:?}"
+        );
+        assert_eq!(out1.record.status, RunStatus::Timeout);
+        assert_eq!(out1.record.exit_code, 124);
+        assert_eq!(
+            out1.record.failure.as_ref().map(|f| f.kind.as_str()),
+            Some("wall_timeout")
+        );
+        assert_eq!(pool.stats().fallback_runs, 0);
     }
 }

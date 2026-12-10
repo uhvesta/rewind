@@ -154,6 +154,7 @@ pub fn execute_bisect_parallel_with_backend(
             max_preemptions: 2,
             max_steps: args.max_steps,
             timeout_virtual: args.timeout_virtual.clone(),
+            wall_timeout: None,
             granularity: args.granularity,
             keep_passing: 0,
             jobs: Some(1),
@@ -214,6 +215,7 @@ pub fn execute_bisect_parallel_with_backend(
             pass_fast: false,
             // Parallel collision detection depends on concurrent sibling tests; bypass single-test ResultCache.
             no_cache: true,
+            wall_timeout_ms: rewind_cli_common::cli::resolve_wall_timeout_ms(None)?,
         };
 
         let rec = execute_single_run(&store, ctx.adapter.as_ref(), &req)?;
@@ -482,6 +484,7 @@ mod tests {
                 last_concurrent_step: None,
                 had_unmanaged: false,
                 had_external_io: false,
+                replayable: Some(true),
             };
             fs::write(
                 run_dir.join(".worker_result.json"),

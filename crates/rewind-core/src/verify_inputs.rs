@@ -1344,6 +1344,39 @@ pub fn diff_build_inputs(
     })
 }
 
+/// Sanitize a Gradle task path or property key into `(lowerCamelCase, UpperCamelCase)` identifiers.
+/// Falls back to `("inputFiles", "InputFiles")` if empty or digit-prefixed.
+fn sanitize_property_identifier(raw: &str) -> (String, String) {
+    let mut lower = String::new();
+    let mut upper = String::new();
+    let mut word_idx = 0usize;
+
+    for word in raw.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if word.is_empty() {
+            continue;
+        }
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            let rest = chars.as_str();
+            if word_idx == 0 {
+                lower.extend(first.to_lowercase());
+            } else {
+                lower.extend(first.to_uppercase());
+            }
+            lower.push_str(rest);
+            upper.extend(first.to_uppercase());
+            upper.push_str(rest);
+            word_idx += 1;
+        }
+    }
+
+    if lower.is_empty() || lower.starts_with(|c: char| c.is_ascii_digit()) {
+        return ("inputFiles".to_string(), "InputFiles".to_string());
+    }
+
+    (lower, upper)
+}
+
 /// Analyze `hermeticity-report.json` and `cache-fingerprints.json` and emit Kotlin/Groovy annotation fixes.
 pub fn suggest_task_annotations(
     project_dir: &Path,
@@ -1383,6 +1416,7 @@ pub fn suggest_task_annotations(
                 if seen.insert(key) {
                     let short = task_short_name(&task_path);
                     let prop = &leak.property_key;
+                    let (prop_ident, prop_getter) = sanitize_property_identifier(prop);
                     suggestions.push(AnnotationSuggestion {
                         task_path: task_path.clone(),
                         finding_kind: "absolute_path_leak".to_string(),
@@ -1392,10 +1426,10 @@ pub fn suggest_task_annotations(
                             leak.matched_kind
                         ),
                         kotlin_snippet: format!(
-                            "@get:InputFiles\n@get:PathSensitive(PathSensitivity.RELATIVE)\nabstract val {prop}: ConfigurableFileCollection\n// Or DSL: tasks.named(\"{short}\") {{ inputs.files(...).withPropertyName(\"{prop}\").withPathSensitivity(PathSensitivity.RELATIVE) }}"
+                            "@get:InputFiles\n@get:PathSensitive(PathSensitivity.RELATIVE)\nabstract val {prop_ident}: ConfigurableFileCollection\n// Or DSL: tasks.named(\"{short}\") {{ inputs.files(...).withPropertyName(\"{prop}\").withPathSensitivity(PathSensitivity.RELATIVE) }}"
                         ),
                         groovy_snippet: format!(
-                            "@InputFiles\n@PathSensitive(PathSensitivity.RELATIVE)\nConfigurableFileCollection get{prop}()\n// Or DSL: tasks.named('{short}') {{ inputs.files(...).withPropertyName('{prop}').withPathSensitivity(PathSensitivity.RELATIVE) }}"
+                            "@InputFiles\n@PathSensitive(PathSensitivity.RELATIVE)\nConfigurableFileCollection get{prop_getter}()\n// Or DSL: tasks.named('{short}') {{ inputs.files(...).withPropertyName('{prop}').withPathSensitivity(PathSensitivity.RELATIVE) }}"
                         ),
                     });
                 }
@@ -1688,16 +1722,17 @@ fn collect_hermeticity_suggestions(
                     prop.clone(),
                 );
                 if seen.insert(key) {
+                    let (prop_ident, prop_getter) = sanitize_property_identifier(&prop);
                     suggestions.push(AnnotationSuggestion {
                         task_path,
                         finding_kind: field.to_string(),
                         annotation: "@PathSensitive(PathSensitivity.RELATIVE)".to_string(),
                         reason: format!("Configuration-time leak on '{prop}'."),
                         kotlin_snippet: format!(
-                            "@get:InputFiles\n@get:PathSensitive(PathSensitivity.RELATIVE)\nabstract val {prop}: ConfigurableFileCollection"
+                            "@get:InputFiles\n@get:PathSensitive(PathSensitivity.RELATIVE)\nabstract val {prop_ident}: ConfigurableFileCollection"
                         ),
                         groovy_snippet: format!(
-                            "@InputFiles\n@PathSensitive(PathSensitivity.RELATIVE)\nConfigurableFileCollection get{prop}()"
+                            "@InputFiles\n@PathSensitive(PathSensitivity.RELATIVE)\nConfigurableFileCollection get{prop_getter}()"
                         ),
                     });
                 }
@@ -2015,5 +2050,94 @@ mod tests {
         assert!(annotations.contains(&"@OutputDirectory"));
         assert!(annotations.contains(&"mustRunAfter"));
         assert!(annotations.contains(&"@CacheableTask"));
+    }
+
+    #[test]
+    fn suggest_task_annotations_sanitizes_task_path_and_dotted_property_keys() {
+        assert_eq!(
+            sanitize_property_identifier(":subproject:test"),
+            ("subprojectTest".to_string(), "SubprojectTest".to_string())
+        );
+        assert_eq!(
+            sanitize_property_identifier("foo.bar-baz"),
+            ("fooBarBaz".to_string(), "FooBarBaz".to_string())
+        );
+        assert_eq!(
+            sanitize_property_identifier("9numeric"),
+            ("inputFiles".to_string(), "InputFiles".to_string())
+        );
+        assert_eq!(
+            sanitize_property_identifier(":::"),
+            ("inputFiles".to_string(), "InputFiles".to_string())
+        );
+
+        let proj = tempfile::tempdir().unwrap();
+        let reports = proj.path().join("build/reports/rewind");
+        fs::create_dir_all(&reports).unwrap();
+
+        let herm = serde_json::json!({
+            "configLeaks": [
+                { "taskPath": ":subproject:test", "propertyKey": ":subproject:test" }
+            ]
+        });
+        let fp = serde_json::json!({
+            "tasks": [
+                {
+                    "taskPath": ":subproject:test",
+                    "hasActions": true,
+                    "outcome": "EXECUTED",
+                    "inputProperties": {},
+                    "inputFiles": [],
+                    "absolutePathLeaks": [
+                        { "propertyKey": ":subproject:test", "matchedKind": "project_dir", "value": "/abs/path" }
+                    ]
+                }
+            ]
+        });
+
+        fs::write(
+            reports.join("hermeticity-report.json"),
+            serde_json::to_string(&herm).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            reports.join("cache-fingerprints.json"),
+            serde_json::to_string(&fp).unwrap(),
+        )
+        .unwrap();
+
+        let report = suggest_task_annotations(proj.path(), None, None).unwrap();
+        let leak_suggestions: Vec<&AnnotationSuggestion> = report
+            .suggestions
+            .iter()
+            .filter(|s| s.finding_kind == "absolute_path_leak" || s.finding_kind == "configLeaks")
+            .collect();
+        assert_eq!(leak_suggestions.len(), 2);
+
+        for s in leak_suggestions {
+            assert!(
+                s.kotlin_snippet.contains("abstract val subprojectTest: ConfigurableFileCollection"),
+                "kotlin snippet: {}",
+                s.kotlin_snippet
+            );
+            assert!(
+                s.groovy_snippet.contains("getSubprojectTest()"),
+                "groovy snippet: {}",
+                s.groovy_snippet
+            );
+            assert!(
+                !s.groovy_snippet.contains("get:subproject:test()"),
+                "invalid getter in groovy snippet: {}",
+                s.groovy_snippet
+            );
+        }
+
+        let fp_sugg = report
+            .suggestions
+            .iter()
+            .find(|s| s.finding_kind == "absolute_path_leak")
+            .unwrap();
+        assert!(fp_sugg.kotlin_snippet.contains(".withPropertyName(\":subproject:test\")"));
+        assert!(fp_sugg.groovy_snippet.contains(".withPropertyName(':subproject:test')"));
     }
 }

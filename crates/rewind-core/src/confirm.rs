@@ -790,6 +790,7 @@ fn build_fork_request(
         last_concurrent_step: None,
         pass_fast: false,
         no_cache: true,
+        wall_timeout_ms: crate::schema::DEFAULT_WALL_TIMEOUT_MS,
     }
 }
 
@@ -992,6 +993,7 @@ mod tests {
             virtual_cpus: DEFAULT_VIRTUAL_CPUS,
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
             perturbations: PerturbationConfig::default(),
         }
     }

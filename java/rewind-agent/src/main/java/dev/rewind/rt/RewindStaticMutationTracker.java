@@ -33,6 +33,14 @@ public final class RewindStaticMutationTracker {
     private static final int MAX_STRING_INLINE = 128;
     private static final int MAX_DISPLAY_STRING = 48;
 
+    private static final String[] EXCLUDED_LOGGING_PREFIXES = {
+            "org/slf4j/",
+            "org/apache/log4j/",
+            "ch/qos/logback/",
+            "org/apache/logging/log4j/",
+            "java/util/logging/"
+    };
+
     private static final ConcurrentHashMap<String, ClassReg> REGISTRY = new ConcurrentHashMap<>();
     private static final Set<String> PENDING_CLINIT = ConcurrentHashMap.newKeySet();
 
@@ -47,7 +55,7 @@ public final class RewindStaticMutationTracker {
      * @param hasClinit    whether the class declares a {@code <clinit>} method
      */
     public static void registerUserClass(String internalName, ClassLoader loader, boolean hasClinit) {
-        if (internalName == null || internalName.isEmpty()) {
+        if (internalName == null || internalName.isEmpty() || isExcludedLoggingClass(internalName)) {
             return;
         }
         String norm = normalizeInternalName(internalName);
@@ -72,7 +80,7 @@ public final class RewindStaticMutationTracker {
      * never trigger class initialization prematurely.
      */
     public static void markClinitDone(String internalName) {
-        if (internalName == null || internalName.isEmpty()) {
+        if (internalName == null || internalName.isEmpty() || isExcludedLoggingClass(internalName)) {
             return;
         }
         String norm = normalizeInternalName(internalName);
@@ -91,7 +99,7 @@ public final class RewindStaticMutationTracker {
     public static Snapshot captureSnapshot() {
         Snapshot snap = new Snapshot();
         for (ClassReg reg : REGISTRY.values()) {
-            if (reg.hasClinit && !reg.clinitDone) {
+            if (isExcludedLoggingClass(reg.internalName) || (reg.hasClinit && !reg.clinitDone)) {
                 continue;
             }
             captureClassInto(snap, reg);
@@ -105,7 +113,8 @@ public final class RewindStaticMutationTracker {
      * initialization itself never produces false positives.
      */
     public static void ensurePostClinitBaseline(Snapshot baseline, String internalName) {
-        if (baseline == null || internalName == null || internalName.isEmpty()) {
+        if (baseline == null || internalName == null || internalName.isEmpty()
+                || isExcludedLoggingClass(internalName)) {
             return;
         }
         String norm = normalizeInternalName(internalName);
@@ -523,6 +532,19 @@ public final class RewindStaticMutationTracker {
         String name = cls.getName();
         int dot = name.lastIndexOf('.');
         return dot >= 0 ? name.substring(dot + 1) : name;
+    }
+
+    static boolean isExcludedLoggingClass(String internalName) {
+        if (internalName == null || internalName.isEmpty()) {
+            return false;
+        }
+        String norm = normalizeInternalName(internalName);
+        for (String prefix : EXCLUDED_LOGGING_PREFIXES) {
+            if (norm.startsWith(prefix)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static String normalizeInternalName(String name) {

@@ -551,6 +551,7 @@ mod tests {
                 last_concurrent_step: None,
                 had_unmanaged: false,
                 had_external_io: false,
+                replayable: Some(true),
             };
             fs::write(
                 run_dir.join(".worker_result.json"),
@@ -664,6 +665,7 @@ mod tests {
             virtual_cpus: DEFAULT_VIRTUAL_CPUS,
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
             perturbations: PerturbationConfig::default(),
         };
         store.write_run_record(&orig_dir, &orig_rec).unwrap();

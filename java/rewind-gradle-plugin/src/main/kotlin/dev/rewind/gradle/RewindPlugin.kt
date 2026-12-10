@@ -3,6 +3,7 @@ package dev.rewind.gradle
 import org.gradle.api.Plugin
 import org.gradle.api.Project
 import org.gradle.api.Task
+import org.gradle.api.file.Directory
 import org.gradle.api.file.FileCollection
 import org.gradle.api.logging.Logging
 import org.gradle.api.plugins.JavaPlugin
@@ -611,7 +612,7 @@ abstract class RewindPlugin @Inject constructor(
             storeDir.set(storeDirProp)
             reportHtml.set(reportHtmlProp)
             projectDirProp.set(project.layout.projectDirectory)
-            projectRootDir.set(project.isolated.rootProject.projectDirectory)
+            projectRootDir.set(safeRootProjectDirectory(project))
         }
 
         project.tasks.register("rewindReplay", RewindReplayTask::class.java) {
@@ -622,7 +623,7 @@ abstract class RewindPlugin @Inject constructor(
             debug.set(localOrGradleProperty(project, "rewind.debug")?.toBoolean() ?: ext.debug.get())
             storeDir.set(storeDirProp)
             projectDirProp.set(project.layout.projectDirectory)
-            projectRootDir.set(project.isolated.rootProject.projectDirectory)
+            projectRootDir.set(safeRootProjectDirectory(project))
         }
 
         project.tasks.register("rewindFork", RewindForkTask::class.java) {
@@ -637,7 +638,7 @@ abstract class RewindPlugin @Inject constructor(
             debug.set(localOrGradleProperty(project, "rewind.debug")?.toBoolean() ?: ext.debug.get())
             storeDir.set(storeDirProp)
             projectDirProp.set(project.layout.projectDirectory)
-            projectRootDir.set(project.isolated.rootProject.projectDirectory)
+            projectRootDir.set(safeRootProjectDirectory(project))
         }
     }
 
@@ -1797,7 +1798,7 @@ abstract class RewindPlugin @Inject constructor(
             val f = File(it)
             if (f.isFile) return f
         }
-        val rootDir = project.isolated.rootProject.projectDirectory.asFile
+        val rootDir = safeRootProjectDirectory(project).asFile
         val candidates = listOf(
             File(rootDir, "java/rewind-agent/build/libs/rewind-agent-all.jar"),
             File(rootDir, "../../java/rewind-agent/build/libs/rewind-agent-all.jar"),
@@ -1816,7 +1817,7 @@ abstract class RewindPlugin @Inject constructor(
     }
 
     private fun resolveJunitJar(project: Project): File {
-        val rootDir = project.isolated.rootProject.projectDirectory.asFile
+        val rootDir = safeRootProjectDirectory(project).asFile
         val candidates = listOf(
             File(rootDir, "java/rewind-agent/build/libs/rewind-junit.jar"),
             File(rootDir, "../../java/rewind-agent/build/libs/rewind-junit.jar"),
@@ -1832,7 +1833,7 @@ abstract class RewindPlugin @Inject constructor(
     }
 
     private fun resolveIoTracerJar(project: Project): File {
-        val rootDir = project.isolated.rootProject.projectDirectory.asFile
+        val rootDir = safeRootProjectDirectory(project).asFile
         val candidates = listOf(
             File(rootDir, "java/rewind-gradle-plugin/build/libs/rewind-io-tracer.jar"),
             File(rootDir, "java/rewind-gradle-plugin/build/resources/main/rewind-io-tracer.jar"),
@@ -1847,6 +1848,10 @@ abstract class RewindPlugin @Inject constructor(
         if (extracted.isFile) return extracted
         throw org.gradle.api.GradleException("Unable to locate rewind-io-tracer.jar.")
     }
+
+    internal fun safeRootProjectDirectory(project: Project): Directory =
+        runCatching { project.isolated.rootProject.projectDirectory }
+            .getOrElse { project.rootProject.layout.projectDirectory }
 
     private fun sanitizeTaskPathForFile(taskPath: String): String {
         val trimmed = taskPath.removePrefix(":").replace(':', '_').replace('/', '_').replace('\\', '_')

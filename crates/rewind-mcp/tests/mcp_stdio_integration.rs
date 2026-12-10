@@ -223,7 +223,7 @@ fn mcp_stdio_end_to_end_py_uv_project() {
                 "arguments": {
                     "store": tmp_store_str,
                     "status": "fail",
-                    "limit": 10
+                    "limit": 100
                 }
             }
         }),

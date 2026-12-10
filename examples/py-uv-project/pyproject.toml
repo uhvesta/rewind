@@ -17,7 +17,7 @@ rewindpy = { path = "../../python", editable = true }
 
 [tool.rewindpy]
 runner = "pytest"
-preempt_on = "line"
+preempt_on = "shared-op"
 strategy = "pct"
 depth = 3
 

@@ -18,6 +18,17 @@ public final class RewindProcessSupport {
         return ProcessHandle.current().pid();
     }
 
+    public static boolean isProcessAlive(long pid) {
+        if (pid <= 0L) {
+            return false;
+        }
+        try {
+            return ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public static void collectAliveDescendantPids(Process process, Set<Long> outPids) {
         if (process == null || outPids == null) {
             return;

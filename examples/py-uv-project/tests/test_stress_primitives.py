@@ -203,6 +203,7 @@ def test_queue_deadlock_and_race_detection(tmp_path: Path) -> None:
             mode="run",
             strategy="pct",
             seed=s,
+            sleep_jitter_pct=25,
             include_paths=[project_root],
             project_root=project_root,
         ).run(_queue_timeout_race_buggy)
@@ -218,6 +219,7 @@ def test_queue_deadlock_and_race_detection(tmp_path: Path) -> None:
         mode="replay",
         strategy="pct",
         seed=0,
+        sleep_jitter_pct=25,
         include_paths=[project_root],
         project_root=project_root,
         parent_schedule_path=failing_dir / "schedule.bin",

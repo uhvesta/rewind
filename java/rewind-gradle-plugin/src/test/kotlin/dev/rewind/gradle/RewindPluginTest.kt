@@ -1,7 +1,11 @@
 package dev.rewind.gradle
 
+import org.gradle.api.Project
+import org.gradle.api.tasks.testing.Test as GradleTestTask
 import org.gradle.testfixtures.ProjectBuilder
 import org.gradle.testkit.runner.GradleRunner
+import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Proxy
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -3178,5 +3182,151 @@ class RewindPluginTest {
             diffFiles.any { RewindJson.asString(it["artifactPath"])?.endsWith("BuildInfo.class") == true },
             "Expected BuildInfo.class in $diffFiles"
         )
+    }
+
+    @Test
+    fun `safeRootProjectDirectory falls back when Project getIsolated throws NoSuchMethodError`(@TempDir tempDir: File) {
+        val rootProject = ProjectBuilder.builder().withProjectDir(tempDir).build()
+        val subDir = File(tempDir, "sub").apply { mkdirs() }
+        val subProject = ProjectBuilder.builder().withProjectDir(subDir).withParent(rootProject).build()
+
+        val proxyProject = Proxy.newProxyInstance(
+            Project::class.java.classLoader,
+            arrayOf(Project::class.java)
+        ) { _, method, args ->
+            if (method.name == "getIsolated") {
+                throw NoSuchMethodError("org.gradle.api.Project.getIsolated()")
+            }
+            try {
+                if (args == null) method.invoke(subProject) else method.invoke(subProject, *args)
+            } catch (e: InvocationTargetException) {
+                throw e.targetException
+            }
+        } as Project
+
+        val plugin = rootProject.plugins.apply(RewindPlugin::class.java)
+        val resolvedDir = plugin.safeRootProjectDirectory(proxyProject).asFile.canonicalFile
+        assertEquals(rootProject.projectDir.canonicalFile, resolvedDir)
+    }
+
+    @Test
+    fun `auditConfigLeaks ignores Rewind injected flags and JavaToolchain properties on toolchain builds`(@TempDir tempDir: File) {
+        val pbProject = ProjectBuilder.builder().withProjectDir(tempDir).build()
+        val fakeJdkDir = File(System.getProperty("user.home"), ".gradle/jdks/temurin-17")
+        val fakeManifest = File(tempDir, "build/reports/rewind/test-inputs/integrationTest.txt").apply {
+            parentFile.mkdirs()
+            writeText("/tmp/in\n")
+        }
+        val fakeIoOut = File(tempDir, "build/reports/rewind/task-io/integrationTest.json").apply {
+            parentFile.mkdirs()
+            writeText("{}\n")
+        }
+        val fakeTracerJar = File(tempDir, "build/rewind/rewind-io-tracer.jar").apply {
+            parentFile.mkdirs()
+            writeText("jar")
+        }
+
+        val integrationTest = pbProject.tasks.register("integrationTest", GradleTestTask::class.java) {
+            jvmArgs(
+                "-Xbootclasspath/a:${fakeTracerJar.absolutePath}",
+                "-Drewind.declaredTestInputs=${fakeManifest.absolutePath}",
+                "-Drewind.taskIoOutput=${fakeIoOut.absolutePath}",
+                "-Drewind.taskIoManifest=${fakeIoOut.absolutePath}"
+            )
+            systemProperty("rewind.declaredTestInputs", fakeManifest.absolutePath)
+            systemProperty("rewind.taskIoOutput", fakeIoOut.absolutePath)
+            inputs.property("rewind.declaredTestInputs", fakeManifest.absolutePath)
+            inputs.property("rewind.taskIoOutput", fakeIoOut.absolutePath)
+            inputs.property("javaLauncher", "DefaultJavaLauncher(${fakeJdkDir.absolutePath})")
+            inputs.property("javaLauncher.metadata.installationPath", pbProject.layout.projectDirectory.dir(fakeJdkDir.absolutePath))
+            inputs.property("metadata.installationPath", fakeJdkDir.absolutePath)
+            inputs.property("javaCompiler", "DefaultJavaCompiler(${fakeJdkDir.absolutePath})")
+            inputs.property("javaCompiler.metadata.installationPath", fakeJdkDir.absolutePath)
+        }.get()
+
+        val cleanLeaks = RewindHermeticityAuditor.collectTaskConfigLeaks(
+            integrationTest,
+            ":",
+            tempDir,
+            tempDir
+        )
+        assertTrue(cleanLeaks.isEmpty(), "Expected 0 leaks for Rewind/JavaToolchain props, got: $cleanLeaks")
+
+        // Real leak must still be flagged
+        integrationTest.inputs.property("realLeak", tempDir.absolutePath)
+        val realLeaks = RewindHermeticityAuditor.collectTaskConfigLeaks(
+            integrationTest,
+            ":",
+            tempDir,
+            tempDir
+        )
+        assertTrue(
+            realLeaks.any { it.kind == "absolute_path_input_property" && it.propertyKey == "realLeak" },
+            "Expected realLeak in $realLeaks"
+        )
+
+        // End-to-end Gradle build with java toolchain + traceTaskIo + auditConfigLeaks
+        val projectDir = File(tempDir, "toolchain-trace-project").apply { mkdirs() }
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"toolchain-trace-project\"\n")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+                id("dev.rewind.jvm")
+            }
+            java {
+                toolchain {
+                    languageVersion.set(JavaLanguageVersion.of(17))
+                }
+            }
+            repositories {
+                mavenCentral()
+            }
+            dependencies {
+                testImplementation("org.junit.jupiter:junit-jupiter:5.11.3")
+                testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+            }
+            tasks.test {
+                useJUnitPlatform()
+            }
+            """.trimIndent()
+        )
+        File(projectDir, "src/main/java/demo/App.java").apply {
+            parentFile.mkdirs()
+            writeText("package demo; public class App { public static int one() { return 1; } }\n")
+        }
+        File(projectDir, "src/test/java/demo/AppTest.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package demo;
+                import org.junit.jupiter.api.Test;
+                import static org.junit.jupiter.api.Assertions.assertEquals;
+                public class AppTest {
+                    @Test
+                    void ok() {
+                        assertEquals(1, App.one());
+                    }
+                }
+                """.trimIndent()
+            )
+        }
+
+        GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                "test",
+                "-Prewind.traceTaskIo=true",
+                "-Prewind.auditConfigLeaks=true",
+                "-Prewind.failOnHermeticityViolation=true"
+            )
+            .build()
+
+        val reportFile = File(projectDir, "build/reports/rewind/hermeticity-report.json")
+        assertTrue(reportFile.isFile, "Expected hermeticity-report.json")
+        val report = RewindJson.asObject(RewindJson.parse(reportFile.readText()))
+        assertEquals(0, RewindJson.asInt(RewindJson.asObject(report["summary"])["configLeaks"]), reportFile.readText())
+        assertTrue(RewindJson.asArray(report["configLeaks"]).isEmpty(), reportFile.readText())
     }
 }

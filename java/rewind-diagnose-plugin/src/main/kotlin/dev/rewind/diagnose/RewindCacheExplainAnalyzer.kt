@@ -22,7 +22,12 @@ internal object RewindCacheExplainAnalyzer {
     private const val MAX_PROVIDER_UNWRAP_DEPTH = 6
     private val IDENTITY_HASH_REGEX = Regex("(?<=[A-Za-z0-9_\$\\]])@[0-9a-fA-F]{4,16}(?![0-9a-fA-F])")
     private val REWIND_AGENT_ARG_REGEX = Regex("-javaagent:[^\\s,\\]\"]+")
-    private val REWIND_STORE_DIR_ARG_REGEX = Regex("-Drewind\\.storeDir=[^\\s,\\]\"]+")
+    private val REWIND_REWIND_AGENT_ARG_REGEX = Regex("-javaagent:[^\\s,\\]\"]*rewind[^\\s,\\]\"]*\\.jar")
+    private val REWIND_BOOTCLASSPATH_ARG_REGEX =
+        Regex("-Xbootclasspath/a:(?:(?![\\r\\n,\\]\"]|\\s-).)*?rewind-io-tracer\\.jar")
+    private val REWIND_SYSPROP_ARG_REGEX = Regex("-Drewind\\.[A-Za-z0-9_.-]+=[^\\s,\\]}\"']+")
+    private val REWIND_MAP_PROP_REGEX =
+        Regex("(?:^|(?<=[\\s,{\\[(\"']))rewind\\.[A-Za-z0-9_.-]+=[^\\s,\\]}\"']+")
     private val STANDALONE_TMP_PATH_REGEX = Regex("(?:^|[\\s=,:;\"'\\[{(])/tmp(?:/|$|[\\s,:;\"'\\]})])")
 
     data class InputFileFingerprint(
@@ -241,6 +246,7 @@ internal object RewindCacheExplainAnalyzer {
         val leaks = ArrayList<AbsolutePathLeak>()
 
         for ((key, rawValue) in properties) {
+            if (isRewindInternalPropertyKey(key) || isJavaToolchainProperty(key)) continue
             val sanitized = sanitizeForLeakCheck(rawValue, isTestTask)
             if (sanitized.isBlank()) continue
 
@@ -420,12 +426,41 @@ internal object RewindCacheExplainAnalyzer {
         return out.toList()
     }
 
-    private fun sanitizeForLeakCheck(rawValue: String, isTestTask: Boolean): String {
+    internal fun isRewindInternalPropertyKey(propertyKey: String): Boolean =
+        propertyKey == "rewind.declaredTestInputs" ||
+            propertyKey == "rewind.taskIoOutput" ||
+            propertyKey == "rewind.taskIoManifest" ||
+            propertyKey == "rewind.storeDir" ||
+            propertyKey.startsWith("rewind.") ||
+            propertyKey.startsWith("systemProperties.rewind.") ||
+            propertyKey == "environment.REWIND_DECLARED_TEST_INPUTS"
+
+    internal fun isJavaToolchainProperty(propertyKey: String): Boolean =
+        propertyKey == "javaLauncher" ||
+            propertyKey.startsWith("javaLauncher.") ||
+            propertyKey.contains(".javaLauncher.") ||
+            propertyKey.endsWith(".javaLauncher") ||
+            propertyKey == "javaCompiler" ||
+            propertyKey.startsWith("javaCompiler.") ||
+            propertyKey.contains(".javaCompiler.") ||
+            propertyKey.endsWith(".javaCompiler") ||
+            propertyKey == "javadocTool" ||
+            propertyKey.startsWith("javadocTool.") ||
+            propertyKey.contains(".javadocTool.") ||
+            propertyKey.endsWith(".javadocTool") ||
+            propertyKey == "metadata.installationPath" ||
+            propertyKey.endsWith(".metadata.installationPath")
+
+    internal fun sanitizeForLeakCheck(rawValue: String, isTestTask: Boolean): String {
         var text = rawValue.replace('\\', '/')
-        if (isTestTask) {
-            text = REWIND_AGENT_ARG_REGEX.replace(text, "")
-            text = REWIND_STORE_DIR_ARG_REGEX.replace(text, "")
+        text = if (isTestTask) {
+            REWIND_AGENT_ARG_REGEX.replace(text, "")
+        } else {
+            REWIND_REWIND_AGENT_ARG_REGEX.replace(text, "")
         }
+        text = REWIND_BOOTCLASSPATH_ARG_REGEX.replace(text, "")
+        text = REWIND_SYSPROP_ARG_REGEX.replace(text, "")
+        text = REWIND_MAP_PROP_REGEX.replace(text, "")
         return text
     }
 

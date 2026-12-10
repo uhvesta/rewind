@@ -49,6 +49,7 @@ def _run_session(
     depth: int = 3,
     fork_from_step: int | None = None,
     parent_schedule_path: Path | None = None,
+    preempt_on: str | None = None,
     spurious_wakeups: bool = False,
     stale_reads: bool = False,
     timeout_chaos: bool = False,
@@ -56,6 +57,9 @@ def _run_session(
     check_resource_leaks: bool = False,
 ) -> WorkerResult:
     root = _project_root()
+    extra_kwargs: dict[str, Any] = {}
+    if preempt_on is not None:
+        extra_kwargs["preempt_on"] = preempt_on
     return RewindSession(
         run_dir=run_dir,
         mode=mode,
@@ -71,6 +75,7 @@ def _run_session(
         timeout_chaos=timeout_chaos,
         interrupt_chaos=interrupt_chaos,
         check_resource_leaks=check_resource_leaks,
+        **extra_kwargs,
     ).run(fn)
 
 
@@ -565,7 +570,7 @@ def test_starve_strategy_rotates_victims_catches_race_and_forks(tmp_path: Path) 
     first_victims: set[str] = set()
     for seed in (0, 1, 2):
         rdir = tmp_path / f"starve-trace-{seed}"
-        res = _run_session(rdir, three_worker_trace, strategy="starve", seed=seed)
+        res = _run_session(rdir, three_worker_trace, strategy="starve", seed=seed, preempt_on="line")
         assert res.status == "pass", res.failure
 
         events = _read_events(rdir)

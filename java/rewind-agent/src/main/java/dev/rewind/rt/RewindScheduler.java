@@ -120,6 +120,7 @@ public final class RewindScheduler {
         public String timezone = "UTC";
         public String locale = "ROOT";
         public boolean clockChaos = false;
+        public Long clockEpochMs = null;
         public String clockEpochPreset = null;
         public boolean listdirShuffle = false;
         public boolean hermeticFs = false;
@@ -149,6 +150,11 @@ public final class RewindScheduler {
         public Long firstConcurrentStep = null;
         public Long lastConcurrentStep = null;
         public String currentTestId = null;
+        public long stepCostNs = 0L;
+        public int sleepJitterPct = 0;
+        public boolean failOnUnmanaged = false;
+        public String sleepScaleSite = null;
+        public String sleepScaleFactor = null;
     }
 
     private static String propOrEnv(String prop, String env) {
@@ -218,6 +224,19 @@ public final class RewindScheduler {
 
         Boolean clockChaos = propOrEnvBool("rewind.clockChaos", "REWIND_CLOCK_CHAOS");
         if (clockChaos != null) cfg.clockChaos = clockChaos;
+
+        String clockEpochMs = propOrEnv("rewind.clockEpochMs", "REWIND_CLOCK_EPOCH_MS");
+        if (clockEpochMs == null) {
+            clockEpochMs = propOrEnv("rewind.virtualEpochMs", "REWIND_VIRTUAL_EPOCH_MS");
+        }
+        if (clockEpochMs != null) {
+            cfg.clockEpochMs = Long.parseLong(clockEpochMs);
+        } else {
+            String clockEpochNs = propOrEnv("rewind.clockEpochNs", "REWIND_CLOCK_EPOCH_NS");
+            if (clockEpochNs != null) {
+                cfg.clockEpochMs = Math.floorDiv(Long.parseLong(clockEpochNs), 1_000_000L);
+            }
+        }
 
         String clockPreset = propOrEnv("rewind.clockEpochPreset", "REWIND_CLOCK_EPOCH_PRESET");
         if (clockPreset != null) cfg.clockEpochPreset = clockPreset;
@@ -317,6 +336,27 @@ public final class RewindScheduler {
 
         String lastConc = propOrEnv("rewind.lastConcurrentStep", "REWIND_LAST_CONCURRENT_STEP");
         if (lastConc != null) cfg.lastConcurrentStep = Long.parseLong(lastConc);
+
+        String stepCostNs = propOrEnv("rewind.stepCostNs", "REWIND_STEP_COST_NS");
+        if (stepCostNs != null) cfg.stepCostNs = Long.parseLong(stepCostNs);
+
+        String sleepJitterPct = propOrEnv("rewind.sleepJitterPct", "REWIND_SLEEP_JITTER_PCT");
+        if (sleepJitterPct != null) cfg.sleepJitterPct = Integer.parseInt(sleepJitterPct);
+
+        Boolean failOnUnmanaged = propOrEnvBool("rewind.failOnUnmanaged", "REWIND_FAIL_ON_UNMANAGED");
+        if (failOnUnmanaged != null) cfg.failOnUnmanaged = failOnUnmanaged;
+
+        String sleepScaleSite = propOrEnv("rewind.sleepScaleSite", "REWIND_SLEEP_SCALE_SITE");
+        if (sleepScaleSite == null) {
+            sleepScaleSite = propOrEnv("rewind.sleepSite", "REWIND_SLEEP_SITE");
+        }
+        if (sleepScaleSite != null) cfg.sleepScaleSite = sleepScaleSite;
+
+        String sleepScaleFactor = propOrEnv("rewind.sleepScaleFactor", "REWIND_SLEEP_SCALE_FACTOR");
+        if (sleepScaleFactor == null) {
+            sleepScaleFactor = propOrEnv("rewind.sleepScale", "REWIND_SLEEP_SCALE");
+        }
+        if (sleepScaleFactor != null) cfg.sleepScaleFactor = sleepScaleFactor;
     }
 
     public static final class DeadlockEdge {
@@ -343,6 +383,7 @@ public final class RewindScheduler {
         public Long divStep;
         public String divExpected;
         public String divActual;
+        public String detail = null;
     }
 
     public static final class SessionResult {
@@ -359,6 +400,7 @@ public final class RewindScheduler {
         public Long lastConcurrentStep = null;
         public boolean hadUnmanaged = false;
         public boolean hadExternalIo = false;
+        public boolean replayable = true;
     }
 
     static final class ThreadState {
@@ -461,6 +503,8 @@ public final class RewindScheduler {
             "Common-Cleaner",
             "Attach Listener",
             "rewind-watchdog",
+            "rewind-parent-guard",
+            "rewind-stdin-sentinel",
             "DestroyJavaVM",
             "Coroutines Debugger Cleaner"
     )));
@@ -714,6 +758,14 @@ public final class RewindScheduler {
     private Long lastConcurrentStep = null;
     private boolean hadUnmanaged = false;
     private boolean hadExternalIo = false;
+    private boolean replayable = true;
+    private boolean stepCostExpiredWhileRunnable = false;
+    private String stepCostExpiredTid = "T0";
+    private String stepCostExpiredLoc = "";
+    private String stepCostExpiredDetail = "";
+    private String resolvedSleepScaleSite = null;
+    private String resolvedSleepScaleFactor = null;
+    private static final long SCALE_NEVER = -1L;
     private long virtualTimeNs = 0L;
     private long nanoReadOffset = 0L;
     private boolean virtualClockJumped = false;
@@ -1045,7 +1097,35 @@ public final class RewindScheduler {
         this.config = config;
         this.virtualZoneId = parseZoneId(config.timezone);
         this.virtualLocale = parseLocale(config.locale);
-        this.baseWallEpochMs = resolveBaseEpochMs(config.clockEpochPreset);
+        this.baseWallEpochMs = resolveBaseEpochMs(config);
+    }
+
+    private static long resolveBaseEpochMs(SessionConfig config) {
+        if (config != null) {
+            if (config.clockEpochMs != null) {
+                return config.clockEpochMs;
+            }
+            if (!RewindCompat.isBlank(config.clockEpochPreset)) {
+                return resolveBaseEpochMs(config.clockEpochPreset);
+            }
+        }
+        String clockEpochMs = propOrEnv("rewind.clockEpochMs", "REWIND_CLOCK_EPOCH_MS");
+        if (clockEpochMs != null) {
+            return Long.parseLong(clockEpochMs);
+        }
+        String virtualEpochMs = propOrEnv("rewind.virtualEpochMs", "REWIND_VIRTUAL_EPOCH_MS");
+        if (virtualEpochMs != null) {
+            return Long.parseLong(virtualEpochMs);
+        }
+        String clockEpochNs = propOrEnv("rewind.clockEpochNs", "REWIND_CLOCK_EPOCH_NS");
+        if (clockEpochNs != null) {
+            return Math.floorDiv(Long.parseLong(clockEpochNs), 1_000_000L);
+        }
+        String preset = propOrEnv("rewind.clockEpochPreset", "REWIND_CLOCK_EPOCH_PRESET");
+        if (!RewindCompat.isBlank(preset)) {
+            return resolveBaseEpochMs(preset);
+        }
+        return BASE_EPOCH_MS;
     }
 
     private static long resolveBaseEpochMs(String preset) {
@@ -1235,6 +1315,19 @@ public final class RewindScheduler {
             }
         }
 
+        this.resolvedSleepScaleSite = !RewindCompat.isBlank(config.sleepScaleSite)
+                ? config.sleepScaleSite.trim()
+                : propOrEnv("rewind.sleepScaleSite", "REWIND_SLEEP_SCALE_SITE");
+        if (RewindCompat.isBlank(this.resolvedSleepScaleSite)) {
+            this.resolvedSleepScaleSite = propOrEnv("rewind.sleepSite", "REWIND_SLEEP_SITE");
+        }
+        this.resolvedSleepScaleFactor = !RewindCompat.isBlank(config.sleepScaleFactor)
+                ? config.sleepScaleFactor.trim()
+                : propOrEnv("rewind.sleepScaleFactor", "REWIND_SLEEP_SCALE_FACTOR");
+        if (RewindCompat.isBlank(this.resolvedSleepScaleFactor)) {
+            this.resolvedSleepScaleFactor = propOrEnv("rewind.sleepScale", "REWIND_SLEEP_SCALE");
+        }
+
         currentInstance = this;
         active = true;
 
@@ -1357,11 +1450,59 @@ public final class RewindScheduler {
             if (ownerSt == null || ownerSt.id == activeTid || !ownerSt.waitingInScheduler) {
                 return false;
             }
+            if (!(ownerSt.status == ThreadStatus.RUNNABLE
+                    || (ownerSt.status == ThreadStatus.BLOCKED && ownerSt.hasTimeout))) {
+                return false;
+            }
+            StackTraceElement[] stack = blockedTarget.getStackTrace();
+            String loc = "";
+            String fn = "";
+            String locFile = null;
+            int locLine = 0;
+            if (stack != null) {
+                for (StackTraceElement el : stack) {
+                    String cls = el.getClassName();
+                    if (cls != null && !cls.startsWith("dev.rewind.rt.")) {
+                        loc = cls.replace('.', '/') + ":" + el.getLineNumber();
+                        fn = cls + "." + el.getMethodName();
+                        locFile = cls.replace('.', '/');
+                        locLine = el.getLineNumber() > 0 ? el.getLineNumber() : 0;
+                        break;
+                    }
+                }
+            }
+            String detail = "watchdog yielded blocked thread " + activeSt.tid
+                    + " to monitor owner " + ownerSt.tid
+                    + (fn.isEmpty() ? "" : (" at " + fn));
+            if (config.failOnUnmanaged) {
+                hadUnmanaged = true;
+                replayable = false;
+                emitEventLocked(step, activeSt.tid, EventKind.UNMANAGED, "monitor_handoff", loc, ownerSt.tid, detail);
+                FailureInfo info = new FailureInfo();
+                info.kind = "unmanaged_blocking";
+                info.message = "unmanaged blocking (monitor handoff) disallowed by failOnUnmanaged"
+                        + (fn.isEmpty() ? "" : (" at " + fn));
+                info.step = step;
+                info.thread = activeSt.tid;
+                info.locFile = locFile;
+                info.locLine = locLine;
+                info.locFunction = fn.isEmpty() ? null : fn;
+                abortLocked("unmanaged_error", info);
+                flushLogsQuietly();
+                if (config.workerResultPath != null) {
+                    SessionResult partial = buildResultLocked(null);
+                    writeWorkerResultQuietly(config.workerResultPath, partial);
+                }
+                return true;
+            }
             if (ownerSt.status == ThreadStatus.BLOCKED && ownerSt.hasTimeout) {
                 long deltaNs = Math.max(0L, ownerSt.wakeTimeNs - virtualTimeNs);
                 try {
                     advanceVirtualClockLocked(deltaNs);
                 } catch (RewindAbortError timeoutAbort) {
+                    hadUnmanaged = true;
+                    replayable = false;
+                    emitEventLocked(step, activeSt.tid, EventKind.UNMANAGED, "monitor_handoff", loc, ownerSt.tid, detail);
                     flushLogsQuietly();
                     return true;
                 }
@@ -1373,6 +1514,9 @@ public final class RewindScheduler {
             if (ownerSt.status != ThreadStatus.RUNNABLE) {
                 return false;
             }
+            hadUnmanaged = true;
+            replayable = false;
+            emitEventLocked(step, activeSt.tid, EventKind.UNMANAGED, "monitor_handoff", loc, ownerSt.tid, detail);
             activeSt.yieldedByWatchdog = true;
             activeTid = ownerSt.id;
             activeJavaThread = ownerSt.javaThread;
@@ -1662,7 +1806,7 @@ public final class RewindScheduler {
 
     public void checkStep(String loc, String op) {
         if (!active) return;
-        if (liveThreadCount <= 1) {
+        if (liveThreadCount <= 1 && config.stepCostNs <= 0L) {
             if (config.gcChaos) {
                 maybeTriggerGcChaos(loc);
             }
@@ -1901,6 +2045,7 @@ public final class RewindScheduler {
             return;
         }
         if (liveThreadCount <= 1
+                && config.stepCostNs <= 0L
                 && pendingVirtualTimers.get() == 0
                 && unjoinedExitedThreads == 0
                 && !config.detectCheckThenAct) {
@@ -1920,7 +2065,7 @@ public final class RewindScheduler {
             if (config.detectCheckThenAct && nextThreadId > 1 && target != null) {
                 recordFieldCheckThenActLocked(me, target, owner, name, isWrite, loc);
             }
-            if (liveThreadCount > 1) {
+            if (liveThreadCount > 1 || config.stepCostNs > 0L) {
                 yieldPointLocked(
                         me,
                         isWrite ? EventKind.MEM_WRITE : EventKind.MEM_READ,
@@ -2765,7 +2910,16 @@ public final class RewindScheduler {
             }
             me.consecutiveSpuriousWakeups = 0;
 
-            if ((timeoutMs > 0 || nanos > 0) && shouldInjectTimeoutChaosLocked(me, mon.id, loc)) {
+            boolean timed = (timeoutMs > 0 || nanos > 0);
+            long scaledTimeoutNs = timed ? scaleDurationNsForSite(satAdd(satMul(timeoutMs, 1_000_000L), nanos), loc) : 0L;
+            if (timed && scaledTimeoutNs == 0L) {
+                me.tinyPollCount = 0;
+                yieldPointLocked(me, EventKind.STEP, "object.wait.expired", loc, mon.id, "scale=0x", ScheduleCodec.KIND_YIELD);
+                reacquireMonitorLocked(mon, me, savedRec, loc);
+                return;
+            }
+
+            if (timed && shouldInjectTimeoutChaosLocked(me, mon.id, loc)) {
                 reacquireMonitorLocked(mon, me, savedRec, loc);
                 return;
             }
@@ -2777,10 +2931,14 @@ public final class RewindScheduler {
 
             me.status = ThreadStatus.BLOCKED;
             me.waitingForResource = mon.id + ".wait";
-            if (timeoutMs > 0 || nanos > 0) {
-                long timeoutNs = satAdd(satMul(timeoutMs, 1_000_000L), nanos);
+            if (timed) {
                 me.hasTimeout = true;
-                me.wakeTimeNs = computeTinyPollWakeTimeLocked(me, timeoutNs, Long.MAX_VALUE);
+                if (scaledTimeoutNs == SCALE_NEVER) {
+                    me.tinyPollCount = 0;
+                    me.wakeTimeNs = Math.max(satAdd(virtualTimeNs, 1L), satAdd(config.timeoutVirtualNs, 1L));
+                } else {
+                    me.wakeTimeNs = computeTinyPollWakeTimeLocked(me, scaledTimeoutNs, Long.MAX_VALUE);
+                }
             } else {
                 me.tinyPollCount = 0;
                 me.hasTimeout = false;
@@ -3165,11 +3323,21 @@ public final class RewindScheduler {
                     "lock.trylock".equals(acquireOp) ? "acquired=true" : "");
             return true;
         }
+        long scaledTimeoutNs = timeoutNs > 0L ? scaleDurationNsForSite(timeoutNs, loc) : timeoutNs;
+        if (timeoutNs > 0L && scaledTimeoutNs == 0L) {
+            me.tinyPollCount = 0;
+            yieldPointLocked(me, EventKind.STEP, "lock.try.expired", loc, lock.id, "scale=0x", ScheduleCodec.KIND_YIELD);
+            return false;
+        }
         if (!lock.internal && timeoutNs > 0L && shouldInjectTimeoutChaosLocked(me, lock.id, loc)) {
             return false;
         }
-        long deadline = timeoutNs > 0L ? satAdd(virtualTimeNs, timeoutNs) : Long.MAX_VALUE;
-        long outerDeadline = (timeoutNs > 0L && timeoutNs <= 100_000L) ? Long.MAX_VALUE : deadline;
+        long deadline = (timeoutNs > 0L && scaledTimeoutNs != SCALE_NEVER)
+                ? satAdd(virtualTimeNs, scaledTimeoutNs)
+                : Long.MAX_VALUE;
+        long outerDeadline = (timeoutNs > 0L && scaledTimeoutNs > 0L && scaledTimeoutNs <= 100_000L)
+                ? Long.MAX_VALUE
+                : deadline;
         boolean acquired = false;
         lock.waiters.add(me);
         try {
@@ -3177,15 +3345,20 @@ public final class RewindScheduler {
                 if (interruptible && Thread.interrupted()) {
                     throw new InterruptedException();
                 }
-                if (timeoutNs > 0L && virtualTimeNs >= deadline) {
+                if (timeoutNs > 0L && scaledTimeoutNs != SCALE_NEVER && virtualTimeNs >= deadline) {
                     return false;
                 }
                 me.status = ThreadStatus.BLOCKED;
                 me.waitingForResource = lock.id;
                 if (timeoutNs > 0L) {
                     me.hasTimeout = true;
-                    long rem = Math.max(1L, deadline - virtualTimeNs);
-                    me.wakeTimeNs = computeTinyPollWakeTimeLocked(me, rem, outerDeadline);
+                    if (scaledTimeoutNs == SCALE_NEVER) {
+                        me.tinyPollCount = 0;
+                        me.wakeTimeNs = Math.max(satAdd(virtualTimeNs, 1L), satAdd(config.timeoutVirtualNs, 1L));
+                    } else {
+                        long rem = Math.max(1L, deadline - virtualTimeNs);
+                        me.wakeTimeNs = computeTinyPollWakeTimeLocked(me, rem, outerDeadline);
+                    }
                 } else {
                     me.tinyPollCount = 0;
                 }
@@ -3560,6 +3733,14 @@ public final class RewindScheduler {
             }
             me.consecutiveSpuriousWakeups = 0;
 
+            long scaledTimeoutNs = (timed && timeoutNs > 0L) ? scaleDurationNsForSite(timeoutNs, loc) : timeoutNs;
+            if (timed && timeoutNs > 0L && scaledTimeoutNs == 0L) {
+                me.tinyPollCount = 0;
+                yieldPointLocked(me, EventKind.STEP, "cond.await.expired", loc, vc.id, "scale=0x", ScheduleCodec.KIND_YIELD);
+                reacquireLockAfterAwaitLocked(lock, me, savedHold, loc);
+                return false;
+            }
+
             if (!lock.internal && timed && timeoutNs > 0L
                     && shouldInjectTimeoutChaosLocked(me, vc.id, loc)) {
                 reacquireLockAfterAwaitLocked(lock, me, savedHold, loc);
@@ -3572,13 +3753,20 @@ public final class RewindScheduler {
                 return false;
             }
 
-            long deadline = timed ? satAdd(virtualTimeNs, timeoutNs) : Long.MAX_VALUE;
+            long deadline = (timed && scaledTimeoutNs != SCALE_NEVER)
+                    ? satAdd(virtualTimeNs, scaledTimeoutNs)
+                    : Long.MAX_VALUE;
             me.status = ThreadStatus.BLOCKED;
             me.waitingForResource = vc.id;
             if (timed) {
                 me.hasTimeout = true;
-                long outerDeadline = timeoutNs <= 100_000L ? Long.MAX_VALUE : deadline;
-                me.wakeTimeNs = computeTinyPollWakeTimeLocked(me, timeoutNs, outerDeadline);
+                if (scaledTimeoutNs == SCALE_NEVER) {
+                    me.tinyPollCount = 0;
+                    me.wakeTimeNs = Math.max(satAdd(virtualTimeNs, 1L), satAdd(config.timeoutVirtualNs, 1L));
+                } else {
+                    long outerDeadline = scaledTimeoutNs <= 100_000L ? Long.MAX_VALUE : deadline;
+                    me.wakeTimeNs = computeTinyPollWakeTimeLocked(me, scaledTimeoutNs, outerDeadline);
+                }
             } else {
                 me.tinyPollCount = 0;
             }
@@ -3587,7 +3775,7 @@ public final class RewindScheduler {
             try {
                 yieldPointLocked(me, EventKind.SYNC_BLOCK, "cond.await", loc, vc.id, "", ScheduleCodec.KIND_YIELD);
             } finally {
-                timedOut = vc.waiters.remove(me) && timed && virtualTimeNs >= deadline;
+                timedOut = vc.waiters.remove(me) && timed && scaledTimeoutNs != SCALE_NEVER && virtualTimeNs >= deadline;
                 me.hasTimeout = false;
                 me.waitingForResource = null;
             }
@@ -3833,34 +4021,49 @@ public final class RewindScheduler {
                 yieldPointLocked(me, EventKind.STEP, "thread.join.unstarted", loc, "", "", ScheduleCodec.KIND_YIELD);
                 return;
             }
-            long timeoutNs = (timeoutMs > 0 || nanos > 0)
-                    ? satAdd(satMul(timeoutMs, 1_000_000L), nanos)
+            boolean timed = (timeoutMs > 0 || nanos > 0);
+            long scaledTimeoutNs = timed
+                    ? scaleDurationNsForSite(satAdd(satMul(timeoutMs, 1_000_000L), nanos), loc)
                     : 0L;
-            long deadline = (timeoutMs > 0 || nanos > 0)
-                    ? satAdd(virtualTimeNs, timeoutNs)
-                    : Long.MAX_VALUE;
-            long outerDeadline = (timeoutNs > 0L && timeoutNs <= 100_000L) ? Long.MAX_VALUE : deadline;
-            while (!targetState.exited) {
-                if ((timeoutMs > 0 || nanos > 0) && virtualTimeNs >= deadline) {
-                    break;
-                }
-                if (Thread.interrupted()) {
-                    throw new InterruptedException();
-                }
-                me.status = ThreadStatus.BLOCKED;
-                me.waitingForResource = targetState.tid;
-                if (timeoutMs > 0 || nanos > 0) {
-                    me.hasTimeout = true;
-                    long rem = Math.max(1L, deadline - virtualTimeNs);
-                    me.wakeTimeNs = computeTinyPollWakeTimeLocked(me, rem, outerDeadline);
-                } else {
+            if (timed && scaledTimeoutNs == 0L) {
+                if (!targetState.exited) {
                     me.tinyPollCount = 0;
+                    yieldPointLocked(me, EventKind.STEP, "thread.join.expired", loc, targetState.tid, "scale=0x", ScheduleCodec.KIND_YIELD);
                 }
-                yieldPointLocked(me, EventKind.SYNC_BLOCK, "thread.join", loc, targetState.tid, "", ScheduleCodec.KIND_YIELD);
-                me.hasTimeout = false;
-                me.waitingForResource = null;
-                if (Thread.interrupted()) {
-                    throw new InterruptedException();
+            } else {
+                long deadline = (timed && scaledTimeoutNs != SCALE_NEVER)
+                        ? satAdd(virtualTimeNs, scaledTimeoutNs)
+                        : Long.MAX_VALUE;
+                long outerDeadline = (timed && scaledTimeoutNs > 0L && scaledTimeoutNs <= 100_000L)
+                        ? Long.MAX_VALUE
+                        : deadline;
+                while (!targetState.exited) {
+                    if (timed && scaledTimeoutNs != SCALE_NEVER && virtualTimeNs >= deadline) {
+                        break;
+                    }
+                    if (Thread.interrupted()) {
+                        throw new InterruptedException();
+                    }
+                    me.status = ThreadStatus.BLOCKED;
+                    me.waitingForResource = targetState.tid;
+                    if (timed) {
+                        me.hasTimeout = true;
+                        if (scaledTimeoutNs == SCALE_NEVER) {
+                            me.tinyPollCount = 0;
+                            me.wakeTimeNs = Math.max(satAdd(virtualTimeNs, 1L), satAdd(config.timeoutVirtualNs, 1L));
+                        } else {
+                            long rem = Math.max(1L, deadline - virtualTimeNs);
+                            me.wakeTimeNs = computeTinyPollWakeTimeLocked(me, rem, outerDeadline);
+                        }
+                    } else {
+                        me.tinyPollCount = 0;
+                    }
+                    yieldPointLocked(me, EventKind.SYNC_BLOCK, "thread.join", loc, targetState.tid, "", ScheduleCodec.KIND_YIELD);
+                    me.hasTimeout = false;
+                    me.waitingForResource = null;
+                    if (Thread.interrupted()) {
+                        throw new InterruptedException();
+                    }
                 }
             }
             if (targetState.exited) {
@@ -3887,6 +4090,71 @@ public final class RewindScheduler {
 
     void sleepVirtualInternal(long millis, int nanos, String loc) throws InterruptedException {
         sleepImpl(millis, nanos, loc, false);
+    }
+
+    private boolean matchesSleepScaleSite(String loc) {
+        if (RewindCompat.isBlank(resolvedSleepScaleSite)) {
+            return true;
+        }
+        String normSite = resolvedSleepScaleSite.trim().replace('\\', '/');
+        if ("*".equals(normSite)) {
+            return true;
+        }
+        if (RewindCompat.isBlank(loc)) {
+            return false;
+        }
+        String normLoc = loc.trim().replace('\\', '/');
+        return normLoc.equals(normSite)
+                || normLoc.endsWith("/" + normSite)
+                || normSite.endsWith("/" + normLoc);
+    }
+
+    private long scaleDurationNsForSite(long requestedNs, String loc) {
+        if (requestedNs <= 0L || RewindCompat.isBlank(resolvedSleepScaleFactor)) {
+            return requestedNs;
+        }
+        if (!matchesSleepScaleSite(loc)) {
+            return requestedNs;
+        }
+        String raw = resolvedSleepScaleFactor.trim().toLowerCase(Locale.ROOT);
+        if ("never".equals(raw) || "inf".equals(raw) || "infinity".equals(raw)) {
+            return SCALE_NEVER;
+        }
+        if (raw.endsWith("x")) {
+            raw = raw.substring(0, raw.length() - 1).trim();
+        }
+        if (raw.isEmpty()) {
+            return requestedNs;
+        }
+        try {
+            double factor = Double.parseDouble(raw);
+            if (Double.isNaN(factor) || factor < 0.0) {
+                return requestedNs;
+            }
+            if (Double.isInfinite(factor)) {
+                return SCALE_NEVER;
+            }
+            if (factor == 0.0) {
+                return 0L;
+            }
+            double scaled = (double) requestedNs * factor;
+            if (scaled >= (double) Long.MAX_VALUE) {
+                return Long.MAX_VALUE;
+            }
+            return Math.max(1L, Math.round(scaled));
+        } catch (NumberFormatException ignored) {
+            return requestedNs;
+        }
+    }
+
+    private long computeSleepJitterNs(long durationNs) {
+        if (config.sleepJitterPct <= 0 || durationNs <= 0L) {
+            return 0L;
+        }
+        long maxJitter = satAdd(
+                satMul(durationNs / 100L, config.sleepJitterPct),
+                ((durationNs % 100L) * config.sleepJitterPct) / 100L);
+        return maxJitter > 0L ? clockRng.nextBound(satAdd(maxJitter, 1L)) : 0L;
     }
 
     private void sleepImpl(long millis, int nanos, String loc, boolean allowInterruptChaos) throws InterruptedException {
@@ -3917,26 +4185,38 @@ public final class RewindScheduler {
                 }
                 return;
             }
-            // Deterministic seeded wakeup jitter (<= 1%, capped at 2ms, 0 under 1ms) so sleeps stay realistic.
+            long scaledNs = scaleDurationNsForSite(requestedNs, loc);
+            if (scaledNs == 0L) {
+                me.tinyPollCount = 0;
+                yieldPointLocked(me, EventKind.SLEEP, "sleep", loc, "delta_ns=0", "scale=0x", ScheduleCodec.KIND_YIELD);
+                if (Thread.interrupted()) {
+                    throw new InterruptedException();
+                }
+                return;
+            }
             long jitter = 0L;
-            if (requestedNs >= 1_000_000L) {
-                long maxJitter = Math.min(2_000_000L, requestedNs / 100L);
-                if (maxJitter > 0L) {
-                    jitter = clockRng.nextBound(maxJitter + 1L);
+            if (scaledNs == SCALE_NEVER) {
+                me.tinyPollCount = 0;
+                me.status = ThreadStatus.BLOCKED;
+                me.hasTimeout = true;
+                me.wakeTimeNs = Math.max(satAdd(virtualTimeNs, 1L), satAdd(config.timeoutVirtualNs, 1L));
+            } else {
+                jitter = computeSleepJitterNs(scaledNs);
+                long effectiveNs = satAdd(scaledNs, jitter);
+                me.status = ThreadStatus.BLOCKED;
+                me.hasTimeout = true;
+                if (scaledNs <= 100_000L) {
+                    me.wakeTimeNs = computeTinyPollWakeTimeLocked(me, effectiveNs, Long.MAX_VALUE);
+                } else {
+                    me.tinyPollCount = 0;
+                    me.wakeTimeNs = satAdd(virtualTimeNs, effectiveNs);
                 }
             }
-            long effectiveNs = satAdd(requestedNs, jitter);
-
-            me.status = ThreadStatus.BLOCKED;
-            me.hasTimeout = true;
-            if (requestedNs <= 100_000L) {
-                me.wakeTimeNs = computeTinyPollWakeTimeLocked(me, effectiveNs, Long.MAX_VALUE);
-            } else {
-                me.tinyPollCount = 0;
-                me.wakeTimeNs = satAdd(virtualTimeNs, effectiveNs);
-            }
             me.waitingForResource = null;
-            yieldPointLocked(me, EventKind.SLEEP, "sleep", loc, "delta_ns=" + requestedNs, "jitter_ns=" + jitter, ScheduleCodec.KIND_YIELD);
+            yieldPointLocked(me, EventKind.SLEEP, "sleep", loc,
+                    "delta_ns=" + (scaledNs == SCALE_NEVER ? "never" : Long.toString(scaledNs)),
+                    "jitter_ns=" + jitter,
+                    ScheduleCodec.KIND_YIELD);
             me.hasTimeout = false;
             if (Thread.interrupted()) {
                 throw new InterruptedException();
@@ -4070,11 +4350,26 @@ public final class RewindScheduler {
                 yieldPointLocked(me, EventKind.STEP, "park.expired", loc, me.tid, "", ScheduleCodec.KIND_YIELD);
                 return;
             }
+            long scaledRemNs = timeoutNs;
             if (isDeadlineMs) {
                 long relMs = satAdd(timeoutNs, -baseWallEpochMs);
                 long relNs = relMs <= 0L ? 0L : satMul(relMs, 1_000_000L);
-                if (relNs <= virtualTimeNs) {
+                long remNs = relNs - virtualTimeNs;
+                if (remNs <= 0L) {
                     yieldPointLocked(me, EventKind.STEP, "park.expired", loc, me.tid, "", ScheduleCodec.KIND_YIELD);
+                    return;
+                }
+                scaledRemNs = scaleDurationNsForSite(remNs, loc);
+                if (scaledRemNs == 0L) {
+                    me.tinyPollCount = 0;
+                    yieldPointLocked(me, EventKind.STEP, "park.expired", loc, me.tid, "scale=0x", ScheduleCodec.KIND_YIELD);
+                    return;
+                }
+            } else if (timeoutNs > 0L) {
+                scaledRemNs = scaleDurationNsForSite(timeoutNs, loc);
+                if (scaledRemNs == 0L) {
+                    me.tinyPollCount = 0;
+                    yieldPointLocked(me, EventKind.STEP, "park.expired", loc, me.tid, "scale=0x", ScheduleCodec.KIND_YIELD);
                     return;
                 }
             }
@@ -4102,13 +4397,14 @@ public final class RewindScheduler {
             me.waitingForResource = "park:" + me.tid;
             if (isDeadlineMs || timeoutNs > 0L) {
                 me.hasTimeout = true;
-                if (isDeadlineMs) {
+                if (scaledRemNs == SCALE_NEVER) {
                     me.tinyPollCount = 0;
-                    long relMs = satAdd(timeoutNs, -baseWallEpochMs);
-                    long relNs = relMs <= 0L ? 0L : satMul(relMs, 1_000_000L);
-                    me.wakeTimeNs = Math.max(virtualTimeNs, relNs);
+                    me.wakeTimeNs = Math.max(satAdd(virtualTimeNs, 1L), satAdd(config.timeoutVirtualNs, 1L));
+                } else if (isDeadlineMs) {
+                    me.tinyPollCount = 0;
+                    me.wakeTimeNs = satAdd(virtualTimeNs, scaledRemNs);
                 } else {
-                    me.wakeTimeNs = computeTinyPollWakeTimeLocked(me, timeoutNs, Long.MAX_VALUE);
+                    me.wakeTimeNs = computeTinyPollWakeTimeLocked(me, scaledRemNs, Long.MAX_VALUE);
                 }
             } else {
                 me.tinyPollCount = 0;
@@ -4514,14 +4810,24 @@ public final class RewindScheduler {
                 yieldPointLocked(me, EventKind.STEP, "cf.await.expired", loc, "", "", ScheduleCodec.KIND_YIELD);
                 return cf.isDone();
             }
+            long scaledTimeoutNs = (timed && timeoutNs > 0L) ? scaleDurationNsForSite(timeoutNs, loc) : timeoutNs;
+            if (timed && timeoutNs > 0L && scaledTimeoutNs == 0L) {
+                me.tinyPollCount = 0;
+                yieldPointLocked(me, EventKind.STEP, "cf.await.expired", loc, "", "scale=0x", ScheduleCodec.KIND_YIELD);
+                return cf.isDone();
+            }
             if (timed && timeoutNs > 0L && shouldInjectTimeoutChaosLocked(me, "cf", loc)) {
                 return false;
             }
-            long deadline = timed ? satAdd(virtualTimeNs, timeoutNs) : Long.MAX_VALUE;
-            long outerDeadline = (timed && timeoutNs <= 100_000L) ? Long.MAX_VALUE : deadline;
+            long deadline = (timed && scaledTimeoutNs != SCALE_NEVER)
+                    ? satAdd(virtualTimeNs, scaledTimeoutNs)
+                    : Long.MAX_VALUE;
+            long outerDeadline = (timed && scaledTimeoutNs > 0L && scaledTimeoutNs <= 100_000L)
+                    ? Long.MAX_VALUE
+                    : deadline;
             boolean interruptedWhileWaiting = false;
             while (!cf.isDone()) {
-                if (timed && virtualTimeNs >= deadline) {
+                if (timed && scaledTimeoutNs != SCALE_NEVER && virtualTimeNs >= deadline) {
                     return false;
                 }
                 if (interruptible && Thread.interrupted()) {
@@ -4531,8 +4837,13 @@ public final class RewindScheduler {
                 me.waitingForResource = "cf.wait";
                 if (timed) {
                     me.hasTimeout = true;
-                    long rem = Math.max(1L, deadline - virtualTimeNs);
-                    me.wakeTimeNs = computeTinyPollWakeTimeLocked(me, rem, outerDeadline);
+                    if (scaledTimeoutNs == SCALE_NEVER) {
+                        me.tinyPollCount = 0;
+                        me.wakeTimeNs = Math.max(satAdd(virtualTimeNs, 1L), satAdd(config.timeoutVirtualNs, 1L));
+                    } else {
+                        long rem = Math.max(1L, deadline - virtualTimeNs);
+                        me.wakeTimeNs = computeTinyPollWakeTimeLocked(me, rem, outerDeadline);
+                    }
                 } else {
                     me.tinyPollCount = 0;
                 }
@@ -4581,13 +4892,21 @@ public final class RewindScheduler {
                 yieldPointLocked(me, EventKind.STEP, "future.await.expired", loc, "", "", ScheduleCodec.KIND_YIELD);
                 return future.isDone();
             }
+            long scaledTimeoutNs = (timed && timeoutNs > 0L) ? scaleDurationNsForSite(timeoutNs, loc) : timeoutNs;
+            if (timed && timeoutNs > 0L && scaledTimeoutNs == 0L) {
+                me.tinyPollCount = 0;
+                yieldPointLocked(me, EventKind.STEP, "future.await.expired", loc, "", "scale=0x", ScheduleCodec.KIND_YIELD);
+                return future.isDone();
+            }
             if (timed && timeoutNs > 0L && shouldInjectTimeoutChaosLocked(me, "future", loc)) {
                 return false;
             }
-            long deadline = timed ? satAdd(virtualTimeNs, timeoutNs) : Long.MAX_VALUE;
+            long deadline = (timed && scaledTimeoutNs != SCALE_NEVER)
+                    ? satAdd(virtualTimeNs, scaledTimeoutNs)
+                    : Long.MAX_VALUE;
             boolean interruptedWhileWaiting = false;
             while (!future.isDone()) {
-                if (timed && virtualTimeNs >= deadline) {
+                if (timed && scaledTimeoutNs != SCALE_NEVER && virtualTimeNs >= deadline) {
                     return false;
                 }
                 if (interruptible && Thread.interrupted()) {
@@ -4602,8 +4921,10 @@ public final class RewindScheduler {
                     }
                     demoteThreadOnSpinLocked(me);
                     yieldPointLocked(me, EventKind.STEP, "future.await", loc, "", "", ScheduleCodec.KIND_YIELD);
-                } else if (timed || hasAnyTimedWaitersLocked()) {
-                    long stepNs = timed ? Math.max(1L, deadline - virtualTimeNs) : Long.MAX_VALUE;
+                } else if ((timed && scaledTimeoutNs != SCALE_NEVER) || hasAnyTimedWaitersLocked()) {
+                    long stepNs = (timed && scaledTimeoutNs != SCALE_NEVER)
+                            ? Math.max(1L, deadline - virtualTimeNs)
+                            : Long.MAX_VALUE;
                     if (hasAnyTimedWaitersLocked()) {
                         long untilWake = Math.max(1L, findMinWakeTimeLocked() - virtualTimeNs);
                         stepNs = Math.min(stepNs, untilWake);
@@ -4611,14 +4932,29 @@ public final class RewindScheduler {
                     me.status = ThreadStatus.BLOCKED;
                     me.waitingForResource = "future.wait";
                     me.hasTimeout = true;
-                    if (timed && timeoutNs <= 100_000L) {
+                    if (timed && scaledTimeoutNs > 0L && scaledTimeoutNs <= 100_000L) {
                         me.wakeTimeNs = computeTinyPollWakeTimeLocked(me, stepNs, Long.MAX_VALUE);
                     } else if (stepNs < Long.MAX_VALUE) {
-                        me.wakeTimeNs = computeTinyPollWakeTimeLocked(me, stepNs, timed ? deadline : Long.MAX_VALUE);
+                        me.wakeTimeNs = computeTinyPollWakeTimeLocked(
+                                me,
+                                stepNs,
+                                (timed && scaledTimeoutNs != SCALE_NEVER) ? deadline : Long.MAX_VALUE);
                     } else {
                         me.tinyPollCount = 0;
                         me.wakeTimeNs = Long.MAX_VALUE;
                     }
+                    try {
+                        yieldPointLocked(me, EventKind.SYNC_BLOCK, "future.await", loc, "", "", ScheduleCodec.KIND_YIELD);
+                    } finally {
+                        me.hasTimeout = false;
+                        me.waitingForResource = null;
+                    }
+                } else if (timed && scaledTimeoutNs == SCALE_NEVER) {
+                    me.tinyPollCount = 0;
+                    me.status = ThreadStatus.BLOCKED;
+                    me.waitingForResource = "future.wait";
+                    me.hasTimeout = true;
+                    me.wakeTimeNs = Math.max(satAdd(virtualTimeNs, 1L), satAdd(config.timeoutVirtualNs, 1L));
                     try {
                         yieldPointLocked(me, EventKind.SYNC_BLOCK, "future.await", loc, "", "", ScheduleCodec.KIND_YIELD);
                     } finally {
@@ -6181,6 +6517,10 @@ public final class RewindScheduler {
             }
         }
 
+        if (config.stepCostNs > 0L && me.status != ThreadStatus.BLOCKED) {
+            advanceVirtualClockForStepCostLocked(config.stepCostNs, me, loc);
+        }
+
         boolean isHandoff = pendingWakeupHandoff;
         pendingWakeupHandoff = false;
         ThreadState chosen;
@@ -6787,6 +7127,45 @@ public final class RewindScheduler {
         }
     }
 
+    private void advanceVirtualClockForStepCostLocked(long deltaNs, ThreadState activeStepThread, String loc) {
+        if (deltaNs <= 0L) {
+            return;
+        }
+        virtualTimeNs = satAdd(virtualTimeNs, deltaNs);
+        if (virtualTimeNs > config.timeoutVirtualNs) {
+            FailureInfo info = new FailureInfo();
+            info.kind = "timeout";
+            info.message = "virtual timeout exceeded (" + config.timeoutVirtualNs + "ns)";
+            info.step = step;
+            info.thread = activeStepThread != null ? activeStepThread.tid : ("T" + activeTid);
+            emitEventLocked(step, info.thread, EventKind.TIMEOUT, "virtual_timeout", "", "", info.message);
+            abortLocked("timeout", info);
+            throw new RewindAbortError("timeout", info.message);
+        }
+        for (ThreadState ts : threadsById.values()) {
+            if (ts.status == ThreadStatus.BLOCKED && ts.hasTimeout && ts.wakeTimeNs <= virtualTimeNs) {
+                boolean otherRunnable = false;
+                for (ThreadState cand : threadsById.values()) {
+                    if (cand != ts && !cand.exited && cand.status == ThreadStatus.RUNNABLE) {
+                        otherRunnable = true;
+                        break;
+                    }
+                }
+                ts.status = ThreadStatus.RUNNABLE;
+                ts.hasTimeout = false;
+                if (otherRunnable) {
+                    stepCostExpiredWhileRunnable = true;
+                    stepCostExpiredTid = ts.tid;
+                    stepCostExpiredLoc = loc != null ? loc : "";
+                    stepCostExpiredDetail = "timing_margin stepCostNs=" + deltaNs
+                            + " vtime_ns=" + virtualTimeNs
+                            + " active_tid=" + (activeStepThread != null ? activeStepThread.tid : ("T" + activeTid));
+                    recordWakeupTargetLocked(ts);
+                }
+            }
+        }
+    }
+
     private int countRunnableLocked() {
         int count = 0;
         for (ThreadState ts : threadsById.values()) {
@@ -7046,6 +7425,7 @@ public final class RewindScheduler {
         }
         if (kind == EventKind.UNMANAGED) {
             hadUnmanaged = true;
+            replayable = false;
         } else if (kind == EventKind.EXTERNAL_IO) {
             hadExternalIo = true;
             ThreadState cur = threadMap.get(Thread.currentThread());
@@ -7407,7 +7787,13 @@ public final class RewindScheduler {
                         ? classifyThrowableStatus(testFailure)
                         : (abortFailure != null ? abortStatus : "pass");
 
-                emitEventLocked(step, "T0", EventKind.RUN_END, "session.end", "", "", "status=" + endStatus);
+                if (!"pass".equals(endStatus) && stepCostExpiredWhileRunnable) {
+                    emitEventLocked(step, stepCostExpiredTid, EventKind.STEP, "diag.timing_margin",
+                            stepCostExpiredLoc, "timing_margin", stepCostExpiredDetail);
+                }
+                String runEndDetail = "status=" + endStatus
+                        + ((!"pass".equals(endStatus) && stepCostExpiredWhileRunnable) ? " timing_margin=true" : "");
+                emitEventLocked(step, "T0", EventKind.RUN_END, "session.end", "", "", runEndDetail);
                 result = buildResultLocked(testFailure);
                 if (!"pass".equals(result.status) && eventLog != null) {
                     try {
@@ -7571,6 +7957,7 @@ public final class RewindScheduler {
         r.lastConcurrentStep = lastConcurrentStep;
         r.hadUnmanaged = hadUnmanaged;
         r.hadExternalIo = hadExternalIo;
+        r.replayable = replayable;
 
         if (abortFailure != null) {
             r.status = abortStatus;
@@ -7583,6 +7970,13 @@ public final class RewindScheduler {
         } else {
             r.status = "pass";
             r.exitCode = 0;
+        }
+        if (r.failure != null && stepCostExpiredWhileRunnable) {
+            if (r.failure.detail == null || r.failure.detail.isEmpty()) {
+                r.failure.detail = "timing_margin";
+            } else if (!r.failure.detail.contains("timing_margin")) {
+                r.failure.detail = r.failure.detail + "; timing_margin";
+            }
         }
         return r;
     }
@@ -7658,6 +8052,7 @@ public final class RewindScheduler {
         if (r.hadExternalIo) {
             sb.append(",\"hadExternalIo\":true");
         }
+        sb.append(",\"replayable\":").append(r.replayable);
         sb.append(",\"failure\":");
         if (r.failure == null) {
             sb.append("null");
@@ -7714,6 +8109,10 @@ public final class RewindScheduler {
                 sb.append(",\"actual\":");
                 EventLog.appendJsonString(sb, f.divActual == null ? "" : f.divActual);
                 sb.append("}");
+            }
+            if (f.detail != null && !f.detail.isEmpty()) {
+                sb.append(",\"detail\":");
+                EventLog.appendJsonString(sb, f.detail);
             }
             sb.append("}");
         }

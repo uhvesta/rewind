@@ -745,7 +745,6 @@ def _snapshot_track12_hooks() -> dict[str, Any]:
         "builtins.frozenset": builtins.frozenset,
         "builtins.iter": builtins.iter,
         "builtins.list": builtins.list,
-        "builtins.tuple": builtins.tuple,
         "builtins.enumerate": builtins.enumerate,
         "os.getenv": os.getenv,
         "os._Environ.__getitem__": os._Environ.__getitem__,  # type: ignore[attr-defined]
@@ -767,7 +766,6 @@ _ORIG_TRACK12_HOOKS: dict[str, Any] = {
     "builtins.frozenset": _orig.orig_builtins_frozenset,
     "builtins.iter": _orig.orig_builtins_iter,
     "builtins.list": _orig.orig_builtins_list,
-    "builtins.tuple": _orig.orig_builtins_tuple,
     "builtins.enumerate": _orig.orig_builtins_enumerate,
     "os.getenv": _orig.orig_os_getenv,
     "os._Environ.__getitem__": _orig.orig_environ_getitem,
@@ -793,6 +791,7 @@ def test_uninstall_patches_restores_all_track12_hooks() -> None:
             uninstall_patches()
         assert is_patched() is False
 
+        assert builtins.tuple is _orig.orig_builtins_tuple
         orig_hooks = _snapshot_track12_hooks()
         for name, expected_orig in _ORIG_TRACK12_HOOKS.items():
             assert orig_hooks[name] is expected_orig, f"{name} unpatched hook does not match _orig"
@@ -800,6 +799,7 @@ def test_uninstall_patches_restores_all_track12_hooks() -> None:
         install_patches()
         try:
             assert is_patched() is True
+            assert builtins.tuple is _orig.orig_builtins_tuple
             current_hooks = _snapshot_track12_hooks()
             for name, orig_val in orig_hooks.items():
                 assert current_hooks[name] is not orig_val, f"{name} was not patched by install_patches()"
@@ -807,6 +807,7 @@ def test_uninstall_patches_restores_all_track12_hooks() -> None:
             uninstall_patches()
 
         assert is_patched() is False
+        assert builtins.tuple is _orig.orig_builtins_tuple
         restored_hooks = _snapshot_track12_hooks()
         for name, orig_val in orig_hooks.items():
             assert restored_hooks[name] is orig_val, f"{name} was not restored by uninstall_patches()"

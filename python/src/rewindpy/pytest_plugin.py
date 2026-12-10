@@ -19,7 +19,7 @@ from .manifest import (
 )
 from .patch import install_patches
 from .prng import TEST_ORDER_SEED_MASK, SplitMix64
-from .protocol import VALID_STRATEGIES
+from .protocol import VALID_PREEMPT_ON, VALID_STRATEGIES, normalize_preempt_on
 from .runtime import RewindSession, capture_state_snapshot, diff_state_snapshots
 from .scheduler import VALID_FAULT_INJECT, get_active_scheduler, resolve_clock_epoch_preset
 
@@ -95,9 +95,27 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
     group.addoption(
         "--rewind-preempt-on",
-        choices=("line", "instruction"),
-        default="line",
-        help="Preemption granularity (default: line)",
+        choices=VALID_PREEMPT_ON,
+        default="shared-op",
+        help="Preemption granularity (default: shared-op)",
+    )
+    group.addoption(
+        "--rewind-step-cost-ns",
+        type=int,
+        default=None,
+        help="Virtual nanoseconds charged per executed step",
+    )
+    group.addoption(
+        "--rewind-sleep-jitter-pct",
+        type=int,
+        default=None,
+        help="Sleep jitter percentage (default: 0)",
+    )
+    group.addoption(
+        "--rewind-fail-on-unmanaged",
+        action="store_true",
+        default=False,
+        help="Abort immediately with unmanaged_error whenever the real-time watchdog intervenes",
     )
     group.addoption(
         "--rewind-store",
@@ -335,6 +353,10 @@ def pytest_configure(config: pytest.Config) -> None:
     horizon = config.getoption("--rewind-pct-horizon")
     if horizon is not None and int(horizon) < 1:
         raise pytest.UsageError(f"--rewind-pct-horizon must be >= 1, got {horizon}")
+    for nonneg_opt in ("--rewind-step-cost-ns", "--rewind-sleep-jitter-pct"):
+        nonneg_val = config.getoption(nonneg_opt)
+        if nonneg_val is not None and int(nonneg_val) < 0:
+            raise pytest.UsageError(f"{nonneg_opt} must be >= 0, got {nonneg_val}")
     if config.getoption("--rewind") or any(config.getoption(opt) for opt in _PATCH_TRIGGER_PREFIXES):
         install_patches()
 
@@ -393,6 +415,9 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
     cli_detect_fragile_asserts = bool(config.getoption("--rewind-detect-fragile-asserts"))
     cli_check_temp_collisions = bool(config.getoption("--rewind-check-temp-collisions"))
     cli_no_manifest = bool(config.getoption("--rewind-no-manifest"))
+    cli_step_cost_ns = config.getoption("--rewind-step-cost-ns")
+    cli_sleep_jitter_pct = config.getoption("--rewind-sleep-jitter-pct")
+    cli_fail_on_unmanaged = bool(config.getoption("--rewind-fail-on-unmanaged"))
     cli_enabled = bool(
         config.getoption("--rewind")
         or cli_detect
@@ -430,7 +455,7 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
         "strategy": config.getoption("--rewind-strategy") or "pct",
         "depth": int(config.getoption("--rewind-depth") or 3),
         "max_steps": int(config.getoption("--rewind-max-steps") or 100_000),
-        "preempt_on": config.getoption("--rewind-preempt-on") or "line",
+        "preempt_on": config.getoption("--rewind-preempt-on") or "shared-op",
         "timeout_virtual_ns": 30_000_000_000,
         "detect_external_io": False,
         "fail_on_external_io": False,
@@ -464,6 +489,9 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
         "first_concurrent_step": None,
         "last_concurrent_step": None,
         "record_manifest": True,
+        "step_cost_ns": None,
+        "sleep_jitter_pct": None,
+        "fail_on_unmanaged": False,
     }
 
     opt_keys = (
@@ -506,6 +534,9 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
         "first_concurrent_step",
         "last_concurrent_step",
         "record_manifest",
+        "step_cost_ns",
+        "sleep_jitter_pct",
+        "fail_on_unmanaged",
     )
 
     if isinstance(dec_cfg, dict):
@@ -588,6 +619,21 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
     if cli_no_manifest:
         opts["record_manifest"] = False
     opts["record_manifest"] = bool(opts["record_manifest"])
+    if cli_step_cost_ns is not None:
+        opts["step_cost_ns"] = int(cli_step_cost_ns)
+    if cli_sleep_jitter_pct is not None:
+        opts["sleep_jitter_pct"] = int(cli_sleep_jitter_pct)
+    if cli_fail_on_unmanaged:
+        opts["fail_on_unmanaged"] = True
+    opts["fail_on_unmanaged"] = bool(opts["fail_on_unmanaged"])
+    for nonneg_key, cli_flag in (
+        ("step_cost_ns", "--rewind-step-cost-ns"),
+        ("sleep_jitter_pct", "--rewind-sleep-jitter-pct"),
+    ):
+        if opts[nonneg_key] is not None:
+            opts[nonneg_key] = int(opts[nonneg_key])
+            if opts[nonneg_key] < 0:
+                raise pytest.UsageError(f"{cli_flag} must be >= 0, got {opts[nonneg_key]}")
     for step_key in ("first_concurrent_step", "last_concurrent_step"):
         if opts[step_key] is not None:
             opts[step_key] = int(opts[step_key])
@@ -609,6 +655,11 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
             f"Invalid strategy {norm_strategy!r}; expected one of {', '.join(VALID_STRATEGIES)}"
         )
     opts["strategy"] = norm_strategy
+
+    try:
+        opts["preempt_on"] = normalize_preempt_on(opts["preempt_on"])
+    except ValueError as exc:
+        raise pytest.UsageError(str(exc)) from exc
 
     return opts
 
@@ -855,6 +906,9 @@ def _run_single_seed(
         record_manifest=bool(opts["record_manifest"]),
         temp_tracker=tracker,
         test_id=item.nodeid,
+        step_cost_ns=opts["step_cost_ns"],
+        sleep_jitter_pct=opts["sleep_jitter_pct"],
+        fail_on_unmanaged=bool(opts["fail_on_unmanaged"]),
         _state_leak_threads_only=True,
         _skip_static_mutation_hook=(getattr(item, "_rewind_static_snapshot", None) is not None),
     )

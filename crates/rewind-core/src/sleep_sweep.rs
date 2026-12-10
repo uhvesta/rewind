@@ -103,14 +103,18 @@ pub struct SleepSweepReport {
 }
 
 fn extract_delta_ns(detail: &str) -> Option<u64> {
-    let idx = detail.find("delta_ns=")?;
-    let rest = &detail[idx + "delta_ns=".len()..];
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        None
-    } else {
-        digits.parse::<u64>().ok()
+    for key in ["delta_ns=", "duration_ns="] {
+        if let Some(idx) = detail.find(key) {
+            let rest = &detail[idx + key.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                if let Ok(val) = digits.parse::<u64>() {
+                    return Some(val);
+                }
+            }
+        }
     }
+    None
 }
 
 fn is_sleep_or_timed_event(ev: &CanonicalEvent) -> bool {
@@ -197,6 +201,7 @@ pub fn execute_sleep_sweep(
                 }
                 SleepScaleMode::Never => {
                     fork_req.strategy = StrategyKind::Starve;
+                    fork_req.seed = template_req.seed.wrapping_add(1);
                     fork_req.perturbations.timeout_chaos = true;
                 }
             }
@@ -367,6 +372,7 @@ exit 0
             last_concurrent_step: None,
             pass_fast: true,
             no_cache: false,
+            wall_timeout_ms: crate::schema::DEFAULT_WALL_TIMEOUT_MS,
         }
     }
 
@@ -439,15 +445,27 @@ exit 0
                 res: String::new(),
                 detail: "timeout".to_string(),
             },
+            CanonicalEvent {
+                step: 5,
+                t: 2500200,
+                tid: "T1".to_string(),
+                kind: EventKind::Sleep,
+                op: "LockSupport.parkNanos".to_string(),
+                loc: "Worker.java:40".to_string(),
+                res: String::new(),
+                detail: "duration_ns=7500000".to_string(),
+            },
         ];
 
         let sites = discover_sleep_sites(&events);
-        assert_eq!(sites.len(), 2);
+        assert_eq!(sites.len(), 3);
         assert_eq!(sites[0].loc, "a.py:10");
         assert_eq!(sites[0].step, 2);
         assert_eq!(sites[0].delta_ns, Some(2_500_000));
         assert_eq!(sites[1].loc, "a.py:22");
         assert_eq!(sites[1].delta_ns, None);
+        assert_eq!(sites[2].loc, "Worker.java:40");
+        assert_eq!(sites[2].delta_ns, Some(7_500_000));
     }
 
     #[test]
@@ -460,6 +478,9 @@ exit 0
         assert_eq!(report.baseline_status, RunStatus::Pass);
         assert_eq!(report.discovered_sites.len(), 2);
         assert_eq!(report.probes.len(), 6);
+        let probe_run_ids: std::collections::HashSet<&str> =
+            report.probes.iter().map(|p| p.run_id.as_str()).collect();
+        assert_eq!(probe_run_ids.len(), 6, "all 6 probes must have distinct run_ids");
         assert_eq!(report.flipping_sites.len(), 2);
         assert_eq!(report.flipping_sites[0].loc, "WorkerTest.java:20");
         assert_eq!(report.flipping_sites[1].loc, "WorkerTest.java:35");

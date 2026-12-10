@@ -139,6 +139,7 @@ pub fn analyze_failure(
                 last_concurrent_step: None,
                 pass_fast: false,
                 no_cache: false,
+                wall_timeout_ms: template_req.wall_timeout_ms,
             }
         };
 
@@ -488,6 +489,7 @@ fi
             last_concurrent_step: None,
             pass_fast: false,
             no_cache: false,
+            wall_timeout_ms: crate::schema::DEFAULT_WALL_TIMEOUT_MS,
         };
 
         let mut pass_req = base_req.clone();
@@ -558,6 +560,7 @@ fi
             last_concurrent_step: None,
             pass_fast: false,
             no_cache: false,
+            wall_timeout_ms: crate::schema::DEFAULT_WALL_TIMEOUT_MS,
         };
 
         let run_with_jobs = |jobs: Option<usize>| -> AnalysisResult {
@@ -719,6 +722,7 @@ fi
             virtual_cpus: DEFAULT_VIRTUAL_CPUS,
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
             perturbations: PerturbationConfig::default(),
         };
         store.write_run_record(&run_dir, &fail_rec).unwrap();
@@ -752,6 +756,7 @@ fi
             last_concurrent_step: None,
             pass_fast: false,
             no_cache: false,
+            wall_timeout_ms: crate::schema::DEFAULT_WALL_TIMEOUT_MS,
         };
 
         let analysis = analyze_failure(
@@ -849,6 +854,7 @@ fi
             virtual_cpus: DEFAULT_VIRTUAL_CPUS,
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
             perturbations: PerturbationConfig::default(),
         };
         store.write_run_record(&pass_sync_dir, &pass_sync_rec).unwrap();
@@ -936,6 +942,7 @@ fi
             last_concurrent_step: None,
             pass_fast: false,
             no_cache: false,
+            wall_timeout_ms: crate::schema::DEFAULT_WALL_TIMEOUT_MS,
         };
 
         // Even when passed via store AND extra_passing_runs, "sync" baseline must be ignored for "full" fail

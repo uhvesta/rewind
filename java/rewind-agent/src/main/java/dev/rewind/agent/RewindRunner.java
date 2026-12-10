@@ -1,6 +1,7 @@
 package dev.rewind.agent;
 
 import dev.rewind.rt.EventLog;
+import dev.rewind.rt.RewindProcessSupport;
 import dev.rewind.rt.RewindScheduler;
 import dev.rewind.rt.RewindScheduler.Mode;
 import dev.rewind.rt.RewindScheduler.SessionConfig;
@@ -50,6 +51,10 @@ import java.util.TimeZone;
  */
 public final class RewindRunner {
     private static final long CLASSPATH_SHUFFLE_SALT = 0x524557494E444350L;
+    private static final long DEFAULT_WALL_TIMEOUT_MS = 120_000L;
+    private static final long PARENT_GUARD_POLL_MS = 500L;
+    private static volatile long activeWarmRunStartNs = 0L;
+    private static volatile long activeWarmRunWallTimeoutMs = -1L;
 
     private static final String[] PARENT_FIRST_PREFIXES = {
             "java.",
@@ -90,6 +95,9 @@ public final class RewindRunner {
         Long cliFirstConcurrentStep = null;
         Long cliLastConcurrentStep = null;
         String cliStrategy = null;
+        Long cliStepCostNs = null;
+        Integer cliSleepJitterPct = null;
+        boolean cliFailOnUnmanaged = false;
 
         for (int i = 0; i < args.length; i++) {
             String arg = args[i];
@@ -136,16 +144,30 @@ public final class RewindRunner {
                 cliStrategy = args[++i];
             } else if (arg.startsWith("--strategy=")) {
                 cliStrategy = arg.substring("--strategy=".length());
+            } else if ("--step-cost-ns".equals(arg) && i + 1 < args.length) {
+                cliStepCostNs = Long.parseLong(args[++i]);
+            } else if (arg.startsWith("--step-cost-ns=")) {
+                cliStepCostNs = Long.parseLong(arg.substring("--step-cost-ns=".length()));
+            } else if ("--sleep-jitter-pct".equals(arg) && i + 1 < args.length) {
+                cliSleepJitterPct = Integer.parseInt(args[++i]);
+            } else if (arg.startsWith("--sleep-jitter-pct=")) {
+                cliSleepJitterPct = Integer.parseInt(arg.substring("--sleep-jitter-pct=".length()));
+            } else if ("--fail-on-unmanaged".equals(arg)) {
+                cliFailOnUnmanaged = true;
             } else if (!arg.startsWith("--") && cliTarget == null) {
                 cliTarget = arg;
                 hasOneShotArg = true;
             }
         }
 
+        long parentPid = resolveParentPid();
+        long wallTimeoutMs = resolveWallTimeoutMs();
+
         String configPathEnv = System.getenv("REWIND_CONFIG");
         boolean hasEnvConfig = !isBlank(configPathEnv);
         if (serverFlag || (!hasOneShotArg && !hasEnvConfig
                 && (parseEnvBool("REWIND_WARM_WORKER") || parseEnvBool("REWIND_JVM_WARM_WORKER")))) {
+            startParentGuard(parentPid, wallTimeoutMs, true);
             int code = runWarmWorkerLoop();
             System.exit(code);
             return;
@@ -183,6 +205,39 @@ public final class RewindRunner {
             if (cliFirstConcurrentStep != null) config.firstConcurrentStep = cliFirstConcurrentStep;
             if (cliLastConcurrentStep != null) config.lastConcurrentStep = cliLastConcurrentStep;
             if (!isBlank(cliStrategy)) config.strategy = Strategy.parse(cliStrategy);
+
+            String propStepCost = System.getProperty("rewind.stepCostNs");
+            if (!isBlank(propStepCost)) config.stepCostNs = Long.parseLong(propStepCost.trim());
+            String propSleepJitter = System.getProperty("rewind.sleepJitterPct");
+            if (!isBlank(propSleepJitter)) config.sleepJitterPct = Integer.parseInt(propSleepJitter.trim());
+            String propFailUnmanaged = System.getProperty("rewind.failOnUnmanaged");
+            if (!isBlank(propFailUnmanaged)) {
+                config.failOnUnmanaged = "true".equalsIgnoreCase(propFailUnmanaged.trim())
+                        || "1".equals(propFailUnmanaged.trim());
+            }
+            String propScaleSite = System.getProperty("rewind.sleepScaleSite");
+            if (isBlank(propScaleSite)) propScaleSite = System.getProperty("rewind.sleepSite");
+            if (!isBlank(propScaleSite)) config.sleepScaleSite = propScaleSite.trim();
+            String propScaleFactor = System.getProperty("rewind.sleepScaleFactor");
+            if (isBlank(propScaleFactor)) propScaleFactor = System.getProperty("rewind.sleepScale");
+            if (!isBlank(propScaleFactor)) config.sleepScaleFactor = propScaleFactor.trim();
+
+            String propEpochMs = System.getProperty("rewind.clockEpochMs");
+            if (isBlank(propEpochMs)) {
+                propEpochMs = System.getProperty("rewind.virtualEpochMs");
+            }
+            if (!isBlank(propEpochMs)) {
+                config.clockEpochMs = Long.parseLong(propEpochMs.trim());
+            } else {
+                String propEpochNs = System.getProperty("rewind.clockEpochNs");
+                if (!isBlank(propEpochNs)) {
+                    config.clockEpochMs = Math.floorDiv(Long.parseLong(propEpochNs.trim()), 1_000_000L);
+                }
+            }
+
+            if (cliStepCostNs != null) config.stepCostNs = cliStepCostNs;
+            if (cliSleepJitterPct != null) config.sleepJitterPct = cliSleepJitterPct;
+            if (cliFailOnUnmanaged) config.failOnUnmanaged = true;
         } catch (Throwable t) {
             System.err.println("[rewind-runner] Configuration error: " + t.getMessage());
             t.printStackTrace(System.err);
@@ -196,6 +251,11 @@ public final class RewindRunner {
             return;
         }
         config.haltOnUnwindTimeout = true;
+
+        startParentGuard(parentPid, wallTimeoutMs, false);
+        if (resolveStdinSentinel()) {
+            startStdinSentinel();
+        }
 
         RewindScheduler sched = null;
         Throwable failure = null;
@@ -305,6 +365,77 @@ public final class RewindRunner {
                 if (!isBlank(granEnv) && configMap.get("granularity") == null) {
                     System.setProperty("rewind.granularity", granEnv.trim());
                 }
+                if (configMap.get("stepCostNs") == null) {
+                    String stepCostEnv = strOrNumVal(envMap.get("REWIND_STEP_COST_NS"));
+                    if (!isBlank(stepCostEnv)) {
+                        config.stepCostNs = Long.parseLong(stepCostEnv.trim());
+                    }
+                }
+                if (configMap.get("sleepJitterPct") == null) {
+                    String jitterEnv = strOrNumVal(envMap.get("REWIND_SLEEP_JITTER_PCT"));
+                    if (!isBlank(jitterEnv)) {
+                        config.sleepJitterPct = Integer.parseInt(jitterEnv.trim());
+                    }
+                }
+                if (configMap.get("failOnUnmanaged") == null) {
+                    Object fuObj = envMap.get("REWIND_FAIL_ON_UNMANAGED");
+                    if (fuObj instanceof Boolean) {
+                        config.failOnUnmanaged = (Boolean) fuObj;
+                    } else {
+                        String fuEnv = strVal(fuObj);
+                        if (!isBlank(fuEnv)) {
+                            config.failOnUnmanaged = "true".equalsIgnoreCase(fuEnv.trim()) || "1".equals(fuEnv.trim());
+                        }
+                    }
+                }
+                if (configMap.get("sleepScaleSite") == null && configMap.get("sleepSite") == null) {
+                    String siteEnv = strVal(envMap.get("REWIND_SLEEP_SCALE_SITE"));
+                    if (isBlank(siteEnv)) {
+                        siteEnv = strVal(envMap.get("REWIND_SLEEP_SITE"));
+                    }
+                    if (!isBlank(siteEnv)) {
+                        config.sleepScaleSite = siteEnv.trim();
+                    }
+                }
+                if (configMap.get("sleepScaleFactor") == null && configMap.get("sleepScale") == null) {
+                    String factorEnv = strOrNumVal(envMap.get("REWIND_SLEEP_SCALE_FACTOR"));
+                    if (isBlank(factorEnv)) {
+                        factorEnv = strOrNumVal(envMap.get("REWIND_SLEEP_SCALE"));
+                    }
+                    if (!isBlank(factorEnv)) {
+                        config.sleepScaleFactor = factorEnv.trim();
+                    }
+                }
+                if (configMap.get("clockEpochMs") == null
+                        && configMap.get("virtualEpochMs") == null
+                        && configMap.get("clockEpochNs") == null
+                        && configMap.get("clockEpochPreset") == null
+                        && configMap.get("clockEpoch") == null) {
+                    Long envEpochMs = parseLongOrNull(envMap.get("REWIND_CLOCK_EPOCH_MS"));
+                    if (envEpochMs == null) {
+                        envEpochMs = parseLongOrNull(envMap.get("REWIND_VIRTUAL_EPOCH_MS"));
+                    }
+                    if (envEpochMs != null) {
+                        config.clockEpochMs = envEpochMs;
+                    } else {
+                        Long envEpochNs = parseLongOrNull(envMap.get("REWIND_CLOCK_EPOCH_NS"));
+                        if (envEpochNs != null) {
+                            config.clockEpochMs = Math.floorDiv(envEpochNs, 1_000_000L);
+                        }
+                    }
+                }
+            }
+
+            long perRunWallTimeoutMs = -1L;
+            Long cfgWallTimeout = longVal(configMap.get("wallTimeoutMs"));
+            if (cfgWallTimeout != null) {
+                perRunWallTimeoutMs = cfgWallTimeout > 0L ? cfgWallTimeout : 0L;
+            } else if (envMap != null) {
+                String envWallTimeout = strOrNumVal(envMap.get("REWIND_WALL_TIMEOUT_MS"));
+                if (!isBlank(envWallTimeout)) {
+                    long parsed = Long.parseLong(envWallTimeout.trim());
+                    perRunWallTimeoutMs = parsed > 0L ? parsed : 0L;
+                }
             }
 
             String gran = strVal(configMap.get("granularity"));
@@ -337,6 +468,9 @@ public final class RewindRunner {
             System.setErr(sink);
             Thread.currentThread().setContextClassLoader(runLoader);
 
+            activeWarmRunWallTimeoutMs = perRunWallTimeoutMs;
+            long warmStartNs = System.nanoTime();
+            activeWarmRunStartNs = warmStartNs == 0L ? 1L : warmStartNs;
             sched = RewindScheduler.startSession(config);
             try {
                 runTarget(target, targetKind);
@@ -351,6 +485,8 @@ public final class RewindRunner {
                 internalError = unwrapped.getMessage() != null ? unwrapped.getMessage() : unwrapped.toString();
             }
         } finally {
+            activeWarmRunStartNs = 0L;
+            activeWarmRunWallTimeoutMs = -1L;
             if (sched != null) {
                 try {
                     result = sched.endSession(failure);
@@ -983,6 +1119,19 @@ public final class RewindRunner {
         Boolean clockChaos = boolVal(m.get("clockChaos"));
         if (clockChaos != null) cfg.clockChaos = clockChaos;
 
+        Long clockEpochMs = parseLongOrNull(m.get("clockEpochMs"));
+        if (clockEpochMs == null) {
+            clockEpochMs = parseLongOrNull(m.get("virtualEpochMs"));
+        }
+        if (clockEpochMs != null) {
+            cfg.clockEpochMs = clockEpochMs;
+        } else {
+            Long clockEpochNs = parseLongOrNull(m.get("clockEpochNs"));
+            if (clockEpochNs != null) {
+                cfg.clockEpochMs = Math.floorDiv(clockEpochNs, 1_000_000L);
+            }
+        }
+
         String clockPreset = strVal(m.get("clockEpochPreset"));
         if (isBlank(clockPreset)) {
             clockPreset = strVal(m.get("clockEpoch"));
@@ -1065,6 +1214,27 @@ public final class RewindRunner {
 
         List<String> conflictSites = strListVal(m.get("conflictSites"));
         if (!conflictSites.isEmpty()) cfg.conflictSites = new LinkedHashSet<>(conflictSites);
+
+        Long stepCostNs = longVal(m.get("stepCostNs"));
+        if (stepCostNs != null) cfg.stepCostNs = stepCostNs;
+
+        Long sleepJitterPct = longVal(m.get("sleepJitterPct"));
+        if (sleepJitterPct != null) cfg.sleepJitterPct = sleepJitterPct.intValue();
+
+        Boolean failOnUnmanaged = boolVal(m.get("failOnUnmanaged"));
+        if (failOnUnmanaged != null) cfg.failOnUnmanaged = failOnUnmanaged;
+
+        String sleepScaleSite = strVal(m.get("sleepScaleSite"));
+        if (isBlank(sleepScaleSite)) {
+            sleepScaleSite = strVal(m.get("sleepSite"));
+        }
+        if (!isBlank(sleepScaleSite)) cfg.sleepScaleSite = sleepScaleSite.trim();
+
+        String sleepScaleFactor = strOrNumVal(m.get("sleepScaleFactor"));
+        if (isBlank(sleepScaleFactor)) {
+            sleepScaleFactor = strOrNumVal(m.get("sleepScale"));
+        }
+        if (!isBlank(sleepScaleFactor)) cfg.sleepScaleFactor = sleepScaleFactor.trim();
         return cfg;
     }
 
@@ -1119,6 +1289,18 @@ public final class RewindRunner {
             cfg.locale = locEnv.trim();
         }
         if (parseEnvBool("REWIND_CLOCK_CHAOS")) cfg.clockChaos = true;
+        String epochMsEnv = System.getenv("REWIND_CLOCK_EPOCH_MS");
+        if (isBlank(epochMsEnv)) {
+            epochMsEnv = System.getenv("REWIND_VIRTUAL_EPOCH_MS");
+        }
+        if (!isBlank(epochMsEnv)) {
+            cfg.clockEpochMs = Long.parseLong(epochMsEnv.trim());
+        } else {
+            String epochNsEnv = System.getenv("REWIND_CLOCK_EPOCH_NS");
+            if (!isBlank(epochNsEnv)) {
+                cfg.clockEpochMs = Math.floorDiv(Long.parseLong(epochNsEnv.trim()), 1_000_000L);
+            }
+        }
         String presetEnv = System.getenv("REWIND_CLOCK_EPOCH_PRESET");
         if (isBlank(presetEnv)) {
             presetEnv = System.getenv("REWIND_CLOCK_EPOCH");
@@ -1177,7 +1359,144 @@ public final class RewindRunner {
                 cfg.conflictSites = sites;
             }
         }
+        String stepCostEnv = System.getenv("REWIND_STEP_COST_NS");
+        if (!isBlank(stepCostEnv)) {
+            cfg.stepCostNs = Long.parseLong(stepCostEnv.trim());
+        }
+        String sleepJitterEnv = System.getenv("REWIND_SLEEP_JITTER_PCT");
+        if (!isBlank(sleepJitterEnv)) {
+            cfg.sleepJitterPct = Integer.parseInt(sleepJitterEnv.trim());
+        }
+        if (parseEnvBool("REWIND_FAIL_ON_UNMANAGED")) cfg.failOnUnmanaged = true;
+        String sleepSiteEnv = System.getenv("REWIND_SLEEP_SCALE_SITE");
+        if (isBlank(sleepSiteEnv)) {
+            sleepSiteEnv = System.getenv("REWIND_SLEEP_SITE");
+        }
+        if (!isBlank(sleepSiteEnv)) {
+            cfg.sleepScaleSite = sleepSiteEnv.trim();
+        }
+        String sleepFactorEnv = System.getenv("REWIND_SLEEP_SCALE_FACTOR");
+        if (isBlank(sleepFactorEnv)) {
+            sleepFactorEnv = System.getenv("REWIND_SLEEP_SCALE");
+        }
+        if (!isBlank(sleepFactorEnv)) {
+            cfg.sleepScaleFactor = sleepFactorEnv.trim();
+        }
         return cfg;
+    }
+
+    private static String envOrProp(String envName, String propName) {
+        String e = System.getenv(envName);
+        if (!isBlank(e)) {
+            return e.trim();
+        }
+        String p = System.getProperty(propName);
+        if (!isBlank(p)) {
+            return p.trim();
+        }
+        return null;
+    }
+
+    private static long resolveParentPid() {
+        String raw = envOrProp("REWIND_PARENT_PID", "rewind.parentPid");
+        if (raw == null) {
+            return -1L;
+        }
+        try {
+            long pid = Long.parseLong(raw);
+            return pid > 0L ? pid : -1L;
+        } catch (NumberFormatException ignored) {
+            return -1L;
+        }
+    }
+
+    private static long resolveWallTimeoutMs() {
+        String raw = envOrProp("REWIND_WALL_TIMEOUT_MS", "rewind.wallTimeoutMs");
+        if (raw == null) {
+            return DEFAULT_WALL_TIMEOUT_MS;
+        }
+        try {
+            long ms = Long.parseLong(raw);
+            return ms > 0L ? ms : 0L;
+        } catch (NumberFormatException ignored) {
+            return DEFAULT_WALL_TIMEOUT_MS;
+        }
+    }
+
+    private static boolean resolveStdinSentinel() {
+        String raw = envOrProp("REWIND_STDIN_SENTINEL", "rewind.stdinSentinel");
+        return raw != null && ("1".equals(raw) || "true".equalsIgnoreCase(raw));
+    }
+
+    private static void startParentGuard(
+            final long parentPid,
+            final long defaultWallTimeoutMs,
+            final boolean warmWorkerMode
+    ) {
+        Thread guard = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final long guardStartNs = System.nanoTime();
+                while (true) {
+                    try {
+                        Thread.sleep(PARENT_GUARD_POLL_MS);
+                    } catch (InterruptedException ignored) {
+                        return;
+                    }
+                    if (parentPid > 0L && !RewindProcessSupport.isProcessAlive(parentPid)) {
+                        Runtime.getRuntime().halt(137);
+                    }
+                    if (warmWorkerMode) {
+                        long startNs = activeWarmRunStartNs;
+                        if (startNs > 0L) {
+                            long perRun = activeWarmRunWallTimeoutMs;
+                            long effWallTimeoutMs = perRun >= 0L ? perRun : defaultWallTimeoutMs;
+                            if (effWallTimeoutMs > 0L) {
+                                long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+                                if (elapsedMs > effWallTimeoutMs && activeWarmRunStartNs == startNs) {
+                                    Runtime.getRuntime().halt(137);
+                                }
+                            }
+                        }
+                    } else if (defaultWallTimeoutMs > 0L) {
+                        long elapsedMs = (System.nanoTime() - guardStartNs) / 1_000_000L;
+                        if (elapsedMs > defaultWallTimeoutMs) {
+                            Runtime.getRuntime().halt(137);
+                        }
+                    }
+                }
+            }
+        }, "rewind-parent-guard");
+        guard.setDaemon(true);
+        guard.start();
+    }
+
+    private static void startStdinSentinel() {
+        Thread sentinel = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                byte[] buf = new byte[64];
+                try {
+                    while (System.in.read(buf) != -1) {
+                        // Drain until EOF
+                    }
+                } catch (IOException ignored) {
+                }
+                Runtime.getRuntime().halt(137);
+            }
+        }, "rewind-stdin-sentinel");
+        sentinel.setDaemon(true);
+        sentinel.start();
+    }
+
+    private static String strOrNumVal(Object o) {
+        if (o instanceof String) {
+            return (String) o;
+        }
+        if (o instanceof Number) {
+            return o.toString();
+        }
+        return null;
     }
 
     private static String strVal(Object o) {
@@ -1187,6 +1506,18 @@ public final class RewindRunner {
     private static Long longVal(Object o) {
         if (o instanceof Long) return (Long) o;
         if (o instanceof Integer) return ((Integer) o).longValue();
+        return null;
+    }
+
+    private static Long parseLongOrNull(Object o) {
+        Long v = longVal(o);
+        if (v != null) {
+            return v;
+        }
+        String s = strOrNumVal(o);
+        if (!isBlank(s)) {
+            return Long.parseLong(s.trim());
+        }
         return null;
     }
 

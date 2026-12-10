@@ -20,7 +20,7 @@ from .manifest import (
 )
 from .monitor import RewindMonitor
 from .patch import apply_session_timezone, install_patches, restore_session_timezone
-from .protocol import VALID_STRATEGIES, EventWriter, ScheduleWriter, WorkerResult, write_worker_result
+from .protocol import VALID_STRATEGIES, EventWriter, ScheduleWriter, WorkerResult, normalize_preempt_on, write_worker_result
 from .scheduler import RewindAbortError, RewindScheduler, get_active_scheduler
 
 
@@ -165,7 +165,7 @@ class RewindSession:
         depth: int = 3,
         max_steps: int = 100_000,
         timeout_virtual_ns: int = 30_000_000_000,
-        preempt_on: str = "line",
+        preempt_on: str = "shared-op",
         include_paths: list[str | Path] | None = None,
         project_root: str | Path | None = None,
         fork_from_step: int | None = None,
@@ -211,6 +211,9 @@ class RewindSession:
         record_manifest: bool = True,
         temp_tracker: TempPathTracker | None = None,
         test_id: str | None = None,
+        step_cost_ns: int | None = None,
+        sleep_jitter_pct: int | None = None,
+        fail_on_unmanaged: bool = False,
         _skip_static_mutation_hook: bool = False,
         _state_leak_threads_only: bool = False,
     ) -> None:
@@ -233,7 +236,7 @@ class RewindSession:
         self.depth = depth
         self.max_steps = max_steps
         self.timeout_virtual_ns = timeout_virtual_ns
-        self.preempt_on = preempt_on
+        self.preempt_on = normalize_preempt_on(preempt_on)
         self.project_root = os.path.abspath(os.fspath(project_root)) if project_root else os.getcwd()
         if include_paths is not None:
             self.include_paths = [os.path.abspath(os.fspath(p)) for p in include_paths]
@@ -295,6 +298,21 @@ class RewindSession:
         self.record_manifest = bool(record_manifest)
         self.temp_tracker = temp_tracker
         self.test_id = str(test_id) if test_id is not None else None
+        if step_cost_ns is not None:
+            step_cost_val = int(step_cost_ns)
+            if step_cost_val < 0:
+                raise ValueError("step_cost_ns must be >= 0")
+            self.step_cost_ns: int | None = step_cost_val
+        else:
+            self.step_cost_ns = None
+        if sleep_jitter_pct is not None:
+            sleep_jitter_val = int(sleep_jitter_pct)
+            if sleep_jitter_val < 0:
+                raise ValueError("sleep_jitter_pct must be >= 0")
+            self.sleep_jitter_pct: int | None = sleep_jitter_val
+        else:
+            self.sleep_jitter_pct = None
+        self.fail_on_unmanaged = bool(fail_on_unmanaged)
         self._skip_static_mutation_hook = bool(_skip_static_mutation_hook)
         self._state_leak_threads_only = bool(_state_leak_threads_only)
 
@@ -371,6 +389,9 @@ class RewindSession:
                 record_manifest=self.record_manifest,
                 temp_tracker=self.temp_tracker,
                 test_id=self.test_id,
+                step_cost_ns=self.step_cost_ns,
+                sleep_jitter_pct=self.sleep_jitter_pct,
+                fail_on_unmanaged=self.fail_on_unmanaged,
             )
             self.monitor = RewindMonitor(
                 self.scheduler,
@@ -479,6 +500,8 @@ class RewindSession:
                         failure=failure,
                         first_concurrent_step=self.scheduler.first_concurrent_step,
                         last_concurrent_step=self.scheduler.last_concurrent_step,
+                        had_unmanaged=self.scheduler.had_unmanaged,
+                        replayable=self.scheduler.replayable,
                     )
         finally:
             if self._tz_state is not None:

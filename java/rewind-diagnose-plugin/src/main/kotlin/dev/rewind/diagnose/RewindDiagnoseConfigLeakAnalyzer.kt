@@ -694,7 +694,10 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
         val projectPath = task.project.path
         val isStandardJavaTask = task.name in STANDARD_JAVA_TASK_NAMES
         return leaks.mapNotNull { leak ->
-            if (isStandardJavaTask && isStandardJavaInternalProperty(leak.propertyKey)) {
+            if (RewindCacheExplainAnalyzer.isRewindInternalPropertyKey(leak.propertyKey) ||
+                RewindCacheExplainAnalyzer.isJavaToolchainProperty(leak.propertyKey) ||
+                (isStandardJavaTask && isStandardJavaInternalProperty(leak.propertyKey))
+            ) {
                 return@mapNotNull null
             }
             ConfigLeakFinding(
@@ -758,7 +761,10 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
 
                 // 1. missing_path_sensitivity
                 if (isCacheable && normalizer == InputNormalizer.ABSOLUTE_PATH) {
-                    if (!(isGradleBuiltinTask && isKnownGradleInternalFileProperty(task, propertyName))) {
+                    if (!(isGradleBuiltinTask && isKnownGradleInternalFileProperty(task, propertyName)) &&
+                        !RewindCacheExplainAnalyzer.isRewindInternalPropertyKey(propertyName) &&
+                        !RewindCacheExplainAnalyzer.isJavaToolchainProperty(propertyName)
+                    ) {
                         findings.add(
                             ConfigLeakFinding(
                                 kind = "missing_path_sensitivity",
@@ -874,7 +880,12 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
                 optional: Boolean
             ) {
                 if (!visitedValueProps.add(propertyName)) return
-                if (isStandardJavaTask && isStandardJavaInternalProperty(propertyName)) return
+                if (RewindCacheExplainAnalyzer.isRewindInternalPropertyKey(propertyName) ||
+                    RewindCacheExplainAnalyzer.isJavaToolchainProperty(propertyName) ||
+                    (isStandardJavaTask && isStandardJavaInternalProperty(propertyName))
+                ) {
+                    return
+                }
                 val rawValue = runCatching { value.call() }.getOrNull() ?: return
                 inspectSingleValueInput(
                     task = task,
@@ -893,7 +904,12 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
         val rawInputProps = runCatching { task.inputs.properties }.getOrNull().orEmpty()
         for ((key, rawVal) in rawInputProps) {
             if (!visitedValueProps.add(key)) continue
-            if (isStandardJavaTask && isStandardJavaInternalProperty(key)) continue
+            if (RewindCacheExplainAnalyzer.isRewindInternalPropertyKey(key) ||
+                RewindCacheExplainAnalyzer.isJavaToolchainProperty(key) ||
+                (isStandardJavaTask && isStandardJavaInternalProperty(key))
+            ) {
+                continue
+            }
             if (rawVal == null) continue
             inspectSingleValueInput(
                 task = task,
@@ -991,7 +1007,8 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
                 }
             }
             is Map<*, *> -> {
-                for (v in unwrapped.values) {
+                for ((k, v) in unwrapped) {
+                    if (k is String && RewindCacheExplainAnalyzer.isRewindInternalPropertyKey(k)) continue
                     if (v != null) {
                         val hit = detectFileDeclaredAsValue(v, projectDir, rootDir, depth + 1)
                         if (hit != null) return hit
@@ -1030,7 +1047,8 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
                 return null
             }
             is Map<*, *> -> {
-                for (v in unwrapped.values) {
+                for ((k, v) in unwrapped) {
+                    if (k is String && RewindCacheExplainAnalyzer.isRewindInternalPropertyKey(k)) continue
                     if (v != null) {
                         val hit = detectNonDeterministicInputValue(v, depth + 1)
                         if (hit != null) return hit
@@ -1986,8 +2004,15 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
                 val isStandardJava = task.name in STANDARD_JAVA_TASK_NAMES
                 val props = RewindCacheExplainAnalyzer.snapshotInputProperties(task)
                 for ((k, str) in props) {
-                    if (isStandardJava && isStandardJavaInternalProperty(k)) continue
-                    val volatileKind = classifyVolatileOrUserLeak(str, buildStartTimeMillis, todayStr, userName)
+                    if (RewindCacheExplainAnalyzer.isRewindInternalPropertyKey(k) ||
+                        RewindCacheExplainAnalyzer.isJavaToolchainProperty(k) ||
+                        (isStandardJava && isStandardJavaInternalProperty(k))
+                    ) {
+                        continue
+                    }
+                    val sanitized = RewindCacheExplainAnalyzer.sanitizeForLeakCheck(str, task is Test)
+                    if (sanitized.isBlank()) continue
+                    val volatileKind = classifyVolatileOrUserLeak(sanitized, buildStartTimeMillis, todayStr, userName)
                     if (volatileKind != null) {
                         findings.add(
                             ConfigIoFinding(

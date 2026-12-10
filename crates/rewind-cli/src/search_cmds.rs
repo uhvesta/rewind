@@ -322,6 +322,7 @@ fn build_check_args(
         max_preemptions: 2,
         max_steps,
         timeout_virtual,
+        wall_timeout: None,
         granularity: CliGranularity::Full,
         keep_passing: 1,
         jobs: Some(1),
@@ -393,6 +394,7 @@ fn build_run_request_from_ctx(
         last_concurrent_step: None,
         pass_fast: false,
         no_cache,
+        wall_timeout_ms: rewind_core::runner::wall_timeout_ms_from_env(),
     };
 
     (ctx.adapter, req)
@@ -1824,6 +1826,7 @@ mod tests {
             virtual_cpus: DEFAULT_VIRTUAL_CPUS,
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
             perturbations: PerturbationConfig::default(),
         };
         store.write_run_record(&dir, &rec).unwrap();

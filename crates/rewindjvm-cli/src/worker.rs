@@ -257,6 +257,7 @@ mod tests {
             last_concurrent_step: None,
             pass_fast: false,
             no_cache: false,
+            wall_timeout_ms: rewind_core::schema::DEFAULT_WALL_TIMEOUT_MS,
         }
     }
 

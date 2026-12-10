@@ -29,6 +29,7 @@ pub struct ForkSweepConfig {
     pub timeout_virtual_ns: Option<u64>,
     pub debug: bool,
     pub unmanaged_block_ms: u64,
+    pub wall_timeout_ms: u64,
 }
 
 impl Default for ForkSweepConfig {
@@ -51,6 +52,7 @@ impl Default for ForkSweepConfig {
             timeout_virtual_ns: None,
             debug: false,
             unmanaged_block_ms: 2000,
+            wall_timeout_ms: crate::schema::DEFAULT_WALL_TIMEOUT_MS,
         }
     }
 }
@@ -186,6 +188,7 @@ pub fn execute_fork_sweep(
         last_concurrent_step: None,
         pass_fast: false,
         no_cache: false,
+        wall_timeout_ms: cfg.wall_timeout_ms,
     };
 
     let stop_flag = AtomicBool::new(false);
@@ -393,6 +396,7 @@ fi
             virtual_cpus: DEFAULT_VIRTUAL_CPUS,
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
             perturbations: PerturbationConfig::default(),
         };
         store.write_run_record(&run_dir, &rec).unwrap();

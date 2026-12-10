@@ -623,6 +623,7 @@ fn detect_java_mutable_static(line: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.starts_with("static {")
         || trimmed.starts_with("static{")
+        || matches!(trimmed.split_whitespace().next(), Some("import" | "package"))
         || contains_word(trimmed, "class")
         || contains_word(trimmed, "interface")
         || contains_word(trimmed, "enum")
@@ -1061,5 +1062,33 @@ def test_bad():
         assert!(!report.next_targets.is_empty());
         assert!(report.next_targets.contains(&"com.example.FlakyTest".to_string()));
         assert!(report.next_targets.contains(&"tests/test_py.py".to_string()));
+    }
+
+    #[test]
+    fn java_import_static_and_package_are_not_flagged_as_mutable_static_field() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src/test/java/com/example")).unwrap();
+        fs::write(
+            root.join("src/test/java/com/example/StaticImportTest.java"),
+            r#"package com.example;
+import static org.junit.jupiter.api.Assertions.*;
+import static java.lang.Math.max;
+
+public class StaticImportTest {
+    private static int badCounter = 0;
+}
+"#,
+        )
+        .unwrap();
+
+        let report = scan_directory(root).unwrap();
+        let mutable_statics: Vec<&ScanFinding> = report
+            .findings
+            .iter()
+            .filter(|f| f.kind == SmellKind::MutableStaticField)
+            .collect();
+        assert_eq!(mutable_statics.len(), 1, "findings: {mutable_statics:#?}");
+        assert!(mutable_statics[0].snippet.contains("badCounter"));
     }
 }

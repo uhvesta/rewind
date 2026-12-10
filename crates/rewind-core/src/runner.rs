@@ -1,5 +1,5 @@
 use crate::cache::{
-    compute_cache_key, is_clean_deterministic_pass, is_no_cache_env, CacheKeyInput,
+    compute_cache_key, is_no_cache_env, is_replayable_deterministic_pass, CacheKeyInput,
     CachedPassResult, ResultCache, CACHE_FORMAT_VERSION,
 };
 use crate::events::{
@@ -11,7 +11,7 @@ use crate::schedule::Schedule;
 use crate::schema::{
     CanonicalEvent, DivergenceInfo, EventKind, FailureInfo, PerturbationConfig, RunRecord,
     RunStatus, RuntimeKind, StrategyKind, WorkerConfig, WorkerResult, DEFAULT_LOCALE,
-    DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+    DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS, DEFAULT_WALL_TIMEOUT_MS,
 };
 use crate::store::RunStore;
 use anyhow::{Context, Result};
@@ -72,6 +72,139 @@ pub struct RunRequest {
     pub last_concurrent_step: Option<u64>,
     pub pass_fast: bool,
     pub no_cache: bool,
+    pub wall_timeout_ms: u64,
+}
+
+/// Parse a wall-clock timeout string as milliseconds (`"5000"`) or duration (`ns`/`us`/`ms`/`s`/`m`/`h`).
+/// Rejects empty, invalid, or zero values.
+pub fn parse_wall_timeout_ms_str(input: &str) -> Option<u64> {
+    let s = input.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    let split_idx = s
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(s.len());
+    let (num_str, unit) = s.split_at(split_idx);
+    if num_str.is_empty() {
+        return None;
+    }
+    let val: u64 = num_str.parse().ok()?;
+    if val == 0 {
+        return None;
+    }
+
+    match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "ms" => Some(val),
+        "ns" => Some((val / 1_000_000).max(1)),
+        "us" => Some((val / 1_000).max(1)),
+        "s" => Some(val.saturating_mul(1_000)),
+        "m" => Some(val.saturating_mul(60_000)),
+        "h" => Some(val.saturating_mul(3_600_000)),
+        _ => None,
+    }
+}
+
+/// Read `REWIND_WALL_TIMEOUT_MS` from the environment, falling back to `DEFAULT_WALL_TIMEOUT_MS`.
+pub fn wall_timeout_ms_from_env() -> u64 {
+    std::env::var("REWIND_WALL_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| parse_wall_timeout_ms_str(&v))
+        .unwrap_or(DEFAULT_WALL_TIMEOUT_MS)
+}
+
+/// Return `configured_ms` if `> 0`, otherwise read from `REWIND_WALL_TIMEOUT_MS` / default.
+pub fn effective_wall_timeout_ms(configured_ms: u64) -> u64 {
+    if configured_ms > 0 {
+        configured_ms
+    } else {
+        wall_timeout_ms_from_env()
+    }
+}
+
+/// Outcome of waiting for a child process with a wall-clock timeout.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WaitOutcome {
+    Exited(std::process::ExitStatus),
+    TimedOut,
+}
+
+/// RAII guard that keeps a child's piped stdin open and kills + reaps the child on drop or timeout.
+pub struct ChildKillGuard {
+    child: Option<std::process::Child>,
+    stdin: Option<std::process::ChildStdin>,
+}
+
+impl ChildKillGuard {
+    /// Wrap a spawned `Child`, taking ownership of its piped `stdin` while keeping it open.
+    pub fn from_child(mut child: std::process::Child) -> Self {
+        let stdin = child.stdin.take();
+        Self {
+            child: Some(child),
+            stdin,
+        }
+    }
+
+    pub(crate) fn has_child(&self) -> bool {
+        self.child.is_some()
+    }
+
+    pub fn stdin_mut(&mut self) -> Option<&mut std::process::ChildStdin> {
+        self.stdin.as_mut()
+    }
+
+    pub fn close_stdin(&mut self) {
+        drop(self.stdin.take());
+    }
+
+    pub fn kill_and_reap(&mut self) {
+        self.close_stdin();
+        if let Some(mut child) = self.child.take() {
+            match child.try_wait() {
+                Ok(Some(_)) => {}
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+    }
+
+    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self.child.as_mut() {
+            Some(child) => child.try_wait(),
+            None => Ok(None),
+        }
+    }
+
+    pub fn wait_with_timeout(&mut self, timeout: std::time::Duration) -> Result<WaitOutcome> {
+        if self.child.is_none() {
+            anyhow::bail!("child process handle is absent");
+        }
+        let deadline = Instant::now() + timeout;
+        let mut sleep_dur = std::time::Duration::from_micros(500);
+        let max_sleep = std::time::Duration::from_millis(20);
+        loop {
+            if let Some(status) = self.try_wait()? {
+                return Ok(WaitOutcome::Exited(status));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                self.kill_and_reap();
+                return Ok(WaitOutcome::TimedOut);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            std::thread::sleep(sleep_dur.min(remaining));
+            sleep_dur = (sleep_dur * 2).min(max_sleep);
+        }
+    }
+}
+
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
 }
 
 /// Detailed result of executing or cache-hitting a single run.
@@ -137,6 +270,14 @@ pub(crate) fn build_worker_env_map(
     env.insert(
         "REWIND_UNMANAGED_BLOCK_MS".to_string(),
         req.unmanaged_block_ms.to_string(),
+    );
+    env.insert(
+        "REWIND_PARENT_PID".to_string(),
+        std::process::id().to_string(),
+    );
+    env.insert(
+        "REWIND_WALL_TIMEOUT_MS".to_string(),
+        effective_wall_timeout_ms(req.wall_timeout_ms).to_string(),
     );
 
     if req.perturbations.scrub_env {
@@ -258,6 +399,7 @@ fn error_worker_result(exit_code: i32, kind: &str, message: String) -> WorkerRes
         last_concurrent_step: None,
         had_unmanaged: false,
         had_external_io: false,
+        replayable: Some(true),
     }
 }
 
@@ -349,6 +491,7 @@ pub(crate) fn check_result_cache(
         virtual_cpus,
         timezone,
         locale,
+        replayable: Some(true),
         perturbations: req.perturbations.clone(),
     };
     store.write_run_record(&abs_run_dir, &record)?;
@@ -452,6 +595,9 @@ pub(crate) fn prepare_run(store: &RunStore, req: &RunRequest) -> Result<Prepared
         detect_check_then_act: req.perturbations.detect_check_then_act,
         detect_fragile_asserts: req.perturbations.detect_fragile_asserts,
         shuffle_classpath: req.perturbations.shuffle_classpath,
+        step_cost_ns: req.perturbations.step_cost_ns,
+        sleep_jitter_pct: req.perturbations.sleep_jitter_pct,
+        fail_on_unmanaged: req.perturbations.fail_on_unmanaged,
         pass_fast: effective_pass_fast,
         first_concurrent_step: req.first_concurrent_step,
         last_concurrent_step: req.last_concurrent_step,
@@ -470,6 +616,29 @@ pub(crate) fn prepare_run(store: &RunStore, req: &RunRequest) -> Result<Prepared
         timezone,
         locale,
     })
+}
+
+fn is_assertion_or_timeout_failure(f: &FailureInfo) -> bool {
+    let kind_lower = f.kind.to_ascii_lowercase();
+    if matches!(
+        kind_lower.as_str(),
+        "timing_margin"
+            | "assertion"
+            | "assertion_error"
+            | "assertion_failed"
+            | "timeout"
+            | "virtual_timeout"
+    ) {
+        return true;
+    }
+    if kind_lower == "exception" {
+        return f.message.contains("AssertionError")
+            || f.message.contains("AssertionFailedError")
+            || f.message.contains("TimeoutError")
+            || f.message.contains("TimeoutException")
+            || f.message.to_ascii_lowercase().contains("timed out");
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -499,6 +668,8 @@ pub(crate) fn finalize_worker_run(
     let mut exit_code = worker_result.exit_code;
     let mut steps = worker_result.steps;
     let mut failure = worker_result.failure;
+    let is_wall_timeout = status == RunStatus::Timeout
+        && failure.as_ref().is_some_and(|f| f.kind == "wall_timeout");
 
     let events_path = abs_run_dir.join("events.jsonl");
     let (events, event_count, event_hash, events_parsed) = if events_path.is_file() {
@@ -508,18 +679,23 @@ pub(crate) fn finalize_worker_run(
                 (evs, count, hash, true)
             }
             Err(e) => {
-                status = RunStatus::Error;
-                exit_code = 1;
-                failure = Some(FailureInfo {
-                    kind: "nonzero_exit".to_string(),
-                    message: format!("canonical events validation failed: {e}"),
-                    step: None,
-                    thread: None,
-                    location: None,
-                    deadlock: None,
-                    divergence: None,
-                });
-                (Vec::new(), 0, compute_event_hash(b""), false)
+                if is_wall_timeout {
+                    steps = 0;
+                    (Vec::new(), 0, compute_event_hash(b""), false)
+                } else {
+                    status = RunStatus::Error;
+                    exit_code = 1;
+                    failure = Some(FailureInfo {
+                        kind: "nonzero_exit".to_string(),
+                        message: format!("canonical events validation failed: {e}"),
+                        step: None,
+                        thread: None,
+                        location: None,
+                        deadlock: None,
+                        divergence: None,
+                    });
+                    (Vec::new(), 0, compute_event_hash(b""), false)
+                }
             }
         }
     } else if let (true, RunStatus::Pass, None, Some(h), Some(cnt)) = (
@@ -533,6 +709,9 @@ pub(crate) fn finalize_worker_run(
         worker_result.event_count,
     ) {
         (Vec::new(), cnt, h.to_string(), false)
+    } else if is_wall_timeout {
+        steps = 0;
+        (Vec::new(), 0, compute_event_hash(b""), false)
     } else {
         status = RunStatus::Error;
         if exit_code == 0 {
@@ -575,7 +754,7 @@ pub(crate) fn finalize_worker_run(
             parent_run_id: _,
             parent_dir,
         } => {
-            if status != RunStatus::Error {
+            if !matches!(status, RunStatus::Error | RunStatus::Timeout) {
                 let parent_json = fs::read_to_string(parent_dir.join("run.json"))?;
                 let parent_record: RunRecord = serde_json::from_str(&parent_json)?;
                 if event_hash != parent_record.event_hash {
@@ -643,6 +822,34 @@ pub(crate) fn finalize_worker_run(
         }
     }
 
+    if req.perturbations.step_cost_ns.unwrap_or(0) > 0 && !is_wall_timeout {
+        if status == RunStatus::Timeout {
+            if let Some(ref mut f) = failure {
+                f.kind = "timing_margin".to_string();
+            } else {
+                failure = Some(FailureInfo {
+                    kind: "timing_margin".to_string(),
+                    message: "run timed out under step-cost virtual-time dilation".to_string(),
+                    step: None,
+                    thread: None,
+                    location: None,
+                    deadlock: None,
+                    divergence: None,
+                });
+            }
+        } else if status == RunStatus::Fail {
+            if let Some(ref mut f) = failure {
+                if is_assertion_or_timeout_failure(f) {
+                    f.kind = "timing_margin".to_string();
+                }
+            }
+        }
+    }
+
+    let non_replayable = worker_result.replayable == Some(false)
+        || worker_result.had_unmanaged
+        || events.iter().any(|ev| ev.kind == EventKind::Unmanaged);
+
     let (inferred_first, inferred_last) = if events_parsed {
         infer_concurrent_step_window(&events)
     } else {
@@ -687,6 +894,7 @@ pub(crate) fn finalize_worker_run(
         virtual_cpus,
         timezone,
         locale,
+        replayable: Some(!non_replayable),
         perturbations: req.perturbations.clone(),
     };
 
@@ -698,13 +906,14 @@ pub(crate) fn finalize_worker_run(
         } else {
             None
         };
-        if is_clean_deterministic_pass(
+        if is_replayable_deterministic_pass(
             record.status,
             record.failure.is_some(),
             &record.event_hash,
             events_opt,
             worker_result.had_unmanaged,
             worker_result.had_external_io,
+            record.replayable,
         ) {
             let entry = CachedPassResult {
                 format_version: CACHE_FORMAT_VERSION,
@@ -758,11 +967,13 @@ pub fn execute_single_run_detailed(
     let stdout_file = File::create(prepared.abs_run_dir.join("stdout.log"))?;
     let stderr_file = File::create(prepared.abs_run_dir.join("stderr.log"))?;
 
+    let wall_timeout_ms = effective_wall_timeout_ms(req.wall_timeout_ms);
     let started_at_utc = Utc::now().to_rfc3339();
     let timer = Instant::now();
 
     let mut cmd = Command::new(&worker_cmd.program);
     cmd.args(&worker_cmd.args)
+        .stdin(Stdio::piped())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
     apply_worker_env(&mut cmd, req, &worker_cmd, &config_path);
@@ -770,35 +981,75 @@ pub fn execute_single_run_detailed(
         cmd.current_dir(cwd);
     }
 
-    let child_exit = cmd.status();
+    let spawn_wait = match cmd.spawn() {
+        Ok(child) => {
+            let mut guard = ChildKillGuard::from_child(child);
+            Ok(guard.wait_with_timeout(std::time::Duration::from_millis(wall_timeout_ms))?)
+        }
+        Err(e) => Err(e),
+    };
     let duration_ms = timer.elapsed().as_millis() as u64;
 
     let result_path = prepared.abs_run_dir.join(".worker_result.json");
-    let worker_result: WorkerResult = match (child_exit, fs::read_to_string(&result_path)) {
-        (_, Ok(result_text)) => match serde_json::from_str(&result_text) {
-            Ok(parsed) => parsed,
-            Err(e) => error_worker_result(
+    let worker_result: WorkerResult = match spawn_wait {
+        Ok(WaitOutcome::TimedOut) => WorkerResult {
+            status: RunStatus::Timeout,
+            exit_code: 124,
+            steps: 0,
+            virtual_time_ns: 0,
+            event_count: None,
+            event_hash: None,
+            failure: Some(FailureInfo {
+                kind: "wall_timeout".to_string(),
+                message: format!("worker exceeded wall-clock timeout of {wall_timeout_ms}ms"),
+                step: None,
+                thread: None,
+                location: None,
+                deadlock: None,
+                divergence: None,
+            }),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            had_unmanaged: false,
+            had_external_io: false,
+            replayable: Some(true),
+        },
+        Ok(WaitOutcome::Exited(status)) => match fs::read_to_string(&result_path) {
+            Ok(result_text) => match serde_json::from_str(&result_text) {
+                Ok(parsed) => parsed,
+                Err(e) => error_worker_result(
+                    1,
+                    "nonzero_exit",
+                    format!("invalid .worker_result.json: {e}"),
+                ),
+            },
+            Err(_) => {
+                let raw_code = status.code().unwrap_or(1);
+                let code = if raw_code == 0 { 1 } else { raw_code };
+                let log_tail = read_worker_log_tail(&prepared.abs_run_dir);
+                let msg = if log_tail.is_empty() {
+                    format!("worker exited with status {raw_code} without .worker_result.json")
+                } else {
+                    format!("worker exited with status {raw_code}: {log_tail}")
+                };
+                error_worker_result(code, "nonzero_exit", msg)
+            }
+        },
+        Err(e) => match fs::read_to_string(&result_path) {
+            Ok(result_text) => match serde_json::from_str(&result_text) {
+                Ok(parsed) => parsed,
+                Err(parse_err) => error_worker_result(
+                    1,
+                    "nonzero_exit",
+                    format!("invalid .worker_result.json: {parse_err}"),
+                ),
+            },
+            Err(_) => error_worker_result(
                 1,
                 "nonzero_exit",
-                format!("invalid .worker_result.json: {e}"),
+                format!("failed to spawn worker '{}': {e}", worker_cmd.program),
             ),
         },
-        (Ok(status), Err(_)) => {
-            let raw_code = status.code().unwrap_or(1);
-            let code = if raw_code == 0 { 1 } else { raw_code };
-            let log_tail = read_worker_log_tail(&prepared.abs_run_dir);
-            let msg = if log_tail.is_empty() {
-                format!("worker exited with status {raw_code} without .worker_result.json")
-            } else {
-                format!("worker exited with status {raw_code}: {log_tail}")
-            };
-            error_worker_result(code, "nonzero_exit", msg)
-        }
-        (Err(e), Err(_)) => error_worker_result(
-            1,
-            "nonzero_exit",
-            format!("failed to spawn worker '{}': {e}", worker_cmd.program),
-        ),
     };
 
     let _ = fs::remove_file(&config_path);
@@ -1018,6 +1269,7 @@ fn create_warm_pool_if_available(
         server_cmd,
         WarmWorkerPoolConfig {
             max_workers,
+            wall_timeout_ms: effective_wall_timeout_ms(template_req.wall_timeout_ms),
             ..WarmWorkerPoolConfig::default()
         },
     )))
@@ -1418,6 +1670,7 @@ fi
             last_concurrent_step: None,
             pass_fast: false,
             no_cache: false,
+            wall_timeout_ms: DEFAULT_WALL_TIMEOUT_MS,
         }
     }
 
@@ -2443,5 +2696,458 @@ EOF
             );
             assert_eq!(cfg["passFast"], true);
         }
+    }
+
+    #[test]
+    fn parse_wall_timeout_ms_str_handles_units_and_rejects_zero_or_empty() {
+        assert_eq!(parse_wall_timeout_ms_str("5000"), Some(5000));
+        assert_eq!(parse_wall_timeout_ms_str("250ms"), Some(250));
+        assert_eq!(parse_wall_timeout_ms_str("500ns"), Some(1));
+        assert_eq!(parse_wall_timeout_ms_str("500us"), Some(1));
+        assert_eq!(parse_wall_timeout_ms_str("2500us"), Some(2));
+        assert_eq!(parse_wall_timeout_ms_str("2s"), Some(2000));
+        assert_eq!(parse_wall_timeout_ms_str("1m"), Some(60_000));
+        assert_eq!(parse_wall_timeout_ms_str("1h"), Some(3_600_000));
+        assert_eq!(parse_wall_timeout_ms_str("0"), None);
+        assert_eq!(parse_wall_timeout_ms_str("0ms"), None);
+        assert_eq!(parse_wall_timeout_ms_str(""), None);
+        assert_eq!(parse_wall_timeout_ms_str("  "), None);
+        assert_eq!(parse_wall_timeout_ms_str("abc"), None);
+        assert_eq!(parse_wall_timeout_ms_str("10d"), None);
+    }
+
+    #[test]
+    fn child_kill_guard_kills_and_reaps_on_drop_and_panic() {
+        let child = Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ChildKillGuard::from_child(child);
+            panic!("simulated panic while child is running");
+        }));
+        assert!(panicked.is_err());
+
+        // `kill -0` returns non-zero only after the process is both dead and reaped.
+        let probe = Command::new("/bin/sh")
+            .args(["-c", &format!("kill -0 {pid} 2>/dev/null")])
+            .status()
+            .unwrap();
+        assert!(
+            !probe.success(),
+            "expected child PID {pid} to be killed and reaped on panic unwind"
+        );
+    }
+
+    #[test]
+    fn worker_receives_parent_pid_wall_timeout_and_open_piped_stdin() {
+        // 1. Direct ChildKillGuard test: piped stdin stays open until close_stdin() triggers EOF.
+        {
+            let child = Command::new("/bin/sh")
+                .args(["-c", "cat >/dev/null"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut guard = ChildKillGuard::from_child(child);
+            assert!(guard.stdin_mut().is_some());
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert!(
+                guard.try_wait().unwrap().is_none(),
+                "expected `cat` to stay blocked while piped stdin is open"
+            );
+            guard.close_stdin();
+            let outcome = guard
+                .wait_with_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            match outcome {
+                WaitOutcome::Exited(status) => assert!(status.success()),
+                WaitOutcome::TimedOut => panic!("expected `cat` to exit promptly after close_stdin"),
+            }
+        }
+
+        // 2. execute_single_run_detailed delivers REWIND_PARENT_PID, REWIND_WALL_TIMEOUT_MS, and open piped stdin.
+        struct StdinAndEnvInspectAdapter;
+        impl WorkerAdapter for StdinAndEnvInspectAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/captured_watchdog_env.txt" <<EOF
+PARENT_PID=${REWIND_PARENT_PID:-__UNSET__}
+WALL_TIMEOUT_MS=${REWIND_WALL_TIMEOUT_MS:-__UNSET__}
+EOF
+if python3 -c "import select, sys; r, _, _ = select.select([sys.stdin], [], [], 0.05); sys.exit(0 if not r else 1)" 2>/dev/null; then
+  echo "STDIN_OPEN=yes" >> "$run_dir/captured_watchdog_env.txt"
+else
+  # Fallback check when python3 is absent: verify fd 0 is a FIFO/pipe via test -p /dev/fd/0
+  if [ -p /dev/fd/0 ]; then
+    echo "STDIN_OPEN=yes" >> "$run_dir/captured_watchdog_env.txt"
+  else
+    echo "STDIN_OPEN=no" >> "$run_dir/captured_watchdog_env.txt"
+  fi
+fi
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}
+EOF
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let mut req = test_req(RunMode::Check, 0);
+        req.wall_timeout_ms = 4321;
+        req.no_cache = true;
+        let rec = execute_single_run(&store, &StdinAndEnvInspectAdapter, &req).unwrap();
+        assert_eq!(rec.status, RunStatus::Pass);
+
+        let (_, run_dir) = store.resolve_run(&rec.run_id).unwrap();
+        let captured = fs::read_to_string(run_dir.join("captured_watchdog_env.txt")).unwrap();
+        assert!(
+            captured.contains(&format!("PARENT_PID={}", std::process::id())),
+            "captured:\n{captured}"
+        );
+        assert!(
+            captured.contains("WALL_TIMEOUT_MS=4321"),
+            "captured:\n{captured}"
+        );
+        assert!(captured.contains("STDIN_OPEN=yes"), "captured:\n{captured}");
+    }
+
+    #[test]
+    fn wall_timeout_kills_hung_worker_and_reports_timeout() {
+        struct HungWorkerAdapter {
+            write_partial_events: bool,
+        }
+        impl WorkerAdapter for HungWorkerAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let partial = if self.write_partial_events { "1" } else { "0" };
+                let script = format!(
+                    r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+if [ "{partial}" = "1" ]; then
+  printf '{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"partial"}}' > "$run_dir/events.jsonl"
+fi
+sleep 30
+"#
+                );
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        for write_partial_events in [false, true] {
+            let dir = tempdir().unwrap();
+            let store = RunStore::new(dir.path().join("runs"));
+            let mut req = test_req(RunMode::Check, 0);
+            req.wall_timeout_ms = 150;
+            req.no_cache = true;
+            req.perturbations.step_cost_ns = Some(1_000_000);
+
+            let start = Instant::now();
+            let rec = execute_single_run(
+                &store,
+                &HungWorkerAdapter {
+                    write_partial_events,
+                },
+                &req,
+            )
+            .unwrap();
+            let elapsed = start.elapsed();
+
+            assert!(
+                elapsed < std::time::Duration::from_secs(5),
+                "wall timeout took too long: {elapsed:?}"
+            );
+            assert_eq!(rec.status, RunStatus::Timeout);
+            assert_eq!(rec.exit_code, 124);
+            assert_eq!(
+                rec.failure.as_ref().map(|f| f.kind.as_str()),
+                Some("wall_timeout")
+            );
+        }
+    }
+
+    #[test]
+    fn replayable_false_from_unmanaged_event_or_worker_result_is_excluded_from_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _env_guard = ENV_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_no_cache = std::env::var_os("REWIND_NO_CACHE");
+        std::env::remove_var("REWIND_NO_CACHE");
+        struct EnvReset(Option<std::ffi::OsString>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("REWIND_NO_CACHE", v),
+                    None => std::env::remove_var("REWIND_NO_CACHE"),
+                }
+            }
+        }
+        let _reset = EnvReset(prev_no_cache);
+
+        struct NonReplayableAdapter {
+            calls: AtomicUsize,
+            mode: &'static str,
+        }
+        impl WorkerAdapter for NonReplayableAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let script = match self.mode {
+                    "worker_replayable_false" => r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"replayable":false,"failure":null}
+EOF
+"#,
+                    "had_unmanaged" => r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"hadUnmanaged":true,"failure":null}
+EOF
+"#,
+                    "unmanaged_event" => r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+{"step":1,"t":0,"tid":"T0","kind":"UNMANAGED","op":"thread","loc":"","res":"","detail":"raw"}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}
+EOF
+"#,
+                    _ => unreachable!(),
+                };
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        for (mode, seed) in [
+            ("worker_replayable_false", 1),
+            ("had_unmanaged", 2),
+            ("unmanaged_event", 3),
+        ] {
+            let dir = tempdir().unwrap();
+            let store = RunStore::new(dir.path().join("runs"));
+            let adapter = NonReplayableAdapter {
+                calls: AtomicUsize::new(0),
+                mode,
+            };
+            let req = test_req(RunMode::Check, seed);
+            let out1 = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+            assert!(!out1.cache_hit);
+            assert_eq!(out1.record.replayable, Some(false), "mode={mode}");
+            assert!(!out1.record.is_replayable(), "mode={mode}");
+
+            let out2 = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+            assert!(!out2.cache_hit, "mode={mode} must not populate ResultCache");
+            assert_eq!(adapter.calls.load(Ordering::Relaxed), 2);
+        }
+    }
+
+    #[test]
+    fn step_cost_ns_recognizes_timing_margin_failure_kind() {
+        struct FixedFailureAdapter {
+            status: &'static str,
+            kind: &'static str,
+            message: &'static str,
+            omit_failure: bool,
+        }
+        impl WorkerAdapter for FixedFailureAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let failure_json = if self.omit_failure {
+                    "null".to_string()
+                } else {
+                    format!(
+                        r#"{{"kind":"{}","message":"{}","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}"#,
+                        self.kind, self.message
+                    )
+                };
+                let script = format!(
+                    r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"{}","exitCode":1,"steps":1,"virtualTimeNs":1000,"failure":{}}}
+EOF
+"#,
+                    self.status, failure_json
+                );
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        let mut with_cost = test_req(RunMode::Check, 1);
+        with_cost.no_cache = true;
+        with_cost.perturbations.step_cost_ns = Some(1_000_000);
+
+        // assertion under step_cost_ns -> timing_margin
+        let assertion_rec = execute_single_run(
+            &store,
+            &FixedFailureAdapter {
+                status: "fail",
+                kind: "assertion",
+                message: "expected 1 got 2",
+                omit_failure: false,
+            },
+            &with_cost,
+        )
+        .unwrap();
+        assert_eq!(
+            assertion_rec.failure.as_ref().map(|f| f.kind.as_str()),
+            Some("timing_margin")
+        );
+
+        // virtual timeout under step_cost_ns -> timing_margin
+        let timeout_rec = execute_single_run(
+            &store,
+            &FixedFailureAdapter {
+                status: "timeout",
+                kind: "timeout",
+                message: "virtual timeout",
+                omit_failure: false,
+            },
+            &with_cost,
+        )
+        .unwrap();
+        assert_eq!(
+            timeout_rec.failure.as_ref().map(|f| f.kind.as_str()),
+            Some("timing_margin")
+        );
+
+        // virtual timeout with failure: null under step_cost_ns -> synthesized timing_margin
+        let timeout_null_rec = execute_single_run(
+            &store,
+            &FixedFailureAdapter {
+                status: "timeout",
+                kind: "",
+                message: "",
+                omit_failure: true,
+            },
+            &with_cost,
+        )
+        .unwrap();
+        assert_eq!(
+            timeout_null_rec.failure.as_ref().map(|f| f.kind.as_str()),
+            Some("timing_margin")
+        );
+
+        // exception mentioning TimeoutException under step_cost_ns -> timing_margin
+        let exc_rec = execute_single_run(
+            &store,
+            &FixedFailureAdapter {
+                status: "fail",
+                kind: "exception",
+                message: "java.util.concurrent.TimeoutException: timed out",
+                omit_failure: false,
+            },
+            &with_cost,
+        )
+        .unwrap();
+        assert_eq!(
+            exc_rec.failure.as_ref().map(|f| f.kind.as_str()),
+            Some("timing_margin")
+        );
+
+        // deadlock under step_cost_ns -> NOT timing_margin
+        let deadlock_rec = execute_single_run(
+            &store,
+            &FixedFailureAdapter {
+                status: "deadlock",
+                kind: "deadlock",
+                message: "lock cycle",
+                omit_failure: false,
+            },
+            &with_cost,
+        )
+        .unwrap();
+        assert_eq!(
+            deadlock_rec.failure.as_ref().map(|f| f.kind.as_str()),
+            Some("deadlock")
+        );
+
+        // assertion when step_cost_ns is None -> stays assertion
+        let mut without_cost = test_req(RunMode::Check, 2);
+        without_cost.no_cache = true;
+        let plain_rec = execute_single_run(
+            &store,
+            &FixedFailureAdapter {
+                status: "fail",
+                kind: "assertion",
+                message: "expected 1 got 2",
+                omit_failure: false,
+            },
+            &without_cost,
+        )
+        .unwrap();
+        assert_eq!(
+            plain_rec.failure.as_ref().map(|f| f.kind.as_str()),
+            Some("assertion")
+        );
     }
 }

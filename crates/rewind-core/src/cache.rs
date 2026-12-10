@@ -188,6 +188,29 @@ pub fn is_clean_deterministic_pass(
     true
 }
 
+/// Returns `true` ONLY when the run is a clean deterministic pass AND `replayable != Some(false)`.
+pub fn is_replayable_deterministic_pass(
+    status: RunStatus,
+    has_failure: bool,
+    event_hash: &str,
+    events: Option<&[CanonicalEvent]>,
+    had_unmanaged_flag: bool,
+    had_external_io_flag: bool,
+    replayable: Option<bool>,
+) -> bool {
+    if replayable == Some(false) {
+        return false;
+    }
+    is_clean_deterministic_pass(
+        status,
+        has_failure,
+        event_hash,
+        events,
+        had_unmanaged_flag,
+        had_external_io_flag,
+    )
+}
+
 /// Content-addressed on-disk cache of clean deterministic pass results.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResultCache {
@@ -681,6 +704,38 @@ mod tests {
             Some(&with_external_io),
             false,
             false,
+        ));
+    }
+
+    #[test]
+    fn is_replayable_deterministic_pass_respects_replayable_flag() {
+        let clean_events = vec![make_event(EventKind::RunStart), make_event(EventKind::Step)];
+        assert!(is_replayable_deterministic_pass(
+            RunStatus::Pass,
+            false,
+            "sha256:1234",
+            Some(&clean_events),
+            false,
+            false,
+            None,
+        ));
+        assert!(is_replayable_deterministic_pass(
+            RunStatus::Pass,
+            false,
+            "sha256:1234",
+            Some(&clean_events),
+            false,
+            false,
+            Some(true),
+        ));
+        assert!(!is_replayable_deterministic_pass(
+            RunStatus::Pass,
+            false,
+            "sha256:1234",
+            Some(&clean_events),
+            false,
+            false,
+            Some(false),
         ));
     }
 }

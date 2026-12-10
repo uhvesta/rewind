@@ -95,7 +95,9 @@ impl PythonWorker {
     }
 
     fn is_fork_server_enabled(&self) -> bool {
-        if parse_env_bool("REWIND_FORK_SERVER") == Some(false) {
+        if parse_env_bool("REWIND_FORK_SERVER") == Some(false)
+            || parse_env_bool("REWIND_WARM_WORKER") == Some(false)
+        {
             return false;
         }
         if parse_env_bool("REWIND_FORK_SERVER") == Some(true)
@@ -131,7 +133,7 @@ impl WorkerAdapter for PythonWorker {
 mod tests {
     use super::*;
     use rewind_core::runner::RunMode;
-    use rewind_core::schema::{PerturbationConfig, RuntimeKind, StrategyKind};
+    use rewind_core::schema::{PerturbationConfig, RuntimeKind, StrategyKind, DEFAULT_WALL_TIMEOUT_MS};
     use std::fs;
     use std::sync::Mutex;
 
@@ -221,6 +223,7 @@ mod tests {
             last_concurrent_step: None,
             pass_fast: false,
             no_cache: false,
+            wall_timeout_ms: DEFAULT_WALL_TIMEOUT_MS,
         }
     }
 
@@ -309,6 +312,17 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "REWIND_FORK_SERVER=0 must disable fork server"
+        );
+
+        // Explicit opt-out via REWIND_WARM_WORKER=0 overrides fork_server.py auto-detection.
+        env::remove_var("REWIND_FORK_SERVER");
+        env::set_var("REWIND_WARM_WORKER", "0");
+        assert!(
+            worker_with_server
+                .build_server_command(&req)
+                .unwrap()
+                .is_none(),
+            "REWIND_WARM_WORKER=0 must disable fork server even when fork_server.py exists"
         );
     }
 }

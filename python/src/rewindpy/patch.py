@@ -49,6 +49,8 @@ _IN_MANIFEST_HOOK: set[int] = set()
 _IN_ENV_HOOK: set[int] = set()
 _IN_ENTROPY_HOOK: set[int] = set()
 _IN_COLLECTION_HOOK: set[int] = set()
+_IN_ASYNCIO_SLEEP_HOOK: set[int] = set()
+_ZERO_DELAY_TIMER_REFS: dict[int, weakref.ref[Any]] = {}
 _SENTINEL = object()
 _FS_INTERNAL_SKIP_PREFIXES = (
     "importlib",
@@ -977,10 +979,14 @@ def _make_delegating_meta(orig_type: type[Any]) -> type[type]:
 
     class _DelegatingMeta(type):
         def __instancecheck__(cls, instance: Any) -> bool:
-            return isinstance(instance, orig_type)
+            if cls.__module__ == __name__ and cls.__name__.startswith("_Rewind"):
+                return isinstance(instance, orig_type)
+            return super().__instancecheck__(instance)
 
         def __subclasscheck__(cls, subclass: type[Any]) -> bool:
-            return issubclass(subclass, orig_type)
+            if cls.__module__ == __name__ and cls.__name__.startswith("_Rewind"):
+                return issubclass(subclass, orig_type)
+            return super().__subclasscheck__(subclass)
 
     _DelegatingMeta.__name__ = f"_Rewind{orig_type.__name__.capitalize()}Meta"
     return _DelegatingMeta
@@ -2819,19 +2825,6 @@ class _RewindList(
         return _orig.orig_builtins_list.__new__(cls, *args, **kwargs)
 
 
-class _RewindTuple(
-    _orig.orig_builtins_tuple, metaclass=_make_delegating_meta(_orig.orig_builtins_tuple)  # type: ignore[misc]
-):
-    """Wrapper for builtins.tuple that shuffles raw set/frozenset inputs when enabled."""
-
-    def __new__(cls, *args: Any, **kwargs: Any) -> Any:
-        if cls is _RewindTuple:
-            if len(args) == 1 and not kwargs:
-                return _orig.orig_builtins_tuple(_maybe_shuffle_raw_set(args[0], start_depth=3))
-            return _orig.orig_builtins_tuple(*args, **kwargs)
-        return _orig.orig_builtins_tuple.__new__(cls, *args, **kwargs)
-
-
 class _RewindEnumerate(
     _orig.orig_builtins_enumerate,  # type: ignore[misc]
     metaclass=_make_delegating_meta(_orig.orig_builtins_enumerate),
@@ -3566,6 +3559,97 @@ def _patched_asyncio_cancel_all_tasks(loop: Any) -> Any:
     return _orig.orig_asyncio_cancel_all_tasks(loop)
 
 
+def _mark_zero_delay_timer(timer: Any) -> None:
+    """Record a TimerHandle created with zero/non-positive delay."""
+    try:
+        timer._rewind_zero_delay = True
+    except AttributeError:
+        tid = id(timer)
+        _ZERO_DELAY_TIMER_REFS[tid] = weakref.ref(
+            timer, lambda _ref, _tid=tid: _ZERO_DELAY_TIMER_REFS.pop(_tid, None)
+        )
+
+
+def _is_zero_delay_timer(timer: Any) -> bool:
+    """Return True if timer was marked as zero-delay."""
+    if getattr(timer, "_rewind_zero_delay", False):
+        return True
+    ref = _ZERO_DELAY_TIMER_REFS.get(id(timer))
+    return ref is not None and ref() is timer
+
+
+class _HookedCoroutineAwaitable:
+    """Awaitable wrapper keeping _IN_ASYNCIO_SLEEP_HOOK active only during coroutine steps."""
+
+    def __init__(self, coro: Any, ident: int) -> None:
+        self._coro = coro
+        self._ident = ident
+
+    def __await__(self) -> Iterator[Any]:
+        coro = self._coro
+        ident = self._ident
+        pending_exc: BaseException | None = None
+        send_val: Any = None
+        while True:
+            _IN_ASYNCIO_SLEEP_HOOK.add(ident)
+            try:
+                if pending_exc is not None:
+                    exc = pending_exc
+                    pending_exc = None
+                    yielded = coro.throw(exc)
+                else:
+                    yielded = coro.send(send_val)
+            except StopIteration as stop:
+                return stop.value
+            finally:
+                _IN_ASYNCIO_SLEEP_HOOK.discard(ident)
+            try:
+                send_val = yield yielded
+            except BaseException as exc:
+                pending_exc = exc
+
+
+async def _patched_asyncio_sleep(delay: float, result: Any = None) -> Any:
+    sched = get_active_scheduler()
+    if sched is None or sched._should_bypass_sync() or delay is None or delay <= 0:
+        return await _orig.orig_asyncio_sleep(delay, result)
+    loc = _external_caller_loc(sched)
+    eff_delay = sched.prepare_asyncio_sleep(delay, op="asyncio.sleep", loc=loc)
+    if eff_delay <= 0:
+        return await _orig.orig_asyncio_sleep(0, result)
+    ident = _orig.orig_get_ident()
+    return await _HookedCoroutineAwaitable(
+        _orig.orig_asyncio_sleep(eff_delay, result), ident
+    )
+
+
+def _patched_BaseEventLoop_call_later(
+    self: Any,
+    delay: float,
+    callback: Any,
+    *args: Any,
+    context: Any = None,
+) -> Any:
+    ident = _orig.orig_get_ident()
+    sched = get_active_scheduler()
+    is_zero_delay = delay is not None and delay <= 0
+    if (
+        sched is not None
+        and not sched._should_bypass_sync()
+        and ident not in _IN_ASYNCIO_SLEEP_HOOK
+        and delay is not None
+        and delay > 0
+    ):
+        loc = _external_caller_loc(sched)
+        delay = sched.prepare_asyncio_sleep(delay, op="asyncio.call_later", loc=loc)
+        if delay <= 0:
+            is_zero_delay = True
+    timer = _orig.orig_BaseEventLoop_call_later(self, delay, callback, *args, context=context)
+    if is_zero_delay:
+        _mark_zero_delay_timer(timer)
+    return timer
+
+
 async def _patched_asyncio_wait_for(fut: Any, timeout: float | None) -> Any:
     sched = get_active_scheduler()
     if (
@@ -3646,6 +3730,9 @@ def _patched_BaseEventLoop_run_once(self: Any) -> None:
     min_frac = getattr(asyncio.base_events, "_MIN_CANCELLED_TIMER_HANDLES_FRACTION", 0.5)
     max_sel_timeout = getattr(asyncio.base_events, "MAXIMUM_SELECT_TIMEOUT", 86400)
 
+    if getattr(sched, "step_cost_ns", 0) > 0 and self._ready:
+        sched.advance_step_cost_for_asyncio(had_ready=True)
+
     sched_count = len(self._scheduled)
     if sched_count > min_sched and self._timer_cancelled_count / sched_count > min_frac:
         new_scheduled = []
@@ -3677,14 +3764,40 @@ def _patched_BaseEventLoop_run_once(self: Any) -> None:
     self._process_events(event_list)
     event_list = None
 
+    had_ready_before_timers = bool(self._ready)
     end_time = self.time() + self._clock_resolution
-    while self._scheduled:
-        handle = self._scheduled[0]
-        if handle._when >= end_time:
-            break
-        handle = heapq.heappop(self._scheduled)
-        handle._scheduled = False
-        self._ready.append(handle)
+    if self._scheduled and self._scheduled[0]._when < end_time:
+        earliest_when = self._scheduled[0]._when
+        window_limit = min(earliest_when + 0.002, sched.timeout_virtual_ns / 1_000_000_000.0)
+        fired_handles: list[Any] = []
+        while self._scheduled and self._scheduled[0]._when < end_time:
+            handle = heapq.heappop(self._scheduled)
+            handle._scheduled = False
+            if not handle._cancelled:
+                fired_handles.append(handle)
+        if fired_handles and not any(_is_zero_delay_timer(h) for h in fired_handles):
+            while (
+                self._scheduled
+                and self._scheduled[0]._when <= window_limit
+                and not _is_zero_delay_timer(self._scheduled[0])
+            ):
+                handle = heapq.heappop(self._scheduled)
+                handle._scheduled = False
+                if not handle._cancelled:
+                    fired_handles.append(handle)
+        if fired_handles:
+            max_when = max(h._when for h in fired_handles)
+            cur_time = self.time()
+            if max_when > cur_time:
+                delta_ns = max(1, math.ceil((max_when - cur_time) * 1_000_000_000))
+                sched.advance_virtual_time_ns(delta_ns)
+            if had_ready_before_timers and getattr(sched, "step_cost_ns", 0) > 0:
+                sched.note_timing_margin_asyncio("asyncio.timer")
+            if len(fired_handles) > 1:
+                fired_handles = sched.permute_asyncio_timers(
+                    fired_handles, loc=_external_caller_loc(sched)
+                )
+            self._ready.extend(fired_handles)
 
     ready_count = len(self._ready)
     if ready_count > 1:
@@ -3853,7 +3966,6 @@ def install_patches(
     builtins.frozenset = _RewindFrozenSet  # type: ignore[misc]
     builtins.iter = _patched_builtins_iter  # type: ignore[assignment]
     builtins.list = _RewindList  # type: ignore[misc]
-    builtins.tuple = _RewindTuple  # type: ignore[misc]
     builtins.enumerate = _RewindEnumerate  # type: ignore[misc]
     os.getenv = _patched_os_getenv  # type: ignore[assignment]
     _orig.orig_environ_cls.__getitem__ = _patched_environ_getitem  # type: ignore[method-assign]
@@ -3874,9 +3986,12 @@ def install_patches(
     asyncio.BaseEventLoop.run_until_complete = _patched_BaseEventLoop_run_until_complete  # type: ignore[method-assign]
     asyncio.BaseEventLoop.close = _patched_BaseEventLoop_close  # type: ignore[method-assign]
     asyncio.BaseEventLoop.create_task = _patched_BaseEventLoop_create_task  # type: ignore[method-assign]
+    asyncio.BaseEventLoop.call_later = _patched_BaseEventLoop_call_later  # type: ignore[method-assign]
     asyncio.BaseEventLoop.shutdown_asyncgens = _patched_BaseEventLoop_shutdown_asyncgens  # type: ignore[method-assign]
     if _orig.orig_asyncio_cancel_all_tasks is not None:
         asyncio.runners._cancel_all_tasks = _patched_asyncio_cancel_all_tasks  # type: ignore[attr-defined]
+    asyncio.sleep = _patched_asyncio_sleep  # type: ignore[assignment]
+    asyncio.tasks.sleep = _patched_asyncio_sleep  # type: ignore[assignment]
     asyncio.wait_for = _patched_asyncio_wait_for  # type: ignore[assignment]
     asyncio.tasks.wait_for = _patched_asyncio_wait_for  # type: ignore[assignment]
     asyncio.locks.Lock._wake_up_first = _patched_asyncio_Lock_wake_up_first  # type: ignore[method-assign]
@@ -3997,7 +4112,6 @@ def uninstall_patches() -> None:
     builtins.frozenset = _orig.orig_builtins_frozenset  # type: ignore[misc]
     builtins.iter = _orig.orig_builtins_iter  # type: ignore[assignment]
     builtins.list = _orig.orig_builtins_list  # type: ignore[misc]
-    builtins.tuple = _orig.orig_builtins_tuple  # type: ignore[misc]
     builtins.enumerate = _orig.orig_builtins_enumerate  # type: ignore[misc]
     os.getenv = _orig.orig_os_getenv  # type: ignore[assignment]
     _orig.orig_environ_cls.__getitem__ = _orig.orig_environ_getitem  # type: ignore[method-assign]
@@ -4018,9 +4132,12 @@ def uninstall_patches() -> None:
     asyncio.BaseEventLoop.run_until_complete = _orig.orig_BaseEventLoop_run_until_complete  # type: ignore[method-assign]
     asyncio.BaseEventLoop.close = _orig.orig_BaseEventLoop_close  # type: ignore[method-assign]
     asyncio.BaseEventLoop.create_task = _orig.orig_BaseEventLoop_create_task  # type: ignore[method-assign]
+    asyncio.BaseEventLoop.call_later = _orig.orig_BaseEventLoop_call_later  # type: ignore[method-assign]
     asyncio.BaseEventLoop.shutdown_asyncgens = _orig.orig_BaseEventLoop_shutdown_asyncgens  # type: ignore[method-assign]
     if _orig.orig_asyncio_cancel_all_tasks is not None:
         asyncio.runners._cancel_all_tasks = _orig.orig_asyncio_cancel_all_tasks  # type: ignore[attr-defined]
+    asyncio.sleep = _orig.orig_asyncio_sleep  # type: ignore[assignment]
+    asyncio.tasks.sleep = _orig.orig_asyncio_tasks_sleep  # type: ignore[assignment]
     asyncio.wait_for = _orig.orig_asyncio_wait_for  # type: ignore[assignment]
     asyncio.tasks.wait_for = _orig.orig_asyncio_tasks_wait_for  # type: ignore[assignment]
     asyncio.locks.Lock._wake_up_first = _orig.orig_asyncio_Lock_wake_up_first  # type: ignore[method-assign]

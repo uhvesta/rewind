@@ -17,6 +17,7 @@ SCHEDULE_HEADER_FMT = "<4sHHQ"
 SCHEDULE_HEADER_SIZE = struct.calcsize(SCHEDULE_HEADER_FMT)
 
 VALID_STRATEGIES = ("pct", "pct-sync", "wakeup", "random", "conflict", "starve", "exhaustive", "guided")
+VALID_PREEMPT_ON = ("shared-op", "line", "instruction")
 
 DECISION_YIELD = 0
 DECISION_CLOCK_JUMP = 1
@@ -254,7 +255,7 @@ class WorkerConfig:
     parent_events_path: Path | None
     target: str
     target_kind: str  # "auto" | "pytest" | "script"
-    preempt_on: str  # "line" | "instruction"
+    preempt_on: str  # "shared-op" | "line" | "instruction"
     debug: bool
     unmanaged_block_ms: int
     project_root: Path | None = None
@@ -294,6 +295,23 @@ class WorkerConfig:
     first_concurrent_step: int | None = None
     last_concurrent_step: int | None = None
     record_manifest: bool = True
+    step_cost_ns: int | None = None
+    sleep_jitter_pct: int | None = None
+    fail_on_unmanaged: bool = False
+
+
+def normalize_preempt_on(raw: Any) -> str:
+    """Normalize and validate the preemption granularity setting."""
+    preempt_on = str(raw).strip().lower() if raw is not None else "shared-op"
+    if not preempt_on:
+        preempt_on = "shared-op"
+    if preempt_on == "shared_op":
+        preempt_on = "shared-op"
+    if preempt_on not in VALID_PREEMPT_ON:
+        raise ValueError(
+            f"Unsupported preemptOn {preempt_on!r}; expected one of {', '.join(VALID_PREEMPT_ON)}"
+        )
+    return preempt_on
 
 
 def _parse_optional_nonneg_int(raw: dict[str, Any], key: str) -> int | None:
@@ -392,6 +410,10 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
     last_concurrent_step = _parse_optional_nonneg_int(raw, "lastConcurrentStep")
     raw_record_manifest = raw.get("recordManifest")
     record_manifest = True if raw_record_manifest is None else bool(raw_record_manifest)
+    preempt_on = normalize_preempt_on(raw.get("preemptOn"))
+    step_cost_ns = _parse_optional_nonneg_int(raw, "stepCostNs")
+    sleep_jitter_pct = _parse_optional_nonneg_int(raw, "sleepJitterPct")
+    fail_on_unmanaged = bool(raw.get("failOnUnmanaged", False))
 
     return WorkerConfig(
         run_id=str(raw["runId"]),
@@ -407,7 +429,7 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
         parent_events_path=Path(parent_ev) if parent_ev else None,
         target=str(raw["target"]),
         target_kind=str(raw.get("targetKind", "auto")),
-        preempt_on=str(raw.get("preemptOn", "line")),
+        preempt_on=preempt_on,
         debug=bool(raw.get("debug", False)),
         unmanaged_block_ms=int(raw.get("unmanagedBlockMs", default_unmanaged)),
         project_root=Path(proj_root) if proj_root else None,
@@ -447,6 +469,9 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
         first_concurrent_step=first_concurrent_step,
         last_concurrent_step=last_concurrent_step,
         record_manifest=record_manifest,
+        step_cost_ns=step_cost_ns,
+        sleep_jitter_pct=sleep_jitter_pct,
+        fail_on_unmanaged=fail_on_unmanaged,
     )
 
 
@@ -497,9 +522,11 @@ class FailureInfo:
     location: LocationInfo | None = None
     deadlock: DeadlockInfo | None = None
     divergence: DivergenceInfo | None = None
+    detail: str | None = None
+    metadata: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "kind": self.kind,
             "message": self.message,
             "step": self.step,
@@ -508,6 +535,11 @@ class FailureInfo:
             "deadlock": self.deadlock.to_dict() if self.deadlock is not None else None,
             "divergence": self.divergence.to_dict() if self.divergence is not None else None,
         }
+        if self.detail is not None:
+            out["detail"] = self.detail
+        if self.metadata is not None:
+            out["metadata"] = dict(self.metadata)
+        return out
 
 
 @dataclass(slots=True)
@@ -521,6 +553,8 @@ class WorkerResult:
     failure: FailureInfo | None = None
     first_concurrent_step: int | None = None
     last_concurrent_step: int | None = None
+    had_unmanaged: bool = False
+    replayable: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -533,6 +567,8 @@ class WorkerResult:
             "failure": self.failure.to_dict() if self.failure is not None else None,
             "firstConcurrentStep": self.first_concurrent_step,
             "lastConcurrentStep": self.last_concurrent_step,
+            "hadUnmanaged": self.had_unmanaged,
+            "replayable": self.replayable,
         }
 
 
