@@ -184,31 +184,29 @@ def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Calla
     return run_script, include_paths
 
 
-def main(argv: list[str] | None = None) -> int:
-    config_path = os.environ.get("REWIND_CONFIG")
-    if not config_path and argv:
-        config_path = argv[0]
-    if not config_path:
-        sys.stderr.write("rewindpy.worker: REWIND_CONFIG environment variable is required\n")
-        return 1
+def _make_error_result(cfg: WorkerConfig, message: str, *, write_result: bool) -> WorkerResult:
+    """Build an error WorkerResult and optionally write .worker_result.json."""
+    res = WorkerResult(
+        status="error",
+        exit_code=1,
+        steps=0,
+        virtual_time_ns=0,
+        event_count=0,
+        event_hash="sha256:" + "0" * 64,
+        failure=FailureInfo(kind="exception", message=message),
+    )
+    if write_result:
+        write_worker_result(cfg.run_dir / ".worker_result.json", res)
+    return res
 
-    cfg = read_worker_config(config_path)
 
+def execute_worker_config(cfg: WorkerConfig, *, write_result: bool = True) -> WorkerResult:
+    """Execute a WorkerConfig under RewindSession and return its WorkerResult."""
     try:
         ensure_supported_python()
     except RewindUnsupportedPythonError as exc:
         sys.stderr.write(f"rewindpy.worker: {exc}\n")
-        res = WorkerResult(
-            status="error",
-            exit_code=1,
-            steps=0,
-            virtual_time_ns=0,
-            event_count=0,
-            event_hash="sha256:" + "0" * 64,
-            failure=FailureInfo(kind="exception", message=str(exc)),
-        )
-        write_worker_result(cfg.run_dir / ".worker_result.json", res)
-        return 1
+        return _make_error_result(cfg, str(exc), write_result=write_result)
 
     # Install patches BEFORE importing any test/target code
     install_patches(
@@ -226,17 +224,7 @@ def main(argv: list[str] | None = None) -> int:
         target_fn, include_paths = _build_target_callable(cfg, project_root)
     except Exception as exc:
         sys.stderr.write(f"rewindpy.worker: failed to load target {cfg.target!r}: {exc}\n")
-        res = WorkerResult(
-            status="error",
-            exit_code=1,
-            steps=0,
-            virtual_time_ns=0,
-            event_count=0,
-            event_hash="sha256:" + "0" * 64,
-            failure=FailureInfo(kind="exception", message=f"Target load error: {exc}"),
-        )
-        write_worker_result(cfg.run_dir / ".worker_result.json", res)
-        return 1
+        return _make_error_result(cfg, f"Target load error: {exc}", write_result=write_result)
 
     session = RewindSession(
         run_dir=cfg.run_dir,
@@ -281,19 +269,41 @@ def main(argv: list[str] | None = None) -> int:
         stale_reads=cfg.stale_reads,
         timeout_chaos=cfg.timeout_chaos,
         interrupt_chaos=cfg.interrupt_chaos,
+        collection_shuffle=cfg.collection_shuffle,
+        check_static_mutation=cfg.check_static_mutation,
+        detect_port_leaks=cfg.detect_port_leaks,
+        detect_check_then_act=cfg.detect_check_then_act,
+        detect_fragile_asserts=cfg.detect_fragile_asserts,
+        detect_temp_collisions=cfg.detect_temp_collisions,
+        first_concurrent_step=cfg.first_concurrent_step,
+        last_concurrent_step=cfg.last_concurrent_step,
+        record_manifest=cfg.record_manifest,
+        test_id=cfg.target,
     )
     had_order_env = "REWIND_TEST_ORDER_SEED" in os.environ
     prev_order_env = os.environ.get("REWIND_TEST_ORDER_SEED")
     if cfg.test_order_seed is not None:
         os.environ["REWIND_TEST_ORDER_SEED"] = str(cfg.test_order_seed)
     try:
-        result = session.run(target_fn, write_result=True)
+        return session.run(target_fn, write_result=write_result)
     finally:
         if cfg.test_order_seed is not None:
             if had_order_env and prev_order_env is not None:
                 os.environ["REWIND_TEST_ORDER_SEED"] = prev_order_env
             else:
                 os.environ.pop("REWIND_TEST_ORDER_SEED", None)
+
+
+def main(argv: list[str] | None = None) -> int:
+    config_path = os.environ.get("REWIND_CONFIG")
+    if not config_path and argv:
+        config_path = argv[0]
+    if not config_path:
+        sys.stderr.write("rewindpy.worker: REWIND_CONFIG environment variable is required\n")
+        return 1
+
+    cfg = read_worker_config(config_path)
+    result = execute_worker_config(cfg, write_result=True)
     return result.exit_code
 
 

@@ -47,23 +47,57 @@ internal object RewindDiagnoseOverlapAnalyzer {
         }
     }
 
-    fun analyze(graph: TaskExecutionGraph, rootDir: File): List<OverlapFinding> {
-        val tasks = graph.allTasks.distinct()
-        if (tasks.isEmpty()) {
-            return emptyList()
+    data class TaskGraphNodeSnapshot(
+        val taskPath: String,
+        val inputPaths: List<String>,
+        val outputPaths: List<String>,
+        val hardDepPaths: List<String>,
+        val mustRunAfterPaths: List<String>,
+        val finalizedByPaths: List<String>
+    ) {
+        fun toJson(): String {
+            val sb = StringBuilder(256)
+            sb.append("{\n")
+            sb.append("  \"taskPath\": ").append(RewindDiagnoseService.jsonStringOrNull(taskPath)).append(",\n")
+            sb.append("  \"inputPaths\": ")
+            RewindDiagnoseService.appendStringArray(sb, inputPaths, indent = "  ")
+            sb.append(",\n")
+            sb.append("  \"outputPaths\": ")
+            RewindDiagnoseService.appendStringArray(sb, outputPaths, indent = "  ")
+            sb.append(",\n")
+            sb.append("  \"hardDepPaths\": ")
+            RewindDiagnoseService.appendStringArray(sb, hardDepPaths, indent = "  ")
+            sb.append(",\n")
+            sb.append("  \"mustRunAfterPaths\": ")
+            RewindDiagnoseService.appendStringArray(sb, mustRunAfterPaths, indent = "  ")
+            sb.append(",\n")
+            sb.append("  \"finalizedByPaths\": ")
+            RewindDiagnoseService.appendStringArray(sb, finalizedByPaths, indent = "  ")
+            sb.append("\n}")
+            return sb.toString()
         }
+    }
 
-        val canonicalRoot = normalizePath(rootDir)
-        val n = tasks.size
-        val taskIndex = HashMap<Task, Int>(n * 2)
-        tasks.forEachIndexed { idx, task -> taskIndex[task] = idx }
+    fun parseNodeSnapshot(rawJson: String): TaskGraphNodeSnapshot? = runCatching {
+        val obj = RewindCacheExplainAnalyzer.parseJsonObject(rawJson)
+        val taskPath = obj["taskPath"] as? String ?: return@runCatching null
+        @Suppress("UNCHECKED_CAST")
+        fun strList(key: String): List<String> =
+            (obj[key] as? List<Any?>).orEmpty().mapNotNull { it as? String }
+        TaskGraphNodeSnapshot(
+            taskPath = taskPath,
+            inputPaths = strList("inputPaths"),
+            outputPaths = strList("outputPaths"),
+            hardDepPaths = strList("hardDepPaths"),
+            mustRunAfterPaths = strList("mustRunAfterPaths"),
+            finalizedByPaths = strList("finalizedByPaths")
+        )
+    }.getOrNull()
 
-        // Graph edge direction is execution order: before -> after.
-        val hardAdj = Array(n) { LinkedHashSet<Int>() }
-        val totalAdj = Array(n) { LinkedHashSet<Int>() }
-
-        for (idx in 0 until n) {
-            val task = tasks[idx]
+    fun captureGraphSnapshots(graph: TaskExecutionGraph): List<TaskGraphNodeSnapshot> {
+        val tasks = graph.allTasks.distinct()
+        if (tasks.isEmpty()) return emptyList()
+        return tasks.map { task ->
             val hardDeps = LinkedHashSet<Task>()
             runCatching { task.taskDependencies.getDependencies(task) }.getOrNull()?.let { hardDeps.addAll(it) }
             runCatching { task.inputs.files.buildDependencies.getDependencies(task) }.getOrNull()?.let { hardDeps.addAll(it) }
@@ -73,18 +107,59 @@ internal object RewindDiagnoseOverlapAnalyzer {
             if (task is Test) {
                 runCatching { task.classpath.buildDependencies.getDependencies(task) }.getOrNull()?.let { hardDeps.addAll(it) }
             }
+            val mustRunAfterDeps = runCatching { task.mustRunAfter.getDependencies(task) }.getOrDefault(emptySet())
+            val finalizedByDeps = runCatching { task.finalizedBy.getDependencies(task) }.getOrDefault(emptySet())
+            val inputs = runCatching { collectNormalizedPaths(task.inputs.files.files).map { it.toString() } }.getOrDefault(emptyList())
+            val outputs = runCatching { collectNormalizedPaths(task.outputs.files.files).map { it.toString() } }.getOrDefault(emptyList())
+            TaskGraphNodeSnapshot(
+                taskPath = task.path,
+                inputPaths = inputs,
+                outputPaths = outputs,
+                hardDepPaths = hardDeps.map { it.path }.distinct(),
+                mustRunAfterPaths = mustRunAfterDeps.map { it.path }.distinct(),
+                finalizedByPaths = finalizedByDeps.map { it.path }.distinct()
+            )
+        }
+    }
 
-            for (dep in hardDeps) {
-                val depIdx = taskIndex[dep] ?: continue
+    fun analyze(graph: TaskExecutionGraph, rootDir: File): List<OverlapFinding> =
+        analyze(graph, rootDir, emptyMap())
+
+    fun analyze(
+        graph: TaskExecutionGraph,
+        rootDir: File,
+        observedInputs: Map<String, Set<String>>
+    ): List<OverlapFinding> = analyzeSnapshot(captureGraphSnapshots(graph), rootDir, observedInputs)
+
+    fun analyzeSnapshot(
+        nodes: List<TaskGraphNodeSnapshot>,
+        rootDir: File,
+        observedInputs: Map<String, Set<String>> = emptyMap()
+    ): List<OverlapFinding> {
+        if (nodes.isEmpty()) {
+            return emptyList()
+        }
+
+        val canonicalRoot = normalizePath(rootDir)
+        val n = nodes.size
+        val taskIndex = HashMap<String, Int>(n * 2)
+        nodes.forEachIndexed { idx, node -> taskIndex[node.taskPath] = idx }
+
+        // Graph edge direction is execution order: before -> after.
+        val hardAdj = Array(n) { LinkedHashSet<Int>() }
+        val totalAdj = Array(n) { LinkedHashSet<Int>() }
+
+        for (idx in 0 until n) {
+            val node = nodes[idx]
+            for (depPath in node.hardDepPaths) {
+                val depIdx = taskIndex[depPath] ?: continue
                 if (depIdx != idx) {
                     hardAdj[depIdx].add(idx)
                     totalAdj[depIdx].add(idx)
                 }
             }
-
-            val mustRunAfterDeps = runCatching { task.mustRunAfter.getDependencies(task) }.getOrDefault(emptySet())
-            for (dep in mustRunAfterDeps) {
-                val depIdx = taskIndex[dep] ?: continue
+            for (depPath in node.mustRunAfterPaths) {
+                val depIdx = taskIndex[depPath] ?: continue
                 if (depIdx != idx) {
                     totalAdj[depIdx].add(idx)
                 }
@@ -93,10 +168,8 @@ internal object RewindDiagnoseOverlapAnalyzer {
 
         // Add finalizedBy edges (task -> finalizer) only if doing so keeps the graph acyclic.
         for (idx in 0 until n) {
-            val task = tasks[idx]
-            val finalizers = runCatching { task.finalizedBy.getDependencies(task) }.getOrDefault(emptySet())
-            for (finalizer in finalizers) {
-                val finIdx = taskIndex[finalizer] ?: continue
+            for (finPath in nodes[idx].finalizedByPaths) {
+                val finIdx = taskIndex[finPath] ?: continue
                 if (finIdx != idx && !canReach(totalAdj, start = finIdx, target = idx)) {
                     hardAdj[idx].add(finIdx)
                     totalAdj[idx].add(finIdx)
@@ -107,8 +180,19 @@ internal object RewindDiagnoseOverlapAnalyzer {
         val hardReach = computeTransitiveClosure(hardAdj, n)
         val totalReach = computeTransitiveClosure(totalAdj, n)
 
-        val taskInputs = Array(n) { idx -> collectNormalizedPaths(tasks[idx].inputs.files.files) }
-        val taskOutputs = Array(n) { idx -> collectNormalizedPaths(tasks[idx].outputs.files.files) }
+        val taskInputs = Array(n) { idx -> nodes[idx].inputPaths.map { normalizePath(File(it)) }.distinct() }
+        val taskOutputs = Array(n) { idx -> nodes[idx].outputPaths.map { normalizePath(File(it)) }.distinct() }
+        val effectiveInputs = Array(n) { idx ->
+            val observed = observedInputs[nodes[idx].taskPath].orEmpty().map { raw ->
+                val f = File(raw)
+                normalizePath(if (f.isAbsolute) f else File(rootDir, raw))
+            }
+            if (observed.isEmpty()) {
+                taskInputs[idx]
+            } else {
+                (taskInputs[idx] + observed).distinct()
+            }
+        }
 
         val findings = ArrayList<OverlapFinding>()
 
@@ -116,7 +200,7 @@ internal object RewindDiagnoseOverlapAnalyzer {
         for (idx in 0 until n) {
             val overlaps = computeOverlaps(taskInputs[idx], taskOutputs[idx], canonicalRoot)
             if (overlaps.isNotEmpty()) {
-                val taskPath = tasks[idx].path
+                val taskPath = nodes[idx].taskPath
                 findings.add(
                     OverlapFinding(
                         kind = "self_read_write_overlap",
@@ -140,9 +224,9 @@ internal object RewindDiagnoseOverlapAnalyzer {
                 val overlaps = computeOverlaps(taskOutputs[i], taskOutputs[j], canonicalRoot)
                 if (overlaps.isEmpty()) continue
 
-                val (firstIdx, secondIdx) = if (tasks[i].path <= tasks[j].path) i to j else j to i
-                val firstPath = tasks[firstIdx].path
-                val secondPath = tasks[secondIdx].path
+                val (firstIdx, secondIdx) = if (nodes[i].taskPath <= nodes[j].taskPath) i to j else j to i
+                val firstPath = nodes[firstIdx].taskPath
+                val secondPath = nodes[secondIdx].taskPath
                 val orderedBy = classifyEdge(firstIdx, secondIdx, hardReach, totalReach)
                 findings.add(
                     OverlapFinding(
@@ -159,18 +243,18 @@ internal object RewindDiagnoseOverlapAnalyzer {
             }
         }
 
-        // 3. read_write_unordered_overlap & 4. read_before_write_overlap
+        // 3. read_write_unordered_overlap & 4. read_before_write_overlap (including observed reads)
         for (producerIdx in 0 until n) {
             if (taskOutputs[producerIdx].isEmpty()) continue
             for (consumerIdx in 0 until n) {
-                if (producerIdx == consumerIdx || taskInputs[consumerIdx].isEmpty()) continue
-                val overlaps = computeOverlaps(taskOutputs[producerIdx], taskInputs[consumerIdx], canonicalRoot)
+                if (producerIdx == consumerIdx || effectiveInputs[consumerIdx].isEmpty()) continue
+                val overlaps = computeOverlaps(taskOutputs[producerIdx], effectiveInputs[consumerIdx], canonicalRoot)
                 if (overlaps.isEmpty()) continue
 
                 val producerReachesConsumer = totalReach[producerIdx].get(consumerIdx)
                 val consumerReachesProducer = totalReach[consumerIdx].get(producerIdx)
-                val producerPath = tasks[producerIdx].path
-                val consumerPath = tasks[consumerIdx].path
+                val producerPath = nodes[producerIdx].taskPath
+                val consumerPath = nodes[consumerIdx].taskPath
 
                 if (!producerReachesConsumer && !consumerReachesProducer) {
                     findings.add(

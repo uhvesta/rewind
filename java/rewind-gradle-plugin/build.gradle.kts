@@ -28,10 +28,21 @@ gradlePlugin {
     }
 }
 
+val tracerSourceSet by sourceSets.creating {
+    java.srcDir("src/tracer/java")
+}
+
+val tracerJar by tasks.registering(Jar::class) {
+    archiveFileName.set("rewind-io-tracer.jar")
+    from(tracerSourceSet.output)
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
+}
+
 tasks.processResources {
     val shadowJarTask = project(":rewind-agent").tasks.named("shadowJar")
     val junitJarTask = project(":rewind-agent").tasks.named("junitJar")
-    dependsOn(shadowJarTask, junitJarTask)
+    dependsOn(shadowJarTask, junitJarTask, tracerJar)
     from(shadowJarTask.map { it.outputs.files }) {
         into("")
         rename { "rewind-agent-all.jar" }
@@ -39,5 +50,9 @@ tasks.processResources {
     from(junitJarTask.map { it.outputs.files }) {
         into("")
         rename { "rewind-junit.jar" }
+    }
+    from(tracerJar.map { it.archiveFile }) {
+        into("")
+        rename { "rewind-io-tracer.jar" }
     }
 }

@@ -27,6 +27,8 @@ pub enum StrategyKind {
     PctSync,
     Conflict,
     Starve,
+    Exhaustive,
+    Guided,
     Replay,
     Fork,
 }
@@ -40,6 +42,8 @@ impl fmt::Display for StrategyKind {
             StrategyKind::PctSync => write!(f, "pct-sync"),
             StrategyKind::Conflict => write!(f, "conflict"),
             StrategyKind::Starve => write!(f, "starve"),
+            StrategyKind::Exhaustive => write!(f, "exhaustive"),
+            StrategyKind::Guided => write!(f, "guided"),
             StrategyKind::Replay => write!(f, "replay"),
             StrategyKind::Fork => write!(f, "fork"),
         }
@@ -308,6 +312,18 @@ pub struct PerturbationConfig {
     pub timeout_chaos: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub interrupt_chaos: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub collection_shuffle: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub check_static_mutation: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub detect_port_leaks: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub detect_check_then_act: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub detect_fragile_asserts: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shuffle_classpath: bool,
 }
 
 impl PerturbationConfig {
@@ -332,6 +348,12 @@ impl PerturbationConfig {
             && !self.stale_reads
             && !self.timeout_chaos
             && !self.interrupt_chaos
+            && !self.collection_shuffle
+            && !self.check_static_mutation
+            && !self.detect_port_leaks
+            && !self.detect_check_then_act
+            && !self.detect_fragile_asserts
+            && !self.shuffle_classpath
     }
 }
 
@@ -476,6 +498,24 @@ pub struct WorkerConfig {
     pub timeout_chaos: bool,
     #[serde(default)]
     pub interrupt_chaos: bool,
+    #[serde(default)]
+    pub collection_shuffle: bool,
+    #[serde(default)]
+    pub check_static_mutation: bool,
+    #[serde(default)]
+    pub detect_port_leaks: bool,
+    #[serde(default)]
+    pub detect_check_then_act: bool,
+    #[serde(default)]
+    pub detect_fragile_asserts: bool,
+    #[serde(default)]
+    pub shuffle_classpath: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pass_fast: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_concurrent_step: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_concurrent_step: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pct_horizon: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -492,6 +532,14 @@ pub struct WorkerResult {
     pub event_count: Option<u64>,
     pub event_hash: Option<String>,
     pub failure: Option<FailureInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_concurrent_step: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_concurrent_step: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub had_unmanaged: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub had_external_io: bool,
 }
 
 #[cfg(test)]
@@ -611,6 +659,12 @@ mod tests {
             "staleReads",
             "timeoutChaos",
             "interruptChaos",
+            "collectionShuffle",
+            "checkStaticMutation",
+            "detectPortLeaks",
+            "detectCheckThenAct",
+            "detectFragileAsserts",
+            "shuffleClasspath",
         ] {
             assert!(
                 !reserialized.contains(key),
@@ -669,6 +723,12 @@ mod tests {
             stale_reads: true,
             timeout_chaos: true,
             interrupt_chaos: true,
+            collection_shuffle: true,
+            check_static_mutation: true,
+            detect_port_leaks: true,
+            detect_check_then_act: true,
+            detect_fragile_asserts: true,
+            shuffle_classpath: true,
         };
         assert!(!rec.perturbations.is_default());
 
@@ -692,6 +752,12 @@ mod tests {
         assert_eq!(val["staleReads"], true);
         assert_eq!(val["timeoutChaos"], true);
         assert_eq!(val["interruptChaos"], true);
+        assert_eq!(val["collectionShuffle"], true);
+        assert_eq!(val["checkStaticMutation"], true);
+        assert_eq!(val["detectPortLeaks"], true);
+        assert_eq!(val["detectCheckThenAct"], true);
+        assert_eq!(val["detectFragileAsserts"], true);
+        assert_eq!(val["shuffleClasspath"], true);
 
         let decoded: RunRecord = serde_json::from_value(val).unwrap();
         assert_eq!(decoded.perturbations, rec.perturbations);
@@ -753,10 +819,22 @@ mod tests {
         assert!(!cfg.stale_reads);
         assert!(!cfg.timeout_chaos);
         assert!(!cfg.interrupt_chaos);
+        assert!(!cfg.collection_shuffle);
+        assert!(!cfg.check_static_mutation);
+        assert!(!cfg.detect_port_leaks);
+        assert!(!cfg.detect_check_then_act);
+        assert!(!cfg.detect_fragile_asserts);
+        assert!(!cfg.shuffle_classpath);
+        assert!(!cfg.pass_fast);
+        assert_eq!(cfg.first_concurrent_step, None);
+        assert_eq!(cfg.last_concurrent_step, None);
         assert_eq!(cfg.pct_horizon, None);
         assert!(cfg.conflict_sites.is_empty());
 
         let default_json = serde_json::to_string(&cfg).unwrap();
+        assert!(!default_json.contains("passFast"));
+        assert!(!default_json.contains("firstConcurrentStep"));
+        assert!(!default_json.contains("lastConcurrentStep"));
         assert!(!default_json.contains("pctHorizon"));
         assert!(!default_json.contains("conflictSites"));
 
@@ -773,6 +851,15 @@ mod tests {
         cfg.stale_reads = true;
         cfg.timeout_chaos = true;
         cfg.interrupt_chaos = true;
+        cfg.collection_shuffle = true;
+        cfg.check_static_mutation = true;
+        cfg.detect_port_leaks = true;
+        cfg.detect_check_then_act = true;
+        cfg.detect_fragile_asserts = true;
+        cfg.shuffle_classpath = true;
+        cfg.pass_fast = true;
+        cfg.first_concurrent_step = Some(10);
+        cfg.last_concurrent_step = Some(42);
         cfg.pct_horizon = Some(64);
         cfg.conflict_sites = vec!["L1".to_string(), "app.py:12".to_string()];
         let val: serde_json::Value = serde_json::to_value(&cfg).unwrap();
@@ -796,6 +883,15 @@ mod tests {
         assert_eq!(val["staleReads"], true);
         assert_eq!(val["timeoutChaos"], true);
         assert_eq!(val["interruptChaos"], true);
+        assert_eq!(val["collectionShuffle"], true);
+        assert_eq!(val["checkStaticMutation"], true);
+        assert_eq!(val["detectPortLeaks"], true);
+        assert_eq!(val["detectCheckThenAct"], true);
+        assert_eq!(val["detectFragileAsserts"], true);
+        assert_eq!(val["shuffleClasspath"], true);
+        assert_eq!(val["passFast"], true);
+        assert_eq!(val["firstConcurrentStep"], 10);
+        assert_eq!(val["lastConcurrentStep"], 42);
         assert_eq!(val["pctHorizon"], 64);
         assert_eq!(val["conflictSites"], serde_json::json!(["L1", "app.py:12"]));
 
@@ -814,6 +910,65 @@ mod tests {
         assert!(decoded.stale_reads);
         assert!(decoded.timeout_chaos);
         assert!(decoded.interrupt_chaos);
+        assert!(decoded.collection_shuffle);
+        assert!(decoded.check_static_mutation);
+        assert!(decoded.detect_port_leaks);
+        assert!(decoded.detect_check_then_act);
+        assert!(decoded.detect_fragile_asserts);
+        assert!(decoded.shuffle_classpath);
+        assert!(decoded.pass_fast);
+        assert_eq!(decoded.first_concurrent_step, Some(10));
+        assert_eq!(decoded.last_concurrent_step, Some(42));
+    }
+
+    #[test]
+    fn worker_result_v1_backward_compat_and_new_fields() {
+        let v1_result = r#"{
+            "status": "pass",
+            "exitCode": 0,
+            "steps": 12,
+            "virtualTimeNs": 5000,
+            "eventCount": 14,
+            "eventHash": "sha256:abcd",
+            "failure": null
+        }"#;
+
+        let mut res: WorkerResult = serde_json::from_str(v1_result).unwrap();
+        assert_eq!(res.status, RunStatus::Pass);
+        assert_eq!(res.first_concurrent_step, None);
+        assert_eq!(res.last_concurrent_step, None);
+        assert!(!res.had_unmanaged);
+        assert!(!res.had_external_io);
+
+        let default_json = serde_json::to_string(&res).unwrap();
+        for omitted in [
+            "firstConcurrentStep",
+            "lastConcurrentStep",
+            "hadUnmanaged",
+            "hadExternalIo",
+        ] {
+            assert!(
+                !default_json.contains(omitted),
+                "unexpected default key {omitted} in {default_json}"
+            );
+        }
+
+        res.first_concurrent_step = Some(3);
+        res.last_concurrent_step = Some(11);
+        res.had_unmanaged = true;
+        res.had_external_io = true;
+
+        let val = serde_json::to_value(&res).unwrap();
+        assert_eq!(val["firstConcurrentStep"], 3);
+        assert_eq!(val["lastConcurrentStep"], 11);
+        assert_eq!(val["hadUnmanaged"], true);
+        assert_eq!(val["hadExternalIo"], true);
+
+        let roundtrip: WorkerResult = serde_json::from_value(val).unwrap();
+        assert_eq!(roundtrip.first_concurrent_step, Some(3));
+        assert_eq!(roundtrip.last_concurrent_step, Some(11));
+        assert!(roundtrip.had_unmanaged);
+        assert!(roundtrip.had_external_io);
     }
 
     #[test]
@@ -825,6 +980,8 @@ mod tests {
             (StrategyKind::PctSync, "pct-sync"),
             (StrategyKind::Conflict, "conflict"),
             (StrategyKind::Starve, "starve"),
+            (StrategyKind::Exhaustive, "exhaustive"),
+            (StrategyKind::Guided, "guided"),
             (StrategyKind::Replay, "replay"),
             (StrategyKind::Fork, "fork"),
         ];

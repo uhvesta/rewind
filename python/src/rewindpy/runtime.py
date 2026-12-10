@@ -12,6 +12,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import _orig
+from .manifest import (
+    StaticMutationSnapshot,
+    TempPathTracker,
+    capture_static_mutation_snapshot,
+    diff_static_mutation_snapshots,
+)
 from .monitor import RewindMonitor
 from .patch import apply_session_timezone, install_patches, restore_session_timezone
 from .protocol import VALID_STRATEGIES, EventWriter, ScheduleWriter, WorkerResult, write_worker_result
@@ -194,6 +200,18 @@ class RewindSession:
         stale_reads: bool = False,
         timeout_chaos: bool = False,
         interrupt_chaos: bool = False,
+        collection_shuffle: bool = False,
+        check_static_mutation: bool = False,
+        detect_port_leaks: bool = False,
+        detect_check_then_act: bool = False,
+        detect_fragile_asserts: bool = False,
+        detect_temp_collisions: bool = False,
+        first_concurrent_step: int | None = None,
+        last_concurrent_step: int | None = None,
+        record_manifest: bool = True,
+        temp_tracker: TempPathTracker | None = None,
+        test_id: str | None = None,
+        _skip_static_mutation_hook: bool = False,
         _state_leak_threads_only: bool = False,
     ) -> None:
         ensure_supported_python()
@@ -266,6 +284,18 @@ class RewindSession:
         self.stale_reads = bool(stale_reads)
         self.timeout_chaos = bool(timeout_chaos)
         self.interrupt_chaos = bool(interrupt_chaos)
+        self.collection_shuffle = bool(collection_shuffle)
+        self.check_static_mutation = bool(check_static_mutation)
+        self.detect_port_leaks = bool(detect_port_leaks)
+        self.detect_check_then_act = bool(detect_check_then_act)
+        self.detect_fragile_asserts = bool(detect_fragile_asserts)
+        self.detect_temp_collisions = bool(detect_temp_collisions)
+        self.first_concurrent_step = int(first_concurrent_step) if first_concurrent_step is not None else None
+        self.last_concurrent_step = int(last_concurrent_step) if last_concurrent_step is not None else None
+        self.record_manifest = bool(record_manifest)
+        self.temp_tracker = temp_tracker
+        self.test_id = str(test_id) if test_id is not None else None
+        self._skip_static_mutation_hook = bool(_skip_static_mutation_hook)
         self._state_leak_threads_only = bool(_state_leak_threads_only)
 
         self._schedule_writer: ScheduleWriter | None = None
@@ -275,6 +305,8 @@ class RewindSession:
         self.result: WorkerResult | None = None
         self._tz_state: tuple[bool, str | None] | None = None
         self._state_snapshot: StateLeakSnapshot | None = None
+        self._static_snapshot: StaticMutationSnapshot | None = None
+        self._fn_name: str | None = None
 
     def __enter__(self) -> RewindSession:
         install_patches(
@@ -328,6 +360,17 @@ class RewindSession:
                 stale_reads=self.stale_reads,
                 timeout_chaos=self.timeout_chaos,
                 interrupt_chaos=self.interrupt_chaos,
+                collection_shuffle=self.collection_shuffle,
+                check_static_mutation=self.check_static_mutation,
+                detect_port_leaks=self.detect_port_leaks,
+                detect_check_then_act=self.detect_check_then_act,
+                detect_fragile_asserts=self.detect_fragile_asserts,
+                detect_temp_collisions=self.detect_temp_collisions,
+                first_concurrent_step=self.first_concurrent_step,
+                last_concurrent_step=self.last_concurrent_step,
+                record_manifest=self.record_manifest,
+                temp_tracker=self.temp_tracker,
+                test_id=self.test_id,
             )
             self.monitor = RewindMonitor(
                 self.scheduler,
@@ -343,6 +386,11 @@ class RewindSession:
                     threads_only=self._state_leak_threads_only,
                     exclude_tz=False,
                 )
+            if self.check_static_mutation and not self._skip_static_mutation_hook:
+                self._static_snapshot = capture_static_mutation_snapshot(
+                    self.project_root,
+                    extra_roots=tuple(self.include_paths),
+                )
         except BaseException:
             if self._tz_state is not None:
                 had_tz, prev_tz = self._tz_state
@@ -353,6 +401,7 @@ class RewindSession:
 
     def __exit__(self, exc_type: Any, exc_val: BaseException | None, exc_tb: Any) -> bool:
         leak_exc: AssertionError | None = None
+        static_exc: AssertionError | None = None
         orig_exc = exc_val
         try:
             if self.check_state_leak and self._state_snapshot is not None and self.scheduler is not None:
@@ -373,6 +422,47 @@ class RewindSession:
                     if exc_val is None:
                         leak_exc = AssertionError(f"[rewindpy] State leak detected: {leak_diff}")
                         exc_val = leak_exc
+            if (
+                self.check_static_mutation
+                and not self._skip_static_mutation_hook
+                and self._static_snapshot is not None
+                and self.scheduler is not None
+            ):
+                after_static = capture_static_mutation_snapshot(
+                    self.project_root,
+                    extra_roots=tuple(self.include_paths),
+                )
+                polluter_name = (
+                    self.test_id
+                    or os.environ.get("PYTEST_CURRENT_TEST", "").split(" ")[0]
+                    or self._fn_name
+                    or "TestRun"
+                )
+                mutations = diff_static_mutation_snapshots(
+                    self._static_snapshot,
+                    after_static,
+                    polluter_name,
+                )
+                self._static_snapshot = None
+                if mutations:
+                    detail = "; ".join(mutations)
+                    with self.scheduler._sched_lock:
+                        caller = self.scheduler.get_managed_thread()
+                        tid_name = caller.name if caller is not None else "T0"
+                        eff_loc = caller.loc if caller is not None else ""
+                        self.scheduler.event_writer.emit(
+                            step=self.scheduler.current_step,
+                            t=self.scheduler.virtual_time_ns,
+                            tid=tid_name,
+                            kind="STEP",
+                            op="diag.static_mutation",
+                            loc=eff_loc,
+                            res=mutations[0],
+                            detail=detail,
+                        )
+                    if exc_val is None:
+                        static_exc = AssertionError(f"[rewindpy] Static mutation detected: {detail}")
+                        exc_val = static_exc
             try:
                 if self.monitor is not None:
                     self.monitor.stop()
@@ -387,6 +477,8 @@ class RewindSession:
                         event_count=event_count,
                         event_hash=event_hash,
                         failure=failure,
+                        first_concurrent_step=self.scheduler.first_concurrent_step,
+                        last_concurrent_step=self.scheduler.last_concurrent_step,
                     )
         finally:
             if self._tz_state is not None:
@@ -395,14 +487,45 @@ class RewindSession:
                 restore_session_timezone(had_tz, prev_tz)
         if leak_exc is not None and orig_exc is None and not self.suppress_exceptions:
             raise leak_exc
+        if static_exc is not None and orig_exc is None and not self.suppress_exceptions:
+            raise static_exc
         if exc_val is not None:
             if isinstance(exc_val, RewindAbortError) or self.suppress_exceptions:
                 return True
         return False
 
+    def _record_target_module(self, fn: Callable[[], Any]) -> None:
+        if self.scheduler is None or self.scheduler.manifest is None:
+            return
+        code = getattr(fn, "__code__", None) or getattr(getattr(fn, "__func__", None), "__code__", None)
+        co_filename = getattr(code, "co_filename", None) if code is not None else None
+        mod_name = getattr(fn, "__module__", None)
+        if mod_name:
+            mod_obj = sys.modules.get(mod_name)
+            mod_file = getattr(mod_obj, "__file__", None) if mod_obj is not None else None
+            self.scheduler.record_module_loaded(mod_name, mod_file or co_filename)
+        if co_filename:
+            try:
+                abs_co = os.path.realpath(co_filename)
+            except OSError:
+                abs_co = co_filename
+            for m_name, m_obj in list(sys.modules.items()):
+                if m_obj is None:
+                    continue
+                m_file = getattr(m_obj, "__file__", None)
+                if not m_file:
+                    continue
+                try:
+                    if os.path.realpath(m_file) == abs_co:
+                        self.scheduler.record_module_loaded(m_name, m_file)
+                except OSError:
+                    continue
+
     def run(self, fn: Callable[[], Any], write_result: bool = False) -> WorkerResult:
         """Execute fn() inside this RewindSession and return WorkerResult."""
+        self._fn_name = getattr(fn, "__qualname__", None) or getattr(fn, "__name__", None)
         with self:
+            self._record_target_module(fn)
             fn()
         assert self.result is not None
         if write_result:

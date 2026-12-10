@@ -13,6 +13,10 @@ pub enum CliStrategy {
     PctSync,
     Conflict,
     Starve,
+    #[value(name = "exhaustive")]
+    Exhaustive,
+    #[value(name = "guided")]
+    Guided,
     #[value(name = "all")]
     All,
 }
@@ -41,6 +45,8 @@ impl From<CliStrategy> for StrategyKind {
             CliStrategy::PctSync => StrategyKind::PctSync,
             CliStrategy::Conflict => StrategyKind::Conflict,
             CliStrategy::Starve => StrategyKind::Starve,
+            CliStrategy::Exhaustive => StrategyKind::Exhaustive,
+            CliStrategy::Guided => StrategyKind::Guided,
         }
     }
 }
@@ -145,6 +151,30 @@ pub struct PerturbationArgs {
     /// Inject deterministic thread interruptions at interruptible blocking points.
     #[arg(long)]
     pub interrupt_chaos: bool,
+
+    /// Deterministically shuffle unordered collection iteration order across seeds.
+    #[arg(long)]
+    pub collection_shuffle: bool,
+
+    /// Check for static/global mutable field mutations across test runs.
+    #[arg(long)]
+    pub check_static_mutation: bool,
+
+    /// Detect leaked/unclosed network ports and sockets at test end.
+    #[arg(long)]
+    pub detect_port_leaks: bool,
+
+    /// Detect check-then-act TOCTOU patterns on concurrent collections and state.
+    #[arg(long)]
+    pub detect_check_then_act: bool,
+
+    /// Detect fragile assertions sensitive to ordering, timing, or formatting.
+    #[arg(long)]
+    pub detect_fragile_asserts: bool,
+
+    /// Deterministically shuffle classpath/module discovery order across seeds.
+    #[arg(long)]
+    pub shuffle_classpath: bool,
 }
 
 impl PerturbationArgs {
@@ -170,6 +200,12 @@ impl PerturbationArgs {
             stale_reads: self.stale_reads,
             timeout_chaos: self.timeout_chaos,
             interrupt_chaos: self.interrupt_chaos,
+            collection_shuffle: self.collection_shuffle,
+            check_static_mutation: self.check_static_mutation,
+            detect_port_leaks: self.detect_port_leaks,
+            detect_check_then_act: self.detect_check_then_act,
+            detect_fragile_asserts: self.detect_fragile_asserts,
+            shuffle_classpath: self.shuffle_classpath,
         }
     }
 }
@@ -249,6 +285,30 @@ pub struct CommonPerturbationArgs {
     /// Inject deterministic thread interruptions at interruptible blocking points.
     #[arg(long)]
     pub interrupt_chaos: bool,
+
+    /// Deterministically shuffle unordered collection iteration order across seeds.
+    #[arg(long)]
+    pub collection_shuffle: bool,
+
+    /// Check for static/global mutable field mutations across test runs.
+    #[arg(long)]
+    pub check_static_mutation: bool,
+
+    /// Detect leaked/unclosed network ports and sockets at test end.
+    #[arg(long)]
+    pub detect_port_leaks: bool,
+
+    /// Detect check-then-act TOCTOU patterns on concurrent collections and state.
+    #[arg(long)]
+    pub detect_check_then_act: bool,
+
+    /// Detect fragile assertions sensitive to ordering, timing, or formatting.
+    #[arg(long)]
+    pub detect_fragile_asserts: bool,
+
+    /// Deterministically shuffle classpath/module discovery order across seeds.
+    #[arg(long)]
+    pub shuffle_classpath: bool,
 }
 
 impl CommonPerturbationArgs {
@@ -274,6 +334,12 @@ impl CommonPerturbationArgs {
             stale_reads: self.stale_reads,
             timeout_chaos: self.timeout_chaos,
             interrupt_chaos: self.interrupt_chaos,
+            collection_shuffle: self.collection_shuffle,
+            check_static_mutation: self.check_static_mutation,
+            detect_port_leaks: self.detect_port_leaks,
+            detect_check_then_act: self.detect_check_then_act,
+            detect_fragile_asserts: self.detect_fragile_asserts,
+            shuffle_classpath: self.shuffle_classpath,
         }
     }
 }
@@ -348,6 +414,10 @@ pub struct CheckArgs {
     #[arg(long)]
     pub no_analyze: bool,
 
+    /// Bypass the deterministic pass-result cache (equivalent to `REWIND_NO_CACHE=1`).
+    #[arg(long)]
+    pub no_cache: bool,
+
     #[arg(long)]
     pub detect_external_io: bool,
 
@@ -357,7 +427,7 @@ pub struct CheckArgs {
     #[arg(long, value_delimiter = ',', value_name = "MODES")]
     pub fault_inject: Vec<String>,
 
-    /// Enable all zero-false-positive deterministic strategies (`pct`, `wakeup`, `pct-sync`, `conflict`, `starve`) and spec-legal detectors (`--spurious-wakeups`, `--stale-reads`, `--listdir-shuffle`, `--detect-lock-cycles`, `--detect-races`, `--check-state-leak`), excluding adversarial fault-injection modes.
+    /// Enable all zero-false-positive deterministic strategies (`pct`, `wakeup`, `pct-sync`, `conflict`, `starve`) and spec-legal detectors (`--spurious-wakeups`, `--stale-reads`, `--listdir-shuffle`, `--detect-lock-cycles`, `--detect-races`, `--check-state-leak`, `--collection-shuffle`, `--check-static-mutation`, `--detect-port-leaks`, `--detect-check-then-act`), excluding opt-in/adversarial modes (`--detect-fragile-asserts`, `--shuffle-classpath`, fault injection).
     #[arg(long, alias = "deterministic-all")]
     pub all_deterministic: bool,
 
@@ -386,6 +456,10 @@ impl CheckArgs {
             cfg.detect_lock_cycles = true;
             cfg.detect_races = true;
             cfg.check_state_leak = true;
+            cfg.collection_shuffle = true;
+            cfg.check_static_mutation = true;
+            cfg.detect_port_leaks = true;
+            cfg.detect_check_then_act = true;
         }
         cfg
     }
@@ -401,6 +475,10 @@ impl CheckArgs {
             cloned.perturbations.detect_lock_cycles = true;
             cloned.perturbations.detect_races = true;
             cloned.perturbations.check_state_leak = true;
+            cloned.perturbations.collection_shuffle = true;
+            cloned.perturbations.check_static_mutation = true;
+            cloned.perturbations.detect_port_leaks = true;
+            cloned.perturbations.detect_check_then_act = true;
         }
         cloned
     }
@@ -823,6 +901,12 @@ mod tests {
             "--stale-reads",
             "--timeout-chaos",
             "--interrupt-chaos",
+            "--collection-shuffle",
+            "--check-static-mutation",
+            "--detect-port-leaks",
+            "--detect-check-then-act",
+            "--detect-fragile-asserts",
+            "--shuffle-classpath",
             "--",
             "tests/test_p.py::test_fn",
         ])
@@ -853,6 +937,12 @@ mod tests {
                         stale_reads: true,
                         timeout_chaos: true,
                         interrupt_chaos: true,
+                        collection_shuffle: true,
+                        check_static_mutation: true,
+                        detect_port_leaks: true,
+                        detect_check_then_act: true,
+                        detect_fragile_asserts: true,
+                        shuffle_classpath: true,
                     }
                 );
 
@@ -875,6 +965,12 @@ mod tests {
                     stale_reads: true,
                     timeout_chaos: true,
                     interrupt_chaos: true,
+                    collection_shuffle: true,
+                    check_static_mutation: true,
+                    detect_port_leaks: true,
+                    detect_check_then_act: true,
+                    detect_fragile_asserts: true,
+                    shuffle_classpath: true,
                 };
                 assert_eq!(common.to_perturbation_args(Some(12345)).to_config(), cfg);
             }
@@ -1149,5 +1245,85 @@ mod tests {
             }
             _ => panic!("expected check"),
         }
+    }
+
+    #[test]
+    fn check_parses_no_cache_exhaustive_and_guided_strategies() {
+        let cli_exhaustive = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--no-cache",
+            "--strategy",
+            "exhaustive",
+            "--",
+            "SampleTest",
+        ])
+        .unwrap();
+        match cli_exhaustive.command {
+            CliCommand::Check(c) => {
+                assert!(c.no_cache);
+                assert_eq!(c.strategy, CliStrategy::Exhaustive);
+                assert_eq!(StrategyKind::from(c.strategy), StrategyKind::Exhaustive);
+                assert!(!c.uses_deterministic_portfolio());
+            }
+            _ => panic!("expected check"),
+        }
+
+        let cli_guided = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindpy",
+            "check",
+            "--strategy",
+            "guided",
+            "--",
+            "tests/test_a.py::test_fn",
+        ])
+        .unwrap();
+        match cli_guided.command {
+            CliCommand::Check(c) => {
+                assert!(!c.no_cache);
+                assert_eq!(c.strategy, CliStrategy::Guided);
+                assert_eq!(StrategyKind::from(c.strategy), StrategyKind::Guided);
+                assert!(!c.uses_deterministic_portfolio());
+            }
+            _ => panic!("expected check"),
+        }
+    }
+
+    #[test]
+    fn all_deterministic_enables_zero_fp_detectors_and_keeps_opt_in_flags_off() {
+        let cli = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--all-deterministic",
+            "--",
+            "SampleTest",
+        ])
+        .unwrap();
+        let check = match cli.command {
+            CliCommand::Check(c) => c,
+            _ => panic!("expected check"),
+        };
+
+        let resolved = check.resolved_perturbations();
+        let materialized = check.with_resolved_perturbations().perturbations.to_config();
+        assert_eq!(resolved, materialized);
+
+        // 10 zero-false-positive flags are enabled
+        assert!(resolved.spurious_wakeups);
+        assert!(resolved.stale_reads);
+        assert!(resolved.listdir_shuffle);
+        assert!(resolved.detect_lock_cycles);
+        assert!(resolved.detect_races);
+        assert!(resolved.check_state_leak);
+        assert!(resolved.collection_shuffle);
+        assert!(resolved.check_static_mutation);
+        assert!(resolved.detect_port_leaks);
+        assert!(resolved.detect_check_then_act);
+
+        // Opt-in / adversarial flags remain false
+        assert!(!resolved.detect_fragile_asserts);
+        assert!(!resolved.shuffle_classpath);
+        assert!(!resolved.timeout_chaos);
+        assert!(!resolved.interrupt_chaos);
     }
 }

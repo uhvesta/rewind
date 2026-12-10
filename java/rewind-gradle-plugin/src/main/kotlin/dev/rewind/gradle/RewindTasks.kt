@@ -357,6 +357,10 @@ abstract class RewindCheckBuildTask : DefaultTask() {
     @get:Optional
     abstract val outputFiles: Property<String>
 
+    @get:Input
+    @get:Optional
+    abstract val workerSeed: Property<Long>
+
     @get:Internal
     abstract val gradleHomeDir: DirectoryProperty
 
@@ -421,14 +425,13 @@ abstract class RewindCheckBuildTask : DefaultTask() {
                 orderFile.delete()
             }
 
-            val extraArgs = if (shouldAuditOutputs) {
-                val seedCaptureDir = File(captureBaseDir, "seed-$seed")
-                listOf(
-                    "--no-configuration-cache",
-                    "-Prewind.auditCaptureDir=${seedCaptureDir.absolutePath}"
-                )
-            } else {
-                emptyList()
+            val extraArgs = buildList {
+                if (shouldAuditOutputs) {
+                    val seedCaptureDir = File(captureBaseDir, "seed-$seed")
+                    add("--no-configuration-cache")
+                    add("-Prewind.auditCaptureDir=${seedCaptureDir.absolutePath}")
+                }
+                workerSeed.orNull?.let { add("-Prewind.workerSeed=$it") }
             }
 
             val cmd = buildGradleCommand(
@@ -836,6 +839,10 @@ abstract class RewindAuditBuildTask : DefaultTask() {
     abstract val auditTaskOverlap: Property<Boolean>
 
     @get:Input
+    @get:Optional
+    abstract val auditConfigLeaks: Property<Boolean>
+
+    @get:Input
     abstract val auditIncludeTestReports: Property<Boolean>
 
     @get:Input
@@ -848,6 +855,10 @@ abstract class RewindAuditBuildTask : DefaultTask() {
     @get:Input
     @get:Optional
     abstract val maxWorkers: Property<Int>
+
+    @get:Input
+    @get:Optional
+    abstract val workerSeed: Property<Long>
 
     @get:Internal
     abstract val initScripts: ListProperty<String>
@@ -897,6 +908,8 @@ abstract class RewindAuditBuildTask : DefaultTask() {
         val doOverlap = auditTaskOverlap.getOrElse(true)
         val doOutputs = auditOutputs.getOrElse(true)
         val doCache = auditCache.getOrElse(true)
+        val doConfigLeaks = auditConfigLeaks.getOrElse(true)
+        val ws = workerSeed.orNull
 
         // Run 0: Serialized (--max-workers=1) full trace + task overlap + I/O manifest
         val run0Dir = File(workDir, "run-0")
@@ -904,8 +917,12 @@ abstract class RewindAuditBuildTask : DefaultTask() {
             "--no-configuration-cache",
             "-Prewind.auditCaptureDir=${run0Dir.absolutePath}",
             "-Prewind.auditTraceIo=${doOverlap || doOutputs}",
-            "-Prewind.auditTaskOverlap=$doOverlap"
+            "-Prewind.auditTaskOverlap=$doOverlap",
+            "-Prewind.auditConfigLeaks=$doConfigLeaks"
         )
+        if (ws != null) {
+            run0Extra.add("-Prewind.workerSeed=$ws")
+        }
         if (includeTestReports) {
             run0Extra.add("-Prewind.auditIncludeTestReports=true")
         }
@@ -929,14 +946,17 @@ abstract class RewindAuditBuildTask : DefaultTask() {
                 tasks = tasks,
                 noDaemon = noDaemon.getOrElse(false),
                 maxWorkers = maxWorkers.orNull
-            ) + listOf(
-                "--no-build-cache",
-                "--no-configuration-cache",
-                "-Prewind.preserveCache=true",
-                "-Prewind.autoSeed=false",
-                "-Prewind.auditCacheCaptureFile=${cachePassFile.absolutePath}",
-                "--console=plain"
-            )
+            ) + buildList {
+                add("--no-build-cache")
+                add("--no-configuration-cache")
+                add("-Prewind.preserveCache=true")
+                add("-Prewind.autoSeed=false")
+                add("-Prewind.auditCacheCaptureFile=${cachePassFile.absolutePath}")
+                if (ws != null) {
+                    add("-Prewind.workerSeed=$ws")
+                }
+                add("--console=plain")
+            }
             val proc = ProcessBuilder(cacheCmd).directory(rootDir).redirectErrorStream(true).start()
             proc.inputStream.bufferedReader().readText()
             proc.waitFor()
@@ -955,6 +975,9 @@ abstract class RewindAuditBuildTask : DefaultTask() {
                 "--no-configuration-cache",
                 "-Prewind.auditCaptureDir=${runIDir.absolutePath}"
             )
+            if (ws != null) {
+                extra.add("-Prewind.workerSeed=$ws")
+            }
             if (includeTestReports) {
                 extra.add("-Prewind.auditIncludeTestReports=true")
             }
@@ -974,6 +997,11 @@ abstract class RewindAuditBuildTask : DefaultTask() {
 
         val taskOverlaps = if (doOverlap) {
             readOverlaps(File(run0Dir, "task-overlaps.json"))
+        } else {
+            emptyList()
+        }
+        val configLeaks = if (doConfigLeaks) {
+            readConfigLeaks(File(run0Dir, "config-leaks.json"))
         } else {
             emptyList()
         }
@@ -1024,7 +1052,8 @@ abstract class RewindAuditBuildTask : DefaultTask() {
             cachePoisoningRisks = cachePoisoningRisks,
             cacheAudit = cacheAudit,
             nonReproducibleArtifacts = nonReproArtifacts,
-            orderDependentFailures = orderSummary
+            orderDependentFailures = orderSummary,
+            configLeaks = configLeaks
         )
         reportFile.parentFile.mkdirs()
         reportFile.writeText(reportText)
@@ -1034,13 +1063,14 @@ abstract class RewindAuditBuildTask : DefaultTask() {
             cachePoisoningRisks.size +
             cacheAudit.notUpToDateOnRerun.size +
             nonReproArtifacts.size +
+            configLeaks.size +
             (if (failingRuns.isNotEmpty()) maxOf(1, conflictingPairs.size) else 0)
 
         logger.lifecycle(
             "[rewind] rewindAuditBuild summary: totalFindings=$totalFindings, " +
                 "overlaps=${taskOverlaps.size}, undeclaredOutputs=${undeclaredOutputs.size}, " +
                 "cachePoisoningRisks=${cachePoisoningRisks.size}, notUpToDate=${cacheAudit.notUpToDateOnRerun.size}, " +
-                "nonReproducibleArtifacts=${nonReproArtifacts.size}, failedSeeds=${failingRuns.size}/$numSeeds"
+                "nonReproducibleArtifacts=${nonReproArtifacts.size}, configLeaks=${configLeaks.size}, failedSeeds=${failingRuns.size}/$numSeeds"
         )
         logger.lifecycle("[rewind] Hermeticity report: file://${reportFile.absolutePath}")
 
@@ -1049,7 +1079,7 @@ abstract class RewindAuditBuildTask : DefaultTask() {
                 "rewindAuditBuild detected $totalFindings hermeticity finding(s) " +
                     "(overlaps=${taskOverlaps.size}, undeclared=${undeclaredOutputs.size}, " +
                     "poisoning=${cachePoisoningRisks.size}, notUpToDate=${cacheAudit.notUpToDateOnRerun.size}, " +
-                    "nonRepro=${nonReproArtifacts.size}, failedSeeds=${failingRuns.size}). " +
+                    "nonRepro=${nonReproArtifacts.size}, configLeaks=${configLeaks.size}, failedSeeds=${failingRuns.size}). " +
                     "Report: file://${reportFile.absolutePath}"
             )
         }
@@ -1150,6 +1180,14 @@ abstract class RewindAuditBuildTask : DefaultTask() {
         return runCatching {
             val obj = RewindJson.asObject(RewindJson.parse(file.readText()))
             RewindHermeticityAuditor.deserializeTaskOverlaps(RewindJson.asArray(obj["taskOverlaps"]))
+        }.getOrDefault(emptyList())
+    }
+
+    private fun readConfigLeaks(file: File): List<RewindHermeticityAuditor.ConfigLeakFinding> {
+        if (!file.isFile) return emptyList()
+        return runCatching {
+            val obj = RewindJson.asObject(RewindJson.parse(file.readText()))
+            RewindHermeticityAuditor.deserializeConfigLeaks(RewindJson.asArray(obj["configLeaks"]))
         }.getOrDefault(emptyList())
     }
 
@@ -1478,6 +1516,10 @@ abstract class RewindExplainCacheTask : DefaultTask() {
     @get:Optional
     abstract val maxWorkers: Property<Int>
 
+    @get:Input
+    @get:Optional
+    abstract val workerSeed: Property<Long>
+
     @get:Internal
     abstract val initScripts: ListProperty<String>
 
@@ -1548,7 +1590,8 @@ abstract class RewindExplainCacheTask : DefaultTask() {
             initScripts = initScripts.getOrElse(emptyList()),
             pluginJar = pluginJarProp.orNull,
             noDaemon = noDaemon.getOrElse(false),
-            maxWorkers = maxWorkers.orNull
+            maxWorkers = maxWorkers.orNull,
+            workerSeed = workerSeed.orNull
         ) + listOf(
             "--no-configuration-cache",
             "-Prewind.explainCache=true",
@@ -1637,6 +1680,10 @@ abstract class RewindAuditCodegenTask : DefaultTask() {
     @get:Optional
     abstract val maxWorkers: Property<Int>
 
+    @get:Input
+    @get:Optional
+    abstract val workerSeed: Property<Long>
+
     @get:Internal
     abstract val initScripts: ListProperty<String>
 
@@ -1705,7 +1752,8 @@ abstract class RewindAuditCodegenTask : DefaultTask() {
                 initScripts = initScripts.getOrElse(emptyList()),
                 pluginJar = pluginJarProp.orNull,
                 noDaemon = noDaemon.getOrElse(false),
-                maxWorkers = maxWorkers.orNull
+                maxWorkers = maxWorkers.orNull,
+                workerSeed = workerSeed.orNull
             ) + listOf(
                 "--rerun-tasks",
                 "--no-build-cache",
@@ -1868,7 +1916,8 @@ internal object RewindTaskSupport {
         initScripts: List<String>,
         pluginJar: String?,
         noDaemon: Boolean,
-        maxWorkers: Int?
+        maxWorkers: Int?,
+        workerSeed: Long? = null
     ): MutableList<String> {
         val cmd = mutableListOf(gradleCmd)
         cmd.addAll(tasks)
@@ -1884,6 +1933,9 @@ internal object RewindTaskSupport {
         }
         if (maxWorkers != null && maxWorkers > 0) {
             cmd.add("--max-workers=$maxWorkers")
+        }
+        if (workerSeed != null) {
+            cmd.add("-Prewind.workerSeed=$workerSeed")
         }
         return cmd
     }

@@ -182,6 +182,10 @@ pub fn execute_fork_sweep(
         perturbations: parent_record.perturbations.clone(),
         pct_horizon: None,
         conflict_sites: Vec::new(),
+        first_concurrent_step: None,
+        last_concurrent_step: None,
+        pass_fast: false,
+        no_cache: false,
     };
 
     let stop_flag = AtomicBool::new(false);

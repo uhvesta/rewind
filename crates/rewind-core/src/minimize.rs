@@ -5,8 +5,9 @@ use crate::schema::{
 };
 use crate::store::RunStore;
 use anyhow::{bail, Context, Result};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,6 +38,8 @@ pub struct MinimizeConfig {
     pub preempt_on: String,
     pub unmanaged_block_ms: u64,
     pub debug: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<usize>,
 }
 
 impl Default for MinimizeConfig {
@@ -47,6 +50,7 @@ impl Default for MinimizeConfig {
             preempt_on: String::new(),
             unmanaged_block_ms: 2000,
             debug: false,
+            jobs: None,
         }
     }
 }
@@ -170,6 +174,20 @@ fn encode_steps_key(steps: &[ScheduleStep]) -> Result<Vec<u8>> {
     Schedule::new(0, steps.to_vec()).encode()
 }
 
+struct PendingCandidate {
+    index: usize,
+    key: (Vec<u8>, u64),
+    steps: Vec<ScheduleStep>,
+}
+
+struct WaveOutcome {
+    index: usize,
+    key: (Vec<u8>, u64),
+    cand_record: RunRecord,
+    reproduced: bool,
+    cand_eval: Option<(PathBuf, Schedule, usize)>,
+}
+
 struct MinimizeEvaluator<'a> {
     store: &'a RunStore,
     adapter: &'a dyn WorkerAdapter,
@@ -277,6 +295,49 @@ impl<'a> MinimizeEvaluator<'a> {
             perturbations: self.orig_record.perturbations.clone(),
             pct_horizon: None,
             conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: false,
+        }
+    }
+
+    fn load_reproduced_schedule(&self, run_id: &str) -> Option<(PathBuf, Schedule, usize)> {
+        let (_, cand_dir) = self.store.resolve_run(run_id).ok()?;
+        let cand_sched = Schedule::read_from_file(&cand_dir.join("schedule.bin")).ok()?;
+        let cand_switches = count_context_switches(&cand_sched.steps);
+        Some((cand_dir, cand_sched, cand_switches))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_candidate_outcome(
+        &mut self,
+        key: (Vec<u8>, u64),
+        cand_record: RunRecord,
+        reproduced: bool,
+        cand_eval: Option<(PathBuf, Schedule, usize)>,
+        allow_best_update: bool,
+        best_record: &mut RunRecord,
+        best_dir: &mut PathBuf,
+        best_sched: &mut Schedule,
+        best_switches: &mut usize,
+    ) {
+        self.runs_executed += 1;
+        self.created_run_ids.push(cand_record.run_id.clone());
+        self.cache.insert(key, reproduced);
+
+        if allow_best_update && reproduced {
+            if let Some((cand_dir, cand_sched, cand_switches)) = cand_eval {
+                if cand_switches < *best_switches
+                    || (cand_switches == *best_switches
+                        && cand_sched.steps.len() < best_sched.steps.len())
+                {
+                    *best_record = cand_record;
+                    *best_dir = cand_dir;
+                    *best_sched = cand_sched;
+                    *best_switches = cand_switches;
+                }
+            }
         }
     }
 
@@ -300,28 +361,23 @@ impl<'a> MinimizeEvaluator<'a> {
         }
 
         let cand_record = execute_single_run(self.store, self.adapter, &req)?;
-        self.runs_executed += 1;
-        self.created_run_ids.push(cand_record.run_id.clone());
-
         let reproduced = is_reproduced_failure(self.orig_record.status, &cand_record);
-        self.cache.insert(key, reproduced);
-
-        if reproduced {
-            if let Ok((_, cand_dir)) = self.store.resolve_run(&cand_record.run_id) {
-                if let Ok(cand_sched) = Schedule::read_from_file(&cand_dir.join("schedule.bin")) {
-                    let cand_switches = count_context_switches(&cand_sched.steps);
-                    if cand_switches < *best_switches
-                        || (cand_switches == *best_switches
-                            && cand_sched.steps.len() < best_sched.steps.len())
-                    {
-                        *best_record = cand_record;
-                        *best_dir = cand_dir;
-                        *best_sched = cand_sched;
-                        *best_switches = cand_switches;
-                    }
-                }
-            }
-        }
+        let cand_eval = if reproduced {
+            self.load_reproduced_schedule(&cand_record.run_id)
+        } else {
+            None
+        };
+        self.record_candidate_outcome(
+            key,
+            cand_record,
+            reproduced,
+            cand_eval,
+            true,
+            best_record,
+            best_dir,
+            best_sched,
+            best_switches,
+        );
 
         Ok(Some(reproduced))
     }
@@ -382,6 +438,154 @@ impl<'a> MinimizeEvaluator<'a> {
             cand_seed,
         );
         self.run_candidate(key, req, best_record, best_dir, best_sched, best_switches)
+    }
+
+    /// Execute a single uncached reduced candidate inside a worker thread.
+    fn execute_reduced_worker(&self, cand: &PendingCandidate) -> Result<WaveOutcome> {
+        let scratch = ScratchDir::new()?;
+        let reduced_sched = Schedule::new(self.orig_sched_seed, cand.steps.clone());
+        reduced_sched.write_to_file(&scratch.path().join("schedule.bin"))?;
+
+        let req = self.build_fork_request(
+            self.orig_record.run_id.clone(),
+            scratch.path().to_path_buf(),
+            cand.steps.len() as u64,
+            cand.key.1,
+        );
+        let cand_record = execute_single_run(self.store, self.adapter, &req)?;
+        let reproduced = is_reproduced_failure(self.orig_record.status, &cand_record);
+        let cand_eval = if reproduced {
+            self.load_reproduced_schedule(&cand_record.run_id)
+        } else {
+            None
+        };
+        Ok(WaveOutcome {
+            index: cand.index,
+            key: cand.key.clone(),
+            cand_record,
+            reproduced,
+            cand_eval,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_ddmin_pass_sequential(
+        &mut self,
+        candidates: Vec<Vec<ScheduleStep>>,
+        cur_switches: usize,
+        best_record: &mut RunRecord,
+        best_dir: &mut PathBuf,
+        best_sched: &mut Schedule,
+        best_switches: &mut usize,
+    ) -> Result<bool> {
+        for cand_steps in candidates {
+            if self
+                .eval_reduced(
+                    &cand_steps,
+                    best_record,
+                    best_dir,
+                    best_sched,
+                    best_switches,
+                )?
+                .is_none()
+            {
+                return Ok(false);
+            }
+            if *best_switches < cur_switches {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_ddmin_pass_parallel(
+        &mut self,
+        pool: &rayon::ThreadPool,
+        effective_jobs: usize,
+        candidates: Vec<Vec<ScheduleStep>>,
+        cur_switches: usize,
+        best_record: &mut RunRecord,
+        best_dir: &mut PathBuf,
+        best_sched: &mut Schedule,
+        best_switches: &mut usize,
+    ) -> Result<bool> {
+        let cand_seed = self.orig_record.seed;
+        let mut seen_keys = HashSet::new();
+        let mut pending = Vec::new();
+        for (index, steps) in candidates.into_iter().enumerate() {
+            let key = (encode_steps_key(&steps)?, cand_seed);
+            if self.cache.contains_key(&key) {
+                self.cache_hits += 1;
+                continue;
+            }
+            if seen_keys.insert(key.clone()) {
+                pending.push(PendingCandidate { index, key, steps });
+            }
+        }
+
+        let mut offset = 0usize;
+        while offset < pending.len() {
+            let remaining_budget = self.cfg.max_runs.saturating_sub(self.runs_executed);
+            if remaining_budget == 0 {
+                self.truncated_by_budget = true;
+                return Ok(false);
+            }
+            let wave_len = effective_jobs
+                .min(remaining_budget)
+                .min(pending.len() - offset);
+            let wave = &pending[offset..offset + wave_len];
+            offset += wave_len;
+
+            let raw_outcomes: Vec<Result<WaveOutcome>> = pool.install(|| {
+                wave.par_iter()
+                    .map(|cand| self.execute_reduced_worker(cand))
+                    .collect()
+            });
+
+            let mut outcomes = Vec::with_capacity(raw_outcomes.len());
+            let mut first_err: Option<anyhow::Error> = None;
+            for res in raw_outcomes {
+                match res {
+                    Ok(outcome) => outcomes.push(outcome),
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                for outcome in outcomes {
+                    self.created_run_ids.push(outcome.cand_record.run_id);
+                }
+                return Err(err);
+            }
+
+            outcomes.sort_by_key(|o| o.index);
+            let mut improved = false;
+            for outcome in outcomes {
+                self.record_candidate_outcome(
+                    outcome.key,
+                    outcome.cand_record,
+                    outcome.reproduced,
+                    outcome.cand_eval,
+                    !improved,
+                    best_record,
+                    best_dir,
+                    best_sched,
+                    best_switches,
+                );
+                if !improved && *best_switches < cur_switches {
+                    improved = true;
+                }
+            }
+            if improved {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
     }
 
     fn cleanup(&self, keep_run_id: &str) {
@@ -478,6 +682,31 @@ pub fn minimize_run(
     })
 }
 
+fn build_ddmin_candidates(
+    cur_steps: &[ScheduleStep],
+    blocks: &[ScheduleBlock],
+    n_eff: usize,
+    keep_only: bool,
+) -> Vec<Vec<ScheduleStep>> {
+    let m = blocks.len();
+    let mut out = Vec::with_capacity(n_eff);
+    for i in 0..n_eff {
+        let start = (i * m) / n_eff;
+        let end = ((i + 1) * m) / n_eff;
+        let mut cand_steps = Vec::with_capacity(cur_steps.len());
+        for (bi, b) in blocks.iter().enumerate() {
+            let in_chunk = bi >= start && bi < end;
+            if in_chunk == keep_only {
+                cand_steps.extend_from_slice(&cur_steps[b.start..b.end]);
+            }
+        }
+        if !cand_steps.is_empty() {
+            out.push(cand_steps);
+        }
+    }
+    out
+}
+
 fn run_minimization_phases(
     eval: &mut MinimizeEvaluator<'_>,
     orig_record: &RunRecord,
@@ -565,6 +794,27 @@ fn run_minimization_phases(
     }
 
     // Phase 2: `ddmin` / greedy switch-block elimination.
+    let effective_jobs = eval
+        .cfg
+        .jobs
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+        })
+        .max(1);
+    let pool = if effective_jobs > 1 && *best_switches > 0 && !eval.truncated_by_budget {
+        Some(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(effective_jobs)
+                .build()
+                .context("failed to build rayon thread pool for minimize")?,
+        )
+    } else {
+        None
+    };
+
     while *best_switches > 0 && !eval.truncated_by_budget {
         let cur_steps = best_sched.steps.clone();
         let cur_switches = *best_switches;
@@ -582,70 +832,68 @@ fn run_minimization_phases(
             }
             let n_eff = n.min(m);
 
-            // Try omitting each chunk `blocks[start..end]`.
-            for i in 0..n_eff {
-                let start = (i * m) / n_eff;
-                let end = ((i + 1) * m) / n_eff;
-                let mut cand_steps = Vec::with_capacity(cur_steps.len());
-                for (bi, b) in blocks.iter().enumerate() {
-                    if bi < start || bi >= end {
-                        cand_steps.extend_from_slice(&cur_steps[b.start..b.end]);
-                    }
-                }
-                if cand_steps.is_empty() {
-                    continue;
-                }
-                if eval
-                    .eval_reduced(
-                        &cand_steps,
+            let run_pass = |eval: &mut MinimizeEvaluator<'_>,
+                            cands: Vec<Vec<ScheduleStep>>,
+                            best_record: &mut RunRecord,
+                            best_dir: &mut PathBuf,
+                            best_sched: &mut Schedule,
+                            best_switches: &mut usize|
+             -> Result<bool> {
+                if let Some(pool) = pool.as_ref() {
+                    eval.evaluate_ddmin_pass_parallel(
+                        pool,
+                        effective_jobs,
+                        cands,
+                        cur_switches,
                         best_record,
                         best_dir,
                         best_sched,
                         best_switches,
-                    )?
-                    .is_none()
-                {
-                    break;
+                    )
+                } else {
+                    eval.evaluate_ddmin_pass_sequential(
+                        cands,
+                        cur_switches,
+                        best_record,
+                        best_dir,
+                        best_sched,
+                        best_switches,
+                    )
                 }
-                if *best_switches < cur_switches {
-                    improved = true;
-                    break;
-                }
+            };
+
+            // Try omitting each chunk `blocks[start..end]`.
+            let omission_cands = build_ddmin_candidates(&cur_steps, &blocks, n_eff, false);
+            if run_pass(
+                eval,
+                omission_cands,
+                best_record,
+                best_dir,
+                best_sched,
+                best_switches,
+            )? {
+                improved = true;
+                break;
             }
-            if improved || eval.truncated_by_budget {
+            if eval.truncated_by_budget {
                 break;
             }
 
             // If `n_eff > 2`, also try keeping just each chunk `blocks[start..end]`.
             if n_eff > 2 {
-                for i in 0..n_eff {
-                    let start = (i * m) / n_eff;
-                    let end = ((i + 1) * m) / n_eff;
-                    let mut cand_steps = Vec::new();
-                    for b in &blocks[start..end] {
-                        cand_steps.extend_from_slice(&cur_steps[b.start..b.end]);
-                    }
-                    if cand_steps.is_empty() {
-                        continue;
-                    }
-                    if eval
-                        .eval_reduced(
-                            &cand_steps,
-                            best_record,
-                            best_dir,
-                            best_sched,
-                            best_switches,
-                        )?
-                        .is_none()
-                    {
-                        break;
-                    }
-                    if *best_switches < cur_switches {
-                        improved = true;
-                        break;
-                    }
+                let keep_cands = build_ddmin_candidates(&cur_steps, &blocks, n_eff, true);
+                if run_pass(
+                    eval,
+                    keep_cands,
+                    best_record,
+                    best_dir,
+                    best_sched,
+                    best_switches,
+                )? {
+                    improved = true;
+                    break;
                 }
-                if improved || eval.truncated_by_budget {
+                if eval.truncated_by_budget {
                     break;
                 }
             }
@@ -813,6 +1061,10 @@ mod tests {
                     divergence: None,
                 })
             },
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            had_unmanaged: false,
+            had_external_io: false,
         };
         fs::write(
             run_dir.join(".worker_result.json"),
@@ -1164,5 +1416,225 @@ mod tests {
         assert!(!unchanged_report.truncated_by_budget);
         assert_eq!(unchanged_report.minimized_run_id, fail_rec.run_id);
         assert_eq!(unchanged_report.minimized_switches, 3);
+    }
+
+    #[test]
+    fn minimize_config_jobs_serde_roundtrip_and_backward_compat() {
+        let legacy_json = r#"{
+            "maxRuns": 25,
+            "targetKind": "junit",
+            "preemptOn": "yield",
+            "unmanagedBlockMs": 1000,
+            "debug": true
+        }"#;
+        let decoded: MinimizeConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(decoded.jobs, None);
+        assert_eq!(decoded.max_runs, 25);
+
+        let serialized_none = serde_json::to_string(&decoded).unwrap();
+        assert!(!serialized_none.contains("jobs"));
+
+        let with_jobs = MinimizeConfig {
+            jobs: Some(4),
+            ..decoded
+        };
+        let serialized_some = serde_json::to_string(&with_jobs).unwrap();
+        assert!(serialized_some.contains(r#""jobs":4"#));
+        let roundtrip: MinimizeConfig = serde_json::from_str(&serialized_some).unwrap();
+        assert_eq!(roundtrip.jobs, Some(4));
+    }
+
+    #[test]
+    fn parallel_ddmin_matches_sequential_with_tie_breaking() {
+        // 4 blocks (3 switches), distinct step lengths so candidate run_ids are collision-free:
+        // B0: T0(ClockJump) [1 step]  - required anchor (else Divergence)
+        // B1: T1(Run)       [2 steps] - option A
+        // B2: T2(Run)       [3 steps] - option B
+        // B3: T0(Run)       [4 steps] - required trailing block
+        //
+        // Failure requires: B0 at start + at least one of (B1 or B2) + trailing B3.
+        // At n_eff = 4:
+        //   idx 1 (omit B1 -> [B0, B2, B3], 8 steps, 2 switches) reproduces,
+        //   idx 2 (omit B2 -> [B0, B1, B3], 7 steps, 2 switches) ALSO reproduces!
+        // idx 1 sleeps 20ms so idx 2 finishes earlier in wall-clock time under jobs=4,
+        // yet ascending-index tie-breaking must still pick idx 1 ([B0, B2, B3]) to match jobs=1.
+        let orig_steps = vec![
+            ScheduleStep {
+                thread_id: 0,
+                kind: DecisionKind::ClockJump,
+                clock_advance_ns: Some(1_000),
+            },
+            step(1, DecisionKind::Run),
+            step(1, DecisionKind::Run),
+            step(2, DecisionKind::Run),
+            step(2, DecisionKind::Run),
+            step(2, DecisionKind::Run),
+            step(0, DecisionKind::Run),
+            step(0, DecisionKind::Run),
+            step(0, DecisionKind::Run),
+            step(0, DecisionKind::Run),
+        ];
+
+        let run_with_jobs = |jobs: Option<usize>| -> MinimizeReport {
+            let dir = tempdir().unwrap();
+            let store = RunStore::new(dir.path().to_path_buf());
+            let (orig_rec, orig_dir) =
+                seed_initial_run(&store, "tie4sw01", 11, RunStatus::Fail, &orig_steps);
+
+            let adapter = MockWorker {
+                sim: |_wcfg, prefix| {
+                    if prefix.is_empty() {
+                        return (vec![step(0, DecisionKind::Run)], RunStatus::Pass);
+                    }
+                    if prefix[0].thread_id != 0 || prefix[0].kind != DecisionKind::ClockJump {
+                        return (prefix, RunStatus::Divergence);
+                    }
+                    let has_b1 = prefix.iter().any(|s| s.thread_id == 1);
+                    let has_b2 = prefix.iter().any(|s| s.thread_id == 2);
+                    let has_trailing_t0 = prefix
+                        .iter()
+                        .rposition(|s| s.thread_id == 1 || s.thread_id == 2)
+                        .is_some_and(|idx| {
+                            prefix[idx + 1..]
+                                .iter()
+                                .any(|s| s.thread_id == 0 && s.kind == DecisionKind::Run)
+                        });
+                    // Make candidate 1 ([B0, B2, B3]) slower than candidate 2 ([B0, B1, B3]).
+                    if !has_b1 && has_b2 {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    let status = if (has_b1 || has_b2) && has_trailing_t0 {
+                        RunStatus::Fail
+                    } else {
+                        RunStatus::Pass
+                    };
+                    (prefix, status)
+                },
+            };
+
+            let cfg = MinimizeConfig {
+                jobs,
+                ..MinimizeConfig::default()
+            };
+            minimize_run(&store, &adapter, &orig_rec, &orig_dir, &cfg).unwrap()
+        };
+
+        let seq_report = run_with_jobs(Some(1));
+        let par_report = run_with_jobs(Some(4));
+
+        assert_eq!(seq_report.status, "minimized");
+        assert_eq!(seq_report.minimized_switches, 2);
+        assert_eq!(seq_report.minimized_steps, 8);
+        assert_eq!(seq_report.minimal_switch_points.len(), 2);
+        assert_eq!(seq_report.minimal_switch_points[0].to_tid, "T2");
+
+        assert_eq!(par_report.status, seq_report.status);
+        assert_eq!(par_report.minimized_run_id, seq_report.minimized_run_id);
+        assert_eq!(par_report.minimized_switches, seq_report.minimized_switches);
+        assert_eq!(par_report.minimized_steps, seq_report.minimized_steps);
+        assert_eq!(
+            par_report.minimal_switch_points,
+            seq_report.minimal_switch_points
+        );
+    }
+
+    #[test]
+    fn parallel_ddmin_runs_concurrently_bounded_by_jobs() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+
+        let orig_steps = vec![
+            ScheduleStep {
+                thread_id: 0,
+                kind: DecisionKind::ClockJump,
+                clock_advance_ns: Some(500),
+            },
+            step(1, DecisionKind::Run),
+            step(2, DecisionKind::Run),
+            step(0, DecisionKind::Run),
+        ];
+        let (orig_rec, orig_dir) =
+            seed_initial_run(&store, "conc0001", 19, RunStatus::Fail, &orig_steps);
+
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+
+        let adapter = MockWorker {
+            sim: |_wcfg, prefix| {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                active.fetch_sub(1, Ordering::SeqCst);
+                if prefix.is_empty() {
+                    return (vec![step(0, DecisionKind::Run)], RunStatus::Pass);
+                }
+                (prefix, RunStatus::Pass)
+            },
+        };
+
+        let cfg = MinimizeConfig {
+            jobs: Some(2),
+            ..MinimizeConfig::default()
+        };
+        let report = minimize_run(&store, &adapter, &orig_rec, &orig_dir, &cfg).unwrap();
+        assert_eq!(report.status, "unchanged");
+        let observed_peak = peak.load(Ordering::SeqCst);
+        assert!(
+            observed_peak >= 2,
+            "expected concurrent worker execution (peak >= 2), observed {observed_peak}"
+        );
+        assert!(
+            observed_peak <= 2,
+            "expected concurrency bounded by jobs=2, observed {observed_peak}"
+        );
+    }
+
+    #[test]
+    fn parallel_ddmin_honors_max_runs_budget() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+
+        // 6 blocks (5 switches): Phase 1 runs 3 seeds (5, 0, 1) + 3 binary search steps = 6 runs.
+        // With max_runs = 9 and jobs = Some(4):
+        // - n_eff = 2 executes 2 runs (total 8)
+        // - n_eff = 4 has 4 uncached candidates, clamped to remaining budget = 1 run (total 9)
+        // - Next wave sees remaining_budget == 0 -> truncated_by_budget = true, runs_executed == 9.
+        let orig_steps = vec![
+            step(0, DecisionKind::Run),
+            step(1, DecisionKind::Run),
+            step(2, DecisionKind::Run),
+            step(0, DecisionKind::Run),
+            step(1, DecisionKind::Run),
+            step(2, DecisionKind::Run),
+        ];
+        let (orig_rec, orig_dir) =
+            seed_initial_run(&store, "bdgt0001", 5, RunStatus::Fail, &orig_steps);
+
+        let worker_calls = AtomicUsize::new(0);
+        let adapter = MockWorker {
+            sim: |_wcfg, prefix| {
+                worker_calls.fetch_add(1, Ordering::SeqCst);
+                if prefix.is_empty() {
+                    return (vec![step(0, DecisionKind::Run)], RunStatus::Pass);
+                }
+                (prefix, RunStatus::Pass)
+            },
+        };
+
+        let cfg = MinimizeConfig {
+            max_runs: 9,
+            jobs: Some(4),
+            ..MinimizeConfig::default()
+        };
+        let report = minimize_run(&store, &adapter, &orig_rec, &orig_dir, &cfg).unwrap();
+        assert_eq!(report.status, "budget_exhausted");
+        assert!(report.truncated_by_budget);
+        assert_eq!(report.runs_executed, 9);
+        assert!(report.runs_executed <= cfg.max_runs);
+        assert_eq!(worker_calls.load(Ordering::SeqCst), 9);
     }
 }

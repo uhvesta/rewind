@@ -1,3 +1,7 @@
+use crate::cache::{
+    compute_cache_key, is_clean_deterministic_pass, is_no_cache_env, CacheKeyInput,
+    CachedPassResult, ResultCache, CACHE_FORMAT_VERSION,
+};
 use crate::events::{
     compute_event_hash, find_replay_divergence, find_schedule_divergence,
     read_and_validate_events,
@@ -20,6 +24,9 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 pub use crate::fork_sweep::{execute_fork_sweep, ForkSweepConfig, ForkSweepResult};
+pub use crate::warm_worker::{
+    WarmWorkerClient, WarmWorkerPool, WarmWorkerPoolConfig, WarmWorkerRequest, WarmWorkerStats,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RunMode {
@@ -61,6 +68,20 @@ pub struct RunRequest {
     pub perturbations: PerturbationConfig,
     pub pct_horizon: Option<u64>,
     pub conflict_sites: Vec<String>,
+    pub first_concurrent_step: Option<u64>,
+    pub last_concurrent_step: Option<u64>,
+    pub pass_fast: bool,
+    pub no_cache: bool,
+}
+
+/// Detailed result of executing or cache-hitting a single run.
+#[derive(Clone, Debug)]
+pub struct SingleRunOutcome {
+    pub record: RunRecord,
+    pub first_concurrent_step: Option<u64>,
+    pub last_concurrent_step: Option<u64>,
+    pub conflict_sites: Vec<String>,
+    pub cache_hit: bool,
 }
 
 /// Deterministic `(USER, TZ, LANG)` tuple derived from `seed` for `--scrub-env`.
@@ -99,6 +120,35 @@ pub fn scrubbed_env_for_seed(seed: u64) -> (&'static str, &'static str, &'static
     (user, tz, lang)
 }
 
+pub(crate) fn build_worker_env_map(
+    req: &RunRequest,
+    extra_env: &[(String, String)],
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    let default_locale = req.locale.is_empty() || req.locale == DEFAULT_LOCALE;
+
+    for (k, v) in extra_env {
+        if req.perturbations.scrub_env && k == "LC_ALL" && v == "C" && default_locale {
+            continue;
+        }
+        env.insert(k.clone(), v.clone());
+    }
+
+    env.insert(
+        "REWIND_UNMANAGED_BLOCK_MS".to_string(),
+        req.unmanaged_block_ms.to_string(),
+    );
+
+    if req.perturbations.scrub_env {
+        let (user, tz, lang) = scrubbed_env_for_seed(req.seed);
+        env.insert("USER".to_string(), user.to_string());
+        env.insert("TZ".to_string(), tz.to_string());
+        env.insert("LANG".to_string(), lang.to_string());
+    }
+
+    env
+}
+
 fn apply_worker_env(
     cmd: &mut Command,
     req: &RunRequest,
@@ -118,27 +168,10 @@ fn apply_worker_env(
                 cmd.env(key, val);
             }
         }
-        let default_locale = req.locale.is_empty() || req.locale == DEFAULT_LOCALE;
-        for (k, v) in &worker_cmd.env {
-            if k == "LC_ALL" && v == "C" && default_locale {
-                continue;
-            }
-            cmd.env(k, v);
-        }
-        cmd.env("REWIND_CONFIG", config_path).env(
-            "REWIND_UNMANAGED_BLOCK_MS",
-            req.unmanaged_block_ms.to_string(),
-        );
-        let (user, tz, lang) = scrubbed_env_for_seed(req.seed);
-        cmd.env("USER", user).env("TZ", tz).env("LANG", lang);
-    } else {
-        cmd.env("REWIND_CONFIG", config_path).env(
-            "REWIND_UNMANAGED_BLOCK_MS",
-            req.unmanaged_block_ms.to_string(),
-        );
-        for (k, v) in &worker_cmd.env {
-            cmd.env(k, v);
-        }
+    }
+    cmd.env("REWIND_CONFIG", config_path);
+    for (k, v) in build_worker_env_map(req, &worker_cmd.env) {
+        cmd.env(k, v);
     }
 }
 
@@ -157,13 +190,33 @@ pub trait WorkerAdapter: Send + Sync {
         run_dir: &Path,
         config_path: &Path,
     ) -> Result<WorkerCommand>;
+
+    /// Optional persistent JSON-RPC warm-worker command for amortizing runtime startup across seeds.
+    fn build_server_command(&self, _req: &RunRequest) -> Result<Option<WorkerCommand>> {
+        Ok(None)
+    }
 }
 
-pub fn execute_single_run(
-    store: &RunStore,
-    adapter: &dyn WorkerAdapter,
-    req: &RunRequest,
-) -> Result<RunRecord> {
+fn normalize_run_env_defaults(req: &RunRequest) -> (u32, String, String) {
+    let virtual_cpus = if req.virtual_cpus == 0 {
+        DEFAULT_VIRTUAL_CPUS
+    } else {
+        req.virtual_cpus
+    };
+    let timezone = if req.timezone.is_empty() {
+        DEFAULT_TIMEZONE.to_string()
+    } else {
+        req.timezone.clone()
+    };
+    let locale = if req.locale.is_empty() {
+        DEFAULT_LOCALE.to_string()
+    } else {
+        req.locale.clone()
+    };
+    (virtual_cpus, timezone, locale)
+}
+
+fn base_run_id_for_req(req: &RunRequest) -> String {
     let fork_tag = match &req.mode {
         RunMode::Check => String::new(),
         RunMode::Replay { parent_run_id, .. } => format!("replay:{parent_run_id}"),
@@ -173,8 +226,7 @@ pub fn execute_single_run(
             ..
         } => format!("fork:{parent_run_id}@{from_step}"),
     };
-
-    let base_id = RunStore::compute_base_run_id(
+    RunStore::compute_base_run_id(
         req.runtime,
         &req.target,
         &req.inputs_hash,
@@ -182,7 +234,136 @@ pub fn execute_single_run(
         req.seed,
         req.depth,
         &fork_tag,
-    );
+    )
+}
+
+fn error_worker_result(exit_code: i32, kind: &str, message: String) -> WorkerResult {
+    WorkerResult {
+        status: RunStatus::Error,
+        exit_code,
+        steps: 0,
+        virtual_time_ns: 0,
+        event_count: None,
+        event_hash: None,
+        failure: Some(FailureInfo {
+            kind: kind.to_string(),
+            message,
+            step: None,
+            thread: None,
+            location: None,
+            deadlock: None,
+            divergence: None,
+        }),
+        first_concurrent_step: None,
+        last_concurrent_step: None,
+        had_unmanaged: false,
+        had_external_io: false,
+    }
+}
+
+pub(crate) struct PreparedRun {
+    pub(crate) run_id: String,
+    pub(crate) abs_run_dir: PathBuf,
+    pub(crate) worker_config: WorkerConfig,
+    pub(crate) parent_run_id: Option<String>,
+    pub(crate) fork_from_step: Option<u64>,
+    pub(crate) effective_pass_fast: bool,
+    pub(crate) virtual_cpus: u32,
+    pub(crate) timezone: String,
+    pub(crate) locale: String,
+}
+
+/// Check `ResultCache` for a matching deterministic pass before launching a worker.
+pub(crate) fn check_result_cache(
+    store: &RunStore,
+    req: &RunRequest,
+) -> Result<(Option<(ResultCache, String)>, Option<SingleRunOutcome>)> {
+    if req.mode != RunMode::Check || req.debug || req.no_cache || is_no_cache_env() {
+        return Ok((None, None));
+    }
+
+    let (virtual_cpus, timezone, locale) = normalize_run_env_defaults(req);
+    let cache = ResultCache::for_store_dir(store.root());
+    let cache_key = compute_cache_key(&CacheKeyInput {
+        inputs_hash: &req.inputs_hash,
+        target: &req.target,
+        strategy: req.strategy,
+        seed: req.seed,
+        depth: req.depth,
+        max_steps: req.max_steps,
+        timeout_virtual_ns: req.timeout_virtual_ns,
+        perturbations: &req.perturbations,
+        runtime_version: &req.runtime_version,
+        agent_version: option_env!("CARGO_PKG_VERSION").unwrap_or("0.1.0"),
+        runtime: req.runtime,
+        target_kind: &req.target_kind,
+        preempt_on: &req.preempt_on,
+        granularity: &req.granularity,
+        virtual_cpus,
+        timezone: &timezone,
+        locale: &locale,
+        detect_external_io: req.detect_external_io,
+        fail_on_external_io: req.fail_on_external_io,
+        fault_inject: &req.fault_inject,
+        pct_horizon: req.pct_horizon,
+        conflict_sites: &req.conflict_sites,
+        first_concurrent_step: req.first_concurrent_step,
+        last_concurrent_step: req.last_concurrent_step,
+    });
+
+    let Some(cached) = cache.get(&cache_key) else {
+        return Ok((Some((cache, cache_key)), None));
+    };
+
+    let base_id = base_run_id_for_req(req);
+    let (run_id, run_dir) = store.allocate_run_dir(&base_id)?;
+    let abs_run_dir = fs::canonicalize(&run_dir).unwrap_or_else(|_| run_dir.clone());
+    let record = RunRecord {
+        format_version: 1,
+        run_id,
+        runtime: req.runtime,
+        runtime_version: req.runtime_version.clone(),
+        target: req.target.clone(),
+        command: Vec::new(),
+        inputs_hash: req.inputs_hash.clone(),
+        strategy: req.strategy,
+        seed: req.seed,
+        depth: req.depth,
+        max_steps: req.max_steps,
+        timeout_virtual_ns: req.timeout_virtual_ns,
+        parent_run_id: None,
+        fork_from_step: None,
+        status: RunStatus::Pass,
+        exit_code: 0,
+        steps: cached.steps,
+        virtual_time_ns: cached.virtual_time_ns,
+        event_count: cached.event_count,
+        event_hash: cached.event_hash,
+        failure: None,
+        started_at_utc: Utc::now().to_rfc3339(),
+        duration_ms: 0,
+        detect_external_io: req.detect_external_io,
+        fail_on_external_io: req.fail_on_external_io,
+        fault_inject: req.fault_inject.clone(),
+        granularity: req.granularity.clone(),
+        virtual_cpus,
+        timezone,
+        locale,
+        perturbations: req.perturbations.clone(),
+    };
+    store.write_run_record(&abs_run_dir, &record)?;
+    let outcome = SingleRunOutcome {
+        record,
+        first_concurrent_step: cached.first_concurrent_step,
+        last_concurrent_step: cached.last_concurrent_step,
+        conflict_sites: cached.conflict_sites,
+        cache_hit: true,
+    };
+    Ok((Some((cache, cache_key)), Some(outcome)))
+}
+
+pub(crate) fn prepare_run(store: &RunStore, req: &RunRequest) -> Result<PreparedRun> {
+    let base_id = base_run_id_for_req(req);
     let (run_id, run_dir) = store.allocate_run_dir(&base_id)?;
     let abs_run_dir = fs::canonicalize(&run_dir).unwrap_or_else(|_| run_dir.clone());
 
@@ -218,23 +399,9 @@ pub fn execute_single_run(
             }
         };
 
-    let virtual_cpus = if req.virtual_cpus == 0 {
-        DEFAULT_VIRTUAL_CPUS
-    } else {
-        req.virtual_cpus
-    };
-    let timezone = if req.timezone.is_empty() {
-        DEFAULT_TIMEZONE.to_string()
-    } else {
-        req.timezone.clone()
-    };
-    let locale = if req.locale.is_empty() {
-        DEFAULT_LOCALE.to_string()
-    } else {
-        req.locale.clone()
-    };
+    let (virtual_cpus, timezone, locale) = normalize_run_env_defaults(req);
+    let effective_pass_fast = req.pass_fast && req.mode == RunMode::Check && !req.debug;
 
-    let config_path = abs_run_dir.join(".worker_config.json");
     let worker_config = WorkerConfig {
         run_id: run_id.clone(),
         run_dir: abs_run_dir.to_string_lossy().into_owned(),
@@ -279,101 +446,54 @@ pub fn execute_single_run(
         stale_reads: req.perturbations.stale_reads,
         timeout_chaos: req.perturbations.timeout_chaos,
         interrupt_chaos: req.perturbations.interrupt_chaos,
+        collection_shuffle: req.perturbations.collection_shuffle,
+        check_static_mutation: req.perturbations.check_static_mutation,
+        detect_port_leaks: req.perturbations.detect_port_leaks,
+        detect_check_then_act: req.perturbations.detect_check_then_act,
+        detect_fragile_asserts: req.perturbations.detect_fragile_asserts,
+        shuffle_classpath: req.perturbations.shuffle_classpath,
+        pass_fast: effective_pass_fast,
+        first_concurrent_step: req.first_concurrent_step,
+        last_concurrent_step: req.last_concurrent_step,
         pct_horizon: req.pct_horizon,
         conflict_sites: req.conflict_sites.clone(),
     };
-    fs::write(&config_path, serde_json::to_string_pretty(&worker_config)?)
-        .with_context(|| format!("failed to write {}", config_path.display()))?;
 
-    let worker_cmd = adapter.build_command(req, &abs_run_dir, &config_path)?;
-    let mut full_command = Vec::with_capacity(1 + worker_cmd.args.len());
-    full_command.push(worker_cmd.program.clone());
-    full_command.extend(worker_cmd.args.iter().cloned());
+    Ok(PreparedRun {
+        run_id,
+        abs_run_dir,
+        worker_config,
+        parent_run_id,
+        fork_from_step,
+        effective_pass_fast,
+        virtual_cpus,
+        timezone,
+        locale,
+    })
+}
 
-    let stdout_file = File::create(abs_run_dir.join("stdout.log"))?;
-    let stderr_file = File::create(abs_run_dir.join("stderr.log"))?;
-
-    let started_at_utc = Utc::now().to_rfc3339();
-    let timer = Instant::now();
-
-    let mut cmd = Command::new(&worker_cmd.program);
-    cmd.args(&worker_cmd.args)
-        .stdout(Stdio::from(stdout_file))
-        .stderr(Stdio::from(stderr_file));
-    apply_worker_env(&mut cmd, req, &worker_cmd, &config_path);
-    if let Some(cwd) = &worker_cmd.cwd {
-        cmd.current_dir(cwd);
-    }
-
-    let child_exit = cmd.status();
-    let duration_ms = timer.elapsed().as_millis() as u64;
-
-    let result_path = abs_run_dir.join(".worker_result.json");
-    let worker_result: WorkerResult = match (child_exit, fs::read_to_string(&result_path)) {
-        (_, Ok(result_text)) => match serde_json::from_str(&result_text) {
-            Ok(parsed) => parsed,
-            Err(e) => WorkerResult {
-                status: RunStatus::Error,
-                exit_code: 1,
-                steps: 0,
-                virtual_time_ns: 0,
-                event_count: None,
-                event_hash: None,
-                failure: Some(FailureInfo {
-                    kind: "nonzero_exit".to_string(),
-                    message: format!("invalid .worker_result.json: {e}"),
-                    step: None,
-                    thread: None,
-                    location: None,
-                    deadlock: None,
-                    divergence: None,
-                }),
-            },
-        },
-        (Ok(status), Err(_)) => {
-            let raw_code = status.code().unwrap_or(1);
-            let code = if raw_code == 0 { 1 } else { raw_code };
-            let log_tail = read_worker_log_tail(&abs_run_dir);
-            WorkerResult {
-                status: RunStatus::Error,
-                exit_code: code,
-                steps: 0,
-                virtual_time_ns: 0,
-                event_count: None,
-                event_hash: None,
-                failure: Some(FailureInfo {
-                    kind: "nonzero_exit".to_string(),
-                    message: if log_tail.is_empty() {
-                        format!("worker exited with status {raw_code} without .worker_result.json")
-                    } else {
-                        format!("worker exited with status {raw_code}: {log_tail}")
-                    },
-                    step: None,
-                    thread: None,
-                    location: None,
-                    deadlock: None,
-                    divergence: None,
-                }),
-            }
-        }
-        (Err(e), Err(_)) => WorkerResult {
-            status: RunStatus::Error,
-            exit_code: 1,
-            steps: 0,
-            virtual_time_ns: 0,
-            event_count: None,
-            event_hash: None,
-            failure: Some(FailureInfo {
-                kind: "nonzero_exit".to_string(),
-                message: format!("failed to spawn worker '{}': {e}", worker_cmd.program),
-                step: None,
-                thread: None,
-                location: None,
-                deadlock: None,
-                divergence: None,
-            }),
-        },
-    };
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_worker_run(
+    store: &RunStore,
+    req: &RunRequest,
+    prepared: PreparedRun,
+    full_command: Vec<String>,
+    started_at_utc: String,
+    duration_ms: u64,
+    worker_result: WorkerResult,
+    cache_info: Option<(ResultCache, String)>,
+) -> Result<SingleRunOutcome> {
+    let PreparedRun {
+        run_id,
+        abs_run_dir,
+        worker_config: _,
+        parent_run_id,
+        fork_from_step,
+        effective_pass_fast,
+        virtual_cpus,
+        timezone,
+        locale,
+    } = prepared;
 
     let mut status = worker_result.status;
     let mut exit_code = worker_result.exit_code;
@@ -381,11 +501,11 @@ pub fn execute_single_run(
     let mut failure = worker_result.failure;
 
     let events_path = abs_run_dir.join("events.jsonl");
-    let (events, event_count, event_hash) = if events_path.is_file() {
+    let (events, event_count, event_hash, events_parsed) = if events_path.is_file() {
         match read_and_validate_events(&events_path) {
             Ok((evs, hash)) => {
                 let count = evs.len() as u64;
-                (evs, count, hash)
+                (evs, count, hash, true)
             }
             Err(e) => {
                 status = RunStatus::Error;
@@ -399,9 +519,20 @@ pub fn execute_single_run(
                     deadlock: None,
                     divergence: None,
                 });
-                (Vec::new(), 0, compute_event_hash(b""))
+                (Vec::new(), 0, compute_event_hash(b""), false)
             }
         }
+    } else if let (true, RunStatus::Pass, None, Some(h), Some(cnt)) = (
+        effective_pass_fast,
+        status,
+        &failure,
+        worker_result
+            .event_hash
+            .as_deref()
+            .filter(|h| !h.trim().is_empty()),
+        worker_result.event_count,
+    ) {
+        (Vec::new(), cnt, h.to_string(), false)
     } else {
         status = RunStatus::Error;
         if exit_code == 0 {
@@ -425,7 +556,7 @@ pub fn execute_single_run(
                 divergence: None,
             });
         }
-        (Vec::new(), 0, compute_event_hash(b""))
+        (Vec::new(), 0, compute_event_hash(b""), false)
     };
 
     if req.debug {
@@ -512,12 +643,22 @@ pub fn execute_single_run(
         }
     }
 
-    let _ = fs::remove_file(&config_path);
-    let _ = fs::remove_file(&result_path);
+    let (inferred_first, inferred_last) = if events_parsed {
+        infer_concurrent_step_window(&events)
+    } else {
+        (None, None)
+    };
+    let first_concurrent_step = worker_result.first_concurrent_step.or(inferred_first);
+    let last_concurrent_step = worker_result.last_concurrent_step.or(inferred_last);
+    let conflict_sites = if events_parsed {
+        extract_conflict_sites(&events)
+    } else {
+        Vec::new()
+    };
 
     let record = RunRecord {
         format_version: 1,
-        run_id: run_id.clone(),
+        run_id,
         runtime: req.runtime,
         runtime_version: req.runtime_version.clone(),
         target: req.target.clone(),
@@ -550,7 +691,137 @@ pub fn execute_single_run(
     };
 
     store.write_run_record(&abs_run_dir, &record)?;
-    Ok(record)
+
+    if let Some((cache, cache_key)) = cache_info {
+        let events_opt = if events_parsed {
+            Some(events.as_slice())
+        } else {
+            None
+        };
+        if is_clean_deterministic_pass(
+            record.status,
+            record.failure.is_some(),
+            &record.event_hash,
+            events_opt,
+            worker_result.had_unmanaged,
+            worker_result.had_external_io,
+        ) {
+            let entry = CachedPassResult {
+                format_version: CACHE_FORMAT_VERSION,
+                cache_key,
+                event_hash: record.event_hash.clone(),
+                event_count: record.event_count,
+                steps: record.steps,
+                virtual_time_ns: record.virtual_time_ns,
+                first_concurrent_step,
+                last_concurrent_step,
+                conflict_sites: conflict_sites.clone(),
+                cached_at_utc: Utc::now().to_rfc3339(),
+            };
+            let _ = cache.put(&entry);
+        }
+    }
+
+    Ok(SingleRunOutcome {
+        record,
+        first_concurrent_step,
+        last_concurrent_step,
+        conflict_sites,
+        cache_hit: false,
+    })
+}
+
+/// Execute a single run via `adapter` (or return a `ResultCache` hit) and return detailed metadata.
+pub fn execute_single_run_detailed(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    req: &RunRequest,
+) -> Result<SingleRunOutcome> {
+    let (cache_info, cached_outcome) = check_result_cache(store, req)?;
+    if let Some(outcome) = cached_outcome {
+        return Ok(outcome);
+    }
+
+    let prepared = prepare_run(store, req)?;
+    let config_path = prepared.abs_run_dir.join(".worker_config.json");
+    fs::write(
+        &config_path,
+        serde_json::to_string_pretty(&prepared.worker_config)?,
+    )
+    .with_context(|| format!("failed to write {}", config_path.display()))?;
+
+    let worker_cmd = adapter.build_command(req, &prepared.abs_run_dir, &config_path)?;
+    let mut full_command = Vec::with_capacity(1 + worker_cmd.args.len());
+    full_command.push(worker_cmd.program.clone());
+    full_command.extend(worker_cmd.args.iter().cloned());
+
+    let stdout_file = File::create(prepared.abs_run_dir.join("stdout.log"))?;
+    let stderr_file = File::create(prepared.abs_run_dir.join("stderr.log"))?;
+
+    let started_at_utc = Utc::now().to_rfc3339();
+    let timer = Instant::now();
+
+    let mut cmd = Command::new(&worker_cmd.program);
+    cmd.args(&worker_cmd.args)
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file));
+    apply_worker_env(&mut cmd, req, &worker_cmd, &config_path);
+    if let Some(cwd) = &worker_cmd.cwd {
+        cmd.current_dir(cwd);
+    }
+
+    let child_exit = cmd.status();
+    let duration_ms = timer.elapsed().as_millis() as u64;
+
+    let result_path = prepared.abs_run_dir.join(".worker_result.json");
+    let worker_result: WorkerResult = match (child_exit, fs::read_to_string(&result_path)) {
+        (_, Ok(result_text)) => match serde_json::from_str(&result_text) {
+            Ok(parsed) => parsed,
+            Err(e) => error_worker_result(
+                1,
+                "nonzero_exit",
+                format!("invalid .worker_result.json: {e}"),
+            ),
+        },
+        (Ok(status), Err(_)) => {
+            let raw_code = status.code().unwrap_or(1);
+            let code = if raw_code == 0 { 1 } else { raw_code };
+            let log_tail = read_worker_log_tail(&prepared.abs_run_dir);
+            let msg = if log_tail.is_empty() {
+                format!("worker exited with status {raw_code} without .worker_result.json")
+            } else {
+                format!("worker exited with status {raw_code}: {log_tail}")
+            };
+            error_worker_result(code, "nonzero_exit", msg)
+        }
+        (Err(e), Err(_)) => error_worker_result(
+            1,
+            "nonzero_exit",
+            format!("failed to spawn worker '{}': {e}", worker_cmd.program),
+        ),
+    };
+
+    let _ = fs::remove_file(&config_path);
+    let _ = fs::remove_file(&result_path);
+
+    finalize_worker_run(
+        store,
+        req,
+        prepared,
+        full_command,
+        started_at_utc,
+        duration_ms,
+        worker_result,
+        cache_info,
+    )
+}
+
+pub fn execute_single_run(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    req: &RunRequest,
+) -> Result<RunRecord> {
+    Ok(execute_single_run_detailed(store, adapter, req)?.record)
 }
 
 fn verify_fork_prefix(
@@ -597,6 +868,41 @@ pub struct CheckBatchResult {
     pub records: Vec<RunRecord>,
     pub retained_passing: Vec<RunRecord>,
     pub failed_runs: Vec<RunRecord>,
+}
+
+/// Infer the inclusive `(first, last)` step window where at least two threads are active.
+pub fn infer_concurrent_step_window(events: &[CanonicalEvent]) -> (Option<u64>, Option<u64>) {
+    let mut active: BTreeSet<&str> = BTreeSet::new();
+    let mut first: Option<u64> = None;
+    let mut last: Option<u64> = None;
+
+    for ev in events {
+        if matches!(ev.kind, EventKind::RunEnd) {
+            continue;
+        }
+        if ev.kind == EventKind::ThreadEnd {
+            if active.len() >= 2 {
+                first.get_or_insert(ev.step);
+                last = Some(ev.step);
+            }
+            if !ev.tid.is_empty() {
+                active.remove(ev.tid.as_str());
+            }
+            continue;
+        }
+        if !ev.tid.is_empty() {
+            active.insert(ev.tid.as_str());
+        }
+        if ev.kind == EventKind::ThreadCreate && !ev.res.is_empty() {
+            active.insert(ev.res.as_str());
+        }
+        if active.len() >= 2 {
+            first.get_or_insert(ev.step);
+            last = Some(ev.step);
+        }
+    }
+
+    (first, last)
 }
 
 /// Extract resource and source-location sites touched by at least two distinct threads
@@ -659,13 +965,6 @@ where
     }
 }
 
-fn run_seeds_with_jobs<F>(seeds: Vec<u64>, jobs: Option<usize>, run_one: F) -> Result<Vec<RunRecord>>
-where
-    F: Fn(u64) -> Result<RunRecord> + Sync + Send,
-{
-    run_items_with_jobs(seeds, jobs, run_one)
-}
-
 fn calibrate_horizon_from_first(
     template_req: &RunRequest,
     first_rec: &RunRecord,
@@ -679,21 +978,63 @@ fn calibrate_horizon_from_first(
     })
 }
 
-fn calibrate_conflict_sites_from_first(
+fn calibrate_conflict_sites_from_outcome(
     store: &RunStore,
     template_req: &RunRequest,
-    first_rec: &RunRecord,
+    first_outcome: &SingleRunOutcome,
 ) -> Vec<String> {
     if !template_req.conflict_sites.is_empty() {
         return template_req.conflict_sites.clone();
     }
-    let Ok((_, run_dir)) = store.resolve_run(&first_rec.run_id) else {
+    if !first_outcome.conflict_sites.is_empty() {
+        return first_outcome.conflict_sites.clone();
+    }
+    let Ok((_, run_dir)) = store.resolve_run(&first_outcome.record.run_id) else {
         return Vec::new();
     };
     let Ok((events, _)) = store.read_run_events(&run_dir) else {
         return Vec::new();
     };
     extract_conflict_sites(&events)
+}
+
+fn create_warm_pool_if_available(
+    adapter: &dyn WorkerAdapter,
+    template_req: &RunRequest,
+    num_seeds: u64,
+    jobs: Option<usize>,
+) -> Result<Option<WarmWorkerPool>> {
+    if num_seeds <= 1 || template_req.debug {
+        return Ok(None);
+    }
+    let Some(server_cmd) = adapter.build_server_command(template_req)? else {
+        return Ok(None);
+    };
+    let max_workers = jobs
+        .filter(|&j| j > 0)
+        .unwrap_or_else(rayon::current_num_threads)
+        .max(1);
+    Ok(Some(WarmWorkerPool::new(
+        server_cmd,
+        WarmWorkerPoolConfig {
+            max_workers,
+            ..WarmWorkerPoolConfig::default()
+        },
+    )))
+}
+
+fn run_batch_item(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    req: &RunRequest,
+    run_index: usize,
+    warm_pool: Option<&WarmWorkerPool>,
+) -> Result<SingleRunOutcome> {
+    if let Some(pool) = warm_pool {
+        pool.execute_run(store, adapter, req, run_index)
+    } else {
+        execute_single_run_detailed(store, adapter, req)
+    }
 }
 
 fn finalize_batch_records(
@@ -738,39 +1079,64 @@ pub fn execute_check_batch(
         .map(|i| template_req.seed.wrapping_add(i))
         .collect();
 
+    if seeds.is_empty() {
+        return Ok(finalize_batch_records(store, Vec::new(), keep_passing));
+    }
+
+    let warm_pool = create_warm_pool_if_available(adapter, template_req, num_seeds, jobs)?;
+
     let records: Vec<RunRecord> = if num_seeds > 1
         && matches!(
             template_req.strategy,
-            StrategyKind::Pct | StrategyKind::PctSync | StrategyKind::Conflict
+            StrategyKind::Pct | StrategyKind::PctSync | StrategyKind::Conflict | StrategyKind::Guided
         ) {
         let mut first_req = template_req.clone();
         first_req.seed = seeds[0];
-        let first_rec = execute_single_run(store, adapter, &first_req)?;
+        first_req.pass_fast = false;
+        let first_outcome =
+            run_batch_item(store, adapter, &first_req, 0, warm_pool.as_ref())?;
 
-        let calibrated_horizon = calibrate_horizon_from_first(template_req, &first_rec);
-        let calibrated_sites = if template_req.strategy == StrategyKind::Conflict {
-            calibrate_conflict_sites_from_first(store, template_req, &first_rec)
+        let calibrated_horizon = calibrate_horizon_from_first(template_req, &first_outcome.record);
+        let calibrated_sites = if matches!(
+            template_req.strategy,
+            StrategyKind::Conflict | StrategyKind::Guided
+        ) {
+            calibrate_conflict_sites_from_outcome(store, template_req, &first_outcome)
         } else {
             template_req.conflict_sites.clone()
         };
+        let calibrated_first_concurrent = template_req
+            .first_concurrent_step
+            .or(first_outcome.first_concurrent_step);
+        let calibrated_last_concurrent = template_req
+            .last_concurrent_step
+            .or(first_outcome.last_concurrent_step);
 
-        let rest_records = run_seeds_with_jobs(seeds[1..].to_vec(), jobs, |seed| {
+        let indexed_rest: Vec<(usize, u64)> = seeds.iter().copied().enumerate().skip(1).collect();
+        let rest_records = run_items_with_jobs(indexed_rest, jobs, |(idx, seed)| {
             let mut req = template_req.clone();
             req.seed = seed;
             req.pct_horizon = calibrated_horizon;
             req.conflict_sites = calibrated_sites.clone();
-            execute_single_run(store, adapter, &req)
+            req.first_concurrent_step = calibrated_first_concurrent;
+            req.last_concurrent_step = calibrated_last_concurrent;
+            req.pass_fast = template_req.pass_fast || !template_req.debug;
+            Ok(run_batch_item(store, adapter, &req, idx, warm_pool.as_ref())?.record)
         })?;
 
         let mut all = Vec::with_capacity(1 + rest_records.len());
-        all.push(first_rec);
+        all.push(first_outcome.record);
         all.extend(rest_records);
         all
     } else {
-        run_seeds_with_jobs(seeds, jobs, |seed| {
+        let indexed_seeds: Vec<(usize, u64)> = seeds.iter().copied().enumerate().collect();
+        run_items_with_jobs(indexed_seeds, jobs, |(idx, seed)| {
             let mut req = template_req.clone();
             req.seed = seed;
-            execute_single_run(store, adapter, &req)
+            if num_seeds > 1 && (seed != seeds[0] || keep_passing == 0) {
+                req.pass_fast = template_req.pass_fast || !template_req.debug;
+            }
+            Ok(run_batch_item(store, adapter, &req, idx, warm_pool.as_ref())?.record)
         })?
     };
 
@@ -781,8 +1147,9 @@ pub fn execute_check_batch(
 ///
 /// When `portfolio` is `None`, delegates directly to [`execute_check_batch`].
 /// When `portfolio` is `Some(strategies)` and `num_seeds > 1`, seed 0 runs with
-/// `StrategyKind::Pct` to auto-calibrate `pct_horizon` and `conflict_sites`, and
-/// remaining seeds `1..num_seeds` cycle across `strategies` while receiving both calibrations.
+/// `StrategyKind::Pct` to auto-calibrate `pct_horizon`, `conflict_sites`, and the
+/// concurrent step window, and remaining seeds `1..num_seeds` cycle across `strategies`
+/// while receiving all calibrations.
 pub fn execute_check_batch_portfolio(
     store: &RunStore,
     adapter: &dyn WorkerAdapter,
@@ -814,13 +1181,23 @@ pub fn execute_check_batch_portfolio(
         .map(|i| template_req.seed.wrapping_add(i))
         .collect();
 
+    let warm_pool = create_warm_pool_if_available(adapter, template_req, num_seeds, jobs)?;
+
     let mut first_req = template_req.clone();
     first_req.seed = seeds[0];
     first_req.strategy = StrategyKind::Pct;
-    let first_rec = execute_single_run(store, adapter, &first_req)?;
+    first_req.pass_fast = false;
+    let first_outcome = run_batch_item(store, adapter, &first_req, 0, warm_pool.as_ref())?;
 
-    let calibrated_horizon = calibrate_horizon_from_first(template_req, &first_rec);
-    let calibrated_sites = calibrate_conflict_sites_from_first(store, template_req, &first_rec);
+    let calibrated_horizon = calibrate_horizon_from_first(template_req, &first_outcome.record);
+    let calibrated_sites =
+        calibrate_conflict_sites_from_outcome(store, template_req, &first_outcome);
+    let calibrated_first_concurrent = template_req
+        .first_concurrent_step
+        .or(first_outcome.first_concurrent_step);
+    let calibrated_last_concurrent = template_req
+        .last_concurrent_step
+        .or(first_outcome.last_concurrent_step);
 
     let indexed_rest: Vec<(usize, u64)> = seeds
         .iter()
@@ -835,11 +1212,14 @@ pub fn execute_check_batch_portfolio(
         req.strategy = strategies[(idx - 1) % strategies.len()];
         req.pct_horizon = calibrated_horizon;
         req.conflict_sites = calibrated_sites.clone();
-        execute_single_run(store, adapter, &req)
+        req.first_concurrent_step = calibrated_first_concurrent;
+        req.last_concurrent_step = calibrated_last_concurrent;
+        req.pass_fast = template_req.pass_fast || !template_req.debug;
+        Ok(run_batch_item(store, adapter, &req, idx, warm_pool.as_ref())?.record)
     })?;
 
     let mut all = Vec::with_capacity(1 + rest_records.len());
-    all.push(first_rec);
+    all.push(first_outcome.record);
     all.extend(rest_records);
 
     Ok(finalize_batch_records(store, all, keep_passing))
@@ -1034,6 +1414,10 @@ fi
             perturbations: PerturbationConfig::default(),
             pct_horizon: None,
             conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: false,
         }
     }
 
@@ -1331,6 +1715,7 @@ EOF
             stale_reads: true,
             timeout_chaos: true,
             interrupt_chaos: true,
+            ..PerturbationConfig::default()
         };
 
         let rec = execute_single_run(&store, &EnvInspectAdapter, &req).unwrap();
@@ -1616,6 +2001,447 @@ EOF
                 .records
                 .iter()
                 .all(|r| r.strategy == StrategyKind::Starve));
+        }
+    }
+
+    static ENV_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn result_cache_hit_miss_bypass_and_exclusions_in_execute_single_run_detailed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _env_guard = ENV_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_no_cache = std::env::var_os("REWIND_NO_CACHE");
+        std::env::remove_var("REWIND_NO_CACHE");
+
+        struct EnvReset(Option<std::ffi::OsString>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("REWIND_NO_CACHE", v),
+                    None => std::env::remove_var("REWIND_NO_CACHE"),
+                }
+            }
+        }
+        let _reset = EnvReset(prev_no_cache);
+
+        struct CountingAdapter {
+            calls: AtomicUsize,
+            mode: &'static str,
+        }
+        impl WorkerAdapter for CountingAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let script = match self.mode {
+                    "clean_pass" => r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+{"step":1,"t":0,"tid":"T0","kind":"MEM_READ","op":"read","loc":"app.py:5","res":"x","detail":""}
+{"step":2,"t":0,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"app.py:5","res":"x","detail":""}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":7,"virtualTimeNs":123,"failure":null}
+EOF
+"#,
+                    "unmanaged_event" => r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+{"step":1,"t":0,"tid":"T0","kind":"UNMANAGED","op":"thread","loc":"","res":"","detail":"raw"}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}
+EOF
+"#,
+                    "external_io_event" => r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+{"step":1,"t":0,"tid":"T0","kind":"EXTERNAL_IO","op":"socket","loc":"","res":"","detail":"io"}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}
+EOF
+"#,
+                    "fail_run" => r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{"kind":"assertion","message":"boom","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+"#,
+                    _ => unreachable!(),
+                };
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = CountingAdapter {
+            calls: AtomicUsize::new(0),
+            mode: "clean_pass",
+        };
+        let req = test_req(RunMode::Check, 11);
+
+        // First call: cache miss, runs worker, populates ResultCache
+        let first = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        assert!(!first.cache_hit);
+        assert_eq!(adapter.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(first.first_concurrent_step, Some(2));
+        assert_eq!(first.last_concurrent_step, Some(2));
+        assert_eq!(first.conflict_sites, vec!["app.py:5".to_string(), "x".to_string()]);
+
+        // Second call: cache hit, does NOT run worker, preserves concurrent window & conflict_sites
+        let second = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        assert!(second.cache_hit);
+        assert_eq!(adapter.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(second.record.status, RunStatus::Pass);
+        assert_eq!(second.record.event_hash, first.record.event_hash);
+        assert_eq!(second.record.event_count, first.record.event_count);
+        assert_eq!(second.record.steps, first.record.steps);
+        assert_eq!(second.record.virtual_time_ns, first.record.virtual_time_ns);
+        assert_eq!(second.record.duration_ms, 0);
+        assert_eq!(second.first_concurrent_step, Some(2));
+        assert_eq!(second.last_concurrent_step, Some(2));
+        assert_eq!(second.conflict_sites, vec!["app.py:5".to_string(), "x".to_string()]);
+
+        // no_cache = true bypasses cache
+        let mut no_cache_req = req.clone();
+        no_cache_req.no_cache = true;
+        let third = execute_single_run_detailed(&store, &adapter, &no_cache_req).unwrap();
+        assert!(!third.cache_hit);
+        assert_eq!(adapter.calls.load(Ordering::Relaxed), 2);
+
+        // REWIND_NO_CACHE=1 bypasses cache
+        std::env::set_var("REWIND_NO_CACHE", "1");
+        let fourth = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        assert!(!fourth.cache_hit);
+        assert_eq!(adapter.calls.load(Ordering::Relaxed), 3);
+        std::env::remove_var("REWIND_NO_CACHE");
+
+        // UNMANAGED, EXTERNAL_IO, and Fail must NEVER be cached
+        for (mode, seed) in [
+            ("unmanaged_event", 101),
+            ("external_io_event", 102),
+            ("fail_run", 103),
+        ] {
+            let ex_dir = tempdir().unwrap();
+            let ex_store = RunStore::new(ex_dir.path().join("runs"));
+            let ex_adapter = CountingAdapter {
+                calls: AtomicUsize::new(0),
+                mode,
+            };
+            let ex_req = test_req(RunMode::Check, seed);
+            let r1 = execute_single_run_detailed(&ex_store, &ex_adapter, &ex_req).unwrap();
+            assert!(!r1.cache_hit);
+            let r2 = execute_single_run_detailed(&ex_store, &ex_adapter, &ex_req).unwrap();
+            assert!(!r2.cache_hit, "mode {mode} should not be cached");
+            assert_eq!(ex_adapter.calls.load(Ordering::Relaxed), 2);
+        }
+    }
+
+    #[test]
+    fn pass_fast_mode_behavior_across_pass_fail_debug_replay_and_fork() {
+        struct PassFastMockAdapter {
+            omit_events: bool,
+            status_fail: bool,
+        }
+        impl WorkerAdapter for PassFastMockAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let hash = compute_event_hash(b"{\"step\":0,\"t\":0,\"tid\":\"T0\",\"kind\":\"RUN_START\",\"op\":\"start\",\"loc\":\"\",\"res\":\"\",\"detail\":\"ok\"}\n");
+                let omit = if self.omit_events { "1" } else { "0" };
+                let fail = if self.status_fail { "1" } else { "0" };
+                let script = format!(
+                    r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cp "$cfg" "$run_dir/captured_config.json"
+if [ "{omit}" = "0" ]; then
+  echo '{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}}' > "$run_dir/events.jsonl"
+fi
+if [ "{fail}" = "1" ]; then
+  cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"fail","exitCode":1,"steps":4,"virtualTimeNs":10,"eventCount":1,"eventHash":"{hash}","failure":{{"kind":"assertion","message":"boom","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}
+EOF
+else
+  cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"pass","exitCode":0,"steps":4,"virtualTimeNs":10,"eventCount":1,"eventHash":"{hash}","failure":null}}
+EOF
+fi
+"#
+                );
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        // 1. pass_fast=true, Check, !debug, status=pass, omitted events.jsonl => accepted!
+        let mut req = test_req(RunMode::Check, 1);
+        req.pass_fast = true;
+        req.no_cache = true;
+        let pass_omit = PassFastMockAdapter {
+            omit_events: true,
+            status_fail: false,
+        };
+        let out = execute_single_run_detailed(&store, &pass_omit, &req).unwrap();
+        assert_eq!(out.record.status, RunStatus::Pass);
+        assert_eq!(out.record.event_count, 1);
+        assert!(!out.record.event_hash.is_empty());
+
+        // 2. pass_fast=true, status=fail without events.jsonl => rejected as Error (not accepted as pass_fast)
+        let fail_omit = PassFastMockAdapter {
+            omit_events: true,
+            status_fail: true,
+        };
+        let fail_out = execute_single_run_detailed(&store, &fail_omit, &req).unwrap();
+        assert_eq!(fail_out.record.status, RunStatus::Error);
+        assert_eq!(fail_out.record.event_count, 0);
+        assert_eq!(fail_out.record.steps, 0);
+        assert_eq!(
+            fail_out.record.failure.as_ref().map(|f| f.kind.as_str()),
+            Some("assertion")
+        );
+
+        // Also verify pass_fast=true without events.jsonl and failure=null when status=fail yields missing_events
+        struct FailNullWithoutEventsAdapter;
+        impl WorkerAdapter for FailNullWithoutEventsAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let hash = compute_event_hash(b"{\"step\":0}\n");
+                let script = format!(
+                    r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"fail","exitCode":1,"steps":4,"virtualTimeNs":10,"eventCount":1,"eventHash":"{hash}","failure":null}}
+EOF
+"#
+                );
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+        let fail_null_out =
+            execute_single_run_detailed(&store, &FailNullWithoutEventsAdapter, &req).unwrap();
+        assert_eq!(fail_null_out.record.status, RunStatus::Error);
+        assert_eq!(
+            fail_null_out.record.failure.as_ref().map(|f| f.kind.as_str()),
+            Some("missing_events")
+        );
+
+        // 3. debug=true forces effective pass_fast=false and requires events.jsonl
+        let mut debug_req = req.clone();
+        debug_req.debug = true;
+        let debug_out = execute_single_run_detailed(&store, &pass_omit, &debug_req).unwrap();
+        assert_eq!(debug_out.record.status, RunStatus::Error);
+        let (_, dbg_dir) = store.resolve_run(&debug_out.record.run_id).unwrap();
+        let dbg_cfg: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(dbg_dir.join("captured_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(dbg_cfg.get("passFast").is_none());
+
+        // 4. Parent run with events.jsonl for Replay & Fork
+        let write_events = PassFastMockAdapter {
+            omit_events: false,
+            status_fail: false,
+        };
+        let mut parent_req = test_req(RunMode::Check, 2);
+        parent_req.no_cache = true;
+        let parent = execute_single_run_detailed(&store, &write_events, &parent_req).unwrap();
+        assert_eq!(parent.record.status, RunStatus::Pass);
+        let (_, parent_dir) = store.resolve_run(&parent.record.run_id).unwrap();
+
+        // Replay with pass_fast=true still forces effective pass_fast=false and rejects omitted events.jsonl
+        let mut replay_req = test_req(
+            RunMode::Replay {
+                parent_run_id: parent.record.run_id.clone(),
+                parent_dir: parent_dir.clone(),
+            },
+            2,
+        );
+        replay_req.pass_fast = true;
+        let replay_out = execute_single_run_detailed(&store, &pass_omit, &replay_req).unwrap();
+        assert_eq!(replay_out.record.status, RunStatus::Error);
+
+        // Fork with pass_fast=true still forces effective pass_fast=false and rejects omitted events.jsonl
+        let mut fork_req = test_req(
+            RunMode::Fork {
+                parent_run_id: parent.record.run_id,
+                parent_dir,
+                from_step: 0,
+            },
+            3,
+        );
+        fork_req.pass_fast = true;
+        let fork_out = execute_single_run_detailed(&store, &pass_omit, &fork_req).unwrap();
+        assert_eq!(fork_out.record.status, RunStatus::Error);
+    }
+
+    #[test]
+    fn seed_zero_calibration_propagates_concurrent_window_and_pass_fast_including_on_cache_hit() {
+        let _env_guard = ENV_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_no_cache = std::env::var_os("REWIND_NO_CACHE");
+        std::env::remove_var("REWIND_NO_CACHE");
+        struct EnvReset(Option<std::ffi::OsString>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("REWIND_NO_CACHE", v),
+                    None => std::env::remove_var("REWIND_NO_CACHE"),
+                }
+            }
+        }
+        let _reset = EnvReset(prev_no_cache);
+
+        for strategy in [
+            StrategyKind::Pct,
+            StrategyKind::PctSync,
+            StrategyKind::Conflict,
+            StrategyKind::Guided,
+        ] {
+            let dir = tempdir().unwrap();
+            let store = RunStore::new(dir.path().join("runs"));
+            let adapter = CalibrationInspectAdapter { observed_steps: 21 };
+            let mut req = test_req(RunMode::Check, 0);
+            req.strategy = strategy;
+            req.no_cache = true;
+
+            let batch = execute_check_batch(&store, &adapter, &req, 3, Some(1), 3).unwrap();
+            assert_eq!(batch.records.len(), 3);
+
+            for rec in &batch.records {
+                let (_, run_dir) = store.resolve_run(&rec.run_id).unwrap();
+                let cfg: serde_json::Value = serde_json::from_str(
+                    &fs::read_to_string(run_dir.join("captured_config.json")).unwrap(),
+                )
+                .unwrap();
+                if rec.seed == 0 {
+                    assert!(cfg.get("passFast").is_none(), "seed 0 must have pass_fast=false");
+                    assert!(cfg.get("firstConcurrentStep").is_none());
+                    assert!(cfg.get("lastConcurrentStep").is_none());
+                } else {
+                    assert_eq!(cfg["passFast"], true);
+                    assert_eq!(cfg["pctHorizon"], 21);
+                    assert_eq!(cfg["firstConcurrentStep"], 2);
+                    assert_eq!(cfg["lastConcurrentStep"], 7);
+                    if matches!(strategy, StrategyKind::Conflict | StrategyKind::Guided) {
+                        assert_eq!(
+                            cfg["conflictSites"],
+                            serde_json::json!(["L1", "shared.py:10", "shared_x"])
+                        );
+                    }
+                }
+            }
+        }
+
+        // Portfolio (`all`) propagates concurrent window and passFast
+        {
+            let dir = tempdir().unwrap();
+            let store = RunStore::new(dir.path().join("runs"));
+            let adapter = CalibrationInspectAdapter { observed_steps: 17 };
+            let mut req = test_req(RunMode::Check, 0);
+            req.no_cache = true;
+
+            let batch = execute_check_batch_portfolio(
+                &store,
+                &adapter,
+                &req,
+                3,
+                Some(1),
+                3,
+                Some(DETERMINISTIC_PORTFOLIO),
+            )
+            .unwrap();
+            for rec in &batch.records {
+                let (_, run_dir) = store.resolve_run(&rec.run_id).unwrap();
+                let cfg: serde_json::Value = serde_json::from_str(
+                    &fs::read_to_string(run_dir.join("captured_config.json")).unwrap(),
+                )
+                .unwrap();
+                if rec.seed == 0 {
+                    assert!(cfg.get("passFast").is_none());
+                    assert!(cfg.get("firstConcurrentStep").is_none());
+                } else {
+                    assert_eq!(cfg["passFast"], true);
+                    assert_eq!(cfg["pctHorizon"], 17);
+                    assert_eq!(cfg["firstConcurrentStep"], 2);
+                    assert_eq!(cfg["lastConcurrentStep"], 7);
+                    assert_eq!(
+                        cfg["conflictSites"],
+                        serde_json::json!(["L1", "shared.py:10", "shared_x"])
+                    );
+                }
+            }
+        }
+
+        // ResultCache hit on seed 0 still propagates pctHorizon, conflictSites, firstConcurrentStep, lastConcurrentStep
+        {
+            let dir = tempdir().unwrap();
+            let store = RunStore::new(dir.path().join("runs"));
+            let adapter = CalibrationInspectAdapter { observed_steps: 29 };
+
+            // Populate seed 0 in ResultCache
+            let mut seed0_req = test_req(RunMode::Check, 0);
+            seed0_req.strategy = StrategyKind::Conflict;
+            let first = execute_single_run_detailed(&store, &adapter, &seed0_req).unwrap();
+            assert!(!first.cache_hit);
+
+            // Now run batch of 2 seeds where seed 0 hits ResultCache and seed 1 misses
+            let batch = execute_check_batch(&store, &adapter, &seed0_req, 2, Some(1), 2).unwrap();
+            assert_eq!(batch.records.len(), 2);
+
+            let seed1_rec = batch.records.iter().find(|r| r.seed == 1).unwrap();
+            let (_, seed1_dir) = store.resolve_run(&seed1_rec.run_id).unwrap();
+            let cfg: serde_json::Value = serde_json::from_str(
+                &fs::read_to_string(seed1_dir.join("captured_config.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(cfg["pctHorizon"], 29);
+            assert_eq!(cfg["firstConcurrentStep"], 2);
+            assert_eq!(cfg["lastConcurrentStep"], 7);
+            assert_eq!(
+                cfg["conflictSites"],
+                serde_json::json!(["L1", "shared.py:10", "shared_x"])
+            );
+            assert_eq!(cfg["passFast"], true);
         }
     }
 }

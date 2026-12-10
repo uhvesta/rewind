@@ -134,6 +134,10 @@ pub fn execute_check_with_backend(
         ctx.perturbations.detect_lock_cycles = true;
         ctx.perturbations.detect_races = true;
         ctx.perturbations.check_state_leak = true;
+        ctx.perturbations.collection_shuffle = true;
+        ctx.perturbations.check_static_mutation = true;
+        ctx.perturbations.detect_port_leaks = true;
+        ctx.perturbations.detect_check_then_act = true;
     }
     let store = RunStore::new(resolve_store_dir(effective_args.store.as_deref()));
     let jobs = resolve_jobs(effective_args.jobs);
@@ -182,6 +186,10 @@ pub fn execute_check_with_backend(
         perturbations: ctx.perturbations,
         pct_horizon: None,
         conflict_sites: Vec::new(),
+        first_concurrent_step: None,
+        last_concurrent_step: None,
+        pass_fast: false,
+        no_cache: effective_args.no_cache,
     };
 
     let portfolio = if effective_args.uses_deterministic_portfolio() {
@@ -461,6 +469,10 @@ pub fn execute_replay_with_backend(
         perturbations: parent.perturbations.clone(),
         pct_horizon: None,
         conflict_sites: Vec::new(),
+        first_concurrent_step: None,
+        last_concurrent_step: None,
+        pass_fast: false,
+        no_cache: false,
     };
 
     let rec = execute_single_run(store, adapter.as_ref(), &req)?;
@@ -581,7 +593,9 @@ pub fn execute_fork_with_backend(
             | StrategyKind::Wakeup
             | StrategyKind::PctSync
             | StrategyKind::Conflict
-            | StrategyKind::Starve => parent.strategy,
+            | StrategyKind::Starve
+            | StrategyKind::Exhaustive
+            | StrategyKind::Guided => parent.strategy,
             _ => StrategyKind::Pct,
         });
     let seed = args.seed.unwrap_or_else(|| parent.seed.wrapping_add(1));
@@ -642,6 +656,10 @@ pub fn execute_fork_with_backend(
         perturbations: parent.perturbations.clone(),
         pct_horizon: None,
         conflict_sites: Vec::new(),
+        first_concurrent_step: None,
+        last_concurrent_step: None,
+        pass_fast: false,
+        no_cache: false,
     };
 
     let rec = execute_single_run(store, adapter.as_ref(), &req)?;
@@ -1089,6 +1107,7 @@ EOF
             json: false,
             junit_xml: None,
             no_analyze: true,
+            no_cache: false,
             detect_external_io: true,
             fail_on_external_io: true,
             fault_inject: vec!["net-error".to_string(), "proc-latency".to_string()],
@@ -1113,6 +1132,12 @@ EOF
                 stale_reads: true,
                 timeout_chaos: true,
                 interrupt_chaos: true,
+                collection_shuffle: true,
+                check_static_mutation: true,
+                detect_port_leaks: true,
+                detect_check_then_act: true,
+                detect_fragile_asserts: true,
+                shuffle_classpath: true,
             },
             target: vec!["tests/test_net.py::test_fetch".to_string()],
         };
@@ -1148,6 +1173,12 @@ EOF
             stale_reads: true,
             timeout_chaos: true,
             interrupt_chaos: true,
+            collection_shuffle: true,
+            check_static_mutation: true,
+            detect_port_leaks: true,
+            detect_check_then_act: true,
+            detect_fragile_asserts: true,
+            shuffle_classpath: true,
         };
         assert_eq!(parent.perturbations, expected_perturbations);
 
@@ -1452,9 +1483,14 @@ EOF
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let store = RunStore::new(dir.join("runs"));
-        for (idx, parent_strategy) in [StrategyKind::Conflict, StrategyKind::Starve]
-            .into_iter()
-            .enumerate()
+        for (idx, parent_strategy) in [
+            StrategyKind::Conflict,
+            StrategyKind::Starve,
+            StrategyKind::Exhaustive,
+            StrategyKind::Guided,
+        ]
+        .into_iter()
+        .enumerate()
         {
             let (parent_id, parent_dir) = store
                 .allocate_run_dir(&format!("parent{idx:02}"))
@@ -1589,6 +1625,7 @@ EOF
             json: false,
             junit_xml: None,
             no_analyze: true,
+            no_cache: false,
             detect_external_io: false,
             fail_on_external_io: false,
             fault_inject: Vec::new(),
@@ -1624,8 +1661,14 @@ EOF
         assert!(p.detect_lock_cycles);
         assert!(p.detect_races);
         assert!(p.check_state_leak);
+        assert!(p.collection_shuffle);
+        assert!(p.check_static_mutation);
+        assert!(p.detect_port_leaks);
+        assert!(p.detect_check_then_act);
         assert_eq!(p.clock_epoch, Some(ClockEpoch::Midnight));
-        // Adversarial flags must remain false/empty.
+        // Opt-in and adversarial flags must remain false/empty.
+        assert!(!p.detect_fragile_asserts);
+        assert!(!p.shuffle_classpath);
         assert!(!p.timeout_chaos);
         assert!(!p.interrupt_chaos);
         assert!(!p.cancel_chaos);
@@ -1683,5 +1726,129 @@ EOF
             outcome_all.batch.records[0].inputs_hash,
             outcome_plain.batch.records[0].inputs_hash
         );
+    }
+
+    #[test]
+    fn check_no_cache_flag_bypasses_result_cache() {
+        use crate::cli::{CliGranularity, CliStrategy, PerturbationArgs};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct CountingAdapter {
+            invocations: Arc<AtomicUsize>,
+        }
+
+        impl WorkerAdapter for CountingAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<rewind_core::runner::WorkerCommand> {
+                self.invocations.fetch_add(1, Ordering::SeqCst);
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+{"step":1,"t":1,"tid":"T0","kind":"RUN_END","op":"end","loc":"","res":"","detail":"ok"}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":1,"failure":null}
+EOF
+"#;
+                Ok(rewind_core::runner::WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        struct CountingBackend {
+            invocations: Arc<AtomicUsize>,
+        }
+
+        impl CliBackend for CountingBackend {
+            fn tool_name(&self) -> &'static str {
+                "rewindpy"
+            }
+
+            fn resolve_for_check(
+                &self,
+                args: &CheckArgs,
+                _timeout_virtual_ns: u64,
+            ) -> Result<ResolvedRunContext> {
+                Ok(ResolvedRunContext {
+                    runtime: RuntimeKind::Python,
+                    runtime_version: "3.12.0".to_string(),
+                    target: "tests/test_cache.py::test_fn".to_string(),
+                    target_kind: "pytest".to_string(),
+                    preempt_on: "line".to_string(),
+                    inputs_hash: "sha256:cache_test".to_string(),
+                    virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                    timezone: DEFAULT_TIMEZONE.to_string(),
+                    locale: DEFAULT_LOCALE.to_string(),
+                    perturbations: args.resolved_perturbations(),
+                    adapter: Box::new(CountingAdapter {
+                        invocations: Arc::clone(&self.invocations),
+                    }),
+                })
+            }
+
+            fn resolve_for_existing(
+                &self,
+                _record: &RunRecord,
+            ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+                unreachable!()
+            }
+        }
+
+        let dir = TempDir::new();
+        let store_path = dir.path().join("runs");
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let backend = CountingBackend {
+            invocations: Arc::clone(&invocations),
+        };
+
+        let make_args = |no_cache: bool| CheckArgs {
+            seeds: 1,
+            seed: 0,
+            strategy: CliStrategy::Pct,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual: "10s".to_string(),
+            granularity: CliGranularity::Full,
+            keep_passing: 1,
+            jobs: Some(1),
+            debug: false,
+            store: Some(store_path.clone()),
+            json: false,
+            junit_xml: None,
+            no_analyze: true,
+            no_cache,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            all_deterministic: false,
+            perturbations: PerturbationArgs::default(),
+            target: vec!["tests/test_cache.py::test_fn".to_string()],
+        };
+
+        // First run populates the cache (1 worker invocation).
+        let first = execute_check_with_backend(&make_args(false), &backend).unwrap();
+        assert_eq!(first.batch.records.len(), 1);
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+
+        // Second run with caching enabled hits the cache (0 new worker invocations).
+        let second = execute_check_with_backend(&make_args(false), &backend).unwrap();
+        assert_eq!(second.batch.records.len(), 1);
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+
+        // Third run with `--no-cache` bypasses the cache (worker runs again).
+        let third = execute_check_with_backend(&make_args(true), &backend).unwrap();
+        assert_eq!(third.batch.records.len(), 1);
+        assert_eq!(invocations.load(Ordering::SeqCst), 2);
     }
 }

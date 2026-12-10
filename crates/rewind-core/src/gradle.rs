@@ -1,11 +1,15 @@
+use crate::prng::SplitMix64;
 use anyhow::{bail, Context, Result};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -22,6 +26,29 @@ pub struct GradleCheckBuildParams {
     pub output_files: Vec<String>,
     #[serde(default)]
     pub stop_on_conflict: Option<bool>,
+    #[serde(default)]
+    pub pairwise: bool,
+    #[serde(default)]
+    pub parallel_clones: bool,
+    #[serde(default)]
+    pub jobs: Option<usize>,
+}
+
+impl Default for GradleCheckBuildParams {
+    fn default() -> Self {
+        Self {
+            project_dir: String::new(),
+            tasks: Vec::new(),
+            seeds: default_seeds(),
+            base_seed: 0,
+            gradle_args: Vec::new(),
+            output_files: Vec::new(),
+            stop_on_conflict: None,
+            pairwise: false,
+            parallel_clones: false,
+            jobs: None,
+        }
+    }
 }
 
 fn default_seeds() -> u64 {
@@ -150,6 +177,638 @@ fn resolve_gradlew(project_dir: &Path) -> Result<PathBuf> {
     )
 }
 
+static CLONE_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard that removes a temporary clone directory when dropped.
+struct TempCloneGuard {
+    path: PathBuf,
+}
+
+impl TempCloneGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl Drop for TempCloneGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn clone_workspace_cow(src: &Path, dst: &Path) -> Result<()> {
+    if dst.exists() {
+        fs::remove_dir_all(dst).with_context(|| {
+            format!(
+                "failed to remove existing clone directory '{}'",
+                dst.display()
+            )
+        })?;
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create clone parent directory '{}'",
+                parent.display()
+            )
+        })?;
+    }
+
+    let cow_flag: Option<&str> = if cfg!(target_os = "macos") {
+        Some("-c")
+    } else if cfg!(target_os = "linux") {
+        Some("--reflink=auto")
+    } else {
+        None
+    };
+
+    if let Some(flag) = cow_flag {
+        if let Ok(out) = Command::new("cp")
+            .arg(flag)
+            .arg("-R")
+            .arg(src)
+            .arg(dst)
+            .output()
+        {
+            if out.status.success() {
+                return Ok(());
+            }
+        }
+        let _ = fs::remove_dir_all(dst);
+    }
+
+    let out = Command::new("cp")
+        .arg("-R")
+        .arg(src)
+        .arg(dst)
+        .output()
+        .with_context(|| {
+            format!(
+                "failed to invoke `cp -R` from '{}' to '{}'",
+                src.display(),
+                dst.display()
+            )
+        })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "failed to clone workspace '{}' to '{}': {}",
+            src.display(),
+            dst.display(),
+            stderr.trim()
+        );
+    }
+    Ok(())
+}
+
+fn dedup_preserve_order(items: &[String]) -> Vec<String> {
+    let mut seen: HashSet<&str> = HashSet::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if seen.insert(item.as_str()) {
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
+fn run_greedy_kahn_schedule(
+    n: usize,
+    adj: &[Vec<usize>],
+    base_in_degree: &[usize],
+    uncovered: &[bool],
+) -> Vec<usize> {
+    let mut in_deg = base_in_degree.to_vec();
+    let mut ready: Vec<usize> = (0..n).filter(|&i| in_deg[i] == 0).collect();
+    let mut remaining = vec![true; n];
+    let mut schedule = Vec::with_capacity(n);
+
+    while !ready.is_empty() {
+        let mut best_pos = 0usize;
+        let mut best_key: Option<(usize, Reverse<usize>)> = None;
+        for (pos, &u) in ready.iter().enumerate() {
+            let row = u * n;
+            let score = (0..n)
+                .filter(|&w| w != u && remaining[w] && uncovered[row + w])
+                .count();
+            let key = (score, Reverse(u));
+            if best_key.is_none_or(|cur| key > cur) {
+                best_key = Some(key);
+                best_pos = pos;
+            }
+        }
+
+        let u = ready.swap_remove(best_pos);
+        remaining[u] = false;
+        schedule.push(u);
+        for &v in &adj[u] {
+            in_deg[v] -= 1;
+            if in_deg[v] == 0 {
+                ready.push(v);
+            }
+        }
+    }
+
+    schedule
+}
+
+fn add_augmented_edge(
+    u: usize,
+    v: usize,
+    adj: &mut [Vec<usize>],
+    in_degree: &mut [usize],
+    reaches: &mut [Vec<bool>],
+) {
+    if reaches[u][v] {
+        return;
+    }
+    let n = reaches.len();
+    adj[u].push(v);
+    in_degree[v] += 1;
+    reaches[u][v] = true;
+    for w in 0..n {
+        if reaches[v][w] {
+            reaches[u][w] = true;
+        }
+    }
+    for src in 0..n {
+        if reaches[src][u] {
+            reaches[src][v] = true;
+            for w in 0..n {
+                if reaches[v][w] {
+                    reaches[src][w] = true;
+                }
+            }
+        }
+    }
+}
+
+/// Deterministically generate valid topological task schedules covering every ordered
+/// independent pair `(A, B)` (both `A` before `B` and `B` before `A`) while respecting
+/// all directed dependency edges `(pred, succ)`.
+pub fn generate_pairwise_task_orders(
+    tasks: &[String],
+    edges: &[(String, String)],
+) -> Result<Vec<Vec<String>>> {
+    let unique_tasks = dedup_preserve_order(tasks);
+    let n = unique_tasks.len();
+    let task_to_idx: HashMap<&str, usize> = unique_tasks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.as_str(), i))
+        .collect();
+
+    let mut edge_set: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for (pred, succ) in edges {
+        let Some(&u) = task_to_idx.get(pred.as_str()) else {
+            bail!("edge ({pred}, {succ}) references unknown task '{pred}'");
+        };
+        let Some(&v) = task_to_idx.get(succ.as_str()) else {
+            bail!("edge ({pred}, {succ}) references unknown task '{succ}'");
+        };
+        if u == v {
+            bail!("cycle detected in task dependency graph: self-loop on '{pred}'");
+        }
+        edge_set.insert((u, v));
+    }
+
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut adj = vec![Vec::new(); n];
+    let mut base_in_degree = vec![0usize; n];
+    for &(u, v) in &edge_set {
+        adj[u].push(v);
+        base_in_degree[v] += 1;
+    }
+
+    // Validate acyclicity and obtain a deterministic topological order (smallest index first).
+    let mut in_deg = base_in_degree.clone();
+    let mut ready_set: BTreeSet<usize> = (0..n).filter(|&i| in_deg[i] == 0).collect();
+    let mut topo_template = Vec::with_capacity(n);
+    while let Some(u) = ready_set.pop_first() {
+        topo_template.push(u);
+        for &v in &adj[u] {
+            in_deg[v] -= 1;
+            if in_deg[v] == 0 {
+                ready_set.insert(v);
+            }
+        }
+    }
+    if topo_template.len() != n {
+        bail!("cycle detected in task dependency graph");
+    }
+
+    let mut reaches = vec![vec![false; n]; n];
+    for &u in topo_template.iter().rev() {
+        for &v in &adj[u] {
+            reaches[u][v] = true;
+            for w in 0..n {
+                if reaches[v][w] {
+                    reaches[u][w] = true;
+                }
+            }
+        }
+    }
+
+    let mut uncovered = vec![false; n * n];
+    let mut uncovered_count = 0usize;
+    for u in 0..n {
+        for v in 0..n {
+            if u != v && !reaches[u][v] && !reaches[v][u] {
+                uncovered[u * n + v] = true;
+                uncovered_count += 1;
+            }
+        }
+    }
+
+    if uncovered_count == 0 {
+        let single_schedule = topo_template
+            .into_iter()
+            .map(|i| unique_tasks[i].clone())
+            .collect();
+        return Ok(vec![single_schedule]);
+    }
+
+    let mut schedules = Vec::new();
+    while uncovered_count > 0 {
+        let mut schedule_indices = run_greedy_kahn_schedule(n, &adj, &base_in_degree, &uncovered);
+        let mut newly_covered = 0usize;
+        for i in 0..schedule_indices.len() {
+            let u = schedule_indices[i];
+            for j in (i + 1)..schedule_indices.len() {
+                let v = schedule_indices[j];
+                if uncovered[u * n + v] {
+                    newly_covered += 1;
+                }
+            }
+        }
+
+        // Guard against adversarial DAG topologies where zero direct-pair choices stall:
+        // forcing an uncovered independent pair (u -> v) preserves acyclicity because !reaches[v][u].
+        if newly_covered == 0 {
+            let mut aug_adj = adj.clone();
+            let mut aug_in_deg = base_in_degree.clone();
+            let mut aug_reaches = reaches.clone();
+            for u in 0..n {
+                for v in 0..n {
+                    if uncovered[u * n + v] && !aug_reaches[v][u] {
+                        add_augmented_edge(u, v, &mut aug_adj, &mut aug_in_deg, &mut aug_reaches);
+                    }
+                }
+            }
+            schedule_indices = run_greedy_kahn_schedule(n, &aug_adj, &aug_in_deg, &uncovered);
+        }
+
+        for i in 0..schedule_indices.len() {
+            let u = schedule_indices[i];
+            for j in (i + 1)..schedule_indices.len() {
+                let v = schedule_indices[j];
+                if uncovered[u * n + v] {
+                    uncovered[u * n + v] = false;
+                    uncovered_count -= 1;
+                }
+            }
+        }
+
+        schedules.push(
+            schedule_indices
+                .into_iter()
+                .map(|i| unique_tasks[i].clone())
+                .collect(),
+        );
+    }
+
+    Ok(schedules)
+}
+
+/// Select the next deterministic `SplitMix64` candidate seed (starting from `start_seed`)
+/// that maximizes newly covered `(earlier, later)` task pairs under `TaskOrderSplitMix64`
+/// ordering relative to `covered_pairs`.
+pub fn select_next_pairwise_seed(
+    tasks: &[String],
+    covered_pairs: &BTreeSet<(String, String)>,
+    used_seeds: &BTreeSet<u64>,
+    start_seed: u64,
+) -> Option<(u64, Vec<String>)> {
+    let canonical_set: BTreeSet<&str> = tasks.iter().map(String::as_str).collect();
+    let canonical_tasks: Vec<&str> = canonical_set.into_iter().collect();
+    let n = canonical_tasks.len();
+    if n < 2 {
+        return None;
+    }
+
+    let task_to_idx: HashMap<&str, usize> = canonical_tasks
+        .iter()
+        .enumerate()
+        .map(|(i, &t)| (t, i))
+        .collect();
+    let mut already_covered = vec![false; n * n];
+    let mut remaining_uncovered = n * (n - 1);
+    for (a, b) in covered_pairs {
+        if let (Some(&ia), Some(&ib)) =
+            (task_to_idx.get(a.as_str()), task_to_idx.get(b.as_str()))
+        {
+            if ia != ib && !already_covered[ia * n + ib] {
+                already_covered[ia * n + ib] = true;
+                remaining_uncovered -= 1;
+            }
+        }
+    }
+    if remaining_uncovered == 0 {
+        return None;
+    }
+
+    const MAX_CANDIDATES: usize = 512;
+    const MAX_SCAN: u64 = 4096;
+    let mut evaluated = 0usize;
+    let mut offset = 0u64;
+    let mut best: Option<(usize, u64, Vec<usize>)> = None;
+
+    while evaluated < MAX_CANDIDATES && offset < MAX_SCAN {
+        let seed = start_seed.wrapping_add(offset);
+        offset += 1;
+        if used_seeds.contains(&seed) {
+            continue;
+        }
+        evaluated += 1;
+
+        let mut rng = SplitMix64::new(seed);
+        let mut keyed: Vec<(u64, &str, usize)> = canonical_tasks
+            .iter()
+            .enumerate()
+            .map(|(idx, &name)| (rng.next_u64(), name, idx))
+            .collect();
+        keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+
+        let mut gain = 0usize;
+        for pos_a in 0..n {
+            let ia = keyed[pos_a].2;
+            let row = ia * n;
+            for pos_b in (pos_a + 1)..n {
+                let ib = keyed[pos_b].2;
+                if !already_covered[row + ib] {
+                    gain += 1;
+                }
+            }
+        }
+
+        if gain > 0 && best.as_ref().is_none_or(|(best_gain, _, _)| gain > *best_gain) {
+            let order_indices: Vec<usize> = keyed.into_iter().map(|(_, _, idx)| idx).collect();
+            best = Some((gain, seed, order_indices));
+            if gain == remaining_uncovered {
+                break;
+            }
+        }
+    }
+
+    best.map(|(_, seed, indices)| {
+        let order = indices
+            .into_iter()
+            .map(|i| canonical_tasks[i].to_string())
+            .collect();
+        (seed, order)
+    })
+}
+
+fn record_pairs_from_order(order: &[String], covered: &mut BTreeSet<(String, String)>) {
+    for i in 0..order.len() {
+        for j in (i + 1)..order.len() {
+            if order[i] != order[j] {
+                covered.insert((order[i].clone(), order[j].clone()));
+            }
+        }
+    }
+}
+
+fn has_uncovered_pair(order: &[String], covered: &BTreeSet<(String, String)>) -> bool {
+    for i in 0..order.len() {
+        for j in (i + 1)..order.len() {
+            if order[i] != order[j]
+                && !covered.contains(&(order[i].clone(), order[j].clone()))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn all_pairs_covered(observed_tasks: &[String], covered_pairs: &BTreeSet<(String, String)>) -> bool {
+    if observed_tasks.len() < 2 {
+        return false;
+    }
+    let task_set: HashSet<&str> = observed_tasks.iter().map(String::as_str).collect();
+    let unique_n = task_set.len();
+    if unique_n < 2 {
+        return false;
+    }
+    let covered_count = covered_pairs
+        .iter()
+        .filter(|(a, b)| a != b && task_set.contains(a.as_str()) && task_set.contains(b.as_str()))
+        .count();
+    covered_count == unique_n * (unique_n - 1)
+}
+
+fn next_unused_seed(start: u64, used_seeds: &BTreeSet<u64>) -> u64 {
+    let mut candidate = start;
+    while used_seeds.contains(&candidate) {
+        candidate = candidate.wrapping_add(1);
+    }
+    candidate
+}
+
+struct BuildRunSpec {
+    seed: u64,
+    explicit_task_order: Option<Vec<String>>,
+}
+
+fn execute_single_gradle_run(
+    work_dir: &Path,
+    gradlew: &Path,
+    params: &GradleCheckBuildParams,
+    spec: &BuildRunSpec,
+) -> Result<SeedBuildOutcome> {
+    let task_order_path = work_dir.join("build/reports/rewind/task-order.txt");
+    if task_order_path.exists() {
+        let _ = fs::remove_file(&task_order_path);
+    }
+
+    let mut cmd = Command::new(gradlew);
+    cmd.current_dir(work_dir);
+    cmd.args(&params.tasks);
+    cmd.arg("--rerun-tasks");
+    cmd.arg("--no-build-cache");
+    cmd.arg(format!("-Prewind.taskOrderSeed={}", spec.seed));
+    if let Some(order) = &spec.explicit_task_order {
+        if !order.is_empty() {
+            cmd.arg(format!("-Prewind.taskOrder={}", order.join(",")));
+        }
+    }
+    cmd.args(&params.gradle_args);
+
+    let started = Instant::now();
+    let output = cmd.output().with_context(|| {
+        format!(
+            "failed to execute {} for seed {}",
+            gradlew.display(),
+            spec.seed
+        )
+    })?;
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let exit_code = output.status.code().unwrap_or(-1);
+
+    let task_order = if task_order_path.is_file() {
+        let raw = fs::read_to_string(&task_order_path)
+            .with_context(|| format!("failed to read {}", task_order_path.display()))?;
+        parse_task_order_text(&raw)
+    } else {
+        Vec::new()
+    };
+
+    let output_hashes = hash_output_files(work_dir, &params.output_files)?;
+    let error_excerpt = if exit_code != 0 {
+        build_error_excerpt(&output.stdout, &output.stderr)
+    } else {
+        String::new()
+    };
+
+    Ok(SeedBuildOutcome {
+        seed: spec.seed,
+        exit_code,
+        duration_ms,
+        task_order,
+        error_excerpt,
+        output_hashes,
+    })
+}
+
+struct CheckBuildTracker {
+    has_output_files: bool,
+    outcomes: Vec<SeedBuildOutcome>,
+    saw_pass: bool,
+    saw_fail: bool,
+    seen_output_hashes: BTreeSet<BTreeMap<String, String>>,
+    covered_pairs: BTreeSet<(String, String)>,
+    observed_tasks: Vec<String>,
+    observed_task_set: HashSet<String>,
+    used_seeds: BTreeSet<u64>,
+}
+
+impl CheckBuildTracker {
+    fn new(has_output_files: bool, capacity: usize) -> Self {
+        Self {
+            has_output_files,
+            outcomes: Vec::with_capacity(capacity),
+            saw_pass: false,
+            saw_fail: false,
+            seen_output_hashes: BTreeSet::new(),
+            covered_pairs: BTreeSet::new(),
+            observed_tasks: Vec::new(),
+            observed_task_set: HashSet::new(),
+            used_seeds: BTreeSet::new(),
+        }
+    }
+
+    fn seed_observed_tasks(&mut self, tasks: &[String]) {
+        for t in tasks {
+            if self.observed_task_set.insert(t.clone()) {
+                self.observed_tasks.push(t.clone());
+            }
+        }
+    }
+
+    fn record(&mut self, outcome: SeedBuildOutcome) {
+        if outcome.exit_code == 0 {
+            self.saw_pass = true;
+        } else {
+            self.saw_fail = true;
+        }
+        if self.has_output_files {
+            self.seen_output_hashes.insert(outcome.output_hashes.clone());
+        }
+        record_pairs_from_order(&outcome.task_order, &mut self.covered_pairs);
+        self.seed_observed_tasks(&outcome.task_order);
+        self.outcomes.push(outcome);
+    }
+
+    fn conflict_detected(&self) -> bool {
+        (self.saw_pass && self.saw_fail)
+            || (self.has_output_files && self.seen_output_hashes.len() >= 2)
+    }
+
+    fn all_pairs_covered(&self) -> bool {
+        all_pairs_covered(&self.observed_tasks, &self.covered_pairs)
+    }
+}
+
+fn execute_wave(
+    specs: &[BuildRunSpec],
+    project_dir: &Path,
+    gradlew: &Path,
+    params: &GradleCheckBuildParams,
+    clones_root: Option<&Path>,
+    pool: Option<&rayon::ThreadPool>,
+    wave_seq: &mut u64,
+) -> Result<Vec<SeedBuildOutcome>> {
+    if let (Some(root), Some(thread_pool)) = (clones_root, pool) {
+        if specs.len() > 1 {
+            let wave_id = *wave_seq;
+            *wave_seq += 1;
+            let mut slot_guards = Vec::with_capacity(specs.len());
+            let mut clone_dirs = Vec::with_capacity(specs.len());
+            for (slot, _) in specs.iter().enumerate() {
+                let clone_dir = root.join(format!("wave-{wave_id}-slot-{slot}"));
+                let guard = TempCloneGuard::new(clone_dir.clone());
+                clone_workspace_cow(project_dir, &clone_dir)?;
+                slot_guards.push(guard);
+                clone_dirs.push(clone_dir);
+            }
+
+            let results: Vec<Result<SeedBuildOutcome>> = thread_pool.install(|| {
+                specs
+                    .par_iter()
+                    .zip(clone_dirs.par_iter())
+                    .map(|(spec, clone_dir)| {
+                        let clone_gradlew = resolve_gradlew(clone_dir)?;
+                        execute_single_gradle_run(clone_dir, &clone_gradlew, params, spec)
+                    })
+                    .collect()
+            });
+
+            drop(slot_guards);
+            return results.into_iter().collect();
+        }
+    }
+
+    let mut out = Vec::with_capacity(specs.len());
+    for spec in specs {
+        if let Some(root) = clones_root {
+            let wave_id = *wave_seq;
+            *wave_seq += 1;
+            let clone_dir = root.join(format!("wave-{wave_id}-slot-0"));
+            let _guard = TempCloneGuard::new(clone_dir.clone());
+            clone_workspace_cow(project_dir, &clone_dir)?;
+            let clone_gradlew = resolve_gradlew(&clone_dir)?;
+            out.push(execute_single_gradle_run(
+                &clone_dir,
+                &clone_gradlew,
+                params,
+                spec,
+            )?);
+        } else {
+            out.push(execute_single_gradle_run(
+                project_dir,
+                gradlew,
+                params,
+                spec,
+            )?);
+        }
+    }
+    Ok(out)
+}
+
 pub fn run_gradle_check_build(params: &GradleCheckBuildParams) -> Result<GradleCheckBuildReport> {
     if params.tasks.is_empty() {
         bail!("'tasks' must contain at least one Gradle task");
@@ -165,82 +824,184 @@ pub fn run_gradle_check_build(params: &GradleCheckBuildParams) -> Result<GradleC
     let project_dir = fs::canonicalize(&raw_project_dir)
         .with_context(|| format!("failed to canonicalize project_dir '{}'", raw_project_dir.display()))?;
     let gradlew = resolve_gradlew(&project_dir)?;
-    let task_order_path = project_dir.join("build/reports/rewind/task-order.txt");
     let stop_on_conflict = params.stop_on_conflict.unwrap_or(false);
     let has_output_files = !params.output_files.is_empty();
     let overall_started = Instant::now();
 
-    let mut outcomes = Vec::with_capacity(params.seeds as usize);
-    let mut saw_pass = false;
-    let mut saw_fail = false;
-    let mut seen_output_hashes: BTreeSet<BTreeMap<String, String>> = BTreeSet::new();
+    let effective_jobs = if params.parallel_clones {
+        params
+            .jobs
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(2)
+            })
+            .max(1)
+    } else {
+        1
+    };
 
-    for offset in 0..params.seeds {
-        let seed = params.base_seed + offset;
-        if task_order_path.exists() {
-            let _ = fs::remove_file(&task_order_path);
-        }
-
-        let mut cmd = Command::new(&gradlew);
-        cmd.current_dir(&project_dir);
-        cmd.args(&params.tasks);
-        cmd.arg("--rerun-tasks");
-        cmd.arg("--no-build-cache");
-        cmd.arg(format!("-Prewind.taskOrderSeed={seed}"));
-        cmd.args(&params.gradle_args);
-
-        let started = Instant::now();
-        let output = cmd.output().with_context(|| {
-            format!(
-                "failed to execute {} for seed {seed}",
-                gradlew.display()
-            )
+    let use_parallel_clones = params.parallel_clones && effective_jobs > 1 && params.seeds > 1;
+    let (_clones_root_guard, clones_root, pool) = if use_parallel_clones {
+        let seq = CLONE_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir()
+            .join(format!("rewind-gradle-clones-{}-{seq}", std::process::id()));
+        fs::create_dir_all(&root).with_context(|| {
+            format!("failed to create temp clones root '{}'", root.display())
         })?;
-        let duration_ms = started.elapsed().as_millis() as u64;
-        let exit_code = output.status.code().unwrap_or(-1);
+        let guard = TempCloneGuard::new(root.clone());
+        let thread_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(effective_jobs)
+            .build()
+            .context("failed to build rayon thread pool for parallel clones")?;
+        (Some(guard), Some(root), Some(thread_pool))
+    } else {
+        (None, None, None)
+    };
 
-        let task_order = if task_order_path.is_file() {
-            let raw = fs::read_to_string(&task_order_path).with_context(|| {
-                format!("failed to read {}", task_order_path.display())
-            })?;
-            parse_task_order_text(&raw)
-        } else {
-            Vec::new()
-        };
+    let mut tracker = CheckBuildTracker::new(has_output_files, params.seeds as usize);
+    let mut wave_seq = 0u64;
 
-        let output_hashes = hash_output_files(&project_dir, &params.output_files)?;
-        let error_excerpt = if exit_code != 0 {
-            build_error_excerpt(&output.stdout, &output.stderr)
-        } else {
-            String::new()
-        };
-
-        if exit_code == 0 {
-            saw_pass = true;
-        } else {
-            saw_fail = true;
+    if !params.pairwise {
+        let specs: Vec<BuildRunSpec> = (0..params.seeds)
+            .map(|offset| BuildRunSpec {
+                seed: params.base_seed.wrapping_add(offset),
+                explicit_task_order: None,
+            })
+            .collect();
+        let chunk_size = if use_parallel_clones { effective_jobs } else { 1 };
+        for wave in specs.chunks(chunk_size) {
+            let wave_outcomes = execute_wave(
+                wave,
+                &project_dir,
+                &gradlew,
+                params,
+                clones_root.as_deref(),
+                pool.as_ref(),
+                &mut wave_seq,
+            )?;
+            for outcome in wave_outcomes {
+                tracker.record(outcome);
+            }
+            if stop_on_conflict && tracker.conflict_detected() {
+                break;
+            }
         }
-        if has_output_files {
-            seen_output_hashes.insert(output_hashes.clone());
+    } else {
+        // Run base_seed first to observe the actual executed task set.
+        let first_spec = BuildRunSpec {
+            seed: params.base_seed,
+            explicit_task_order: None,
+        };
+        tracker.used_seeds.insert(params.base_seed);
+        let first_outcomes = execute_wave(
+            &[first_spec],
+            &project_dir,
+            &gradlew,
+            params,
+            clones_root.as_deref(),
+            pool.as_ref(),
+            &mut wave_seq,
+        )?;
+        for outcome in first_outcomes {
+            tracker.record(outcome);
         }
 
-        outcomes.push(SeedBuildOutcome {
-            seed,
-            exit_code,
-            duration_ms,
-            task_order,
-            error_excerpt,
-            output_hashes,
-        });
+        if tracker.observed_tasks.is_empty() {
+            tracker.seed_observed_tasks(&params.tasks);
+        }
 
-        if stop_on_conflict
-            && ((saw_pass && saw_fail) || (has_output_files && seen_output_hashes.len() >= 2))
-        {
-            break;
+        let pairwise_orders = generate_pairwise_task_orders(&tracker.observed_tasks, &[])?;
+        let mut pairwise_idx = 0usize;
+        let candidate_start = params.base_seed.wrapping_add(1);
+
+        while (tracker.outcomes.len() as u64) < params.seeds {
+            if stop_on_conflict && tracker.conflict_detected() {
+                break;
+            }
+            if tracker.all_pairs_covered() {
+                break;
+            }
+
+            let remaining_budget = (params.seeds - tracker.outcomes.len() as u64) as usize;
+            let max_wave = if use_parallel_clones {
+                effective_jobs.min(remaining_budget)
+            } else {
+                1
+            };
+
+            while pairwise_idx < pairwise_orders.len()
+                && !has_uncovered_pair(&pairwise_orders[pairwise_idx], &tracker.covered_pairs)
+            {
+                pairwise_idx += 1;
+            }
+
+            let mut wave = Vec::with_capacity(max_wave);
+            let mut provisional_covered = tracker.covered_pairs.clone();
+
+            if pairwise_idx < pairwise_orders.len() {
+                while wave.len() < max_wave && pairwise_idx < pairwise_orders.len() {
+                    let order = &pairwise_orders[pairwise_idx];
+                    pairwise_idx += 1;
+                    if !has_uncovered_pair(order, &provisional_covered) {
+                        continue;
+                    }
+                    let seed = match select_next_pairwise_seed(
+                        &tracker.observed_tasks,
+                        &provisional_covered,
+                        &tracker.used_seeds,
+                        candidate_start,
+                    ) {
+                        Some((s, _)) => s,
+                        None => next_unused_seed(candidate_start, &tracker.used_seeds),
+                    };
+                    tracker.used_seeds.insert(seed);
+                    record_pairs_from_order(order, &mut provisional_covered);
+                    wave.push(BuildRunSpec {
+                        seed,
+                        explicit_task_order: Some(order.clone()),
+                    });
+                }
+            }
+
+            if wave.is_empty() {
+                while wave.len() < max_wave {
+                    let seed = match select_next_pairwise_seed(
+                        &tracker.observed_tasks,
+                        &provisional_covered,
+                        &tracker.used_seeds,
+                        candidate_start,
+                    ) {
+                        Some((s, predicted_order)) => {
+                            record_pairs_from_order(&predicted_order, &mut provisional_covered);
+                            s
+                        }
+                        None => next_unused_seed(candidate_start, &tracker.used_seeds),
+                    };
+                    tracker.used_seeds.insert(seed);
+                    wave.push(BuildRunSpec {
+                        seed,
+                        explicit_task_order: None,
+                    });
+                }
+            }
+
+            let wave_outcomes = execute_wave(
+                &wave,
+                &project_dir,
+                &gradlew,
+                params,
+                clones_root.as_deref(),
+                pool.as_ref(),
+                &mut wave_seq,
+            )?;
+            for outcome in wave_outcomes {
+                tracker.record(outcome);
+            }
         }
     }
 
-    let mut report = summarize_gradle_outcomes(&outcomes, has_output_files);
+    let mut report = summarize_gradle_outcomes(&tracker.outcomes, has_output_files);
     report.total_duration_ms = overall_started.elapsed().as_millis() as u64;
     Ok(report)
 }
@@ -1681,6 +2442,9 @@ fi
             gradle_args: vec!["--console=plain".to_string()],
             output_files: vec!["build/out/artifact.txt".to_string()],
             stop_on_conflict: None,
+            pairwise: false,
+            parallel_clones: false,
+            jobs: None,
         };
 
         let report = run_gradle_check_build(&params).unwrap();
@@ -1753,6 +2517,9 @@ fi
             gradle_args: Vec::new(),
             output_files: Vec::new(),
             stop_on_conflict: Some(true),
+            pairwise: false,
+            parallel_clones: false,
+            jobs: None,
         };
 
         let report = run_gradle_check_build(&params).unwrap();
@@ -1814,6 +2581,9 @@ exit 0
             gradle_args: Vec::new(),
             output_files: vec!["build/out/artifact.txt".to_string()],
             stop_on_conflict: Some(true),
+            pairwise: false,
+            parallel_clones: false,
+            jobs: None,
         };
 
         let report = run_gradle_check_build(&params).unwrap();
@@ -2189,5 +2959,434 @@ exit 0
         assert_eq!(report.next_actions[0].args["target"], "com.example.AppTest#flakyRace");
         assert_eq!(report.next_actions[1].tool, "rewind_gradle_check_build");
         assert_eq!(report.next_actions[1].args["tasks"], json!([":gen:buildArtifact"]));
+    }
+
+    #[test]
+    fn gradle_check_build_params_deserializes_with_backward_compatible_defaults() {
+        let legacy_json = r#"{"project_dir": "/tmp/proj", "tasks": ["check"]}"#;
+        let parsed: GradleCheckBuildParams = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.project_dir, "/tmp/proj");
+        assert_eq!(parsed.tasks, vec!["check"]);
+        assert_eq!(parsed.seeds, 10);
+        assert_eq!(parsed.base_seed, 0);
+        assert!(!parsed.pairwise);
+        assert!(!parsed.parallel_clones);
+        assert_eq!(parsed.jobs, None);
+
+        let full_json = r#"{
+            "project_dir": "/tmp/proj",
+            "tasks": ["build"],
+            "seeds": 20,
+            "pairwise": true,
+            "parallel_clones": true,
+            "jobs": 4
+        }"#;
+        let parsed_full: GradleCheckBuildParams = serde_json::from_str(full_json).unwrap();
+        assert!(parsed_full.pairwise);
+        assert!(parsed_full.parallel_clones);
+        assert_eq!(parsed_full.jobs, Some(4));
+    }
+
+    #[test]
+    fn pairwise_task_orders_covers_six_unconstrained_tasks_in_two_schedules() {
+        let tasks = order(&[":t0", ":t1", ":t2", ":t3", ":t4", ":t5"]);
+        let schedules = generate_pairwise_task_orders(&tasks, &[]).unwrap();
+        assert_eq!(schedules.len(), 2);
+        assert_eq!(schedules[0], order(&[":t0", ":t1", ":t2", ":t3", ":t4", ":t5"]));
+        assert_eq!(schedules[1], order(&[":t5", ":t4", ":t3", ":t2", ":t1", ":t0"]));
+
+        let mut covered = BTreeSet::new();
+        for sched in &schedules {
+            record_pairs_from_order(sched, &mut covered);
+        }
+        assert_eq!(covered.len(), 30);
+    }
+
+    #[test]
+    fn pairwise_task_orders_respects_dag_edges_and_covers_all_independent_pairs() {
+        // DAG:
+        //   :a -> :b
+        //   :c -> :d
+        //   :b -> :e
+        //   :f is independent of everything
+        // Also verify deduplication of tasks preserving first-seen order.
+        let tasks = order(&[":a", ":b", ":c", ":d", ":e", ":f", ":a"]);
+        let edges = vec![
+            (":a".to_string(), ":b".to_string()),
+            (":c".to_string(), ":d".to_string()),
+            (":b".to_string(), ":e".to_string()),
+        ];
+
+        let schedules = generate_pairwise_task_orders(&tasks, &edges).unwrap();
+        assert!(!schedules.is_empty());
+
+        let mut covered = BTreeSet::new();
+        for sched in &schedules {
+            assert_eq!(sched.len(), 6);
+            let pos = index_map(sched);
+            for (pred, succ) in &edges {
+                assert!(
+                    pos[pred.as_str()] < pos[succ.as_str()],
+                    "edge {pred} -> {succ} violated in {sched:?}"
+                );
+            }
+            record_pairs_from_order(sched, &mut covered);
+        }
+
+        // Constrained pairs (including transitive :a -> :e):
+        let constrained: BTreeSet<(&str, &str)> = [
+            (":a", ":b"),
+            (":a", ":e"),
+            (":b", ":e"),
+            (":c", ":d"),
+        ]
+        .into_iter()
+        .collect();
+
+        let uniq = order(&[":a", ":b", ":c", ":d", ":e", ":f"]);
+        for u in &uniq {
+            for v in &uniq {
+                if u == v {
+                    continue;
+                }
+                if constrained.contains(&(u.as_str(), v.as_str())) {
+                    assert!(covered.contains(&(u.clone(), v.clone())));
+                    assert!(!covered.contains(&(v.clone(), u.clone())));
+                } else if constrained.contains(&(v.as_str(), u.as_str())) {
+                    assert!(covered.contains(&(v.clone(), u.clone())));
+                    assert!(!covered.contains(&(u.clone(), v.clone())));
+                } else {
+                    assert!(
+                        covered.contains(&(u.clone(), v.clone())),
+                        "missing independent ordered pair ({u}, {v})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pairwise_task_orders_rejects_cycles_self_loops_and_unknown_tasks() {
+        let tasks = order(&[":a", ":b", ":c"]);
+
+        // Multi-node cycle
+        let cycle_edges = vec![
+            (":a".to_string(), ":b".to_string()),
+            (":b".to_string(), ":c".to_string()),
+            (":c".to_string(), ":a".to_string()),
+        ];
+        let err = generate_pairwise_task_orders(&tasks, &cycle_edges).unwrap_err();
+        assert!(err.to_string().contains("cycle"), "unexpected error: {err}");
+
+        // Self-loop
+        let self_loop = vec![(":a".to_string(), ":a".to_string())];
+        let err_self = generate_pairwise_task_orders(&tasks, &self_loop).unwrap_err();
+        assert!(
+            err_self.to_string().contains("cycle") || err_self.to_string().contains("self-loop"),
+            "unexpected error: {err_self}"
+        );
+
+        // Unknown task
+        let unknown = vec![(":a".to_string(), ":missing".to_string())];
+        let err_unknown = generate_pairwise_task_orders(&tasks, &unknown).unwrap_err();
+        assert!(
+            err_unknown.to_string().contains("unknown task"),
+            "unexpected error: {err_unknown}"
+        );
+    }
+
+    #[test]
+    fn select_next_pairwise_seed_maximizes_new_pairs_and_skips_used_seeds() {
+        let tasks = order(&[":c", ":a", ":b", ":d"]);
+        let mut covered = BTreeSet::new();
+        // Cover forward alphabetical order first
+        record_pairs_from_order(&order(&[":a", ":b", ":c", ":d"]), &mut covered);
+
+        let mut used = BTreeSet::new();
+        let (seed1, order1) = select_next_pairwise_seed(&tasks, &covered, &used, 0).unwrap();
+        assert_eq!(order1.len(), 4);
+        assert!(has_uncovered_pair(&order1, &covered));
+
+        // Verify exact SplitMix64 match
+        let mut canonical = order(&[":a", ":b", ":c", ":d"]);
+        canonical.sort();
+        let mut rng = SplitMix64::new(seed1);
+        let mut keyed: Vec<(u64, String)> =
+            canonical.into_iter().map(|t| (rng.next_u64(), t)).collect();
+        keyed.sort();
+        let expected: Vec<String> = keyed.into_iter().map(|(_, t)| t).collect();
+        assert_eq!(order1, expected);
+
+        used.insert(seed1);
+        let (seed2, _) = select_next_pairwise_seed(&tasks, &covered, &used, 0).unwrap();
+        assert_ne!(seed1, seed2);
+
+        // Once all pairs are covered, returns None
+        let mut all_covered = BTreeSet::new();
+        for a in &tasks {
+            for b in &tasks {
+                if a != b {
+                    all_covered.insert((a.clone(), b.clone()));
+                }
+            }
+        }
+        assert!(select_next_pairwise_seed(&tasks, &all_covered, &used, 0).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_gradle_check_build_pairwise_covers_pairs_in_fewer_runs_and_detects_conflict() {
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        let gradlew = proj.join("gradlew");
+
+        // Mock gradlew honors `-Prewind.taskOrder=...` when passed; on default run it emits
+        // 4 tasks in forward order. Fails whenever `:consume` runs before `:produce`.
+        let script = r#"#!/bin/sh
+explicit=""
+for arg in "$@"; do
+  case "$arg" in
+    -Prewind.taskOrder=*)
+      explicit="${arg#-Prewind.taskOrder=}"
+      ;;
+  esac
+done
+
+mkdir -p build/reports/rewind
+if [ -n "$explicit" ]; then
+  printf "%s\n" "$explicit" | tr ',' '\n' > build/reports/rewind/task-order.txt
+else
+  printf ":alpha\n:produce\n:consume\n:omega\n" > build/reports/rewind/task-order.txt
+fi
+
+pos_prod=$(grep -n '^:produce$' build/reports/rewind/task-order.txt | cut -d: -f1)
+pos_cons=$(grep -n '^:consume$' build/reports/rewind/task-order.txt | cut -d: -f1)
+if [ "$pos_cons" -lt "$pos_prod" ]; then
+  echo "Task :consume FAILED: missing output from :produce" >&2
+  exit 1
+fi
+exit 0
+"#;
+        fs::write(&gradlew, script).unwrap();
+        let mut perms = fs::metadata(&gradlew).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&gradlew, perms).unwrap();
+
+        let params = GradleCheckBuildParams {
+            project_dir: proj.to_string_lossy().to_string(),
+            tasks: vec!["build".to_string()],
+            seeds: 20,
+            base_seed: 0,
+            gradle_args: Vec::new(),
+            output_files: Vec::new(),
+            stop_on_conflict: Some(false),
+            pairwise: true,
+            parallel_clones: false,
+            jobs: None,
+        };
+
+        let report = run_gradle_check_build(&params).unwrap();
+        // 4 unconstrained tasks -> forward run (base_seed) + reverse pairwise order = 2 runs total!
+        assert_eq!(report.total_seeds, 2);
+        assert_eq!(report.passed, 1);
+        assert_eq!(report.failed, 1);
+        assert_eq!(report.unique_task_orders, 2);
+        assert!(
+            report.conflicting_task_pairs.contains(&ConflictingTaskPair {
+                earlier_in_pass: ":produce".to_string(),
+                later_in_pass: ":consume".to_string(),
+                pass_count: 1,
+                fail_count: 1,
+            }),
+            "expected (:produce -> :consume) in {:?}",
+            report.conflicting_task_pairs
+        );
+    }
+
+    #[test]
+    fn pairwise_task_orders_handles_adversarial_dag_without_stalling() {
+        // Adversarial DAG: :1 -> :0 and :2 -> :3.
+        // Verify all independent pairs are covered in both orders and all edges respected.
+        let tasks = order(&[":0", ":1", ":2", ":3"]);
+        let edges = vec![
+            (":1".to_string(), ":0".to_string()),
+            (":2".to_string(), ":3".to_string()),
+        ];
+        let schedules = generate_pairwise_task_orders(&tasks, &edges).unwrap();
+        let mut covered = BTreeSet::new();
+        for sched in &schedules {
+            let pos = index_map(sched);
+            assert!(pos[":1"] < pos[":0"]);
+            assert!(pos[":2"] < pos[":3"]);
+            record_pairs_from_order(sched, &mut covered);
+        }
+        // Independent pairs: (0,2), (0,3), (1,2), (1,3) in both directions = 8 ordered pairs.
+        for (a, b) in [
+            (":0", ":2"),
+            (":2", ":0"),
+            (":0", ":3"),
+            (":3", ":0"),
+            (":1", ":2"),
+            (":2", ":1"),
+            (":1", ":3"),
+            (":3", ":1"),
+        ] {
+            assert!(
+                covered.contains(&(a.to_string(), b.to_string())),
+                "missing pair ({a}, {b}) in {schedules:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_gradle_check_build_pairwise_and_parallel_clones_compose_cleanly() {
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::tempdir;
+
+        let _tmp_guard = PARALLEL_CLONE_TMP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        let gradlew = proj.join("gradlew");
+
+        let script = r#"#!/bin/sh
+explicit=""
+for arg in "$@"; do
+  case "$arg" in
+    -Prewind.taskOrder=*)
+      explicit="${arg#-Prewind.taskOrder=}"
+      ;;
+  esac
+done
+
+mkdir -p build/reports/rewind build/out
+if [ -n "$explicit" ]; then
+  printf "%s\n" "$explicit" | tr ',' '\n' > build/reports/rewind/task-order.txt
+else
+  printf ":t1\n:t2\n:t3\n" > build/reports/rewind/task-order.txt
+fi
+printf "done" > build/out/result.txt
+exit 0
+"#;
+        fs::write(&gradlew, script).unwrap();
+        let mut perms = fs::metadata(&gradlew).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&gradlew, perms).unwrap();
+
+        let params = GradleCheckBuildParams {
+            project_dir: proj.to_string_lossy().to_string(),
+            tasks: vec!["build".to_string()],
+            seeds: 10,
+            base_seed: 0,
+            gradle_args: Vec::new(),
+            output_files: vec!["build/out/result.txt".to_string()],
+            stop_on_conflict: Some(false),
+            pairwise: true,
+            parallel_clones: true,
+            jobs: Some(2),
+        };
+
+        let report = run_gradle_check_build(&params).unwrap();
+        assert_eq!(report.total_seeds, 2);
+        assert_eq!(report.passed, 2);
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.output_variants, 1);
+        assert_eq!(report.unique_task_orders, 2);
+        assert!(!proj.join("build").exists());
+    }
+
+    #[cfg(unix)]
+    static PARALLEL_CLONE_TMP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
+    #[test]
+    fn run_gradle_check_build_parallel_clones_isolates_workspaces_and_cleans_up() {
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::tempdir;
+
+        let _tmp_guard = PARALLEL_CLONE_TMP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        let gradlew = proj.join("gradlew");
+
+        // Record pwd into build/out/pwd.txt to prove each seed ran in a separate clone (not proj),
+        // and fail on odd seeds so we verify output hashing + conflict detection across clones.
+        let script = r#"#!/bin/sh
+seed=0
+for arg in "$@"; do
+  case "$arg" in
+    -Prewind.taskOrderSeed=*)
+      seed="${arg#-Prewind.taskOrderSeed=}"
+      ;;
+  esac
+done
+
+mkdir -p build/reports/rewind build/out
+pwd > build/out/workdir.txt
+if [ $((seed % 2)) -eq 0 ]; then
+  printf ":gen\n:use\n" > build/reports/rewind/task-order.txt
+  printf "ok-%s" "$seed" > build/out/artifact.txt
+  exit 0
+else
+  printf ":use\n:gen\n" > build/reports/rewind/task-order.txt
+  printf "bad-%s" "$seed" > build/out/artifact.txt
+  echo "conflict on seed $seed" >&2
+  exit 1
+fi
+"#;
+        fs::write(&gradlew, script).unwrap();
+        let mut perms = fs::metadata(&gradlew).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&gradlew, perms).unwrap();
+
+        let params = GradleCheckBuildParams {
+            project_dir: proj.to_string_lossy().to_string(),
+            tasks: vec!["check".to_string()],
+            seeds: 4,
+            base_seed: 100,
+            gradle_args: Vec::new(),
+            output_files: vec!["build/out/artifact.txt".to_string()],
+            stop_on_conflict: Some(true),
+            pairwise: false,
+            parallel_clones: true,
+            jobs: Some(2),
+        };
+
+        let report = run_gradle_check_build(&params).unwrap();
+        // Wave 1 runs seeds 100 and 101 in parallel and detects pass/fail + output conflict,
+        // stopping before Wave 2 (seeds 102, 103).
+        assert_eq!(report.total_seeds, 2);
+        assert_eq!(report.passed, 1);
+        assert_eq!(report.failed, 1);
+        assert_eq!(report.output_variants, 2);
+        assert_eq!(report.first_passing.as_ref().unwrap().seed, 100);
+        assert_eq!(report.first_failure.as_ref().unwrap().seed, 101);
+        assert_eq!(
+            report.conflicting_task_pairs,
+            vec![ConflictingTaskPair {
+                earlier_in_pass: ":gen".to_string(),
+                later_in_pass: ":use".to_string(),
+                pass_count: 1,
+                fail_count: 1,
+            }]
+        );
+
+        // Original project_dir must remain untouched (no build/ created in proj).
+        assert!(!proj.join("build").exists());
+
+        // Zero leftover temp clone directories for this process.
+        let pid_prefix = format!("rewind-gradle-clones-{}-", std::process::id());
+        let leftovers: Vec<_> = fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&pid_prefix))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "expected zero leftover temp clone directories, found {leftovers:?}"
+        );
     }
 }

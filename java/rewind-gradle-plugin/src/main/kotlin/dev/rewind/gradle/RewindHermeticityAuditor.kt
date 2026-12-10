@@ -4,22 +4,51 @@ import org.gradle.api.GradleException
 import org.gradle.api.Project
 import org.gradle.api.Task
 import org.gradle.api.artifacts.ExternalModuleDependency
+import org.gradle.api.artifacts.repositories.MavenArtifactRepository
 import org.gradle.api.execution.TaskExecutionGraph
+import org.gradle.api.file.Directory
 import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.FileCollection
+import org.gradle.api.file.RegularFile
 import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.internal.TaskInputsInternal
 import org.gradle.api.internal.TaskInternal
 import org.gradle.api.internal.TaskOutputsInternal
+import org.gradle.api.internal.tasks.DefaultTaskInputs
+import org.gradle.api.internal.tasks.TaskPropertyUtils
+import org.gradle.api.internal.tasks.TaskRequiredServices
+import org.gradle.internal.properties.bean.PropertyWalker
 import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.MapProperty
 import org.gradle.api.provider.Property
+import org.gradle.api.provider.Provider
 import org.gradle.api.services.BuildService
 import org.gradle.api.services.BuildServiceParameters
+import org.gradle.api.services.internal.BuildServiceProvider
+import org.gradle.api.tasks.AbstractCopyTask
+import org.gradle.api.tasks.AbstractExecTask
+import org.gradle.api.tasks.CacheableTask
 import org.gradle.api.tasks.Delete
+import org.gradle.api.tasks.Exec
+import org.gradle.api.tasks.Internal
+import org.gradle.api.tasks.JavaExec
 import org.gradle.api.tasks.TaskState
+import org.gradle.api.tasks.bundling.AbstractArchiveTask
 import org.gradle.api.tasks.compile.AbstractCompile
 import org.gradle.api.tasks.diagnostics.AbstractReportTask
+import org.gradle.api.tasks.javadoc.Javadoc
 import org.gradle.api.tasks.testing.Test
 import org.gradle.api.tasks.wrapper.Wrapper
+import org.gradle.internal.execution.model.InputNormalizer
+import org.gradle.internal.fingerprint.DirectorySensitivity
+import org.gradle.internal.fingerprint.FileNormalizer
+import org.gradle.internal.fingerprint.LineEndingSensitivity
+import org.gradle.internal.properties.InputBehavior
+import org.gradle.internal.properties.InputFilePropertyType
+import org.gradle.internal.properties.PropertyValue
+import org.gradle.internal.properties.PropertyVisitor
+import org.gradle.language.jvm.tasks.ProcessResources
+import org.gradle.normalization.internal.RuntimeClasspathNormalizationInternal
 import org.gradle.tooling.events.FinishEvent
 import org.gradle.tooling.events.OperationCompletionListener
 import org.gradle.tooling.events.task.TaskExecutionResult
@@ -28,6 +57,8 @@ import org.gradle.tooling.events.task.TaskFinishEvent
 import org.gradle.tooling.events.task.TaskSkippedResult
 import org.gradle.tooling.events.task.TaskSuccessResult
 import java.io.File
+import java.io.Serializable
+import java.lang.reflect.Modifier
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.Path
@@ -35,7 +66,10 @@ import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.Collections
+import java.util.Properties
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.math.abs
 
 /**
  * Minimal dependency-free JSON serializer and recursive-descent parser for Rewind audit reports.
@@ -322,6 +356,284 @@ internal object RewindJson {
 }
 
 /**
+ * Public thread-scoped observer for live per-task file, environment variable, and system property reads.
+ */
+object RewindTaskIoObserver {
+    interface Listener {
+        fun onFileRead(taskPath: String, path: Path) {}
+        fun onEnvRead(taskPath: String, key: String) {}
+        fun onSysPropRead(taskPath: String, key: String) {}
+    }
+
+    private val taskStack: ThreadLocal<java.util.ArrayDeque<String>> =
+        ThreadLocal.withInitial { java.util.ArrayDeque() }
+    private val fileReadsByTask = ConcurrentHashMap<String, MutableSet<Path>>()
+    private val envReadsByTask = ConcurrentHashMap<String, MutableSet<String>>()
+    private val sysPropReadsByTask = ConcurrentHashMap<String, MutableSet<String>>()
+    private val listeners = CopyOnWriteArrayList<Listener>()
+
+    fun enterTask(taskPath: String) {
+        taskStack.get().addLast(taskPath)
+    }
+
+    fun exitTask() {
+        val stack = taskStack.get()
+        if (!stack.isEmpty()) {
+            stack.removeLast()
+        }
+    }
+
+    fun currentTask(): String? = taskStack.get().peekLast()
+
+    fun <T> withTask(taskPath: String, block: () -> T): T {
+        enterTask(taskPath)
+        try {
+            return block()
+        } finally {
+            exitTask()
+        }
+    }
+
+    fun recordRead(file: File) {
+        recordRead(file.toPath())
+    }
+
+    fun recordRead(path: Path) {
+        currentTask()?.let { recordRead(it, path) }
+    }
+
+    fun recordRead(taskPath: String, path: Path) {
+        val norm = normalizeObservedPath(path)
+        fileReadsByTask.computeIfAbsent(taskPath) { Collections.synchronizedSet(LinkedHashSet()) }.add(norm)
+        for (l in listeners) {
+            l.onFileRead(taskPath, norm)
+        }
+    }
+
+    fun recordEnvRead(key: String) {
+        currentTask()?.let { recordEnvRead(it, key) }
+    }
+
+    fun recordEnvRead(taskPath: String, key: String) {
+        if (key.isEmpty()) return
+        envReadsByTask.computeIfAbsent(taskPath) { Collections.synchronizedSet(LinkedHashSet()) }.add(key)
+        for (l in listeners) {
+            l.onEnvRead(taskPath, key)
+        }
+    }
+
+    fun recordSysPropRead(key: String) {
+        currentTask()?.let { recordSysPropRead(it, key) }
+    }
+
+    fun recordSysPropRead(taskPath: String, key: String) {
+        if (key.isEmpty()) return
+        sysPropReadsByTask.computeIfAbsent(taskPath) { Collections.synchronizedSet(LinkedHashSet()) }.add(key)
+        for (l in listeners) {
+            l.onSysPropRead(taskPath, key)
+        }
+    }
+
+    fun observedInputs(): Map<String, Set<Path>> =
+        fileReadsByTask.mapValues { (_, set) -> synchronized(set) { set.toSet() } }
+
+    fun observedEnvReads(): Map<String, Set<String>> =
+        envReadsByTask.mapValues { (_, set) -> synchronized(set) { set.toSet() } }
+
+    fun observedSysPropReads(): Map<String, Set<String>> =
+        sysPropReadsByTask.mapValues { (_, set) -> synchronized(set) { set.toSet() } }
+
+    fun clear() {
+        taskStack.get().clear()
+        fileReadsByTask.clear()
+        envReadsByTask.clear()
+        sysPropReadsByTask.clear()
+    }
+
+    fun addListener(listener: Listener) {
+        listeners.addIfAbsent(listener)
+    }
+
+    fun removeListener(listener: Listener) {
+        listeners.remove(listener)
+    }
+
+    private fun normalizeObservedPath(path: Path): Path {
+        return runCatching { path.toFile().canonicalFile.toPath().normalize() }
+            .getOrElse { path.toAbsolutePath().normalize() }
+    }
+}
+
+/**
+ * Deterministic SplitMix64 helpers for `-Prewind.workerSeed=N` (`FileTree` ordering and worker metadata).
+ */
+object RewindWorkerSeedSupport {
+    fun seededOrderFiles(files: Iterable<File>, seed: Long): List<File> {
+        val list = files.sortedBy { it.invariantSeparatorsPath }.toMutableList()
+        val rng = TaskOrderSplitMix64(seed)
+        for (i in list.lastIndex downTo 1) {
+            val j = rng.nextIntBound(i + 1)
+            val tmp = list[i]
+            list[i] = list[j]
+            list[j] = tmp
+        }
+        return list
+    }
+
+    fun seededFileTreeOrder(fileTree: org.gradle.api.file.FileTree, seed: Long): List<File> =
+        seededOrderFiles(fileTree.files, seed)
+
+    fun <T> seededWorkerSubmissionOrder(items: Iterable<T>, seed: Long): List<T> {
+        val list = items.toMutableList()
+        val rng = TaskOrderSplitMix64(seed)
+        for (i in list.lastIndex downTo 1) {
+            val j = rng.nextIntBound(i + 1)
+            val tmp = list[i]
+            list[i] = list[j]
+            list[j] = tmp
+        }
+        return list
+    }
+
+    fun workerMetadata(seed: Long): Map<String, String> {
+        val rng = TaskOrderSplitMix64(seed)
+        val nonce = java.lang.Long.toUnsignedString(rng.nextU64())
+        return linkedMapOf(
+            "rewind.workerSeed" to seed.toString(),
+            "rewind.workerPrng" to "splitmix64",
+            "rewind.workerNonce" to nonce
+        )
+    }
+}
+
+/**
+ * Re-entrancy-safe `System.getProperties()` wrapper that attributes non-JDK/non-Gradle reads
+ * to either the active task in `RewindTaskIoObserver` or the configuration-phase tracker.
+ */
+internal class RewindTracingProperties(
+    val delegate: Properties,
+    @Volatile var recordTaskReads: Boolean = false,
+    @Volatile var recordConfigReads: Boolean = false,
+    private val configReads: MutableSet<String> = Collections.synchronizedSet(LinkedHashSet())
+) : Properties() {
+    private val inHook = ThreadLocal.withInitial { false }
+
+    fun snapshotConfigReads(): Set<String> = synchronized(configReads) { configReads.toSet() }
+
+    private fun recordKeyIfRelevant(key: String?) {
+        if (key == null || inHook.get()) return
+        inHook.set(true)
+        try {
+            if (RewindHermeticityAuditor.isStandardSysPropKey(key)) return
+            val activeTask = RewindTaskIoObserver.currentTask()
+            if (activeTask != null) {
+                if (recordTaskReads) {
+                    RewindTaskIoObserver.recordSysPropRead(activeTask, key)
+                }
+            } else if (recordConfigReads) {
+                configReads.add(key)
+            }
+        } finally {
+            inHook.set(false)
+        }
+    }
+
+    override fun getProperty(key: String): String? {
+        recordKeyIfRelevant(key)
+        return delegate.getProperty(key)
+    }
+
+    override fun getProperty(key: String, defaultValue: String?): String {
+        recordKeyIfRelevant(key)
+        return delegate.getProperty(key, defaultValue)
+    }
+
+    override fun get(key: Any?): Any? {
+        if (key is String) {
+            recordKeyIfRelevant(key)
+        }
+        return delegate[key]
+    }
+
+    override fun setProperty(key: String?, value: String?): Any? = delegate.setProperty(key, value)
+    override fun put(key: Any?, value: Any?): Any? = delegate.put(key, value)
+    override fun putAll(from: Map<out Any?, Any?>) = delegate.putAll(from)
+    override fun remove(key: Any?): Any? = delegate.remove(key)
+    override fun clear() = delegate.clear()
+    override fun containsKey(key: Any?): Boolean = delegate.containsKey(key)
+    override fun containsValue(value: Any?): Boolean = delegate.containsValue(value)
+    override fun contains(value: Any?): Boolean = delegate.contains(value)
+    override val size: Int get() = delegate.size
+    override fun isEmpty(): Boolean = delegate.isEmpty()
+    override fun keys(): java.util.Enumeration<Any> = delegate.keys()
+    override fun elements(): java.util.Enumeration<Any> = delegate.elements()
+    override val keys: MutableSet<Any> get() = delegate.keys
+    override val values: MutableCollection<Any> get() = delegate.values
+    override val entries: MutableSet<MutableMap.MutableEntry<Any, Any>> get() = delegate.entries
+    override fun propertyNames(): java.util.Enumeration<*> = delegate.propertyNames()
+    override fun stringPropertyNames(): MutableSet<String> = delegate.stringPropertyNames()
+    override fun store(out: java.io.OutputStream?, comments: String?) = delegate.store(out, comments)
+    override fun store(writer: java.io.Writer?, comments: String?) = delegate.store(writer, comments)
+    override fun storeToXML(os: java.io.OutputStream?, comment: String?) = delegate.storeToXML(os, comment)
+    override fun storeToXML(os: java.io.OutputStream?, comment: String?, encoding: String?) =
+        delegate.storeToXML(os, comment, encoding)
+    override fun storeToXML(os: java.io.OutputStream?, comment: String?, charset: java.nio.charset.Charset?) =
+        delegate.storeToXML(os, comment, charset)
+    override fun list(out: java.io.PrintStream?) = delegate.list(out)
+    override fun list(out: java.io.PrintWriter?) = delegate.list(out)
+    override fun equals(other: Any?): Boolean = delegate == other
+    override fun hashCode(): Int = delegate.hashCode()
+    override fun toString(): String = delegate.toString()
+
+    companion object {
+        private val lock = Any()
+        @Volatile
+        private var activeWrapper: RewindTracingProperties? = null
+
+        fun activeInstance(): RewindTracingProperties? = activeWrapper
+
+        fun install(
+            recordTaskReads: Boolean = false,
+            recordConfigReads: Boolean = false
+        ): RewindTracingProperties {
+            synchronized(lock) {
+                val current = System.getProperties()
+                if (current is RewindTracingProperties) {
+                    if (recordTaskReads) current.recordTaskReads = true
+                    if (recordConfigReads) current.recordConfigReads = true
+                    activeWrapper = current
+                    return current
+                }
+                val existing = activeWrapper
+                if (existing != null && recordTaskReads) {
+                    existing.recordTaskReads = true
+                }
+                val wrapper = RewindTracingProperties(
+                    delegate = current,
+                    recordTaskReads = recordTaskReads,
+                    recordConfigReads = recordConfigReads
+                )
+                System.setProperties(wrapper)
+                activeWrapper = wrapper
+                return wrapper
+            }
+        }
+
+        fun restoreIfInstalled(wrapper: RewindTracingProperties?) {
+            val target = wrapper ?: activeWrapper ?: return
+            synchronized(lock) {
+                if (System.getProperties() === target) {
+                    System.setProperties(target.delegate)
+                }
+                if (activeWrapper === target) {
+                    activeWrapper = null
+                }
+            }
+        }
+    }
+}
+
+/**
  * Core hermeticity analyzers, serialized workspace I/O tracer, and `rewind-hermeticity/v1` report builders.
  */
 internal object RewindHermeticityAuditor {
@@ -429,6 +741,29 @@ internal object RewindHermeticityAuditor {
         val remediation: String
     )
 
+    internal data class UndeclaredInputFinding(
+        val kind: String,
+        val taskPath: String,
+        val inputPath: String? = null,
+        val propertyKey: String? = null,
+        val executable: String? = null,
+        val severity: String = "error",
+        val detail: String,
+        val remediation: String
+    )
+
+    internal data class ConfigIoFinding(
+        val kind: String,
+        val severity: String = "error",
+        val projectPath: String,
+        val taskPath: String? = null,
+        val propertyKey: String? = null,
+        val matchedKind: String? = null,
+        val source: String,
+        val detail: String,
+        val remediation: String
+    )
+
     internal fun pathsOverlap(p1: Path, p2: Path): Boolean {
         val n1 = p1.normalize()
         val n2 = p2.normalize()
@@ -460,7 +795,8 @@ internal object RewindHermeticityAuditor {
         tasks: List<Task>,
         rootDir: File,
         observedInputs: Map<String, Set<Path>> = emptyMap(),
-        observedOutputs: Map<String, Set<Path>> = emptyMap()
+        observedOutputs: Map<String, Set<Path>> = emptyMap(),
+        precomputedPredecessors: Map<String, Set<String>> = emptyMap()
     ): List<TaskOverlapFinding> {
         val activeTasks = tasks.filter { it.actions.isNotEmpty() }.sortedBy { it.path }
         if (activeTasks.isEmpty()) return emptyList()
@@ -480,6 +816,7 @@ internal object RewindHermeticityAuditor {
             val compileDeps = when (t) {
                 is AbstractCompile -> runCatching { t.classpath.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
                 is Test -> runCatching { t.classpath.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
+                is JavaExec -> runCatching { t.classpath.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
                 else -> emptySet()
             }
             val mra = runCatching { t.mustRunAfter.getDependencies(t) }.getOrDefault(emptySet())
@@ -497,11 +834,17 @@ internal object RewindHermeticityAuditor {
         }
         for (t in tasks) {
             val preds = fullPreds.getValue(t.path)
+            precomputedPredecessors[t.path].orEmpty().forEach { p ->
+                if (p != t.path && p in allByPath) {
+                    preds.add(p)
+                }
+            }
             val deps = runCatching { t.taskDependencies.getDependencies(t) }.getOrDefault(emptySet())
             val inputDeps = runCatching { t.inputs.files.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
             val compileDeps = when (t) {
                 is AbstractCompile -> runCatching { t.classpath.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
                 is Test -> runCatching { t.classpath.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
+                is JavaExec -> runCatching { t.classpath.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
                 else -> emptySet()
             }
             val mra = runCatching { t.mustRunAfter.getDependencies(t) }.getOrDefault(emptySet())
@@ -723,10 +1066,25 @@ internal object RewindHermeticityAuditor {
         private val rootDir: File,
         projectDirs: List<File>
     ) {
+        companion object {
+            internal const val MTIME_GRANULARITY_WINDOW_MS = 2000L
+        }
+
         private val rootPath: Path = rootDir.canonicalFile.toPath().normalize()
         private val scanRoots: List<Path> = deduplicateRoots(projectDirs + rootDir)
 
         private var currentSnapshot: MutableMap<Path, FileStamp>? = null
+        internal var lastBaselineScanMillis: Long = 0L
+            private set
+        internal var lastScanHashesComputed: Int = 0
+            private set
+        internal var lastScanHashesReused: Int = 0
+            private set
+        internal var totalHashesComputed: Int = 0
+            private set
+        internal var totalHashesReused: Int = 0
+            private set
+
         private val fileWriters = LinkedHashMap<Path, String>()
         private val undeclaredWriters = LinkedHashMap<Path, String>()
         private val preexistingForeignByTask = LinkedHashMap<String, List<Pair<Path, String>>>()
@@ -738,7 +1096,11 @@ internal object RewindHermeticityAuditor {
 
         fun initializeBaselineIfNeeded() {
             if (currentSnapshot == null) {
-                currentSnapshot = scanWorkspace()
+                currentSnapshot = scanWorkspace(
+                    previousSnapshot = null,
+                    scanStartedMillis = System.currentTimeMillis(),
+                    previousScanMillis = 0L
+                )
             }
         }
 
@@ -763,7 +1125,11 @@ internal object RewindHermeticityAuditor {
 
         fun afterTask(task: Task) {
             if (task.actions.isEmpty()) return
-            val baseline = currentSnapshot ?: scanWorkspace()
+            val baseline = currentSnapshot ?: scanWorkspace(
+                previousSnapshot = null,
+                scanStartedMillis = System.currentTimeMillis(),
+                previousScanMillis = 0L
+            ).also { currentSnapshot = it }
 
             // Detect reading a file previously written as an undeclared output by another task
             val declaredInFiles = runCatching { task.inputs.files.files }.getOrDefault(emptySet())
@@ -795,7 +1161,11 @@ internal object RewindHermeticityAuditor {
                 return
             }
 
-            val postSnapshot = scanWorkspace()
+            val postSnapshot = scanWorkspace(
+                previousSnapshot = baseline,
+                scanStartedMillis = System.currentTimeMillis(),
+                previousScanMillis = lastBaselineScanMillis
+            )
             val declaredOutputRoots = runCatching { task.outputs.files.files }
                 .getOrDefault(emptySet())
                 .map { it.canonicalFile.toPath().normalize() }
@@ -887,8 +1257,14 @@ internal object RewindHermeticityAuditor {
             return files
         }
 
-        private fun scanWorkspace(): MutableMap<Path, FileStamp> {
+        internal fun scanWorkspace(
+            previousSnapshot: Map<Path, FileStamp>? = currentSnapshot,
+            scanStartedMillis: Long = System.currentTimeMillis(),
+            previousScanMillis: Long = lastBaselineScanMillis
+        ): MutableMap<Path, FileStamp> {
             val result = LinkedHashMap<Path, FileStamp>()
+            var hashesComputed = 0
+            var hashesReused = 0
             for (root in scanRoots) {
                 if (!Files.isDirectory(root)) continue
                 Files.walkFileTree(root, object : SimpleFileVisitor<Path>() {
@@ -902,16 +1278,37 @@ internal object RewindHermeticityAuditor {
                         val size = attrs.size()
                         val mtime = attrs.lastModifiedTime().toMillis()
                         val needHash = size <= MAX_SHA256_BYTES || isUnderBuildDir(norm)
-                        val hash = if (needHash) {
-                            runCatching { RewindArtifactAuditor.sha256(norm.toFile()) }.getOrNull()
+                        val prev = previousSnapshot?.get(norm)
+                        val withinWindow = if (prev != null) {
+                            abs(previousScanMillis - prev.lastModifiedMillis) <= MTIME_GRANULARITY_WINDOW_MS ||
+                                abs(scanStartedMillis - mtime) <= MTIME_GRANULARITY_WINDOW_MS
                         } else {
+                            false
+                        }
+                        val canReuse = prev != null &&
+                            prev.size == size &&
+                            prev.lastModifiedMillis == mtime &&
+                            !withinWindow &&
+                            (!needHash || prev.contentSha256 != null)
+                        val hash = if (!needHash) {
                             null
+                        } else if (canReuse) {
+                            hashesReused++
+                            prev!!.contentSha256
+                        } else {
+                            hashesComputed++
+                            runCatching { RewindArtifactAuditor.sha256(norm.toFile()) }.getOrNull()
                         }
                         result[norm] = FileStamp(size, mtime, hash)
                         return FileVisitResult.CONTINUE
                     }
                 })
             }
+            lastScanHashesComputed = hashesComputed
+            lastScanHashesReused = hashesReused
+            totalHashesComputed += hashesComputed
+            totalHashesReused += hashesReused
+            lastBaselineScanMillis = scanStartedMillis
             return result
         }
 
@@ -1135,6 +1532,51 @@ internal object RewindHermeticityAuditor {
             )
         }
 
+    internal fun serializeUndeclaredInputs(findings: List<UndeclaredInputFinding>): List<Map<String, Any?>> =
+        findings.map { f ->
+            linkedMapOf(
+                "kind" to f.kind,
+                "taskPath" to f.taskPath,
+                "inputPath" to f.inputPath,
+                "propertyKey" to f.propertyKey,
+                "executable" to f.executable,
+                "severity" to f.severity,
+                "detail" to f.detail,
+                "remediation" to f.remediation
+            )
+        }
+
+    internal fun serializeConfigIoFindings(findings: List<ConfigIoFinding>): List<Map<String, Any?>> =
+        findings.map { f ->
+            linkedMapOf(
+                "kind" to f.kind,
+                "severity" to f.severity,
+                "projectPath" to f.projectPath,
+                "taskPath" to f.taskPath,
+                "propertyKey" to f.propertyKey,
+                "matchedKind" to f.matchedKind,
+                "source" to f.source,
+                "detail" to f.detail,
+                "remediation" to f.remediation
+            )
+        }
+
+    internal fun deserializeConfigIoFindings(rawList: List<Any?>): List<ConfigIoFinding> =
+        rawList.mapNotNull { item ->
+            val obj = item as? Map<*, *> ?: return@mapNotNull null
+            ConfigIoFinding(
+                kind = RewindJson.asString(obj["kind"]) ?: return@mapNotNull null,
+                severity = RewindJson.asString(obj["severity"]) ?: "error",
+                projectPath = RewindJson.asString(obj["projectPath"]).orEmpty(),
+                taskPath = RewindJson.asString(obj["taskPath"]),
+                propertyKey = RewindJson.asString(obj["propertyKey"]),
+                matchedKind = RewindJson.asString(obj["matchedKind"]),
+                source = RewindJson.asString(obj["source"]).orEmpty(),
+                detail = RewindJson.asString(obj["detail"]).orEmpty(),
+                remediation = RewindJson.asString(obj["remediation"]).orEmpty()
+            )
+        }
+
     internal fun buildHermeticityReportJson(
         mode: String,
         buildTasks: List<String>,
@@ -1146,7 +1588,9 @@ internal object RewindHermeticityAuditor {
         cacheAudit: CacheAuditSummary,
         nonReproducibleArtifacts: List<RewindArtifactAuditor.NonReproducibleArtifactReport>,
         orderDependentFailures: OrderDependentSummary,
-        configLeaks: List<ConfigLeakFinding> = emptyList()
+        configLeaks: List<ConfigLeakFinding> = emptyList(),
+        undeclaredInputs: List<UndeclaredInputFinding> = emptyList(),
+        configIoFindings: List<ConfigIoFinding> = emptyList()
     ): String {
         val failureCount = if (orderDependentFailures.failedSeeds.isNotEmpty()) {
             maxOf(1, orderDependentFailures.conflictingTaskPairs.size)
@@ -1155,11 +1599,13 @@ internal object RewindHermeticityAuditor {
         }
         val totalFindings = taskOverlaps.size +
             undeclaredOutputs.size +
+            undeclaredInputs.size +
             cachePoisoningRisks.size +
             cacheAudit.notUpToDateOnRerun.size +
             nonReproducibleArtifacts.size +
             failureCount +
-            configLeaks.size
+            configLeaks.size +
+            configIoFindings.size
 
         val status = if (totalFindings == 0) "clean" else "violations_found"
 
@@ -1174,16 +1620,20 @@ internal object RewindHermeticityAuditor {
             "summary" to linkedMapOf(
                 "taskOverlaps" to taskOverlaps.size,
                 "undeclaredOutputs" to undeclaredOutputs.size,
+                "undeclaredInputs" to undeclaredInputs.size,
                 "cachePoisoningRisks" to cachePoisoningRisks.size,
                 "notUpToDateOnRerun" to cacheAudit.notUpToDateOnRerun.size,
                 "nonReproducibleArtifacts" to nonReproducibleArtifacts.size,
                 "orderDependentFailures" to failureCount,
-                "configLeaks" to configLeaks.size
+                "configLeaks" to configLeaks.size,
+                "configIoFindings" to configIoFindings.size
             ),
             "taskOverlaps" to serializeTaskOverlaps(taskOverlaps),
             "undeclaredOutputs" to serializeUndeclaredOutputs(undeclaredOutputs),
+            "undeclaredInputs" to serializeUndeclaredInputs(undeclaredInputs),
             "cachePoisoningRisks" to serializeCachePoisoningRisks(cachePoisoningRisks),
             "configLeaks" to serializeConfigLeaks(configLeaks),
+            "configIoFindings" to serializeConfigIoFindings(configIoFindings),
             "cacheAudit" to linkedMapOf(
                 "executed" to cacheAudit.executed,
                 "totalTasks" to cacheAudit.totalTasks,
@@ -1334,6 +1784,54 @@ internal object RewindHermeticityAuditor {
     private val STANDARD_JVM_LEAK_EXEMPT_TASKS = setOf(
         "compileJava", "compileTestJava", "processResources", "processTestResources", "jar", "test"
     )
+    private val STANDARD_SYSPROP_PREFIXES = listOf(
+        "java.", "javax.", "jdk.", "sun.", "com.sun.", "os.", "file.", "path.", "line.",
+        "awt.", "apple.", "org.gradle.", "gradle.", "rewind.", "kotlin.", "org.jetbrains.",
+        "groovy.", "org.codehaus.groovy.", "org.slf4j.", "org.apache.", "jna.", "junit.",
+        "org.junit.", "testng.", "net.bytebuddy.", "worker.org.gradle.", "polyglot.",
+        "http.", "https.", "socks", "ftp.", "networkaddress."
+    )
+    private val STANDARD_SYSPROP_EXACT = setOf(
+        "user.language", "user.country", "user.script", "user.variant",
+        "user.timezone", "user.dir", "user.home", "user.name", "user.region",
+        "native.encoding", "stderr.encoding", "stdout.encoding"
+    )
+    private val STANDARD_ENV_EXACT = setOf(
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "TMPDIR", "TEMP", "TMP",
+        "JAVA_HOME", "PWD", "OLDPWD", "SHLVL", "_", "HOSTNAME", "DISPLAY", "MallocNanoZone",
+        "GRADLE_HOME", "GRADLE_USER_HOME", "JDK_HOME", "JRE_HOME"
+    )
+    private val STANDARD_ENV_PREFIXES = listOf("LC_", "GRADLE_", "REWIND_", "XDG_", "__CF_")
+    private val COMPILE_CLASSPATH_DATA_EXTS = setOf("json", "yaml", "yml", "proto", "sql", "properties", "xml")
+    private val RUNTIME_CLASSPATH_DATA_EXTS = setOf(
+        "json", "yaml", "yml", "proto", "sql", "txt", "whl", "tar", "tgz", "gz", "csv"
+    )
+    private val EXECUTABLE_TRACKED_PROP_TOKENS = listOf(
+        "version", "hash", "digest", "checksum", "executable", "tool"
+    )
+    private val STANDARD_TASK_GETTERS = setOf(
+        "getActions", "getAnt", "getDependsOn", "getDescription", "getDestroyables",
+        "getDidWork", "getEnabled", "getExtensions", "getFinalizedBy", "getGroup",
+        "getHasCustomActions", "getIdentityPath", "getImpliesSubProjects", "getInputs",
+        "getLifecycleDependencies", "getLocalState", "getLogger", "getLogging",
+        "getMustRunAfter", "getName", "getOnlyIf", "getOutputs", "getPath", "getProject",
+        "getReasonNotToTrackState", "getReasonTaskIsIncompatibleWithConfigurationCache",
+        "getRequiredServices", "getServices", "getSharedResources", "getShouldRunAfter",
+        "getStandardOutputCapture", "getState", "getTaskActions", "getTaskDependencies",
+        "getTaskIdentity", "getTemporaryDir", "getTemporaryDirFactory", "getTimeout",
+        "getMetaClass", "getProperty", "getClass", "isEnabled", "isHasCustomActions",
+        "isCompatibleWithConfigurationCache"
+    )
+
+    internal fun isStandardSysPropKey(key: String): Boolean {
+        if (key in STANDARD_SYSPROP_EXACT) return true
+        return STANDARD_SYSPROP_PREFIXES.any { key.startsWith(it) }
+    }
+
+    internal fun isStandardEnvKey(key: String): Boolean {
+        if (key in STANDARD_ENV_EXACT) return true
+        return STANDARD_ENV_PREFIXES.any { key.startsWith(it) }
+    }
 
     private fun normalizeIdentityHashes(raw: String): String =
         QUALIFIED_IDENTITY_REGEX.replace(raw, "$1@<id>")
@@ -1607,7 +2105,8 @@ internal object RewindHermeticityAuditor {
         task: Task,
         projectPath: String,
         projectDir: File,
-        rootDir: File
+        rootDir: File,
+        processResourcesOutputDirs: Set<Path> = emptySet()
     ): List<ConfigLeakFinding> {
         if (task.name.startsWith("rewind")) return emptyList()
         val findings = mutableListOf<ConfigLeakFinding>()
@@ -1663,7 +2162,836 @@ internal object RewindHermeticityAuditor {
             )
         }
 
+        collectInputPropertyAndNormalizerLeaks(
+            task = task,
+            projectPath = projectPath,
+            projectDir = projectDir,
+            rootDir = rootDir,
+            processResourcesOutputDirs = processResourcesOutputDirs,
+            out = findings
+        )
+        collectCustomTaskReflectionLeaks(
+            task = task,
+            projectPath = projectPath,
+            rootDir = rootDir,
+            out = findings
+        )
+
         return findings
+    }
+
+    private fun isTaskCacheable(task: Task): Boolean {
+        val outputsInternal = task.outputs as? TaskOutputsInternal
+        if (outputsInternal != null && outputsInternal.cacheIfSpecs.isNotEmpty()) {
+            return true
+        }
+        var cls: Class<*>? = unwrapGradleGeneratedClass(task.javaClass)
+        while (cls != null && cls != Any::class.java) {
+            if (cls.isAnnotationPresent(CacheableTask::class.java)) {
+                return true
+            }
+            cls = cls.superclass
+        }
+        return false
+    }
+
+    private fun unwrapGradleGeneratedClass(cls: Class<*>): Class<*> {
+        var cur: Class<*>? = cls
+        while (cur != null && (cur.name.endsWith("_Decorated") || cur.name.contains("\$Subclass"))) {
+            cur = cur.superclass
+        }
+        return cur ?: cls
+    }
+
+    private fun unwrapProviderValue(raw: Any?, depth: Int = 0): Any? {
+        if (raw == null || depth > 4) return raw
+        if (raw is Provider<*>) {
+            val resolved = runCatching { raw.orNull }.getOrNull() ?: return null
+            return unwrapProviderValue(resolved, depth + 1)
+        }
+        return raw
+    }
+
+    private fun resolvePropertyFiles(raw: Any?): Set<File> {
+        val unwrapped = unwrapProviderValue(raw) ?: return emptySet()
+        return when (unwrapped) {
+            is FileCollection -> runCatching { unwrapped.files }.getOrDefault(emptySet())
+            is File -> setOf(unwrapped)
+            is Path -> setOf(unwrapped.toFile())
+            is RegularFile -> setOf(unwrapped.asFile)
+            is Directory -> setOf(unwrapped.asFile)
+            is Iterable<*> -> unwrapped.flatMapTo(LinkedHashSet()) { resolvePropertyFiles(it) }
+            else -> emptySet()
+        }
+    }
+
+    private val defaultTaskInputsPropertyWalkerField by lazy {
+        runCatching {
+            DefaultTaskInputs::class.java.getDeclaredField("propertyWalker").apply { isAccessible = true }
+        }.getOrNull()
+    }
+
+    private fun visitAllTaskProperties(task: Task, visitor: PropertyVisitor) {
+        val taskInternal = task as? TaskInternal
+        val inputsInternal = task.inputs as? TaskInputsInternal
+        if (taskInternal != null && inputsInternal is DefaultTaskInputs) {
+            val walker = runCatching { defaultTaskInputsPropertyWalkerField?.get(inputsInternal) as? PropertyWalker }.getOrNull()
+            if (walker != null) {
+                TaskPropertyUtils.visitProperties(walker, taskInternal, visitor)
+                return
+            }
+        }
+        inputsInternal?.visitRegisteredProperties(visitor)
+    }
+
+    private fun collectInputPropertyAndNormalizerLeaks(
+        task: Task,
+        projectPath: String,
+        projectDir: File,
+        rootDir: File,
+        processResourcesOutputDirs: Set<Path>,
+        out: MutableList<ConfigLeakFinding>
+    ) {
+        if (task.inputs !is TaskInputsInternal) return
+        val rootPath = rootDir.canonicalFile.toPath().normalize()
+        val gradleUserHomePath = resolveGradleUserHomePath()
+        val cacheable = isTaskCacheable(task)
+        val isStandardExempt = task.name in STANDARD_JVM_LEAK_EXEMPT_TASKS
+
+        runCatching {
+            visitAllTaskProperties(task, object : PropertyVisitor {
+                override fun visitInputFileProperty(
+                    propertyName: String,
+                    optional: Boolean,
+                    behavior: InputBehavior,
+                    directorySensitivity: DirectorySensitivity,
+                    lineEndingSensitivity: LineEndingSensitivity,
+                    fileNormalizer: FileNormalizer?,
+                    value: PropertyValue,
+                    filePropertyType: InputFilePropertyType
+                ) {
+                    val norm = fileNormalizer as? InputNormalizer
+                    val rawVal = runCatching { value.call() }.getOrNull()
+                    if (optional && unwrapProviderValue(rawVal) == null) return
+
+                    if (cacheable && !isStandardExempt && (norm == null || norm == InputNormalizer.ABSOLUTE_PATH)) {
+                        out.add(
+                            ConfigLeakFinding(
+                                kind = "missing_path_sensitivity",
+                                severity = "error",
+                                projectPath = projectPath,
+                                taskPath = task.path,
+                                propertyKey = propertyName,
+                                matchedKind = norm?.name ?: "UNSPECIFIED",
+                                detail = "Cacheable task '${task.path}' input property '$propertyName' uses default ABSOLUTE_PATH sensitivity.",
+                                remediation = "Annotate '$propertyName' with `@PathSensitive(PathSensitivity.RELATIVE)` or `withPathSensitivity(PathSensitivity.RELATIVE)`."
+                            )
+                        )
+                    }
+                    if (norm == null) return
+
+                    if (norm == InputNormalizer.COMPILE_CLASSPATH) {
+                        if (task is Test || task is JavaExec) {
+                            out.add(
+                                ConfigLeakFinding(
+                                    kind = "misdeclared_compile_classpath",
+                                    severity = "error",
+                                    projectPath = projectPath,
+                                    taskPath = task.path,
+                                    propertyKey = propertyName,
+                                    matchedKind = "COMPILE_CLASSPATH_ON_RUNTIME_TASK",
+                                    detail = "Task '${task.path}' uses @CompileClasspath (COMPILE_CLASSPATH) on '${task.javaClass.simpleName}' for '$propertyName'.",
+                                    remediation = "Use `@Classpath` (RUNTIME_CLASSPATH) instead of `@CompileClasspath` on Test/JavaExec tasks."
+                                )
+                            )
+                        } else {
+                            val roots = resolvePropertyFiles(rawVal)
+                            val nonAbiFiles = expandRegularFiles(roots).filter { f ->
+                                val p = f.canonicalFile.toPath().normalize()
+                                val ext = f.name.substringAfterLast('.', "").lowercase()
+                                ext in COMPILE_CLASSPATH_DATA_EXTS &&
+                                    !isUnderAnyDir(p, processResourcesOutputDirs) &&
+                                    !isPathInBuildResources(p) &&
+                                    (gradleUserHomePath == null || !p.startsWith(gradleUserHomePath))
+                            }
+                            if (nonAbiFiles.isNotEmpty()) {
+                                val sample = displayPath(nonAbiFiles.first().canonicalFile.toPath().normalize(), rootPath)
+                                out.add(
+                                    ConfigLeakFinding(
+                                        kind = "misdeclared_compile_classpath",
+                                        severity = "error",
+                                        projectPath = projectPath,
+                                        taskPath = task.path,
+                                        propertyKey = propertyName,
+                                        matchedKind = "NON_ABI_DATA_ON_COMPILE_CLASSPATH",
+                                        detail = "Task '${task.path}' @CompileClasspath property '$propertyName' contains data/config file '$sample' outside processResources outputs.",
+                                        remediation = "Move non-ABI config/data files to a separate `@InputFiles` with `@PathSensitive(PathSensitivity.RELATIVE)` or `@Classpath`."
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    if (norm == InputNormalizer.RUNTIME_CLASSPATH) {
+                        val roots = resolvePropertyFiles(rawVal)
+                        val dataFiles = expandRegularFiles(roots).filter { f ->
+                            val p = f.canonicalFile.toPath().normalize()
+                            val ext = f.name.substringAfterLast('.', "").lowercase()
+                            ext in RUNTIME_CLASSPATH_DATA_EXTS &&
+                                !isPathInBuildClassesOrResources(p) &&
+                                (gradleUserHomePath == null || !p.startsWith(gradleUserHomePath))
+                        }
+                        if (dataFiles.isNotEmpty()) {
+                            val sample = displayPath(dataFiles.first().canonicalFile.toPath().normalize(), rootPath)
+                            out.add(
+                                ConfigLeakFinding(
+                                    kind = "misdeclared_classpath_on_data",
+                                    severity = "error",
+                                    projectPath = projectPath,
+                                    taskPath = task.path,
+                                    propertyKey = propertyName,
+                                    matchedKind = "RUNTIME_CLASSPATH_ON_DATA",
+                                    detail = "Task '${task.path}' @Classpath property '$propertyName' points to non-classpath data file '$sample' outside build/classes and build/resources.",
+                                    remediation = "Replace `@Classpath` with `@InputFile`/`@InputFiles` and `@PathSensitive(PathSensitivity.RELATIVE)` for data inputs."
+                                )
+                            )
+                        }
+                    }
+
+                    if (!isStandardExempt && norm == InputNormalizer.IGNORE_PATH) {
+                        val roots = resolvePropertyFiles(rawVal)
+                        val expandedCount = if (filePropertyType == InputFilePropertyType.FILES) {
+                            expandRegularFiles(roots).size
+                        } else {
+                            0
+                        }
+                        if (filePropertyType == InputFilePropertyType.DIRECTORY || expandedCount > 1) {
+                            out.add(
+                                ConfigLeakFinding(
+                                    kind = "over_normalized_path_sensitivity",
+                                    severity = "error",
+                                    projectPath = projectPath,
+                                    taskPath = task.path,
+                                    propertyKey = propertyName,
+                                    matchedKind = "IGNORE_PATH",
+                                    detail = "Task '${task.path}' input '$propertyName' uses PathSensitivity.NONE (IGNORE_PATH) on a directory or multi-file collection, collapsing relative paths.",
+                                    remediation = "Use `PathSensitivity.RELATIVE` on multi-file `@InputFiles` and `@InputDirectory` properties."
+                                )
+                            )
+                        }
+                    }
+
+                    if (!isStandardExempt && norm == InputNormalizer.NAME_ONLY &&
+                        filePropertyType == InputFilePropertyType.DIRECTORY
+                    ) {
+                        val roots = resolvePropertyFiles(rawVal).filter { it.isDirectory }
+                        var hasNestedOrDup = false
+                        val seenBasenames = HashSet<String>()
+                        for (dir in roots) {
+                            val dirPath = dir.canonicalFile.toPath().normalize()
+                            val files = expandRegularFiles(setOf(dir))
+                            for (f in files) {
+                                val rel = dirPath.relativize(f.canonicalFile.toPath().normalize())
+                                if (rel.nameCount > 1 || !seenBasenames.add(f.name)) {
+                                    hasNestedOrDup = true
+                                    break
+                                }
+                            }
+                            if (hasNestedOrDup) break
+                        }
+                        if (hasNestedOrDup) {
+                            out.add(
+                                ConfigLeakFinding(
+                                    kind = "over_normalized_path_sensitivity",
+                                    severity = "error",
+                                    projectPath = projectPath,
+                                    taskPath = task.path,
+                                    propertyKey = propertyName,
+                                    matchedKind = "NAME_ONLY",
+                                    detail = "Task '${task.path}' @InputDirectory '$propertyName' uses PathSensitivity.NAME_ONLY on a directory with nested subdirectories or duplicate filenames.",
+                                    remediation = "Use `PathSensitivity.RELATIVE` on `@InputDirectory` '$propertyName' so directory structure is preserved in fingerprinting."
+                                )
+                            )
+                        }
+                    }
+                }
+
+                override fun visitInputProperty(propertyName: String, value: PropertyValue, optional: Boolean) {
+                    val rawVal = runCatching { value.call() }.getOrNull()
+                    val unwrapped = unwrapProviderValue(rawVal) ?: return
+
+                    if (!shouldSkipStandardTaskPropertyForLeakCheck(task.name, propertyName) && !isStandardExempt) {
+                        val isFileTyped = unwrapped is File || unwrapped is Path ||
+                            unwrapped is RegularFile || unwrapped is Directory
+                        val isWorkspaceFileString = unwrapped is String &&
+                            (unwrapped.contains('/') || unwrapped.contains('\\')) &&
+                            runCatching {
+                                val candidate = File(unwrapped).let { f ->
+                                    if (f.isAbsolute) f else File(projectDir, unwrapped)
+                                }
+                                val p = candidate.canonicalFile.toPath().normalize()
+                                p.startsWith(rootPath) && Files.exists(p)
+                            }.getOrDefault(false)
+
+                        if (isFileTyped || isWorkspaceFileString) {
+                            out.add(
+                                ConfigLeakFinding(
+                                    kind = "file_declared_as_value_input",
+                                    severity = "error",
+                                    projectPath = projectPath,
+                                    taskPath = task.path,
+                                    propertyKey = propertyName,
+                                    matchedKind = unwrapped.javaClass.simpleName,
+                                    detail = "Task '${task.path}' declares file/path value '$propertyName' as `@Input` instead of `@InputFile`/`@InputDirectory`.",
+                                    remediation = "Replace `@Input` / `inputs.property` on '$propertyName' with `@InputFile`/`@InputDirectory` and `@PathSensitive(PathSensitivity.RELATIVE)`."
+                                )
+                            )
+                        }
+                    }
+
+                    if (!shouldSkipStandardTaskPropertyForLeakCheck(task.name, propertyName) &&
+                        !propertyName.startsWith("rootSpec$")
+                    ) {
+                        val nonDetReason = detectNonDeterministicValueReason(unwrapped)
+                        if (nonDetReason != null) {
+                            out.add(
+                                ConfigLeakFinding(
+                                    kind = "non_deterministic_input_value",
+                                    severity = "error",
+                                    projectPath = projectPath,
+                                    taskPath = task.path,
+                                    propertyKey = propertyName,
+                                    matchedKind = nonDetReason,
+                                    detail = "Task '${task.path}' @Input property '$propertyName' has a non-deterministic value ($nonDetReason).",
+                                    remediation = "Pass deterministic primitive/String/Serializable values without lambdas, identity-hash toString(), or non-static transient fields."
+                                )
+                            )
+                        }
+                    }
+                }
+            })
+        }
+    }
+
+    private fun detectNonDeterministicValueReason(unwrapped: Any): String? {
+        val cls = unwrapped.javaClass
+        val clsName = cls.name
+        if (clsName.contains("\$\$Lambda")) {
+            if (clsName.startsWith("org.gradle.")) return null
+            return "lambda_value"
+        }
+        if (unwrapped is String) {
+            if (unwrapped.contains("\$\$Lambda")) return "lambda_string"
+            return null
+        }
+        if (unwrapped is Number || unwrapped is Boolean || unwrapped is Char || unwrapped is Enum<*> ||
+            unwrapped is File || unwrapped is Path || unwrapped is RegularFile || unwrapped is Directory ||
+            unwrapped is ByteArray
+        ) {
+            return null
+        }
+        if (unwrapped is Iterable<*>) {
+            for (elem in unwrapped) {
+                if (elem != null) {
+                    val r = detectNonDeterministicValueReason(elem)
+                    if (r != null) return r
+                }
+            }
+            return null
+        }
+        if (unwrapped is Map<*, *>) {
+            for ((k, v) in unwrapped) {
+                if (k != null) {
+                    val r = detectNonDeterministicValueReason(k)
+                    if (r != null) return r
+                }
+                if (v != null) {
+                    val r = detectNonDeterministicValueReason(v)
+                    if (r != null) return r
+                }
+            }
+            return null
+        }
+        if (unwrapped is Array<*>) {
+            for (elem in unwrapped) {
+                if (elem != null) {
+                    val r = detectNonDeterministicValueReason(elem)
+                    if (r != null) return r
+                }
+            }
+            return null
+        }
+
+        if (unwrapped is Serializable &&
+            !clsName.startsWith("java.") &&
+            !clsName.startsWith("javax.") &&
+            !clsName.startsWith("kotlin.") &&
+            !clsName.startsWith("org.gradle.") &&
+            !clsName.startsWith("groovy.") &&
+            !clsName.startsWith("com.sun.") &&
+            !clsName.startsWith("sun.") &&
+            !clsName.startsWith("org.apache.") &&
+            !clsName.startsWith("com.google.")
+        ) {
+            var cur: Class<*>? = cls
+            while (cur != null && cur != Any::class.java &&
+                !cur.name.startsWith("java.") &&
+                !cur.name.startsWith("kotlin.") &&
+                !cur.name.startsWith("org.gradle.")
+            ) {
+                for (field in cur.declaredFields) {
+                    if (!field.isSynthetic &&
+                        Modifier.isTransient(field.modifiers) &&
+                        !Modifier.isStatic(field.modifiers)
+                    ) {
+                        return "serializable_transient_field:${field.name}"
+                    }
+                }
+                cur = cur.superclass
+            }
+        }
+
+        if (clsName.startsWith("org.gradle.") ||
+            clsName.startsWith("java.") ||
+            clsName.startsWith("javax.") ||
+            clsName.startsWith("kotlin.") ||
+            clsName.startsWith("groovy.")
+        ) {
+            return null
+        }
+
+        val overridesToString = runCatching {
+            cls.getMethod("toString").declaringClass != Any::class.java
+        }.getOrDefault(false)
+        if (!overridesToString || QUALIFIED_IDENTITY_REGEX.containsMatchIn(unwrapped.toString())) {
+            return "identity_hash_toString"
+        }
+        return null
+    }
+
+    private fun collectCustomTaskReflectionLeaks(
+        task: Task,
+        projectPath: String,
+        rootDir: File,
+        out: MutableList<ConfigLeakFinding>
+    ) {
+        val baseClass = unwrapGradleGeneratedClass(task.javaClass)
+        val baseName = baseClass.name
+        if (baseName.startsWith("org.gradle.") ||
+            baseName.startsWith("org.jetbrains.kotlin.") ||
+            baseName.startsWith("java.") ||
+            baseName.startsWith("groovy.") ||
+            task.name.startsWith("rewind")
+        ) {
+            return
+        }
+
+        val rootPath = rootDir.canonicalFile.toPath().normalize()
+        val declaredInputPaths = runCatching { task.inputs.files.files }.getOrDefault(emptySet())
+            .map { it.canonicalFile.toPath().normalize() }
+        val declaredOutputPaths = runCatching { task.outputs.files.files }.getOrDefault(emptySet())
+            .map { it.canonicalFile.toPath().normalize() }
+        val tempDirPath = runCatching { task.temporaryDir.canonicalFile.toPath().normalize() }.getOrNull()
+        val buildTmpPath = runCatching {
+            task.project.layout.buildDirectory.dir("tmp").get().asFile.canonicalFile.toPath().normalize()
+        }.getOrNull()
+
+        var cls: Class<*>? = baseClass
+        val checkedGetters = HashSet<String>()
+        while (cls != null && cls != Any::class.java &&
+            !cls.name.startsWith("org.gradle.")
+        ) {
+            for (method in cls.declaredMethods) {
+                if (method.isSynthetic || method.isBridge) continue
+                if (!Modifier.isPublic(method.modifiers) || Modifier.isStatic(method.modifiers)) continue
+                if (method.parameterCount != 0 || method.returnType == Void.TYPE) continue
+
+                val mName = method.name
+                val isGetter = (mName.startsWith("get") && mName.length > 3 && mName[3].isUpperCase()) ||
+                    (mName.startsWith("is") && mName.length > 2 && mName[2].isUpperCase() &&
+                        (method.returnType == Boolean::class.javaPrimitiveType || method.returnType == Boolean::class.javaObjectType))
+                if (!isGetter) continue
+                if (mName in STANDARD_TASK_GETTERS || !checkedGetters.add(mName)) continue
+
+                val propName = if (mName.startsWith("get")) {
+                    mName[3].lowercaseChar() + mName.substring(4)
+                } else {
+                    mName[2].lowercaseChar() + mName.substring(3)
+                }
+                val currentCls = cls
+                val backingField = runCatching { currentCls.getDeclaredField(propName) }.getOrNull()
+                val annotations = buildList {
+                    addAll(method.annotations)
+                    backingField?.let { addAll(it.annotations) }
+                }
+
+                val hasGradleAnnotation = annotations.any { ann ->
+                    val annPkg = ann.annotationClass.java.packageName
+                    annPkg.startsWith("org.gradle.api.tasks") ||
+                        annPkg.startsWith("org.gradle.work") ||
+                        ann.annotationClass.java.name == "javax.inject.Inject" ||
+                        ann.annotationClass.java.name == "jakarta.inject.Inject"
+                }
+
+                if (!hasGradleAnnotation) {
+                    out.add(
+                        ConfigLeakFinding(
+                            kind = "untracked_task_property",
+                            severity = "error",
+                            projectPath = projectPath,
+                            taskPath = task.path,
+                            propertyKey = propName,
+                            matchedKind = cls.simpleName,
+                            detail = "Custom task '${task.path}' (${cls.simpleName}) exposes public getter '$mName()' without a Gradle property annotation (@Input, @InputFiles, @OutputDirectory, @Internal, etc.).",
+                            remediation = "Annotate '$propName' with the appropriate Gradle task property annotation (or `@Internal` if non-input state)."
+                        )
+                    )
+                    continue
+                }
+
+                val isInternal = annotations.any { it.annotationClass.java == Internal::class.java }
+                if (isInternal) {
+                    val rawVal = runCatching {
+                        method.isAccessible = true
+                        method.invoke(task)
+                    }.getOrNull()
+                    val files = resolvePropertyFiles(rawVal)
+                    for (f in files) {
+                        val p = f.canonicalFile.toPath().normalize()
+                        if (!Files.exists(p) || !p.startsWith(rootPath)) continue
+                        if (isUnderAnyDir(p, declaredInputPaths) || isUnderAnyDir(p, declaredOutputPaths)) continue
+                        if (tempDirPath != null && (p == tempDirPath || p.startsWith(tempDirPath))) continue
+                        if (buildTmpPath != null && (p == buildTmpPath || p.startsWith(buildTmpPath))) continue
+                        val isDotGradle = (0 until p.nameCount).any { p.getName(it).toString() == ".gradle" }
+                        if (isDotGradle) continue
+
+                        val disp = displayPath(p, rootPath)
+                        out.add(
+                            ConfigLeakFinding(
+                                kind = "internal_property_read_by_action",
+                                severity = "error",
+                                projectPath = projectPath,
+                                taskPath = task.path,
+                                propertyKey = propName,
+                                matchedKind = disp,
+                                detail = "Custom task '${task.path}' @Internal property '$propName' references existing workspace path '$disp' outside declared inputs/outputs.",
+                                remediation = "Promote '$propName' from `@Internal` to `@InputFile`/`@InputDirectory` with `@PathSensitive(PathSensitivity.RELATIVE)`."
+                            )
+                        )
+                        break
+                    }
+                }
+            }
+            cls = cls.superclass
+        }
+    }
+
+    internal fun collectProjectConfigLeaks(project: Project): List<ConfigLeakFinding> {
+        val findings = mutableListOf<ConfigLeakFinding>()
+        findings.addAll(collectDynamicDependencyLeaks(project))
+
+        runCatching {
+            for (repo in project.repositories.toList()) {
+                if (repo is MavenArtifactRepository &&
+                    (repo.javaClass.name.contains("MavenLocal", ignoreCase = true) ||
+                        repo.name == "MavenLocal")
+                ) {
+                    findings.add(
+                        ConfigLeakFinding(
+                            kind = "maven_local_repository",
+                            severity = "error",
+                            projectPath = project.path,
+                            configurationName = repo.name,
+                            matchedKind = "mavenLocal",
+                            detail = "Project '${project.path}' declares `mavenLocal()` repository ('${repo.name}'), leaking user-home ~/.m2 artifacts into build resolution.",
+                            remediation = "Remove `mavenLocal()` from `repositories { ... }` or restrict it with strict `content { includeGroup(...) }` and use immutable remote repositories."
+                        )
+                    )
+                }
+            }
+        }
+
+        val ignorePatterns = collectRuntimeClasspathIgnorePatterns(project)
+        if (ignorePatterns.isNotEmpty()) {
+            val resourceFilter = runCatching {
+                (project.normalization.runtimeClasspath as? RuntimeClasspathNormalizationInternal)?.classpathResourceFilter
+            }.getOrNull()
+            val ignoresServiceLoader = ignorePatterns.any { pat ->
+                pat.contains("META-INF/services", ignoreCase = true) ||
+                    RewindArtifactAuditor.matchesAnyPattern("META-INF/services/com.example.Service", listOf(pat))
+            } || (resourceFilter?.shouldBeIgnored { arrayOf("META-INF", "services", "com.example.Service") } == true)
+
+            if (ignoresServiceLoader) {
+                findings.add(
+                    ConfigLeakFinding(
+                        kind = "ignored_classpath_resource_read",
+                        severity = "error",
+                        projectPath = project.path,
+                        propertyKey = ignorePatterns.firstOrNull { it.contains("META-INF/services", ignoreCase = true) }
+                            ?: "META-INF/services/**",
+                        matchedKind = "runtimeClasspath_ignore_service_loader",
+                        detail = "Project '${project.path}' ignores ServiceLoader descriptors (`META-INF/services/**`) in `normalization.runtimeClasspath`, which can cause false cache hits.",
+                        remediation = "Do not ignore `META-INF/services/**` in `normalization.runtimeClasspath`."
+                    )
+                )
+            }
+        }
+
+        return findings
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    internal fun collectRuntimeClasspathIgnorePatterns(project: Project): List<String> {
+        return runCatching {
+            val rtNorm = project.normalization.runtimeClasspath as? RuntimeClasspathNormalizationInternal
+                ?: return emptyList()
+            val filter = rtNorm.classpathResourceFilter
+            val field = filter.javaClass.declaredFields.firstOrNull { it.name == "ignores" }
+                ?: return emptyList()
+            field.isAccessible = true
+            (field.get(filter) as? Collection<*>)?.mapNotNull { it?.toString() }.orEmpty()
+        }.getOrDefault(emptyList())
+    }
+
+    internal fun checkIgnoredClasspathReads(
+        projectIgnores: Map<String, List<String>>,
+        tracedReads: Map<String, Set<Path>>,
+        rootDir: File
+    ): List<ConfigLeakFinding> {
+        if (projectIgnores.isEmpty() || tracedReads.isEmpty()) return emptyList()
+        val rootPath = rootDir.canonicalFile.toPath().normalize()
+        val findings = mutableListOf<ConfigLeakFinding>()
+        for ((taskPath, paths) in tracedReads) {
+            val projPath = taskPath.lastIndexOf(':').let { idx -> if (idx <= 0) ":" else taskPath.substring(0, idx) }
+            val patterns = (projectIgnores[projPath].orEmpty() + projectIgnores[":"].orEmpty()).distinct()
+            if (patterns.isEmpty()) continue
+            for (p in paths) {
+                val relCandidates = extractResourceRelativeCandidates(p, rootPath)
+                val matchedPat = patterns.firstOrNull { pat ->
+                    relCandidates.any { cand -> RewindArtifactAuditor.matchesAnyPattern(cand, listOf(pat)) }
+                }
+                if (matchedPat != null) {
+                    val disp = displayPath(p, rootPath)
+                    findings.add(
+                        ConfigLeakFinding(
+                            kind = "ignored_classpath_resource_read",
+                            severity = "error",
+                            projectPath = projPath,
+                            taskPath = taskPath,
+                            propertyKey = matchedPat,
+                            matchedKind = disp,
+                            detail = "Task '$taskPath' read '$disp', which matches `normalization.runtimeClasspath.ignore(\"$matchedPat\")`.",
+                            remediation = "Remove '$matchedPat' from `normalization.runtimeClasspath.ignore(...)` because tasks read this resource at execution time."
+                        )
+                    )
+                }
+            }
+        }
+        return findings
+    }
+
+    private fun extractResourceRelativeCandidates(path: Path, rootPath: Path): List<String> {
+        val norm = path.toString().replace('\\', '/')
+        val out = LinkedHashSet<String>()
+        out.add(displayPath(path, rootPath))
+        for (marker in listOf("/build/resources/main/", "/build/resources/test/", "/src/main/resources/", "/src/test/resources/", "/resources/")) {
+            val idx = norm.indexOf(marker)
+            if (idx >= 0) {
+                out.add(norm.substring(idx + marker.length))
+            }
+        }
+        path.fileName?.toString()?.let { out.add(it) }
+        return out.toList()
+    }
+
+    internal fun collectGraphConfigLeaks(
+        rootProject: Project,
+        projectsToInspect: List<Project>
+    ): List<ConfigLeakFinding> {
+        val findings = mutableListOf<ConfigLeakFinding>()
+        val allTasks = mutableListOf<Task>()
+        for (p in projectsToInspect) {
+            for (name in p.tasks.names.toList()) {
+                runCatching { p.tasks.getByName(name) }.getOrNull()?.let { allTasks.add(it) }
+            }
+        }
+        val activeTasks = allTasks.filter { it.actions.isNotEmpty() && !it.name.startsWith("rewind") }
+
+        // 1. broken_provider_task_wiring
+        if (activeTasks.size > 1) {
+            val allByPath = allTasks.associateBy { it.path }
+            val hardPreds = LinkedHashMap<String, MutableSet<String>>(allTasks.size)
+            for (t in allTasks) hardPreds[t.path] = linkedSetOf()
+            for (t in allTasks) {
+                val preds = hardPreds.getValue(t.path)
+                val deps = runCatching { t.taskDependencies.getDependencies(t) }.getOrDefault(emptySet())
+                val inputDeps = runCatching { t.inputs.files.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
+                val cpDeps = when (t) {
+                    is AbstractCompile -> runCatching { t.classpath.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
+                    is Test -> runCatching { t.classpath.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
+                    is JavaExec -> runCatching { t.classpath.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
+                    else -> emptySet()
+                }
+                for (d in deps + inputDeps + cpDeps) {
+                    if (d.path != t.path && d.path in allByPath) {
+                        preds.add(d.path)
+                    }
+                }
+            }
+
+            val rootPath = rootProject.projectDir.canonicalFile.toPath().normalize()
+            val producerOutputs = LinkedHashMap<String, List<Path>>()
+            for (producer in activeTasks) {
+                val outs = runCatching { producer.outputs.files.files }.getOrDefault(emptySet())
+                    .map { it.canonicalFile.toPath().normalize() }
+                    .filter { isUnderBuildDirExcludingTmp(it) }
+                if (outs.isNotEmpty()) {
+                    producerOutputs[producer.path] = outs
+                }
+            }
+
+            for (consumer in activeTasks) {
+                val ins = runCatching { consumer.inputs.files.files }.getOrDefault(emptySet())
+                    .map { it.canonicalFile.toPath().normalize() }
+                    .filter { isUnderBuildDirExcludingTmp(it) }
+                if (ins.isEmpty()) continue
+                val hardAncestors = collectAncestors(hardPreds, consumer.path)
+                for ((producerPath, outPaths) in producerOutputs) {
+                    if (producerPath == consumer.path || producerPath in hardAncestors) continue
+                    for (inP in ins) {
+                        val matchedOut = outPaths.firstOrNull { outP -> pathsOverlap(inP, outP) }
+                        if (matchedOut != null) {
+                            val disp = displayPath(overlappingPath(inP, matchedOut), rootPath)
+                            findings.add(
+                                ConfigLeakFinding(
+                                    kind = "broken_provider_task_wiring",
+                                    severity = "error",
+                                    projectPath = consumer.project.path,
+                                    taskPath = consumer.path,
+                                    propertyKey = producerPath,
+                                    matchedKind = disp,
+                                    detail = "Task '${consumer.path}' consumes build path '$disp' produced by '$producerPath' without `buildDependencies` or `dependsOn` to '$producerPath'.",
+                                    remediation = "Wire the input using a `TaskProvider` (e.g. `producerTask.flatMap { ... }`) or `dependsOn(\"$producerPath\")` instead of a raw `layout.buildDirectory` path."
+                                )
+                            )
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. unsynchronized_shared_build_service
+        runCatching {
+            val registrations = rootProject.gradle.sharedServices.registrations.toList()
+            for (reg in registrations) {
+                val serviceName = reg.name
+                if (serviceName.startsWith("rewind", ignoreCase = true)) continue
+                val serviceProvider = reg.service
+                val serviceType = (serviceProvider as? BuildServiceProvider<*, *>)?.type ?: serviceProvider.javaClass
+                val typeName = serviceType.name
+                if (typeName.startsWith("org.gradle.") ||
+                    typeName.startsWith("org.jetbrains.kotlin.") ||
+                    typeName.startsWith("dev.rewind.")
+                ) {
+                    continue
+                }
+                if (OperationCompletionListener::class.java.isAssignableFrom(serviceType)) {
+                    continue
+                }
+
+                val maxParallel = reg.maxParallelUsages.orNull
+                val usingTasks = mutableListOf<String>()
+                for (t in allTasks) {
+                    val ti = t as? TaskInternal
+                    val req = runCatching { ti?.requiredServices }.getOrNull()
+                    val isRequired = req != null && (
+                        runCatching { req.isServiceRequired(serviceProvider) }.getOrDefault(false) ||
+                            runCatching {
+                                req.elements.any { BuildServiceProvider.isSameService(it, serviceProvider) }
+                            }.getOrDefault(false) ||
+                            runCatching {
+                                req.searchServices().any { BuildServiceProvider.isSameService(it, serviceProvider) }
+                            }.getOrDefault(false)
+                        )
+                    var hasServiceRef = false
+                    if (!isRequired) {
+                        runCatching {
+                            visitAllTaskProperties(t, object : PropertyVisitor {
+                                override fun visitServiceReference(
+                                    propertyName: String,
+                                    optional: Boolean,
+                                    value: PropertyValue,
+                                    serviceNameRef: String?,
+                                    serviceTypeRef: Class<out BuildService<*>>
+                                ) {
+                                    if (serviceNameRef == serviceName || serviceType.isAssignableFrom(serviceTypeRef)) {
+                                        hasServiceRef = true
+                                    }
+                                }
+                            })
+                        }
+                    }
+                    if (isRequired || hasServiceRef) {
+                        usingTasks.add(t.path)
+                    }
+                }
+
+                if (usingTasks.isEmpty() || maxParallel == null) {
+                    val missingParts = mutableListOf<String>()
+                    if (usingTasks.isEmpty()) missingParts.add("`usesService(...)` / `@ServiceReference`")
+                    if (maxParallel == null) missingParts.add("`maxParallelUsages`")
+                    findings.add(
+                        ConfigLeakFinding(
+                            kind = "unsynchronized_shared_build_service",
+                            severity = "error",
+                            projectPath = rootProject.path,
+                            taskPath = usingTasks.firstOrNull(),
+                            propertyKey = serviceName,
+                            matchedKind = typeName,
+                            detail = "BuildService '$serviceName' ($typeName) is registered without ${missingParts.joinToString(" and ")}, risking concurrent unsynchronized access across workers.",
+                            remediation = "Configure `maxParallelUsages.set(1)` (or appropriate concurrency limit) on '$serviceName' and declare `usesService(...)` or `@ServiceReference` on every consuming task."
+                        )
+                    )
+                }
+            }
+        }
+
+        return findings
+    }
+
+    private fun resolveGradleUserHomePath(): Path? {
+        val env = System.getenv("GRADLE_USER_HOME")?.trim()?.takeIf { it.isNotEmpty() }
+        val dir = if (env != null) {
+            File(env)
+        } else {
+            val home = System.getProperty("user.home")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            File(home, ".gradle")
+        }
+        return runCatching { dir.canonicalFile.toPath().normalize() }.getOrNull()
+    }
+
+    private fun isUnderAnyDir(path: Path, dirs: Collection<Path>): Boolean {
+        return dirs.any { d -> path == d || path.startsWith(d) }
+    }
+
+    private fun isPathInBuildResources(path: Path): Boolean {
+        val s = path.toString().replace('\\', '/')
+        return s.contains("/build/resources/")
+    }
+
+    private fun isPathInBuildClassesOrResources(path: Path): Boolean {
+        val s = path.toString().replace('\\', '/')
+        return s.contains("/build/classes/") || s.contains("/build/resources/")
+    }
+
+    private fun isUnderBuildDirExcludingTmp(path: Path): Boolean {
+        val s = path.toString().replace('\\', '/')
+        val idx = s.indexOf("/build/")
+        if (idx < 0) return false
+        val after = s.substring(idx + "/build/".length)
+        return !after.startsWith("tmp/") && after != "tmp" &&
+            !after.startsWith("reports/rewind/") && after != "reports/rewind"
     }
 
     internal fun deduplicateConfigLeaks(findings: List<ConfigLeakFinding>): List<ConfigLeakFinding> {
@@ -1672,9 +3000,478 @@ internal object RewindHermeticityAuditor {
         for (f in findings) {
             val key = when (f.kind) {
                 "dynamic_dependency_version" -> "${f.kind}|${f.projectPath}|${f.dependency}"
-                "absolute_path_input_property" -> "${f.kind}|${f.taskPath}|${f.propertyKey}"
-                else -> "${f.kind}|${f.taskPath}"
+                else -> "${f.kind}|${f.projectPath}|${f.taskPath}|${f.configurationName}|${f.propertyKey}|${f.dependency}|${f.matchedKind}"
             }
+            if (seen.add(key)) {
+                result.add(f)
+            }
+        }
+        return result
+    }
+
+    internal data class TaskIoIngestResult(
+        val filesByTask: Map<String, Set<Path>>,
+        val envByTask: Map<String, Set<String>>,
+        val sysPropsByTask: Map<String, Set<String>>
+    )
+
+    internal fun ingestTaskIoManifests(dirs: Collection<File>, rootDir: File): TaskIoIngestResult {
+        val filesByTask = LinkedHashMap<String, MutableSet<Path>>()
+        val envByTask = LinkedHashMap<String, MutableSet<String>>()
+        val sysPropsByTask = LinkedHashMap<String, MutableSet<String>>()
+
+        fun addFile(taskPath: String, raw: String) {
+            if (raw.isBlank()) return
+            val f = File(raw).let { if (it.isAbsolute) it else File(rootDir, raw) }
+            val p = runCatching { f.canonicalFile.toPath().normalize() }
+                .getOrElse { f.toPath().toAbsolutePath().normalize() }
+            filesByTask.computeIfAbsent(taskPath) { LinkedHashSet() }.add(p)
+        }
+
+        fun ingestEntry(obj: Map<*, *>) {
+            val taskPath = RewindJson.asString(obj["taskPath"])?.takeIf { it.isNotBlank() } ?: return
+            for (raw in RewindJson.asStringList(obj["readFiles"])) addFile(taskPath, raw)
+            for (raw in RewindJson.asStringList(obj["observedInputs"])) addFile(taskPath, raw)
+            for (k in RewindJson.asStringList(obj["readEnv"])) {
+                if (k.isNotBlank()) envByTask.computeIfAbsent(taskPath) { LinkedHashSet() }.add(k)
+            }
+            for (k in RewindJson.asStringList(obj["readSysProps"])) {
+                if (k.isNotBlank()) sysPropsByTask.computeIfAbsent(taskPath) { LinkedHashSet() }.add(k)
+            }
+        }
+
+        val uniqueDirs = dirs.mapNotNull { runCatching { it.canonicalFile }.getOrNull() }.distinct()
+        for (dir in uniqueDirs) {
+            if (!dir.isDirectory) continue
+            val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".json") }
+                ?.sortedBy { it.name }
+                ?: continue
+            for (file in files) {
+                runCatching {
+                    val parsed = RewindJson.parse(file.readText())
+                    when (parsed) {
+                        is List<*> -> {
+                            for (item in parsed) {
+                                (item as? Map<*, *>)?.let { ingestEntry(it) }
+                            }
+                        }
+                        is Map<*, *> -> {
+                            val tasksArr = parsed["tasks"] as? List<*>
+                            if (tasksArr != null) {
+                                for (item in tasksArr) {
+                                    (item as? Map<*, *>)?.let { ingestEntry(it) }
+                                }
+                            } else {
+                                ingestEntry(parsed)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return TaskIoIngestResult(filesByTask, envByTask, sysPropsByTask)
+    }
+
+    internal fun analyzeUndeclaredInputs(
+        tasks: List<Task>,
+        rootDir: File,
+        tracedFiles: Map<String, Set<Path>>,
+        tracedEnv: Map<String, Set<String>>,
+        tracedSysProps: Map<String, Set<String>>,
+        taskOutcomes: Map<String, CacheTaskOutcome>
+    ): List<UndeclaredInputFinding> {
+        val rootPath = rootDir.canonicalFile.toPath().normalize()
+        val userHomePath = System.getProperty("user.home")?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let { runCatching { File(it).canonicalFile.toPath().normalize() }.getOrNull() }
+        val javaHomePath = System.getProperty("java.home")?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let { runCatching { File(it).canonicalFile.toPath().normalize() }.getOrNull() }
+        val gradleUserHomePath = resolveGradleUserHomePath()
+        val userJavaPrefsPath = userHomePath?.resolve(".java")
+
+        val findings = mutableListOf<UndeclaredInputFinding>()
+        val seen = HashSet<String>()
+
+        fun emit(finding: UndeclaredInputFinding) {
+            val key = "${finding.kind}|${finding.taskPath}|${finding.inputPath}|${finding.propertyKey}|${finding.executable}"
+            if (seen.add(key)) {
+                findings.add(finding)
+            }
+        }
+
+        for (task in tasks.sortedBy { it.path }) {
+            if (task.actions.isEmpty() || task.name.startsWith("rewind")) continue
+
+            val declaredInputs = runCatching { task.inputs.files.files }.getOrDefault(emptySet())
+                .map { it.canonicalFile.toPath().normalize() }
+            val declaredOutputs = runCatching { task.outputs.files.files }.getOrDefault(emptySet())
+                .map { it.canonicalFile.toPath().normalize() }
+            val classpathRoots = when (task) {
+                is AbstractCompile -> runCatching { task.classpath.files }.getOrDefault(emptySet())
+                is Test -> runCatching { task.classpath.files }.getOrDefault(emptySet())
+                is JavaExec -> runCatching { task.classpath.files }.getOrDefault(emptySet())
+                else -> emptySet()
+            }.map { it.canonicalFile.toPath().normalize() }
+            val tempDirPath = runCatching { task.temporaryDir.canonicalFile.toPath().normalize() }.getOrNull()
+            val inputPropKeys = runCatching { task.inputs.properties.keys }.getOrDefault(emptySet())
+
+            // 1. undeclared_file_input
+            val observedForTask = tracedFiles[task.path].orEmpty()
+            for (readPath in observedForTask) {
+                if (Files.isDirectory(readPath)) continue
+                val inWorkspace = readPath.startsWith(rootPath)
+                val inHome = userHomePath != null && readPath.startsWith(userHomePath)
+                if (!inWorkspace && !inHome) continue
+                if (javaHomePath != null && readPath.startsWith(javaHomePath)) continue
+                if (gradleUserHomePath != null && readPath.startsWith(gradleUserHomePath)) continue
+                if (userJavaPrefsPath != null && readPath.startsWith(userJavaPrefsPath)) continue
+                if (tempDirPath != null && (readPath == tempDirPath || readPath.startsWith(tempDirPath))) continue
+                if (isExcludedReadTracePath(readPath)) continue
+                if (isUnderAnyDir(readPath, declaredInputs)) continue
+                if (isUnderAnyDir(readPath, classpathRoots)) continue
+                if (isUnderAnyDir(readPath, declaredOutputs)) continue
+
+                val disp = displayPath(readPath, rootPath)
+                emit(
+                    UndeclaredInputFinding(
+                        kind = "undeclared_file_input",
+                        taskPath = task.path,
+                        inputPath = disp,
+                        detail = "Task '${task.path}' read '$disp' at execution time outside its declared inputs.files/classpath/outputs.",
+                        remediation = "Declare '$disp' as an `@InputFile`/`@InputDirectory` or `inputs.file(...)` on '${task.path}'."
+                    )
+                )
+            }
+
+            // 2. unused_declared_input
+            val outcome = taskOutcomes[task.path]
+            val isExcludedBuiltin = task is AbstractCompile ||
+                task is AbstractArchiveTask ||
+                task is AbstractCopyTask ||
+                task is Test ||
+                task is Javadoc ||
+                task is Delete ||
+                task is Wrapper ||
+                task is AbstractExecTask<*> ||
+                task is JavaExec ||
+                task is AbstractReportTask
+            if (!isExcludedBuiltin && outcome != null && outcome.outcome == "EXECUTED" && !outcome.isIncremental) {
+                val expandedDeclared = expandRegularFiles(runCatching { task.inputs.files.files }.getOrDefault(emptySet()))
+                for (declFile in expandedDeclared) {
+                    val declPath = declFile.canonicalFile.toPath().normalize()
+                    if (!Files.isRegularFile(declPath)) continue
+                    if (declPath !in observedForTask) {
+                        val disp = displayPath(declPath, rootPath)
+                        emit(
+                            UndeclaredInputFinding(
+                                kind = "unused_declared_input",
+                                taskPath = task.path,
+                                inputPath = disp,
+                                severity = "warning",
+                                detail = "Custom task '${task.path}' declared input '$disp' but did not read it during non-incremental execution.",
+                                remediation = "Remove unused input '$disp' from '${task.path}' (or verify tracing coverage) to avoid spurious cache invalidations."
+                            )
+                        )
+                    }
+                }
+            }
+
+            // 3. undeclared_env_input
+            for (envKey in tracedEnv[task.path].orEmpty()) {
+                if (isStandardEnvKey(envKey) || envKey in inputPropKeys) continue
+                emit(
+                    UndeclaredInputFinding(
+                        kind = "undeclared_env_input",
+                        taskPath = task.path,
+                        propertyKey = envKey,
+                        detail = "Task '${task.path}' read environment variable '$envKey' without declaring it in `inputs.properties`.",
+                        remediation = "Bind `providers.environmentVariable(\"$envKey\")` into `inputs.property(...)` on '${task.path}'."
+                    )
+                )
+            }
+
+            // 4. undeclared_sysprop_input
+            for (sysKey in tracedSysProps[task.path].orEmpty()) {
+                if (isStandardSysPropKey(sysKey) || sysKey in inputPropKeys) continue
+                emit(
+                    UndeclaredInputFinding(
+                        kind = "undeclared_sysprop_input",
+                        taskPath = task.path,
+                        propertyKey = sysKey,
+                        detail = "Task '${task.path}' read system property '$sysKey' without declaring it in `inputs.properties`.",
+                        remediation = "Bind `providers.systemProperty(\"$sysKey\")` into `inputs.property(...)` on '${task.path}'."
+                    )
+                )
+            }
+
+            // 5. undeclared_executable_input
+            if (task is AbstractExecTask<*> && task !is JavaExec) {
+                val exeRaw = runCatching {
+                    task.executable?.takeIf { it.isNotBlank() }
+                        ?: task.commandLine.firstOrNull()?.toString()?.takeIf { it.isNotBlank() }
+                }.getOrNull()
+                if (exeRaw != null) {
+                    val workingDir = runCatching { task.workingDir }.getOrElse { rootDir }
+                    val resolvedExe = resolveExecutableFile(exeRaw, workingDir)
+                    val resolvedPath = resolvedExe?.let { runCatching { it.canonicalFile.toPath().normalize() }.getOrNull() }
+                    val insideRoot = resolvedPath != null && resolvedPath.startsWith(rootPath)
+                    val insideJavaHome = resolvedPath != null && javaHomePath != null && resolvedPath.startsWith(javaHomePath)
+                    val inInputs = resolvedPath != null && isUnderAnyDir(resolvedPath, declaredInputs)
+                    val hasTrackedToolProp = inputPropKeys.any { key ->
+                        if (key == "executable") return@any false
+                        val lower = key.lowercase()
+                        EXECUTABLE_TRACKED_PROP_TOKENS.any { tok -> lower.contains(tok) }
+                    }
+                    if (!insideRoot && !insideJavaHome && !inInputs && !hasTrackedToolProp) {
+                        val disp = resolvedPath?.let { displayPath(it, rootPath) } ?: exeRaw
+                        emit(
+                            UndeclaredInputFinding(
+                                kind = "undeclared_executable_input",
+                                taskPath = task.path,
+                                inputPath = disp,
+                                executable = exeRaw,
+                                detail = "Exec task '${task.path}' invokes external executable '$exeRaw' ($disp) outside rootDir and `inputs.files` without a version/hash/executable property.",
+                                remediation = "Declare the executable or its version/checksum in `inputs.file` or `inputs.property(\"toolVersion\", ...)` on '${task.path}'."
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        return findings
+    }
+
+    private fun isExcludedReadTracePath(path: Path): Boolean {
+        val norm = path.toString().replace('\\', '/')
+        return norm.contains("/.gradle/") ||
+            norm.endsWith("/.gradle") ||
+            norm.contains("/.rewind/") ||
+            norm.contains("/.rewind-rt/") ||
+            norm.contains("/build/tmp/") ||
+            norm.contains("/build/kotlin/") ||
+            norm.contains("/build/reports/rewind/") ||
+            norm.contains("/build/rewind/")
+    }
+
+    private fun resolveExecutableFile(exe: String, workingDir: File): File? {
+        if (exe.contains('/') || exe.contains('\\')) {
+            val f = File(exe).let { if (it.isAbsolute) it else File(workingDir, exe) }
+            return if (f.exists()) f else null
+        }
+        val pathEnv = System.getenv("PATH") ?: return null
+        val isWin = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+        val pathExts = if (isWin) {
+            (System.getenv("PATHEXT") ?: ".EXE;.BAT;.CMD").split(';').filter { it.isNotBlank() }
+        } else {
+            emptyList()
+        }
+        for (dirStr in pathEnv.split(File.pathSeparator)) {
+            if (dirStr.isBlank()) continue
+            val direct = File(dirStr, exe)
+            if (direct.isFile && (isWin || direct.canExecute())) return direct
+            for (ext in pathExts) {
+                val withExt = File(dirStr, "$exe$ext")
+                if (withExt.isFile) return withExt
+            }
+        }
+        return null
+    }
+
+    internal fun ingestConfigurationCacheReports(rootDir: File): List<ConfigIoFinding> {
+        val ccReportsRoot = File(rootDir, "build/reports/configuration-cache")
+        if (!ccReportsRoot.isDirectory) return emptyList()
+
+        val findings = mutableListOf<ConfigIoFinding>()
+        val reportFiles = ccReportsRoot.walkTopDown()
+            .filter { it.isFile && (it.name.endsWith(".html") || it.name.endsWith(".json")) }
+            .sortedBy { it.absolutePath }
+            .toList()
+
+        for (file in reportFiles) {
+            val jsonText = if (file.name.endsWith(".html")) {
+                extractCcReportJsonFromHtml(file.readText())
+            } else {
+                file.readText()
+            } ?: continue
+
+            runCatching {
+                val rootObj = RewindJson.asObject(RewindJson.parse(jsonText))
+                val diagnostics = RewindJson.asArray(rootObj["diagnostics"]) +
+                    RewindJson.asArray(rootObj["problems"])
+                for (item in diagnostics) {
+                    val diag = item as? Map<*, *> ?: continue
+                    val problemText = formatCcMessageFragments(diag["problem"])
+                    val errorText = RewindJson.asString(diag["error"])
+                    val inputText = formatCcMessageFragments(diag["input"])
+                    val messageText = formatCcMessageFragments(diag["message"])
+                        ?: RewindJson.asString(diag["message"])
+                    val traceLoc = formatCcTrace(RewindJson.asArray(diag["trace"]))
+
+                    if (!problemText.isNullOrBlank() || !errorText.isNullOrBlank()) {
+                        val msg = listOfNotNull(problemText, errorText, messageText).joinToString(": ")
+                        findings.add(
+                            ConfigIoFinding(
+                                kind = "cc_report_problem",
+                                severity = "error",
+                                projectPath = ":",
+                                matchedKind = traceLoc,
+                                source = "cc_report",
+                                detail = "Configuration-cache problem${traceLoc?.let { " at $it" } ?: ""}: $msg",
+                                remediation = "Fix configuration-cache violation by using lazy `providers.*` APIs instead of eager host/project access."
+                            )
+                        )
+                    } else if (!inputText.isNullOrBlank() && isHostStateCcInput(inputText)) {
+                        findings.add(
+                            ConfigIoFinding(
+                                kind = "cc_report_host_input",
+                                severity = "warning",
+                                projectPath = ":",
+                                matchedKind = traceLoc,
+                                source = "cc_report",
+                                detail = "Configuration phase read host input${traceLoc?.let { " at $it" } ?: ""}: $inputText",
+                                remediation = "Verify host-state input '$inputText' is intentional or pass an explicit Gradle property."
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        return findings
+    }
+
+    private fun extractCcReportJsonFromHtml(html: String): String? {
+        val startMarker = "// begin-report-data"
+        val endMarker = "// end-report-data"
+        val startIdx = html.indexOf(startMarker)
+        if (startIdx < 0) return null
+        val afterStart = startIdx + startMarker.length
+        val endIdx = html.indexOf(endMarker, afterStart)
+        if (endIdx < 0) return null
+        return html.substring(afterStart, endIdx).trim().takeIf { it.isNotEmpty() }
+    }
+
+    private fun formatCcMessageFragments(raw: Any?): String? {
+        return when (raw) {
+            is String -> raw.takeIf { it.isNotBlank() }
+            is List<*> -> raw.mapNotNull { frag ->
+                when (frag) {
+                    is Map<*, *> -> RewindJson.asString(frag["text"]) ?: RewindJson.asString(frag["name"])
+                    is String -> frag
+                    else -> null
+                }
+            }.joinToString("").takeIf { it.isNotBlank() }
+            else -> null
+        }
+    }
+
+    private fun formatCcTrace(trace: List<Any?>): String? {
+        val parts = trace.mapNotNull { item ->
+            val m = item as? Map<*, *> ?: return@mapNotNull null
+            RewindJson.asString(m["location"])
+                ?: RewindJson.asString(m["path"])
+                ?: RewindJson.asString(m["kind"])
+        }
+        return parts.takeIf { it.isNotEmpty() }?.joinToString(" -> ")
+    }
+
+    private fun isHostStateCcInput(inputText: String): Boolean {
+        val lower = inputText.lowercase()
+        if (lower.contains("'rewind.") || lower.contains("rewind_")) return false
+        if (lower.startsWith("environment variable")) {
+            val varName = inputText.substringAfter('\'', "").substringBefore('\'', "")
+            return varName.isEmpty() || !isStandardEnvKey(varName)
+        }
+        if (lower.startsWith("system property")) {
+            val propName = inputText.substringAfter('\'', "").substringBefore('\'', "")
+            return propName.isEmpty() || !isStandardSysPropKey(propName)
+        }
+        if (lower.contains("external process") || lower.contains("value of external")) {
+            return true
+        }
+        return false
+    }
+
+    internal fun collectDirectConfigIoLeaks(
+        project: Project,
+        rootDir: File,
+        configSysProps: Set<String> = emptySet()
+    ): List<ConfigIoFinding> {
+        val findings = mutableListOf<ConfigIoFinding>()
+
+        for (key in configSysProps.sorted()) {
+            if (isStandardSysPropKey(key)) continue
+            findings.add(
+                ConfigIoFinding(
+                    kind = "config_time_sysprop_read",
+                    severity = "error",
+                    projectPath = project.path,
+                    propertyKey = key,
+                    source = "config_sysprop",
+                    detail = "Configuration phase read System.getProperty(\"$key\") directly instead of `providers.systemProperty(\"$key\")`.",
+                    remediation = "Use `providers.systemProperty(\"$key\")` so configuration cache and fingerprinting track it safely."
+                )
+            )
+        }
+
+        runCatching {
+            val extra = project.extensions.extraProperties.properties
+            for ((k, v) in extra) {
+                if (k.startsWith("rewind.") ||
+                    k.startsWith("org.gradle.") ||
+                    k.startsWith("kotlin.") ||
+                    k.startsWith("gradleKotlinDsl.")
+                ) continue
+                val strVal = stringifyPropertyValue(v, rootPath = null)
+                val matched = matchAbsolutePathLeakKind(strVal, project.projectDir, rootDir)
+                if (matched != null) {
+                    val preview = if (strVal.length > 200) strVal.take(200) + "..." else strVal
+                    findings.add(
+                        ConfigIoFinding(
+                            kind = "config_extra_property_host_leak",
+                            severity = "error",
+                            projectPath = project.path,
+                            propertyKey = k,
+                            matchedKind = matched,
+                            source = "extra_properties",
+                            detail = "Project '${project.path}' extra property '$k' leaks host $matched path ('$preview') during configuration.",
+                            remediation = "Avoid storing host-specific absolute paths in `extra[\"$k\"]`; use `layout.projectDirectory` / relative paths."
+                        )
+                    )
+                }
+            }
+        }
+
+        return findings
+    }
+
+    internal fun collectTaskConfigIoLeaks(
+        task: Task,
+        projectPath: String,
+        projectDir: File,
+        rootDir: File
+    ): List<ConfigIoFinding> {
+        if (task.name.startsWith("rewind")) return emptyList()
+        return detectAbsolutePathLeaks(task, projectDir, rootDir).map { leak ->
+            ConfigIoFinding(
+                kind = "config_task_input_host_leak",
+                severity = "error",
+                projectPath = projectPath,
+                taskPath = task.path,
+                propertyKey = leak.propertyKey,
+                matchedKind = leak.matchedKind,
+                source = "task_input_property",
+                detail = "Task '${task.path}' input property '${leak.propertyKey}' leaks host ${leak.matchedKind} path ('${leak.value}') during configuration.",
+                remediation = "Replace host-specific absolute paths in '${leak.propertyKey}' with relative paths or `@InputFile`/`@InputDirectory`."
+            )
+        }
+    }
+
+    internal fun deduplicateConfigIoFindings(findings: List<ConfigIoFinding>): List<ConfigIoFinding> {
+        val seen = HashSet<String>()
+        val result = mutableListOf<ConfigIoFinding>()
+        for (f in findings) {
+            val key = "${f.kind}|${f.projectPath}|${f.taskPath}|${f.propertyKey}|${f.matchedKind}|${f.detail}"
             if (seen.add(key)) {
                 result.add(f)
             }
@@ -1699,9 +3496,11 @@ abstract class RewindAuditService :
         val compareDir: Property<String>
         val analyzeOverlaps: Property<Boolean>
         val traceIo: Property<Boolean>
+        val traceTaskIo: Property<Boolean>
         val auditCache: Property<Boolean>
         val auditOutputs: Property<Boolean>
         val auditConfigLeaks: Property<Boolean>
+        val auditConfigIo: Property<Boolean>
         val explainCache: Property<Boolean>
         val includeTestReports: Property<Boolean>
         val failOnViolation: Property<Boolean>
@@ -1710,7 +3509,10 @@ abstract class RewindAuditService :
         val maxWorkerCount: Property<Int>
         val requestedTasks: ListProperty<String>
         val configTimeLeaksJson: ListProperty<String>
+        val configIoFindingsJson: ListProperty<String>
         val projectDirsByPath: MapProperty<String, String>
+        val taskIoDirs: ListProperty<String>
+        val runtimeClasspathIgnoresByProject: MapProperty<String, List<String>>
         val cacheFingerprintsFile: RegularFileProperty
         val cachePrevFingerprintsFile: RegularFileProperty
         val cacheExplainFile: RegularFileProperty
@@ -1720,14 +3522,39 @@ abstract class RewindAuditService :
     private val testTaskPaths = ConcurrentHashMap<String, Boolean>()
     private val observedInputs = ConcurrentHashMap<String, MutableSet<Path>>()
     private val observedOutputs = ConcurrentHashMap<String, MutableSet<Path>>()
+    private val tracedFileReads = ConcurrentHashMap<String, MutableSet<Path>>()
+    private val tracedEnvReads = ConcurrentHashMap<String, MutableSet<String>>()
+    private val tracedSysPropReads = ConcurrentHashMap<String, MutableSet<String>>()
     private val manifestEntries = Collections.synchronizedList(mutableListOf<RewindHermeticityAuditor.TaskIoManifestEntry>())
     private val cacheOutcomes = Collections.synchronizedList(mutableListOf<RewindHermeticityAuditor.CacheTaskOutcome>())
     private val capturedOutputFiles = ConcurrentHashMap<String, Pair<File, String>>() // relPath -> (file, taskPath)
     private val executionConfigLeaks = Collections.synchronizedList(mutableListOf<RewindHermeticityAuditor.ConfigLeakFinding>())
+    private val executionConfigIoFindings = Collections.synchronizedList(mutableListOf<RewindHermeticityAuditor.ConfigIoFinding>())
     private val taskFingerprints = ConcurrentHashMap<String, RewindCacheExplainSupport.TaskFingerprint>()
+    private val dependencyHashCache = ConcurrentHashMap<String, String>()
+    private val processResourcesOutputDirs = Collections.synchronizedSet(LinkedHashSet<Path>())
+    private val precomputedPredecessors = ConcurrentHashMap<String, Set<String>>()
+
+    internal fun addConfigLeaks(leaks: List<RewindHermeticityAuditor.ConfigLeakFinding>) {
+        if (leaks.isNotEmpty()) {
+            executionConfigLeaks.addAll(leaks)
+        }
+    }
+
+    internal fun addConfigIoFindings(findings: List<RewindHermeticityAuditor.ConfigIoFinding>) {
+        if (findings.isNotEmpty()) {
+            executionConfigIoFindings.addAll(findings)
+        }
+    }
 
     @Volatile
     private var ioTracer: RewindHermeticityAuditor.WorkspaceIoTracer? = null
+
+    @Volatile
+    private var sysPropWrapper: RewindTracingProperties? = null
+
+    @Volatile
+    private var ioObserverListener: RewindTaskIoObserver.Listener? = null
 
     fun attachToTaskGraph(taskGraph: TaskExecutionGraph, projectDirs: List<File>) {
         if (parameters.configurationCacheRequested.getOrElse(false)) {
@@ -1742,11 +3569,64 @@ abstract class RewindAuditService :
             )
         }
 
+        val traceTaskIo = parameters.traceTaskIo.getOrElse(false)
+        if (traceTaskIo) {
+            RewindTaskIoObserver.clear()
+            val listener = object : RewindTaskIoObserver.Listener {
+                override fun onFileRead(taskPath: String, path: Path) {
+                    tracedFileReads.computeIfAbsent(taskPath) { Collections.synchronizedSet(LinkedHashSet()) }.add(path)
+                }
+
+                override fun onEnvRead(taskPath: String, key: String) {
+                    tracedEnvReads.computeIfAbsent(taskPath) { Collections.synchronizedSet(LinkedHashSet()) }.add(key)
+                }
+
+                override fun onSysPropRead(taskPath: String, key: String) {
+                    tracedSysPropReads.computeIfAbsent(taskPath) { Collections.synchronizedSet(LinkedHashSet()) }.add(key)
+                }
+            }
+            ioObserverListener = listener
+            RewindTaskIoObserver.addListener(listener)
+            sysPropWrapper = RewindTracingProperties.install(recordTaskReads = true)
+        }
+
         taskGraph.whenReady {
             graphTasks.clear()
             graphTasks.addAll(allTasks)
+            processResourcesOutputDirs.clear()
+            precomputedPredecessors.clear()
+            val allPaths = allTasks.map { it.path }.toSet()
             for (t in allTasks) {
                 testTaskPaths[t.path] = (t is Test)
+                if (t is ProcessResources) {
+                    runCatching { t.destinationDir.canonicalFile.toPath().normalize() }.getOrNull()?.let {
+                        processResourcesOutputDirs.add(it)
+                    }
+                }
+                val preds = LinkedHashSet<String>()
+                val graphDeps = runCatching { getDependencies(t) }.getOrDefault(emptySet())
+                val softDeps = runCatching { t.shouldRunAfter.getDependencies(t) }.getOrDefault(emptySet())
+                val softPaths = softDeps.mapTo(HashSet()) { it.path }
+                for (d in graphDeps) {
+                    if (d.path != t.path && d.path in allPaths && d.path !in softPaths) {
+                        preds.add(d.path)
+                    }
+                }
+                val directDeps = runCatching { t.taskDependencies.getDependencies(t) }.getOrDefault(emptySet())
+                val inputDeps = runCatching { t.inputs.files.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
+                val cpDeps = when (t) {
+                    is AbstractCompile -> runCatching { t.classpath.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
+                    is Test -> runCatching { t.classpath.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
+                    is JavaExec -> runCatching { t.classpath.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
+                    else -> emptySet()
+                }
+                val mra = runCatching { t.mustRunAfter.getDependencies(t) }.getOrDefault(emptySet())
+                for (d in directDeps + inputDeps + cpDeps + mra) {
+                    if (d.path != t.path && d.path in allPaths) {
+                        preds.add(d.path)
+                    }
+                }
+                precomputedPredecessors[t.path] = preds
             }
             ioTracer?.initializeBaselineIfNeeded()
         }
@@ -1758,9 +3638,15 @@ abstract class RewindAuditService :
                 recordObservedIo(task)
                 captureExplainFingerprintIfEnabled(task, overwrite = true)
                 ioTracer?.beforeTask(task)
+                if (traceTaskIo) {
+                    RewindTaskIoObserver.enterTask(task.path)
+                }
             }
 
             override fun afterExecute(task: Task, state: TaskState) {
+                if (traceTaskIo) {
+                    RewindTaskIoObserver.exitTask()
+                }
                 testTaskPaths[task.path] = (task is Test)
                 recordObservedIo(task)
                 captureExplainFingerprintIfEnabled(task, overwrite = false)
@@ -1788,10 +3674,14 @@ abstract class RewindAuditService :
         val rootDir = parameters.rootDir.get().asFile
         val projDir = projectDirOf(task.path, rootDir)
         if (overwrite) {
-            taskFingerprints[task.path] = RewindCacheExplainSupport.captureTaskFingerprint(task, projDir, rootDir)
+            taskFingerprints[task.path] = RewindCacheExplainSupport.captureTaskFingerprint(
+                task, projDir, rootDir, dependencyHashCache
+            )
         } else {
             taskFingerprints.computeIfAbsent(task.path) {
-                RewindCacheExplainSupport.captureTaskFingerprint(task, projDir, rootDir)
+                RewindCacheExplainSupport.captureTaskFingerprint(
+                    task, projDir, rootDir, dependencyHashCache
+                )
             }
         }
     }
@@ -1801,7 +3691,14 @@ abstract class RewindAuditService :
         val rootDir = parameters.rootDir.get().asFile
         val projPath = projectPathOf(task.path)
         val projDir = projectDirOf(task.path, rootDir)
-        val leaks = RewindHermeticityAuditor.collectTaskConfigLeaks(task, projPath, projDir, rootDir)
+        val resDirs = synchronized(processResourcesOutputDirs) { processResourcesOutputDirs.toSet() }
+        val leaks = RewindHermeticityAuditor.collectTaskConfigLeaks(
+            task = task,
+            projectPath = projPath,
+            projectDir = projDir,
+            rootDir = rootDir,
+            processResourcesOutputDirs = resDirs
+        )
         if (leaks.isNotEmpty()) {
             executionConfigLeaks.addAll(leaks)
         }
@@ -1855,7 +3752,8 @@ abstract class RewindAuditService :
         val passiveCache = parameters.passiveMode.getOrElse(false) && parameters.auditCache.getOrElse(false)
         val explainCache = parameters.explainCache.getOrElse(false)
         val auditConfigLeaks = parameters.auditConfigLeaks.getOrElse(false)
-        if (cacheCapturePath == null && !passiveCache && !explainCache && !auditConfigLeaks) return
+        val traceTaskIo = parameters.traceTaskIo.getOrElse(false)
+        if (cacheCapturePath == null && !passiveCache && !explainCache && !auditConfigLeaks && !traceTaskIo) return
 
         val result = event.result
         val outcome = when (result) {
@@ -1872,7 +3770,7 @@ abstract class RewindAuditService :
         val reasons = (result as? TaskExecutionResult)?.executionReasons?.toList().orEmpty()
         val taskPath = event.descriptor.taskPath
 
-        if (cacheCapturePath != null || passiveCache || explainCache) {
+        if (cacheCapturePath != null || passiveCache || explainCache || traceTaskIo) {
             cacheOutcomes.add(
                 RewindHermeticityAuditor.CacheTaskOutcome(
                     taskPath = taskPath,
@@ -1907,6 +3805,25 @@ abstract class RewindAuditService :
     }
 
     override fun close() {
+        try {
+            closeInternal()
+        } finally {
+            ioObserverListener?.let { RewindTaskIoObserver.removeListener(it) }
+            ioObserverListener = null
+            val currentProps = System.getProperties()
+            if (currentProps is RewindTracingProperties) {
+                RewindTracingProperties.restoreIfInstalled(currentProps)
+            } else {
+                RewindTracingProperties.restoreIfInstalled(sysPropWrapper)
+            }
+            sysPropWrapper = null
+            if (parameters.traceTaskIo.getOrElse(false)) {
+                RewindTaskIoObserver.clear()
+            }
+        }
+    }
+
+    private fun closeInternal() {
         val rootDir = parameters.rootDir.get().asFile
         val captureDirPath = parameters.auditCaptureDir.orNull?.takeIf { it.isNotBlank() }
         val cacheCapturePath = parameters.auditCacheCaptureFile.orNull?.takeIf { it.isNotBlank() }
@@ -1916,20 +3833,93 @@ abstract class RewindAuditService :
             return
         }
 
+        val traceTaskIo = parameters.traceTaskIo.getOrElse(false)
+        val mergedTracedFiles = LinkedHashMap<String, MutableSet<Path>>()
+        val mergedTracedEnv = LinkedHashMap<String, MutableSet<String>>()
+        val mergedTracedSysProps = LinkedHashMap<String, MutableSet<String>>()
+
+        if (traceTaskIo) {
+            for ((tp, set) in tracedFileReads) {
+                synchronized(set) { mergedTracedFiles.computeIfAbsent(tp) { LinkedHashSet() }.addAll(set) }
+            }
+            for ((tp, set) in RewindTaskIoObserver.observedInputs()) {
+                mergedTracedFiles.computeIfAbsent(tp) { LinkedHashSet() }.addAll(set)
+            }
+            for ((tp, set) in tracedEnvReads) {
+                synchronized(set) { mergedTracedEnv.computeIfAbsent(tp) { LinkedHashSet() }.addAll(set) }
+            }
+            for ((tp, set) in RewindTaskIoObserver.observedEnvReads()) {
+                mergedTracedEnv.computeIfAbsent(tp) { LinkedHashSet() }.addAll(set)
+            }
+            for ((tp, set) in tracedSysPropReads) {
+                synchronized(set) { mergedTracedSysProps.computeIfAbsent(tp) { LinkedHashSet() }.addAll(set) }
+            }
+            for ((tp, set) in RewindTaskIoObserver.observedSysPropReads()) {
+                mergedTracedSysProps.computeIfAbsent(tp) { LinkedHashSet() }.addAll(set)
+            }
+
+            val manifestDirs = LinkedHashSet<File>()
+            manifestDirs.add(File(rootDir, "build/reports/rewind/task-io"))
+            for (projDirStr in parameters.projectDirsByPath.orNull.orEmpty().values) {
+                manifestDirs.add(File(projDirStr, "build/reports/rewind/task-io"))
+            }
+            for (dirStr in parameters.taskIoDirs.getOrElse(emptyList())) {
+                manifestDirs.add(File(dirStr))
+            }
+            val ingested = RewindHermeticityAuditor.ingestTaskIoManifests(manifestDirs, rootDir)
+            for ((tp, set) in ingested.filesByTask) {
+                mergedTracedFiles.computeIfAbsent(tp) { LinkedHashSet() }.addAll(set)
+            }
+            for ((tp, set) in ingested.envByTask) {
+                mergedTracedEnv.computeIfAbsent(tp) { LinkedHashSet() }.addAll(set)
+            }
+            for ((tp, set) in ingested.sysPropsByTask) {
+                mergedTracedSysProps.computeIfAbsent(tp) { LinkedHashSet() }.addAll(set)
+            }
+
+            // Feed live observed reads into observedInputs for single-pass Read-After-Write overlap detection
+            for ((tp, set) in mergedTracedFiles) {
+                observedInputs.computeIfAbsent(tp) { Collections.synchronizedSet(LinkedHashSet()) }.addAll(set)
+            }
+        }
+
+        val tasksSnapshot = synchronized(graphTasks) { graphTasks.toList() }
         val overlaps = if (parameters.analyzeOverlaps.getOrElse(false) &&
             !parameters.configurationCacheRequested.getOrElse(false)
         ) {
-            val tasksSnapshot = synchronized(graphTasks) { graphTasks.toList() }
             val inMap = observedInputs.mapValues { (_, v) -> synchronized(v) { v.toSet() } }
             val outMap = observedOutputs.mapValues { (_, v) -> synchronized(v) { v.toSet() } }
             RewindHermeticityAuditor.analyzeTaskGraphOverlaps(
                 tasks = tasksSnapshot,
                 rootDir = rootDir,
                 observedInputs = inMap,
-                observedOutputs = outMap
+                observedOutputs = outMap,
+                precomputedPredecessors = precomputedPredecessors.toMap()
             )
         } else {
             emptyList()
+        }
+
+        val undeclaredInputs = if (traceTaskIo && !parameters.configurationCacheRequested.getOrElse(false)) {
+            val outcomeByPath = synchronized(cacheOutcomes) { cacheOutcomes.associateBy { it.taskPath } }
+            RewindHermeticityAuditor.analyzeUndeclaredInputs(
+                tasks = tasksSnapshot,
+                rootDir = rootDir,
+                tracedFiles = mergedTracedFiles,
+                tracedEnv = mergedTracedEnv,
+                tracedSysProps = mergedTracedSysProps,
+                taskOutcomes = outcomeByPath
+            )
+        } else {
+            emptyList()
+        }
+
+        if (parameters.auditConfigLeaks.getOrElse(false) && traceTaskIo) {
+            val ignores = parameters.runtimeClasspathIgnoresByProject.orNull.orEmpty()
+            val ignoredReads = RewindHermeticityAuditor.checkIgnoredClasspathReads(ignores, mergedTracedFiles, rootDir)
+            if (ignoredReads.isNotEmpty()) {
+                executionConfigLeaks.addAll(ignoredReads)
+            }
         }
 
         val tracer = ioTracer
@@ -1969,6 +3959,17 @@ abstract class RewindAuditService :
                     )
                 )
             }
+
+            if (parameters.auditConfigLeaks.getOrElse(false)) {
+                val leaks = collectCombinedConfigLeaks()
+                File(captureDir, "config-leaks.json").writeText(
+                    RewindJson.write(
+                        linkedMapOf(
+                            "configLeaks" to RewindHermeticityAuditor.serializeConfigLeaks(leaks)
+                        )
+                    )
+                )
+            }
             return
         }
 
@@ -1981,9 +3982,24 @@ abstract class RewindAuditService :
                 rootDir = rootDir,
                 overlaps = overlaps,
                 undeclaredOutputs = undeclaredOutputs,
+                undeclaredInputs = undeclaredInputs,
                 tracerPoisonRisks = tracerPoisonRisks
             )
         }
+    }
+
+    private fun collectCombinedConfigLeaks(): List<RewindHermeticityAuditor.ConfigLeakFinding> {
+        val combined = mutableListOf<RewindHermeticityAuditor.ConfigLeakFinding>()
+        for (jsonStr in parameters.configTimeLeaksJson.getOrElse(emptyList())) {
+            runCatching {
+                val parsed = RewindJson.asArray(RewindJson.parse(jsonStr))
+                combined.addAll(RewindHermeticityAuditor.deserializeConfigLeaks(parsed))
+            }
+        }
+        synchronized(executionConfigLeaks) {
+            combined.addAll(executionConfigLeaks)
+        }
+        return RewindHermeticityAuditor.deduplicateConfigLeaks(combined)
     }
 
     private fun emitCacheExplain(rootDir: File) {
@@ -2024,6 +4040,7 @@ abstract class RewindAuditService :
         rootDir: File,
         overlaps: List<RewindHermeticityAuditor.TaskOverlapFinding>,
         undeclaredOutputs: List<RewindHermeticityAuditor.UndeclaredOutputFinding>,
+        undeclaredInputs: List<RewindHermeticityAuditor.UndeclaredInputFinding>,
         tracerPoisonRisks: List<RewindHermeticityAuditor.CachePoisoningRisk>
     ) {
         val poisonRisks = mutableListOf<RewindHermeticityAuditor.CachePoisoningRisk>()
@@ -2081,7 +4098,6 @@ abstract class RewindAuditService :
             for ((rel, pair) in capturedOutputFiles) {
                 taskByPath[rel] = pair.second
             }
-            // Compare all captured outputs + any files present in compareDir against current rootDir outputs
             val candidatePaths = LinkedHashSet<String>()
             candidatePaths.addAll(capturedOutputFiles.keys)
             if (compareDir.isDirectory) {
@@ -2110,17 +4126,24 @@ abstract class RewindAuditService :
         }
 
         val configLeaks = if (parameters.auditConfigLeaks.getOrElse(false)) {
-            val combined = mutableListOf<RewindHermeticityAuditor.ConfigLeakFinding>()
-            for (jsonStr in parameters.configTimeLeaksJson.getOrElse(emptyList())) {
+            collectCombinedConfigLeaks()
+        } else {
+            emptyList()
+        }
+
+        val configIoFindings = if (parameters.auditConfigIo.getOrElse(false)) {
+            val combined = mutableListOf<RewindHermeticityAuditor.ConfigIoFinding>()
+            for (jsonStr in parameters.configIoFindingsJson.getOrElse(emptyList())) {
                 runCatching {
                     val parsed = RewindJson.asArray(RewindJson.parse(jsonStr))
-                    combined.addAll(RewindHermeticityAuditor.deserializeConfigLeaks(parsed))
+                    combined.addAll(RewindHermeticityAuditor.deserializeConfigIoFindings(parsed))
                 }
             }
-            synchronized(executionConfigLeaks) {
-                combined.addAll(executionConfigLeaks)
+            synchronized(executionConfigIoFindings) {
+                combined.addAll(executionConfigIoFindings)
             }
-            RewindHermeticityAuditor.deduplicateConfigLeaks(combined)
+            combined.addAll(RewindHermeticityAuditor.ingestConfigurationCacheReports(rootDir))
+            RewindHermeticityAuditor.deduplicateConfigIoFindings(combined)
         } else {
             emptyList()
         }
@@ -2139,23 +4162,29 @@ abstract class RewindAuditService :
                 cacheAudit = cacheAudit,
                 nonReproducibleArtifacts = nonReproArtifacts,
                 orderDependentFailures = RewindHermeticityAuditor.emptyOrderSummary(),
-                configLeaks = configLeaks
+                configLeaks = configLeaks,
+                undeclaredInputs = undeclaredInputs,
+                configIoFindings = configIoFindings
             )
         )
 
         val totalFindings = overlaps.size +
             undeclaredOutputs.size +
+            undeclaredInputs.size +
             poisonRisks.size +
             cacheAudit.notUpToDateOnRerun.size +
             nonReproArtifacts.size +
-            configLeaks.size
+            configLeaks.size +
+            configIoFindings.size
 
         if (parameters.failOnViolation.getOrElse(false) && totalFindings > 0) {
             throw GradleException(
                 "Rewind hermeticity audit detected $totalFindings violation(s) " +
                     "(overlaps=${overlaps.size}, undeclaredOutputs=${undeclaredOutputs.size}, " +
-                    "cachePoisoningRisks=${poisonRisks.size}, notUpToDate=${cacheAudit.notUpToDateOnRerun.size}, " +
-                    "nonReproducibleArtifacts=${nonReproArtifacts.size}, configLeaks=${configLeaks.size}). " +
+                    "undeclaredInputs=${undeclaredInputs.size}, cachePoisoningRisks=${poisonRisks.size}, " +
+                    "notUpToDate=${cacheAudit.notUpToDateOnRerun.size}, " +
+                    "nonReproducibleArtifacts=${nonReproArtifacts.size}, configLeaks=${configLeaks.size}, " +
+                    "configIoFindings=${configIoFindings.size}). " +
                     "Report: file://${reportFile.absolutePath}"
             )
         }

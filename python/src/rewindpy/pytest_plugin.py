@@ -12,6 +12,11 @@ from typing import Any
 
 import pytest
 
+from .manifest import (
+    TempPathTracker,
+    capture_static_mutation_snapshot,
+    diff_static_mutation_snapshots,
+)
 from .patch import install_patches
 from .prng import TEST_ORDER_SEED_MASK, SplitMix64
 from .protocol import VALID_STRATEGIES
@@ -238,6 +243,48 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=False,
         help="Accepted for cross-runtime compatibility (no-op in Python)",
     )
+    group.addoption(
+        "--rewind-collection-shuffle",
+        action="store_true",
+        default=False,
+        help="Deterministically shuffle unordered set/dict iteration and iter_shuffled() ordering",
+    )
+    group.addoption(
+        "--rewind-check-static-mutation",
+        action="store_true",
+        default=False,
+        help="Detect user-module global/static state mutations across tests",
+    )
+    group.addoption(
+        "--rewind-detect-port-leaks",
+        action="store_true",
+        default=False,
+        help="Detect fixed-port binds, TOCTOU port probes, and leaked bound sockets",
+    )
+    group.addoption(
+        "--rewind-detect-check-then-act",
+        action="store_true",
+        default=False,
+        help="Detect cross-thread check-then-act races across separate lock acquisitions",
+    )
+    group.addoption(
+        "--rewind-detect-fragile-asserts",
+        action="store_true",
+        default=False,
+        help="Detect narrow timing margins and native mtime vs virtual clock comparisons",
+    )
+    group.addoption(
+        "--rewind-check-temp-collisions",
+        action="store_true",
+        default=False,
+        help="Detect cross-test collisions on shared temporary file paths",
+    )
+    group.addoption(
+        "--rewind-no-manifest",
+        action="store_true",
+        default=False,
+        help="Disable recording deterministic rewind-manifest/v1 run manifests",
+    )
 
 
 _PATCH_TRIGGER_PREFIXES = (
@@ -258,6 +305,11 @@ _PATCH_TRIGGER_PREFIXES = (
     "--rewind-seed-entropy",
     "--rewind-spurious-wakeups",
     "--rewind-timeout-chaos",
+    "--rewind-collection-shuffle",
+    "--rewind-detect-port-leaks",
+    "--rewind-detect-check-then-act",
+    "--rewind-detect-fragile-asserts",
+    "--rewind-check-temp-collisions",
 )
 
 
@@ -283,26 +335,7 @@ def pytest_configure(config: pytest.Config) -> None:
     horizon = config.getoption("--rewind-pct-horizon")
     if horizon is not None and int(horizon) < 1:
         raise pytest.UsageError(f"--rewind-pct-horizon must be >= 1, got {horizon}")
-    if (
-        config.getoption("--rewind")
-        or config.getoption("--rewind-detect-external-io")
-        or config.getoption("--rewind-fail-on-external-io")
-        or config.getoption("--rewind-fault-inject")
-        or config.getoption("--rewind-clock-chaos")
-        or config.getoption("--rewind-clock-epoch-preset")
-        or config.getoption("--rewind-listdir-shuffle")
-        or config.getoption("--rewind-hermetic-fs")
-        or config.getoption("--rewind-fail-on-unhermetic-fs")
-        or config.getoption("--rewind-gc-chaos")
-        or config.getoption("--rewind-detect-subprocess")
-        or config.getoption("--rewind-detect-lock-cycles")
-        or config.getoption("--rewind-detect-races")
-        or config.getoption("--rewind-check-resource-leaks")
-        or config.getoption("--rewind-cancel-chaos")
-        or config.getoption("--rewind-seed-entropy")
-        or config.getoption("--rewind-spurious-wakeups")
-        or config.getoption("--rewind-timeout-chaos")
-    ):
+    if config.getoption("--rewind") or any(config.getoption(opt) for opt in _PATCH_TRIGGER_PREFIXES):
         install_patches()
 
 
@@ -353,6 +386,13 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
     cli_timeout_chaos = bool(config.getoption("--rewind-timeout-chaos"))
     cli_stale_reads = bool(config.getoption("--rewind-stale-reads"))
     cli_interrupt_chaos = bool(config.getoption("--rewind-interrupt-chaos"))
+    cli_collection_shuffle = bool(config.getoption("--rewind-collection-shuffle"))
+    cli_check_static_mutation = bool(config.getoption("--rewind-check-static-mutation"))
+    cli_detect_port_leaks = bool(config.getoption("--rewind-detect-port-leaks"))
+    cli_detect_check_then_act = bool(config.getoption("--rewind-detect-check-then-act"))
+    cli_detect_fragile_asserts = bool(config.getoption("--rewind-detect-fragile-asserts"))
+    cli_check_temp_collisions = bool(config.getoption("--rewind-check-temp-collisions"))
+    cli_no_manifest = bool(config.getoption("--rewind-no-manifest"))
     cli_enabled = bool(
         config.getoption("--rewind")
         or cli_detect
@@ -372,6 +412,11 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
         or cli_seed_entropy
         or cli_spurious_wakeups
         or cli_timeout_chaos
+        or cli_collection_shuffle
+        or cli_detect_port_leaks
+        or cli_detect_check_then_act
+        or cli_detect_fragile_asserts
+        or cli_check_temp_collisions
     )
     marker = item.get_closest_marker("rewind")
     dec_cfg = getattr(item.obj, "_rewind_config", None) if hasattr(item, "obj") else None
@@ -410,6 +455,15 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
         "stale_reads": False,
         "timeout_chaos": False,
         "interrupt_chaos": False,
+        "collection_shuffle": False,
+        "check_static_mutation": False,
+        "detect_port_leaks": False,
+        "detect_check_then_act": False,
+        "detect_fragile_asserts": False,
+        "detect_temp_collisions": False,
+        "first_concurrent_step": None,
+        "last_concurrent_step": None,
+        "record_manifest": True,
     }
 
     opt_keys = (
@@ -443,6 +497,15 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
         "stale_reads",
         "timeout_chaos",
         "interrupt_chaos",
+        "collection_shuffle",
+        "check_static_mutation",
+        "detect_port_leaks",
+        "detect_check_then_act",
+        "detect_fragile_asserts",
+        "detect_temp_collisions",
+        "first_concurrent_step",
+        "last_concurrent_step",
+        "record_manifest",
     )
 
     if isinstance(dec_cfg, dict):
@@ -510,6 +573,26 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
         opts["stale_reads"] = True
     if cli_interrupt_chaos:
         opts["interrupt_chaos"] = True
+    if cli_collection_shuffle:
+        opts["collection_shuffle"] = True
+    if cli_check_static_mutation:
+        opts["check_static_mutation"] = True
+    if cli_detect_port_leaks:
+        opts["detect_port_leaks"] = True
+    if cli_detect_check_then_act:
+        opts["detect_check_then_act"] = True
+    if cli_detect_fragile_asserts:
+        opts["detect_fragile_asserts"] = True
+    if cli_check_temp_collisions:
+        opts["detect_temp_collisions"] = True
+    if cli_no_manifest:
+        opts["record_manifest"] = False
+    opts["record_manifest"] = bool(opts["record_manifest"])
+    for step_key in ("first_concurrent_step", "last_concurrent_step"):
+        if opts[step_key] is not None:
+            opts[step_key] = int(opts[step_key])
+            if opts[step_key] < 0:
+                raise pytest.UsageError(f"{step_key} must be >= 0, got {opts[step_key]}")
 
     cli_seed = config.getoption("--rewind-seed")
     cli_seeds = config.getoption("--rewind-seeds")
@@ -530,17 +613,82 @@ def _extract_rewind_options(item: pytest.Item) -> dict[str, Any] | None:
     return opts
 
 
-def _is_state_leak_check_enabled(item: pytest.Item) -> bool:
-    if item.config.getoption("--rewind-check-state-leak"):
+def _is_check_flag_enabled(
+    item: pytest.Item,
+    cli_option: str,
+    env_var: str,
+    sched_attr: str,
+    opt_key: str,
+) -> bool:
+    if item.config.getoption(cli_option):
         return True
-    env_flag = os.environ.get("REWIND_CHECK_STATE_LEAK", "").strip().lower()
+    env_flag = os.environ.get(env_var, "").strip().lower()
     if env_flag in ("1", "true", "yes"):
         return True
     sched = get_active_scheduler()
-    if sched is not None and sched.check_state_leak:
+    if sched is not None and getattr(sched, sched_attr, False):
         return True
     opts = _extract_rewind_options(item)
-    return bool(opts is not None and opts.get("check_state_leak"))
+    return bool(opts is not None and opts.get(opt_key))
+
+
+def _is_state_leak_check_enabled(item: pytest.Item) -> bool:
+    return _is_check_flag_enabled(
+        item,
+        "--rewind-check-state-leak",
+        "REWIND_CHECK_STATE_LEAK",
+        "check_state_leak",
+        "check_state_leak",
+    )
+
+
+def _is_static_mutation_check_enabled(item: pytest.Item) -> bool:
+    return _is_check_flag_enabled(
+        item,
+        "--rewind-check-static-mutation",
+        "REWIND_CHECK_STATIC_MUTATION",
+        "check_static_mutation",
+        "check_static_mutation",
+    )
+
+
+def _static_snapshot_roots(item: pytest.Item) -> tuple[str | None, tuple[str, ...]]:
+    rootpath = getattr(item.config, "rootpath", None)
+    project_root = str(rootpath) if rootpath is not None else None
+    extra_roots: list[str] = []
+    sched = get_active_scheduler()
+    if sched is not None and sched.project_root:
+        if project_root is None:
+            project_root = str(sched.project_root)
+        else:
+            extra_roots.append(str(sched.project_root))
+    item_path = getattr(item, "path", None)
+    if item_path is not None:
+        extra_roots.append(str(item_path.parent))
+    return project_root, tuple(dict.fromkeys(extra_roots))
+
+
+def _emit_static_mutation(sched: Any, res: str, detail: str) -> None:
+    emit_fn = getattr(sched, "emit_static_mutation", None)
+    if callable(emit_fn):
+        emit_fn(res=res, detail=detail)
+        return
+    with sched._sched_lock:
+        if getattr(sched, "_abort_requested", False) or getattr(sched, "_finished", False):
+            return
+        caller = sched.get_managed_thread()
+        tid_name = caller.name if caller is not None else "T0"
+        eff_loc = caller.loc if caller is not None else ""
+        sched.event_writer.emit(
+            step=sched.current_step,
+            t=sched.virtual_time_ns,
+            tid=tid_name,
+            kind="STEP",
+            op="diag.static_mutation",
+            loc=eff_loc,
+            res=res,
+            detail=detail,
+        )
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -548,32 +696,50 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
     if _is_state_leak_check_enabled(item):
         snap = capture_state_snapshot(exclude_tz=(get_active_scheduler() is not None))
         setattr(item, "_rewind_state_snapshot", snap)
+    if _is_static_mutation_check_enabled(item):
+        proj_root, extra_roots = _static_snapshot_roots(item)
+        static_snap = capture_static_mutation_snapshot(proj_root, extra_roots=extra_roots)
+        setattr(item, "_rewind_static_snapshot", static_snap)
 
 
 @pytest.hookimpl(wrapper=True, trylast=True)
 def pytest_runtest_teardown(item: pytest.Item) -> Any:
     snap = getattr(item, "_rewind_state_snapshot", None)
+    static_snap = getattr(item, "_rewind_static_snapshot", None)
     res = yield
-    if snap is None:
-        return res
-    try:
-        delattr(item, "_rewind_state_snapshot")
-    except AttributeError:
-        pass
+    for attr in ("_rewind_state_snapshot", "_rewind_static_snapshot"):
+        try:
+            delattr(item, attr)
+        except AttributeError:
+            pass
     sched = get_active_scheduler()
-    after = capture_state_snapshot(exclude_tz=(sched is not None))
-    ignore_roots: list[str] = []
-    rootpath = getattr(item.config, "rootpath", None)
-    if rootpath is not None:
-        ignore_roots.append(str(rootpath))
-    item_path = getattr(item, "path", None)
-    if item_path is not None:
-        ignore_roots.append(str(item_path.parent))
-    diff_str = diff_state_snapshots(snap, after, ignore_sys_path_roots=tuple(ignore_roots))
-    if diff_str:
-        if sched is not None:
-            sched.emit_state_leak(res=item.nodeid, detail=diff_str)
-        raise AssertionError(f"[rewindpy] State leak detected after {item.nodeid}: {diff_str}")
+    if snap is not None:
+        after = capture_state_snapshot(exclude_tz=(sched is not None))
+        ignore_roots: list[str] = []
+        rootpath = getattr(item.config, "rootpath", None)
+        if rootpath is not None:
+            ignore_roots.append(str(rootpath))
+        item_path = getattr(item, "path", None)
+        if item_path is not None:
+            ignore_roots.append(str(item_path.parent))
+        diff_str = diff_state_snapshots(snap, after, ignore_sys_path_roots=tuple(ignore_roots))
+        if diff_str:
+            if sched is not None:
+                sched.emit_state_leak(res=item.nodeid, detail=diff_str)
+            raise AssertionError(f"[rewindpy] State leak detected after {item.nodeid}: {diff_str}")
+    if static_snap is not None:
+        proj_root, extra_roots = _static_snapshot_roots(item)
+        after_static = capture_static_mutation_snapshot(proj_root, extra_roots=extra_roots)
+        mutations = diff_static_mutation_snapshots(
+            static_snap,
+            after_static,
+            polluter_name=item.nodeid,
+        )
+        if mutations:
+            detail = "; ".join(mutations)
+            if sched is not None:
+                _emit_static_mutation(sched, res=item.nodeid, detail=detail)
+            raise AssertionError(f"[rewindpy] Static mutation detected: {detail}")
     return res
 
 
@@ -631,6 +797,17 @@ def _run_single_seed(
             outcome_exc.append(exc)
             raise
 
+    tracker = getattr(item.session, "_rewind_temp_tracker", None)
+    if tracker is None:
+        tracker = TempPathTracker()
+        setattr(item.session, "_rewind_temp_tracker", tracker)
+    detect_temp_collisions = bool(
+        opts["detect_temp_collisions"]
+        or item.config.getoption("--rewind")
+        or item.config.getoption("--rewind-hermetic-fs")
+        or item.config.getoption("--rewind-check-state-leak")
+    )
+
     session = RewindSession(
         run_dir=run_dir,
         mode="run",
@@ -667,7 +844,19 @@ def _run_single_seed(
         stale_reads=bool(opts["stale_reads"]),
         timeout_chaos=bool(opts["timeout_chaos"]),
         interrupt_chaos=bool(opts["interrupt_chaos"]),
+        collection_shuffle=bool(opts["collection_shuffle"]),
+        check_static_mutation=bool(opts["check_static_mutation"]),
+        detect_port_leaks=bool(opts["detect_port_leaks"]),
+        detect_check_then_act=bool(opts["detect_check_then_act"]),
+        detect_fragile_asserts=bool(opts["detect_fragile_asserts"]),
+        detect_temp_collisions=detect_temp_collisions,
+        first_concurrent_step=opts["first_concurrent_step"],
+        last_concurrent_step=opts["last_concurrent_step"],
+        record_manifest=bool(opts["record_manifest"]),
+        temp_tracker=tracker,
+        test_id=item.nodeid,
         _state_leak_threads_only=True,
+        _skip_static_mutation_hook=(getattr(item, "_rewind_static_snapshot", None) is not None),
     )
     res = session.run(_wrapped_runtest)
     if outcome_exc:

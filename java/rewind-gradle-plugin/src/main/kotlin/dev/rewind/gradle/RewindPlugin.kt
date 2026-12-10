@@ -6,6 +6,7 @@ import org.gradle.api.Task
 import org.gradle.api.file.FileCollection
 import org.gradle.api.plugins.JavaPlugin
 import org.gradle.api.plugins.JavaPluginExtension
+import org.gradle.api.tasks.JavaExec
 import org.gradle.api.tasks.testing.Test
 import org.gradle.api.tasks.testing.TestDescriptor
 import org.gradle.api.tasks.testing.TestListener
@@ -31,7 +32,13 @@ abstract class RewindPlugin @Inject constructor(
         if (!isRoot && !isolatedProjects) {
             project.rootProject.extensions.findByType(RewindExtension::class.java)?.let { rootExt ->
                 ext.tier.convention(rootExt.tier)
+                ext.traceTaskIo.convention(rootExt.traceTaskIo)
+                ext.auditConfigIo.convention(rootExt.auditConfigIo)
+                ext.workerSeed.convention(rootExt.workerSeed)
             }
+        }
+        if (isRoot && parseBooleanProperty(project, "rewind.auditConfigIo") == true) {
+            RewindTracingProperties.install(recordConfigReads = true)
         }
 
         val agentJarProvider = project.providers.provider {
@@ -52,10 +59,71 @@ abstract class RewindPlugin @Inject constructor(
             configureLevel1()
         }
 
+        configureWorkerSeedAndTaskIoForwarding(project, ext, isolatedProjects)
+
         // Level 2: register BuildService + rewindTaskOrder on root project
         if (isRoot) {
             configureLevel2TaskOrdering(project, ext, isolatedProjects)
         }
+    }
+
+    private fun configureWorkerSeedAndTaskIoForwarding(
+        project: Project,
+        ext: RewindExtension,
+        isolatedProjects: Boolean
+    ) {
+        project.afterEvaluate {
+            val workerSeed = localOrGradleProperty(project, "rewind.workerSeed")?.trim()?.toLongOrNull()
+                ?: ext.workerSeed.orNull
+            val traceTaskIo = parseBooleanProperty(project, "rewind.traceTaskIo") ?: ext.traceTaskIo.get()
+
+            if (workerSeed != null) {
+                project.tasks.withType(Test::class.java).configureEach {
+                    if (jvmArgs.orEmpty().none { it.startsWith("-Drewind.workerSeed=") } &&
+                        !systemProperties.containsKey("rewind.workerSeed")
+                    ) {
+                        jvmArgs("-Drewind.workerSeed=$workerSeed")
+                    }
+                }
+                project.tasks.withType(JavaExec::class.java).configureEach {
+                    if (jvmArgs.orEmpty().none { it.startsWith("-Drewind.workerSeed=") } &&
+                        !systemProperties.containsKey("rewind.workerSeed")
+                    ) {
+                        jvmArgs("-Drewind.workerSeed=$workerSeed")
+                    }
+                }
+            }
+
+            if (traceTaskIo) {
+                val ioTracerJar = resolveIoTracerJar(project)
+                val taskIoDir = if (isolatedProjects) {
+                    project.layout.buildDirectory.dir("reports/rewind/task-io").get().asFile
+                } else {
+                    project.rootProject.layout.buildDirectory.dir("reports/rewind/task-io").get().asFile
+                }
+
+                project.tasks.withType(JavaExec::class.java).configureEach {
+                    configureForkedIoTracerArgs(this, ioTracerJar, taskIoDir)
+                }
+                project.tasks.withType(Test::class.java).configureEach {
+                    configureForkedIoTracerArgs(this, ioTracerJar, taskIoDir)
+                }
+            }
+        }
+    }
+
+    private fun configureForkedIoTracerArgs(task: org.gradle.process.JavaForkOptions, ioTracerJar: File, taskIoDir: File) {
+        val hasProvider = task.allJvmArgs.any { it.contains("java.nio.file.spi.DefaultFileSystemProvider") } ||
+            task.systemProperties.containsKey("java.nio.file.spi.DefaultFileSystemProvider")
+        if (hasProvider) return
+        val taskPath = (task as Task).path
+        val manifestFile = File(taskIoDir, "${sanitizeTaskPathForFile(taskPath)}.json")
+        task.jvmArgs(
+            "-Xbootclasspath/a:${ioTracerJar.absolutePath}",
+            "-Djava.nio.file.spi.DefaultFileSystemProvider=dev.rewind.gradle.tracer.RewindTaskIoFileSystemProvider",
+            "-Drewind.taskIoManifest=${manifestFile.absolutePath}",
+            "-Drewind.taskIoTaskPath=$taskPath"
+        )
     }
 
     private fun configureTestIntegration(
@@ -152,6 +220,7 @@ abstract class RewindPlugin @Inject constructor(
                         "rewind.staleReads",
                         "rewind.timeoutChaos",
                         "rewind.interruptChaos",
+                        "rewind.workerSeed",
                         "rewind.testngGroups",
                         "rewind.testngExcludedGroups"
                     )
@@ -386,6 +455,9 @@ abstract class RewindPlugin @Inject constructor(
 
         val detectedNoDaemon = isNoDaemonConfigured(rootProject)
         val detectedMaxWorkers = resolveConfiguredMaxWorkers(rootProject)
+        val workerSeedProvider = rootProject.providers.provider {
+            localOrGradleProperty(rootProject, "rewind.workerSeed")?.trim()?.toLongOrNull() ?: ext.workerSeed.orNull
+        }
 
         val rewindCheckBuildTask = rootProject.tasks.register("rewindCheckBuild", RewindCheckBuildTask::class.java) {
             group = "verification"
@@ -399,6 +471,7 @@ abstract class RewindPlugin @Inject constructor(
                 }
             )
             outputFiles.set(localOrGradleProperty(rootProject, "rewind.outputFiles"))
+            workerSeed.set(workerSeedProvider)
             projectRootDir.set(rootProject.layout.projectDirectory)
             taskOrderFile.set(rootProject.layout.buildDirectory.file("reports/rewind/task-order.txt"))
             reportJson.set(rootProject.layout.buildDirectory.file("reports/rewind/build-flakiness.json"))
@@ -434,6 +507,8 @@ abstract class RewindPlugin @Inject constructor(
             auditCache.set(parseBooleanProperty(rootProject, "rewind.auditCache") ?: true)
             auditOutputs.set(parseBooleanProperty(rootProject, "rewind.auditOutputs") ?: true)
             auditTaskOverlap.set(parseBooleanProperty(rootProject, "rewind.auditTaskOverlap") ?: true)
+            auditConfigLeaks.set(parseBooleanProperty(rootProject, "rewind.auditConfigLeaks") ?: true)
+            workerSeed.set(workerSeedProvider)
             auditIncludeTestReports.set(parseBooleanProperty(rootProject, "rewind.auditIncludeTestReports") ?: false)
             failOnViolation.set(parseBooleanProperty(rootProject, "rewind.failOnHermeticityViolation") ?: true)
             projectRootDir.set(rootProject.layout.projectDirectory)
@@ -489,6 +564,7 @@ abstract class RewindPlugin @Inject constructor(
             )
             baselineFingerprints.set(localOrGradleProperty(rootProject, "rewind.baselineFingerprints"))
             currentFingerprints.set(localOrGradleProperty(rootProject, "rewind.currentFingerprints"))
+            workerSeed.set(workerSeedProvider)
             projectRootDir.set(rootProject.layout.projectDirectory)
             fingerprintsJson.set(rootProject.layout.buildDirectory.file("reports/rewind/cache-fingerprints.json"))
             prevFingerprintsJson.set(rootProject.layout.buildDirectory.file("reports/rewind/cache-fingerprints.prev.json"))
@@ -517,6 +593,7 @@ abstract class RewindPlugin @Inject constructor(
             )
             baseSeed.set(localOrGradleProperty(rootProject, "rewind.seed")?.toLongOrNull() ?: 0L)
             failOnViolation.set(parseBooleanProperty(rootProject, "rewind.failOnHermeticityViolation") ?: true)
+            workerSeed.set(workerSeedProvider)
             projectRootDir.set(rootProject.layout.projectDirectory)
             projectDirs.set(
                 rootProject.providers.provider {
@@ -1054,6 +1131,8 @@ abstract class RewindPlugin @Inject constructor(
             val passiveOutputs = parseBooleanProperty(rootProject, "rewind.auditOutputs") ?: ext.auditOutputs.get()
             val passiveCache = parseBooleanProperty(rootProject, "rewind.auditCache") ?: ext.auditCache.get()
             val passiveConfigLeaks = parseBooleanProperty(rootProject, "rewind.auditConfigLeaks") ?: ext.auditConfigLeaks.get()
+            val passiveAuditConfigIo = parseBooleanProperty(rootProject, "rewind.auditConfigIo") ?: ext.auditConfigIo.get()
+            val passiveTraceTaskIo = parseBooleanProperty(rootProject, "rewind.traceTaskIo") ?: ext.traceTaskIo.get()
             val explainCache = parseBooleanProperty(rootProject, "rewind.explainCache") ?: ext.explainCache.get()
             val failOnViolation = parseBooleanProperty(rootProject, "rewind.failOnHermeticityViolation")
                 ?: ext.failOnHermeticityViolation.get()
@@ -1061,24 +1140,39 @@ abstract class RewindPlugin @Inject constructor(
             val passiveMode = !isOrchestratorInvocation &&
                 auditCaptureDir == null &&
                 auditCacheCaptureFile == null &&
-                (passiveOverlap || passiveOutputs || passiveCache || passiveConfigLeaks || compareDir != null)
+                (passiveOverlap || passiveOutputs || passiveCache || passiveConfigLeaks || passiveAuditConfigIo || passiveTraceTaskIo || compareDir != null)
             val explainCacheActive = !isOrchestratorInvocation &&
                 auditCaptureDir == null &&
                 auditCacheCaptureFile == null &&
                 explainCache
+
+            val activeConfigWrapper = (System.getProperties() as? RewindTracingProperties)
+                ?: RewindTracingProperties.activeInstance()
+            val capturedConfigSysProps = if (activeConfigWrapper != null) {
+                activeConfigWrapper.recordConfigReads = false
+                val snap = activeConfigWrapper.snapshotConfigReads()
+                if (!passiveTraceTaskIo) {
+                    RewindTracingProperties.restoreIfInstalled(activeConfigWrapper)
+                }
+                snap
+            } else {
+                emptySet()
+            }
 
             if (auditCaptureDir != null || auditCacheCaptureFile != null || passiveMode || explainCacheActive) {
                 val ccRequested = isConfigurationCacheRequested(rootProject)
                 val analyzeOverlaps = if (auditCaptureDir != null) {
                     parseBooleanProperty(rootProject, "rewind.auditTaskOverlap") ?: false
                 } else {
-                    passiveMode && passiveOverlap
+                    passiveMode && (passiveOverlap || passiveTraceTaskIo)
                 }
                 val traceIo = if (auditCaptureDir != null) {
                     auditTraceIo
                 } else {
                     passiveMode && (auditTraceIo || passiveOutputs)
                 }
+                val traceTaskIo = passiveMode && passiveTraceTaskIo
+                val auditConfigIo = passiveMode && passiveAuditConfigIo
                 val workerCount = rootProject.gradle.startParameter.maxWorkerCount
                 val reportFile = rootProject.layout.buildDirectory.file("reports/rewind/hermeticity-report.json")
                 val cacheFingerprintsFile = rootProject.layout.buildDirectory.file("reports/rewind/cache-fingerprints.json")
@@ -1087,29 +1181,52 @@ abstract class RewindPlugin @Inject constructor(
                 val requested = rootProject.gradle.startParameter.taskNames.toList()
                 val projectsToInspect = if (isolatedProjects) listOf(rootProject) else rootProject.allprojects.toList()
                 val projectDirsByPath = projectsToInspect.associate { it.path to it.projectDir.absolutePath }
-                val collectConfigLeaks = passiveMode && passiveConfigLeaks
-                val dynamicConfigLeaks = if (collectConfigLeaks) {
+                val taskIoDirsList = projectsToInspect.map {
+                    it.layout.buildDirectory.dir("reports/rewind/task-io").get().asFile.absolutePath
+                }.distinct()
+                val collectConfigLeaks = (passiveMode || auditCaptureDir != null) && passiveConfigLeaks
+                val runtimeClasspathIgnoresByProject = if (collectConfigLeaks) {
+                    projectsToInspect.associate { p ->
+                        p.path to RewindHermeticityAuditor.collectRuntimeClasspathIgnorePatterns(p)
+                    }
+                } else {
+                    emptyMap()
+                }
+                val projectConfigLeaks = if (collectConfigLeaks) {
                     projectsToInspect.flatMap { p ->
-                        RewindHermeticityAuditor.collectDynamicDependencyLeaks(p)
+                        RewindHermeticityAuditor.collectProjectConfigLeaks(p)
                     }
                 } else {
                     emptyList()
                 }
-                val ccTaskLeaks = java.util.Collections.synchronizedList(
+                val whenReadyConfigLeaks = java.util.Collections.synchronizedList(
                     mutableListOf<RewindHermeticityAuditor.ConfigLeakFinding>()
                 )
-                if (ccRequested && collectConfigLeaks && !isolatedProjects) {
-                    val rootDirFile = rootProject.projectDir
+                val rootDirFile = rootProject.projectDir
+                if (collectConfigLeaks) {
                     rootProject.gradle.taskGraph.whenReady {
-                        for (t in allTasks) {
-                            val leaks = RewindHermeticityAuditor.collectTaskConfigLeaks(
-                                task = t,
-                                projectPath = t.project.path,
-                                projectDir = t.project.projectDir,
-                                rootDir = rootDirFile
-                            ).filter { it.kind == "absolute_path_input_property" || it.kind == "missing_task_outputs" }
-                            if (leaks.isNotEmpty()) {
-                                ccTaskLeaks.addAll(leaks)
+                        val graphLeaks = RewindHermeticityAuditor.collectGraphConfigLeaks(rootProject, projectsToInspect)
+                        if (graphLeaks.isNotEmpty()) {
+                            whenReadyConfigLeaks.addAll(graphLeaks)
+                        }
+                        if (ccRequested) {
+                            val resDirs = allTasks
+                                .filterIsInstance<org.gradle.language.jvm.tasks.ProcessResources>()
+                                .mapNotNull { runCatching { it.destinationDir.canonicalFile.toPath().normalize() }.getOrNull() }
+                                .toSet()
+                            for (t in allTasks) {
+                                val projPath = if (isolatedProjects) rootProject.path else t.project.path
+                                val projDir = if (isolatedProjects) rootDirFile else t.project.projectDir
+                                val leaks = RewindHermeticityAuditor.collectTaskConfigLeaks(
+                                    task = t,
+                                    projectPath = projPath,
+                                    projectDir = projDir,
+                                    rootDir = rootDirFile,
+                                    processResourcesOutputDirs = resDirs
+                                )
+                                if (leaks.isNotEmpty()) {
+                                    whenReadyConfigLeaks.addAll(leaks)
+                                }
                             }
                         }
                     }
@@ -1119,15 +1236,63 @@ abstract class RewindPlugin @Inject constructor(
                         emptyList()
                     } else {
                         val combined = mutableListOf<RewindHermeticityAuditor.ConfigLeakFinding>()
-                        combined.addAll(dynamicConfigLeaks)
-                        synchronized(ccTaskLeaks) {
-                            combined.addAll(ccTaskLeaks)
+                        combined.addAll(projectConfigLeaks)
+                        synchronized(whenReadyConfigLeaks) {
+                            combined.addAll(whenReadyConfigLeaks)
                         }
                         val deduped = RewindHermeticityAuditor.deduplicateConfigLeaks(combined)
                         if (deduped.isEmpty()) {
                             emptyList()
                         } else {
                             listOf(RewindJson.write(RewindHermeticityAuditor.serializeConfigLeaks(deduped)))
+                        }
+                    }
+                }
+
+                val directConfigIoFindings = if (auditConfigIo) {
+                    val out = mutableListOf<RewindHermeticityAuditor.ConfigIoFinding>()
+                    projectsToInspect.forEachIndexed { idx, p ->
+                        val sysProps = if (idx == 0) capturedConfigSysProps else emptySet()
+                        out.addAll(RewindHermeticityAuditor.collectDirectConfigIoLeaks(p, rootDirFile, sysProps))
+                    }
+                    out
+                } else {
+                    emptyList()
+                }
+                val whenReadyConfigIoFindings = java.util.Collections.synchronizedList(
+                    mutableListOf<RewindHermeticityAuditor.ConfigIoFinding>()
+                )
+                if (auditConfigIo) {
+                    rootProject.gradle.taskGraph.whenReady {
+                        for (t in allTasks) {
+                            val projPath = if (isolatedProjects) rootProject.path else t.project.path
+                            val projDir = if (isolatedProjects) rootDirFile else t.project.projectDir
+                            val findings = RewindHermeticityAuditor.collectTaskConfigIoLeaks(
+                                task = t,
+                                projectPath = projPath,
+                                projectDir = projDir,
+                                rootDir = rootDirFile
+                            )
+                            if (findings.isNotEmpty()) {
+                                whenReadyConfigIoFindings.addAll(findings)
+                            }
+                        }
+                    }
+                }
+                val configIoFindingsProvider = rootProject.providers.provider {
+                    if (!auditConfigIo) {
+                        emptyList()
+                    } else {
+                        val combined = mutableListOf<RewindHermeticityAuditor.ConfigIoFinding>()
+                        combined.addAll(directConfigIoFindings)
+                        synchronized(whenReadyConfigIoFindings) {
+                            combined.addAll(whenReadyConfigIoFindings)
+                        }
+                        val deduped = RewindHermeticityAuditor.deduplicateConfigIoFindings(combined)
+                        if (deduped.isEmpty()) {
+                            emptyList()
+                        } else {
+                            listOf(RewindJson.write(RewindHermeticityAuditor.serializeConfigIoFindings(deduped)))
                         }
                     }
                 }
@@ -1143,9 +1308,11 @@ abstract class RewindPlugin @Inject constructor(
                     parameters.compareDir.set(compareDir)
                     parameters.analyzeOverlaps.set(analyzeOverlaps)
                     parameters.traceIo.set(traceIo)
+                    parameters.traceTaskIo.set(traceTaskIo)
                     parameters.auditCache.set(passiveMode && passiveCache)
                     parameters.auditOutputs.set(passiveMode && passiveOutputs)
                     parameters.auditConfigLeaks.set(collectConfigLeaks)
+                    parameters.auditConfigIo.set(auditConfigIo)
                     parameters.explainCache.set(explainCacheActive)
                     parameters.includeTestReports.set(auditIncludeTestReports)
                     parameters.failOnViolation.set(failOnViolation)
@@ -1154,7 +1321,10 @@ abstract class RewindPlugin @Inject constructor(
                     parameters.maxWorkerCount.set(workerCount)
                     parameters.requestedTasks.set(requested)
                     parameters.configTimeLeaksJson.set(configTimeLeaksProvider)
+                    parameters.configIoFindingsJson.set(configIoFindingsProvider)
                     parameters.projectDirsByPath.set(projectDirsByPath)
+                    parameters.taskIoDirs.set(taskIoDirsList)
+                    parameters.runtimeClasspathIgnoresByProject.set(runtimeClasspathIgnoresByProject)
                     parameters.cacheFingerprintsFile.set(cacheFingerprintsFile)
                     parameters.cachePrevFingerprintsFile.set(cachePrevFingerprintsFile)
                     parameters.cacheExplainFile.set(cacheExplainFile)
@@ -1163,7 +1333,22 @@ abstract class RewindPlugin @Inject constructor(
 
                 if (!ccRequested && auditCacheCaptureFile == null) {
                     val projectDirs = projectsToInspect.map { it.projectDir }
-                    serviceProvider.get().attachToTaskGraph(rootProject.gradle.taskGraph, projectDirs)
+                    val service = serviceProvider.get()
+                    service.attachToTaskGraph(rootProject.gradle.taskGraph, projectDirs)
+                    if (collectConfigLeaks || auditConfigIo) {
+                        rootProject.gradle.taskGraph.whenReady {
+                            if (collectConfigLeaks) {
+                                synchronized(whenReadyConfigLeaks) {
+                                    service.addConfigLeaks(whenReadyConfigLeaks.toList())
+                                }
+                            }
+                            if (auditConfigIo) {
+                                synchronized(whenReadyConfigIoFindings) {
+                                    service.addConfigIoFindings(whenReadyConfigIoFindings.toList())
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1229,6 +1414,28 @@ abstract class RewindPlugin @Inject constructor(
         extractBundledResourceIfStale("/rewind-junit.jar", extracted)
         if (extracted.isFile) return extracted
         throw org.gradle.api.GradleException("Unable to locate rewind-junit.jar.")
+    }
+
+    private fun resolveIoTracerJar(project: Project): File {
+        val rootDir = project.isolated.rootProject.projectDirectory.asFile
+        val candidates = listOf(
+            File(rootDir, "java/rewind-gradle-plugin/build/libs/rewind-io-tracer.jar"),
+            File(rootDir, "java/rewind-gradle-plugin/build/resources/main/rewind-io-tracer.jar"),
+            File(rootDir, "../rewind-gradle-plugin/build/libs/rewind-io-tracer.jar"),
+            File(rootDir, "../rewind-gradle-plugin/build/resources/main/rewind-io-tracer.jar")
+        )
+        for (c in candidates) {
+            if (c.isFile) return c.canonicalFile
+        }
+        val extracted = project.layout.buildDirectory.file("rewind/rewind-io-tracer.jar").get().asFile
+        extractBundledResourceIfStale("/rewind-io-tracer.jar", extracted)
+        if (extracted.isFile) return extracted
+        throw org.gradle.api.GradleException("Unable to locate rewind-io-tracer.jar.")
+    }
+
+    private fun sanitizeTaskPathForFile(taskPath: String): String {
+        val trimmed = taskPath.removePrefix(":").replace(':', '_').replace('/', '_').replace('\\', '_')
+        return if (trimmed.isEmpty()) "root" else trimmed
     }
 
     private fun extractBundledResourceIfStale(resourcePath: String, target: File) {

@@ -13,13 +13,17 @@ pub struct PythonWorker {
     pub pythonpath_entries: Vec<PathBuf>,
 }
 
-impl WorkerAdapter for PythonWorker {
-    fn build_command(
-        &self,
-        req: &RunRequest,
-        _run_dir: &Path,
-        _config_path: &Path,
-    ) -> Result<WorkerCommand> {
+fn parse_env_bool(name: &str) -> Option<bool> {
+    let val = env::var(name).ok()?;
+    match val.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Some(true),
+        "0" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+impl PythonWorker {
+    fn build_python_env(&self, req: &RunRequest) -> Vec<(String, String)> {
         let mut pp: Vec<PathBuf> = self.pythonpath_entries.clone();
         if let Some(existing) = env::var_os("PYTHONPATH") {
             for p in env::split_paths(&existing) {
@@ -78,13 +82,48 @@ impl WorkerAdapter for PythonWorker {
                 }
             }
         }
+        env_vars
+    }
 
-        Ok(WorkerCommand {
+    fn build_module_command(&self, req: &RunRequest, module: &str) -> WorkerCommand {
+        WorkerCommand {
             program: self.python_exe.to_string_lossy().into_owned(),
-            args: vec!["-m".to_string(), "rewindpy.worker".to_string()],
-            env: env_vars,
+            args: vec!["-m".to_string(), module.to_string()],
+            env: self.build_python_env(req),
             cwd: Some(self.project_root.clone()),
-        })
+        }
+    }
+
+    fn is_fork_server_enabled(&self) -> bool {
+        if parse_env_bool("REWIND_FORK_SERVER") == Some(false) {
+            return false;
+        }
+        if parse_env_bool("REWIND_FORK_SERVER") == Some(true)
+            || parse_env_bool("REWIND_WARM_WORKER") == Some(true)
+        {
+            return true;
+        }
+        self.pythonpath_entries
+            .iter()
+            .any(|p| p.join("rewindpy/fork_server.py").is_file())
+    }
+}
+
+impl WorkerAdapter for PythonWorker {
+    fn build_command(
+        &self,
+        req: &RunRequest,
+        _run_dir: &Path,
+        _config_path: &Path,
+    ) -> Result<WorkerCommand> {
+        Ok(self.build_module_command(req, "rewindpy.worker"))
+    }
+
+    fn build_server_command(&self, req: &RunRequest) -> Result<Option<WorkerCommand>> {
+        if !self.is_fork_server_enabled() {
+            return Ok(None);
+        }
+        Ok(Some(self.build_module_command(req, "rewindpy.fork_server")))
     }
 }
 
@@ -93,16 +132,67 @@ mod tests {
     use super::*;
     use rewind_core::runner::RunMode;
     use rewind_core::schema::{PerturbationConfig, RuntimeKind, StrategyKind};
+    use std::fs;
+    use std::sync::Mutex;
 
-    #[test]
-    fn python_worker_sets_pythonhashseed_and_module_invocation() {
-        let worker = PythonWorker {
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvVarGuard {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvVarGuard {
+        fn new(keys: &[&'static str]) -> Self {
+            let saved = keys.iter().map(|&k| (k, env::var(k).ok())).collect();
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            for (k, v) in &self.saved {
+                match v {
+                    Some(val) => env::set_var(k, val),
+                    None => env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(name: &str) -> Self {
+            let path = env::temp_dir().join(format!(
+                "rewindpy_worker_test_{}_{}",
+                std::process::id(),
+                name
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn sample_worker(pythonpath_entries: Vec<PathBuf>) -> PythonWorker {
+        PythonWorker {
             python_exe: PathBuf::from("/tmp/.venv/bin/python"),
             venv_dir: Some(PathBuf::from("/tmp/.venv")),
             project_root: PathBuf::from("/tmp/proj"),
-            pythonpath_entries: vec![PathBuf::from("/tmp/proj"), PathBuf::from("/tmp/repo/python/src")],
-        };
-        let req = RunRequest {
+            pythonpath_entries,
+        }
+    }
+
+    fn sample_req() -> RunRequest {
+        RunRequest {
             runtime: RuntimeKind::Python,
             target: "tests/test_a.py::test_x".to_string(),
             mode: RunMode::Check,
@@ -127,7 +217,20 @@ mod tests {
             perturbations: PerturbationConfig::default(),
             pct_horizon: None,
             conflict_sites: Vec::new(),
-        };
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: false,
+        }
+    }
+
+    #[test]
+    fn python_worker_sets_pythonhashseed_and_module_invocation() {
+        let worker = sample_worker(vec![
+            PathBuf::from("/tmp/proj"),
+            PathBuf::from("/tmp/repo/python/src"),
+        ]);
+        let req = sample_req();
         let cmd = worker
             .build_command(&req, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
             .unwrap();
@@ -143,5 +246,69 @@ mod tests {
         assert_eq!(env_val("PYTHONHASHSEED"), "1167460305");
         assert_eq!(env_val("TZ"), "UTC");
         assert_eq!(env_val("LC_ALL"), "C");
+    }
+
+    #[test]
+    fn python_worker_build_server_command_modes() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvVarGuard::new(&["REWIND_FORK_SERVER", "REWIND_WARM_WORKER"]);
+
+        env::remove_var("REWIND_FORK_SERVER");
+        env::remove_var("REWIND_WARM_WORKER");
+
+        let empty_dir = TempDirGuard::new("no_fork_server");
+        let worker_without_server = sample_worker(vec![empty_dir.path.clone()]);
+        let req = sample_req();
+
+        // Disabled by default when no fork_server.py exists and env vars are unset.
+        assert!(worker_without_server
+            .build_server_command(&req)
+            .unwrap()
+            .is_none());
+
+        // Opt-in via REWIND_FORK_SERVER=1.
+        env::set_var("REWIND_FORK_SERVER", "1");
+        let cmd = worker_without_server
+            .build_server_command(&req)
+            .unwrap()
+            .expect("REWIND_FORK_SERVER=1 should enable fork server");
+        assert_eq!(cmd.program, "/tmp/.venv/bin/python");
+        assert_eq!(cmd.args, vec!["-m", "rewindpy.fork_server"]);
+        assert_eq!(cmd.env, worker_without_server.build_command(&req, Path::new(""), Path::new("")).unwrap().env);
+
+        // Opt-in via REWIND_WARM_WORKER=true.
+        env::remove_var("REWIND_FORK_SERVER");
+        env::set_var("REWIND_WARM_WORKER", "true");
+        let warm_cmd = worker_without_server
+            .build_server_command(&req)
+            .unwrap()
+            .expect("REWIND_WARM_WORKER=true should enable fork server");
+        assert_eq!(warm_cmd.args, vec!["-m", "rewindpy.fork_server"]);
+
+        // Auto-enabled when fork_server.py exists in pythonpath_entries.
+        env::remove_var("REWIND_FORK_SERVER");
+        env::remove_var("REWIND_WARM_WORKER");
+        let server_dir = TempDirGuard::new("with_fork_server");
+        let rewindpy_pkg = server_dir.path.join("rewindpy");
+        fs::create_dir_all(&rewindpy_pkg).unwrap();
+        fs::write(rewindpy_pkg.join("fork_server.py"), "# stub\n").unwrap();
+
+        let worker_with_server = sample_worker(vec![server_dir.path.clone()]);
+        let auto_cmd = worker_with_server
+            .build_server_command(&req)
+            .unwrap()
+            .expect("fork_server.py on pythonpath should auto-enable fork server");
+        assert_eq!(auto_cmd.args, vec!["-m", "rewindpy.fork_server"]);
+
+        // Explicit opt-out via REWIND_FORK_SERVER=0 overrides fork_server.py and REWIND_WARM_WORKER.
+        env::set_var("REWIND_FORK_SERVER", "0");
+        env::set_var("REWIND_WARM_WORKER", "1");
+        assert!(
+            worker_with_server
+                .build_server_command(&req)
+                .unwrap()
+                .is_none(),
+            "REWIND_FORK_SERVER=0 must disable fork server"
+        );
     }
 }

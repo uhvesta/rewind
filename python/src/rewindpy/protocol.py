@@ -16,7 +16,7 @@ SCHEDULE_VERSION = 1
 SCHEDULE_HEADER_FMT = "<4sHHQ"
 SCHEDULE_HEADER_SIZE = struct.calcsize(SCHEDULE_HEADER_FMT)
 
-VALID_STRATEGIES = ("pct", "pct-sync", "wakeup", "random", "conflict", "starve")
+VALID_STRATEGIES = ("pct", "pct-sync", "wakeup", "random", "conflict", "starve", "exhaustive", "guided")
 
 DECISION_YIELD = 0
 DECISION_CLOCK_JUMP = 1
@@ -285,6 +285,26 @@ class WorkerConfig:
     stale_reads: bool = False
     timeout_chaos: bool = False
     interrupt_chaos: bool = False
+    collection_shuffle: bool = False
+    check_static_mutation: bool = False
+    detect_port_leaks: bool = False
+    detect_check_then_act: bool = False
+    detect_fragile_asserts: bool = False
+    detect_temp_collisions: bool = False
+    first_concurrent_step: int | None = None
+    last_concurrent_step: int | None = None
+    record_manifest: bool = True
+
+
+def _parse_optional_nonneg_int(raw: dict[str, Any], key: str) -> int | None:
+    """Parse an optional non-negative integer config field, treating None/empty string as None."""
+    val = raw.get(key)
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return None
+    parsed = int(val)
+    if parsed < 0:
+        raise ValueError(f"{key} must be >= 0")
+    return parsed
 
 
 def read_worker_config(path: str | Path) -> WorkerConfig:
@@ -368,6 +388,11 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
             f"Unsupported strategy {strategy!r}; expected one of {', '.join(VALID_STRATEGIES)}"
         )
 
+    first_concurrent_step = _parse_optional_nonneg_int(raw, "firstConcurrentStep")
+    last_concurrent_step = _parse_optional_nonneg_int(raw, "lastConcurrentStep")
+    raw_record_manifest = raw.get("recordManifest")
+    record_manifest = True if raw_record_manifest is None else bool(raw_record_manifest)
+
     return WorkerConfig(
         run_id=str(raw["runId"]),
         run_dir=run_dir,
@@ -413,6 +438,15 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
         stale_reads=bool(raw.get("staleReads", False)),
         timeout_chaos=bool(raw.get("timeoutChaos", False)),
         interrupt_chaos=bool(raw.get("interruptChaos", False)),
+        collection_shuffle=bool(raw.get("collectionShuffle", False)),
+        check_static_mutation=bool(raw.get("checkStaticMutation", False)),
+        detect_port_leaks=bool(raw.get("detectPortLeaks", False)),
+        detect_check_then_act=bool(raw.get("detectCheckThenAct", False)),
+        detect_fragile_asserts=bool(raw.get("detectFragileAsserts", False)),
+        detect_temp_collisions=bool(raw.get("detectTempCollisions", False)),
+        first_concurrent_step=first_concurrent_step,
+        last_concurrent_step=last_concurrent_step,
+        record_manifest=record_manifest,
     )
 
 
@@ -485,6 +519,8 @@ class WorkerResult:
     event_count: int
     event_hash: str
     failure: FailureInfo | None = None
+    first_concurrent_step: int | None = None
+    last_concurrent_step: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -495,6 +531,8 @@ class WorkerResult:
             "eventCount": self.event_count,
             "eventHash": self.event_hash,
             "failure": self.failure.to_dict() if self.failure is not None else None,
+            "firstConcurrentStep": self.first_concurrent_step,
+            "lastConcurrentStep": self.last_concurrent_step,
         }
 
 

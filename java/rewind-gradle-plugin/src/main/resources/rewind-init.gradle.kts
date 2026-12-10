@@ -133,6 +133,7 @@ if (gradle.parent == null) {
                                 "rewind.staleReads",
                                 "rewind.timeoutChaos",
                                 "rewind.interruptChaos",
+                                "rewind.workerSeed",
                                 "rewind.testngGroups",
                                 "rewind.testngExcludedGroups"
                             )
@@ -175,6 +176,25 @@ if (gradle.parent == null) {
                                     } else {
                                         classpath = testCp + files(agentFileObj)
                                     }
+                                }
+                            }
+                        }
+                    }
+                    val workerSeedFallback = providers.gradleProperty("rewind.workerSeed").orNull?.trim()?.takeIf { it.isNotEmpty() }
+                    if (workerSeedFallback != null) {
+                        afterEvaluate {
+                            tasks.withType(org.gradle.api.tasks.testing.Test::class.java).configureEach {
+                                if (jvmArgs.orEmpty().none { it.startsWith("-Drewind.workerSeed=") } &&
+                                    !systemProperties.containsKey("rewind.workerSeed")
+                                ) {
+                                    jvmArgs("-Drewind.workerSeed=$workerSeedFallback")
+                                }
+                            }
+                            tasks.withType(org.gradle.api.tasks.JavaExec::class.java).configureEach {
+                                if (jvmArgs.orEmpty().none { it.startsWith("-Drewind.workerSeed=") } &&
+                                    !systemProperties.containsKey("rewind.workerSeed")
+                                ) {
+                                    jvmArgs("-Drewind.workerSeed=$workerSeedFallback")
                                 }
                             }
                         }

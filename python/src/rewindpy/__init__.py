@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, TypeVar, overload
 
-from .patch import install_patches
+from .patch import install_patches, iter_shuffled
 from .prng import SplitMix64
 from .protocol import VALID_STRATEGIES
 from .runtime import RewindSession, RewindUnsupportedPythonError, ensure_supported_python
@@ -52,6 +52,15 @@ def check(
     stale_reads: bool = False,
     timeout_chaos: bool = False,
     interrupt_chaos: bool = False,
+    collection_shuffle: bool = False,
+    check_static_mutation: bool = False,
+    detect_port_leaks: bool = False,
+    detect_check_then_act: bool = False,
+    detect_fragile_asserts: bool = False,
+    detect_temp_collisions: bool = False,
+    first_concurrent_step: int | None = None,
+    last_concurrent_step: int | None = None,
+    record_manifest: bool = True,
 ) -> Callable[[F], F]: ...
 
 
@@ -88,6 +97,15 @@ def check(
     stale_reads: bool = False,
     timeout_chaos: bool = False,
     interrupt_chaos: bool = False,
+    collection_shuffle: bool = False,
+    check_static_mutation: bool = False,
+    detect_port_leaks: bool = False,
+    detect_check_then_act: bool = False,
+    detect_fragile_asserts: bool = False,
+    detect_temp_collisions: bool = False,
+    first_concurrent_step: int | None = None,
+    last_concurrent_step: int | None = None,
+    record_manifest: bool = True,
 ) -> Any:
     """Decorator/marker configuring deterministic rewind exploration for a test function."""
     norm_strategy = str(strategy or "pct").strip().lower() or "pct"
@@ -97,6 +115,10 @@ def check(
         )
     if pct_horizon is not None and int(pct_horizon) < 1:
         raise ValueError("pct_horizon must be >= 1")
+    if first_concurrent_step is not None and int(first_concurrent_step) < 0:
+        raise ValueError("first_concurrent_step must be >= 0")
+    if last_concurrent_step is not None and int(last_concurrent_step) < 0:
+        raise ValueError("last_concurrent_step must be >= 0")
     cfg = {
         "seeds": seeds,
         "seed": seed,
@@ -128,6 +150,15 @@ def check(
         "stale_reads": stale_reads,
         "timeout_chaos": timeout_chaos,
         "interrupt_chaos": interrupt_chaos,
+        "collection_shuffle": collection_shuffle,
+        "check_static_mutation": check_static_mutation,
+        "detect_port_leaks": detect_port_leaks,
+        "detect_check_then_act": detect_check_then_act,
+        "detect_fragile_asserts": detect_fragile_asserts,
+        "detect_temp_collisions": detect_temp_collisions,
+        "first_concurrent_step": int(first_concurrent_step) if first_concurrent_step is not None else None,
+        "last_concurrent_step": int(last_concurrent_step) if last_concurrent_step is not None else None,
+        "record_manifest": record_manifest,
     }
 
     def decorator(fn: F) -> F:
@@ -146,4 +177,5 @@ __all__ = [
     "check",
     "ensure_supported_python",
     "install_patches",
+    "iter_shuffled",
 ]

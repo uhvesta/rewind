@@ -67,6 +67,10 @@ pub struct MinimizeArgs {
     #[arg(long)]
     pub debug: bool,
 
+    /// Parallel worker job count for ddmin candidate evaluation.
+    #[arg(long, value_name = "N")]
+    pub jobs: Option<usize>,
+
     #[command(flatten)]
     pub jvm: JvmCliExtra,
 
@@ -322,6 +326,21 @@ pub fn handle_diff_runs(args: &DiffRunsArgs) -> Result<i32> {
     Ok(0)
 }
 
+fn build_minimize_config(
+    args: &MinimizeArgs,
+    target_kind: String,
+    preempt_on: String,
+) -> MinimizeConfig {
+    MinimizeConfig {
+        max_runs: args.max_runs,
+        target_kind,
+        preempt_on,
+        unmanaged_block_ms: unmanaged_block_ms_from_env(),
+        debug: args.debug,
+        jobs: args.jobs,
+    }
+}
+
 /// Execute schedule minimization using `backend` against an existing failing run.
 pub fn execute_minimize_with_backend(
     args: &MinimizeArgs,
@@ -331,13 +350,7 @@ pub fn execute_minimize_with_backend(
     orig_dir: &Path,
 ) -> Result<MinimizeReport> {
     let (adapter, target_kind, preempt_on) = backend.resolve_for_existing(orig)?;
-    let cfg = MinimizeConfig {
-        max_runs: args.max_runs,
-        target_kind,
-        preempt_on,
-        unmanaged_block_ms: unmanaged_block_ms_from_env(),
-        debug: args.debug,
-    };
+    let cfg = build_minimize_config(args, target_kind, preempt_on);
     minimize_run(store, adapter.as_ref(), orig, orig_dir, &cfg)
 }
 
@@ -534,6 +547,10 @@ mod tests {
                     deadlock: None,
                     divergence: None,
                 }),
+                first_concurrent_step: None,
+                last_concurrent_step: None,
+                had_unmanaged: false,
+                had_external_io: false,
             };
             fs::write(
                 run_dir.join(".worker_result.json"),
@@ -658,6 +675,7 @@ mod tests {
             json: false,
             runtime: RuntimeChoice::Auto,
             debug: false,
+            jobs: None,
             jvm: JvmCliExtra::default(),
             python: PythonCliExtra::default(),
         };
@@ -682,5 +700,30 @@ mod tests {
         assert_eq!(runs.len(), 2);
         assert!(ids.contains(&orig_id.as_str()));
         assert!(ids.contains(&report.minimized_run_id.as_str()));
+    }
+
+    #[test]
+    fn minimize_args_parses_jobs_and_wires_to_config() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: MinimizeArgs,
+        }
+
+        let parsed = Wrap::try_parse_from(["minimize", "run1234", "--jobs", "4"]).unwrap();
+        assert_eq!(parsed.args.jobs, Some(4));
+        let cfg = build_minimize_config(&parsed.args, "junit".to_string(), "sync".to_string());
+        assert_eq!(cfg.jobs, Some(4));
+
+        let parsed_default = Wrap::try_parse_from(["minimize", "run1234"]).unwrap();
+        assert_eq!(parsed_default.args.jobs, None);
+        let cfg_default = build_minimize_config(
+            &parsed_default.args,
+            "junit".to_string(),
+            "sync".to_string(),
+        );
+        assert_eq!(cfg_default.jobs, None);
     }
 }

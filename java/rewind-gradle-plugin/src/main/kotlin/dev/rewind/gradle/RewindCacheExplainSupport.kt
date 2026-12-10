@@ -1,11 +1,13 @@
 package dev.rewind.gradle
 
 import org.gradle.api.Task
+import org.gradle.api.artifacts.Configuration
 import org.gradle.api.tasks.testing.Test
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.TreeMap
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Task input-fingerprint snapshotting and diffing for `#16` (`-Prewind.explainCache=true` / `rewindExplainCache`).
@@ -30,7 +32,8 @@ internal object RewindCacheExplainSupport {
         val executionReasons: List<String>,
         val inputProperties: Map<String, String>,
         val inputFiles: List<InputFileFingerprint>,
-        val absolutePathLeaks: List<RewindHermeticityAuditor.AbsolutePathLeak>
+        val absolutePathLeaks: List<RewindHermeticityAuditor.AbsolutePathLeak>,
+        val dependencyHashes: Map<String, String> = emptyMap()
     )
 
     internal data class ChangedInputFile(
@@ -51,6 +54,13 @@ internal object RewindCacheExplainSupport {
         val currentValue: String?
     )
 
+    internal data class ChangedDependency(
+        val coordinate: String,
+        val changeKind: String,
+        val previousSha256: String?,
+        val currentSha256: String?
+    )
+
     internal data class CacheMissExplanation(
         val taskPath: String,
         val outcome: String,
@@ -61,6 +71,7 @@ internal object RewindCacheExplainSupport {
         val changedInputFiles: List<ChangedInputFile>,
         val changedInputProperties: List<ChangedInputProperty>,
         val absolutePathLeaks: List<RewindHermeticityAuditor.AbsolutePathLeak>,
+        val changedDependencies: List<ChangedDependency> = emptyList(),
         val summary: String
     )
 
@@ -72,7 +83,8 @@ internal object RewindCacheExplainSupport {
         val explainedMissCount: Int,
         val changedInputFilesCount: Int,
         val changedInputPropertiesCount: Int,
-        val absolutePathLeaksCount: Int
+        val absolutePathLeaksCount: Int,
+        val changedDependenciesCount: Int = 0
     )
 
     internal data class CacheExplainReport(
@@ -87,11 +99,13 @@ internal object RewindCacheExplainSupport {
     fun captureTaskFingerprint(
         task: Task,
         projectDir: File,
-        rootDir: File
+        rootDir: File,
+        fileHashCache: ConcurrentHashMap<String, String>? = null
     ): TaskFingerprint {
         val rootPath = rootDir.canonicalFile.toPath().normalize()
         val inputProps = RewindHermeticityAuditor.collectTaskInputPropertiesPreservingPaths(task)
         val absLeaks = RewindHermeticityAuditor.detectAbsolutePathLeaks(task, projectDir, rootDir)
+        val depHashes = collectResolvedDependencyHashes(task, fileHashCache)
 
         val byPath = TreeMap<String, InputFileFingerprint>()
         runCatching {
@@ -124,8 +138,56 @@ internal object RewindCacheExplainSupport {
             executionReasons = emptyList(),
             inputProperties = inputProps,
             inputFiles = byPath.values.toList(),
-            absolutePathLeaks = absLeaks
+            absolutePathLeaks = absLeaks,
+            dependencyHashes = depHashes
         )
+    }
+
+    internal fun collectResolvedDependencyHashes(
+        task: Task,
+        fileHashCache: ConcurrentHashMap<String, String>? = null
+    ): Map<String, String> {
+        val result = TreeMap<String, String>()
+        runCatching {
+            val configs = task.project.configurations.toList()
+            for (cfg in configs) {
+                if (cfg.state != Configuration.State.RESOLVED) continue
+                val artifacts = runCatching {
+                    cfg.resolvedConfiguration.lenientConfiguration.artifacts
+                }.getOrElse {
+                    runCatching { cfg.resolvedConfiguration.resolvedArtifacts }.getOrDefault(emptySet())
+                }
+                for (artifact in artifacts) {
+                    val mv = runCatching { artifact.moduleVersion.id }.getOrNull() ?: continue
+                    val group = mv.group.orEmpty()
+                    val name = mv.name.orEmpty()
+                    val version = mv.version.orEmpty()
+                    if (name.isEmpty()) continue
+                    val classifier = runCatching { artifact.classifier }.getOrNull()?.takeIf { it.isNotBlank() }
+                    val coord = buildString {
+                        if (group.isNotEmpty()) {
+                            append(group).append(':')
+                        }
+                        append(name).append(':').append(version)
+                        if (classifier != null) {
+                            append(':').append(classifier)
+                        }
+                    }
+                    val file = runCatching { artifact.file }.getOrNull() ?: continue
+                    if (!file.isFile) continue
+                    val cacheKey = "${file.absolutePath}|${file.length()}|${file.lastModified()}"
+                    val sha = fileHashCache?.get(cacheKey) ?: runCatching {
+                        RewindArtifactAuditor.sha256(file)
+                    }.getOrNull()?.also { computed ->
+                        fileHashCache?.putIfAbsent(cacheKey, computed)
+                    }
+                    if (sha != null) {
+                        result[coord] = sha
+                    }
+                }
+            }
+        }
+        return result
     }
 
     fun mergeOutcomes(
@@ -285,11 +347,12 @@ internal object RewindCacheExplainSupport {
 
             val changedFiles = diffInputFiles(prev.inputFiles, cur.inputFiles)
             val changedProps = diffInputProperties(prev.inputProperties, cur.inputProperties)
+            val changedDeps = diffDependencyHashes(prev.dependencyHashes, cur.dependencyHashes)
             val isForcedRerun = cur.executionReasons.any {
                 it.contains("--rerun-tasks", ignoreCase = true)
             }
             val missKind = when {
-                changedFiles.isNotEmpty() || changedProps.isNotEmpty() -> "input_changed"
+                changedFiles.isNotEmpty() || changedProps.isNotEmpty() || changedDeps.isNotEmpty() -> "input_changed"
                 isForcedRerun -> "forced_rerun"
                 else -> "execution_reason_only"
             }
@@ -305,6 +368,7 @@ internal object RewindCacheExplainSupport {
                     changedInputFiles = changedFiles,
                     changedInputProperties = changedProps,
                     absolutePathLeaks = cur.absolutePathLeaks,
+                    changedDependencies = changedDeps,
                     summary = buildMissSummary(
                         taskPath = cur.taskPath,
                         outcome = cur.outcome,
@@ -312,6 +376,7 @@ internal object RewindCacheExplainSupport {
                         changedFiles = changedFiles,
                         changedProps = changedProps,
                         absLeaks = cur.absolutePathLeaks,
+                        changedDeps = changedDeps,
                         reasons = cur.executionReasons
                     )
                 )
@@ -329,7 +394,8 @@ internal object RewindCacheExplainSupport {
             explainedMissCount = misses.size,
             changedInputFilesCount = misses.sumOf { it.changedInputFiles.size },
             changedInputPropertiesCount = misses.sumOf { it.changedInputProperties.size },
-            absolutePathLeaksCount = misses.sumOf { it.absolutePathLeaks.size }
+            absolutePathLeaksCount = misses.sumOf { it.absolutePathLeaks.size },
+            changedDependenciesCount = misses.sumOf { it.changedDependencies.size }
         )
 
         val status = if (misses.isEmpty()) "clean" else "cache_misses_explained"
@@ -350,7 +416,8 @@ internal object RewindCacheExplainSupport {
         changedFiles: List<ChangedInputFile>,
         changedProps: List<ChangedInputProperty>,
         absLeaks: List<RewindHermeticityAuditor.AbsolutePathLeak>,
-        reasons: List<String>
+        changedDeps: List<ChangedDependency> = emptyList(),
+        reasons: List<String> = emptyList()
     ): String {
         val parts = mutableListOf<String>()
         if (changedFiles.isNotEmpty()) {
@@ -363,6 +430,12 @@ internal object RewindCacheExplainSupport {
             parts.add(
                 "${changedProps.size} changed input property(ies): " +
                     changedProps.take(3).joinToString(", ") { "${it.key} (${it.changeKind})" }
+            )
+        }
+        if (changedDeps.isNotEmpty()) {
+            parts.add(
+                "${changedDeps.size} changed dependency(ies): " +
+                    changedDeps.take(3).joinToString(", ") { "${it.coordinate} (${it.changeKind})" }
             )
         }
         if (absLeaks.isNotEmpty()) {
@@ -453,6 +526,24 @@ internal object RewindCacheExplainSupport {
         return changed
     }
 
+    private fun diffDependencyHashes(
+        prev: Map<String, String>,
+        cur: Map<String, String>
+    ): List<ChangedDependency> {
+        val allCoords = (prev.keys + cur.keys).toSortedSet()
+        val changed = mutableListOf<ChangedDependency>()
+        for (coord in allCoords) {
+            val p = prev[coord]
+            val c = cur[coord]
+            when {
+                p == null && c != null -> changed.add(ChangedDependency(coord, "added", null, c))
+                p != null && c == null -> changed.add(ChangedDependency(coord, "removed", p, null))
+                p != null && c != null && p != c -> changed.add(ChangedDependency(coord, "changed", p, c))
+            }
+        }
+        return changed
+    }
+
     fun serializeFingerprintsJson(
         rootDir: File,
         requestedTasks: List<String>,
@@ -485,7 +576,8 @@ internal object RewindCacheExplainSupport {
                             "matchedKind" to l.matchedKind,
                             "value" to l.value
                         )
-                    }
+                    },
+                    "dependencyHashes" to t.dependencyHashes
                 )
             }
         )
@@ -500,6 +592,7 @@ internal object RewindCacheExplainSupport {
             val taskPath = RewindJson.asString(obj["taskPath"]) ?: return@mapNotNull null
             val inputFiles = parseInputFiles(obj["inputFiles"])
             val leaks = parseAbsolutePathLeaks(RewindJson.asArray(obj["absolutePathLeaks"]))
+            val depHashes = RewindJson.asStringMap(obj["dependencyHashes"])
             TaskFingerprint(
                 taskPath = taskPath,
                 hasActions = RewindJson.asBoolean(obj["hasActions"], default = true),
@@ -509,7 +602,8 @@ internal object RewindCacheExplainSupport {
                 executionReasons = RewindJson.asStringList(obj["executionReasons"]),
                 inputProperties = RewindJson.asStringMap(obj["inputProperties"]),
                 inputFiles = inputFiles,
-                absolutePathLeaks = leaks
+                absolutePathLeaks = leaks,
+                dependencyHashes = depHashes
             )
         }
     }
@@ -570,7 +664,8 @@ internal object RewindCacheExplainSupport {
                 "explainedMissCount" to report.summary.explainedMissCount,
                 "changedInputFilesCount" to report.summary.changedInputFilesCount,
                 "changedInputPropertiesCount" to report.summary.changedInputPropertiesCount,
-                "absolutePathLeaksCount" to report.summary.absolutePathLeaksCount
+                "absolutePathLeaksCount" to report.summary.absolutePathLeaksCount,
+                "changedDependenciesCount" to report.summary.changedDependenciesCount
             ),
             "cacheMisses" to report.cacheMisses.map { m ->
                 linkedMapOf(
@@ -598,6 +693,14 @@ internal object RewindCacheExplainSupport {
                             "changeKind" to p.changeKind,
                             "previousValue" to p.previousValue,
                             "currentValue" to p.currentValue
+                        )
+                    },
+                    "changedDependencies" to m.changedDependencies.map { d ->
+                        linkedMapOf(
+                            "coordinate" to d.coordinate,
+                            "changeKind" to d.changeKind,
+                            "previousSha256" to d.previousSha256,
+                            "currentSha256" to d.currentSha256
                         )
                     },
                     "absolutePathLeaks" to m.absolutePathLeaks.map { l ->

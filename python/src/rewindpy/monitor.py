@@ -29,6 +29,9 @@ _STDLIB_DIRS = tuple(
 
 _UNKNOWN_EXPR = ("unknown",)
 _MISSING = object()
+_KEYED_READ_METHODS = frozenset({"get"})
+_KEYED_WRITE_METHODS = frozenset({"pop", "setdefault"})
+_KEYED_CONTAINER_METHODS = _KEYED_READ_METHODS | _KEYED_WRITE_METHODS
 _CONTAINER_WRITE_METHODS = frozenset(
     {
         "append",
@@ -54,6 +57,49 @@ _CONTAINER_WRITE_METHODS = frozenset(
 )
 _CONTAINER_READ_METHODS = frozenset(
     {"get", "keys", "values", "items", "copy", "count", "index"}
+)
+_PURE_LOCAL_OPNAMES = frozenset(
+    {
+        "LOAD_FAST",
+        "LOAD_FAST_BORROW",
+        "LOAD_FAST_CHECK",
+        "LOAD_FAST_AND_CLEAR",
+        "LOAD_FAST_LOAD_FAST",
+        "LOAD_FAST_BORROW_LOAD_FAST_BORROW",
+        "STORE_FAST",
+        "STORE_FAST_LOAD_FAST",
+        "STORE_FAST_STORE_FAST",
+        "DELETE_FAST",
+        "LOAD_CONST",
+        "LOAD_SMALL_INT",
+        "NOP",
+        "RESUME",
+        "POP_TOP",
+        "COPY",
+        "DUP_TOP",
+        "SWAP",
+        "ROT_TWO",
+        "UNARY_POSITIVE",
+        "UNARY_NEGATIVE",
+        "UNARY_NOT",
+        "UNARY_INVERT",
+        "BINARY_ADD",
+        "BINARY_SUBTRACT",
+        "BINARY_MULTIPLY",
+        "BINARY_TRUE_DIVIDE",
+        "BINARY_FLOOR_DIVIDE",
+        "BINARY_MODULO",
+        "COMPARE_OP",
+        "IS_OP",
+        "BUILD_TUPLE",
+        "BUILD_LIST",
+        "BUILD_SET",
+        "BUILD_MAP",
+        "BUILD_CONST_KEY_MAP",
+        "BUILD_STRING",
+        "BUILD_SLICE",
+        "UNPACK_SEQUENCE",
+    }
 )
 _IGNORED_OBJ_MOD_PREFIXES = (
     "rewindpy",
@@ -270,9 +316,14 @@ class RewindMonitor:
         self._tool_id: int | None = None
         self._event_flag: int = 0
         self._ignored_file_cache: dict[str, bool] = {}
+        self._ignored_code_cache: dict[Any, bool] = {}
         self._loc_cache: dict[tuple[str, int], str] = {}
+        self._offset_loc_cache: dict[tuple[int, int], str] = {}
+        self._line_loc_cache: dict[tuple[int, int], str] = {}
+        self._code_keepalive: set[Any] = set()
         self._instr_line_cache: dict[Any, list[tuple[int, int, int]]] = {}
         self._code_mem_ops: dict[Any, dict[int, tuple[str, Any, Any]]] = {}
+        self._code_pure_local: dict[Any, tuple[frozenset[int], frozenset[int]]] = {}
         self._in_callback: set[int] = set()
 
     def _is_ignored_file(self, filename: str) -> bool:
@@ -282,6 +333,14 @@ class RewindMonitor:
 
         res = self._compute_is_ignored(filename)
         self._ignored_file_cache[filename] = res
+        return res
+
+    def _is_ignored_code(self, code: Any) -> bool:
+        cached = self._ignored_code_cache.get(code)
+        if cached is not None:
+            return cached
+        res = self._is_ignored_file(code.co_filename)
+        self._ignored_code_cache[code] = res
         return res
 
     def _compute_is_ignored(self, filename: str) -> bool:
@@ -324,6 +383,29 @@ class RewindMonitor:
         self._loc_cache[key] = loc
         return loc
 
+    def _format_offset_loc(self, code: Any, offset: int) -> str:
+        """Cache normalized source locations per (id(code), offset)."""
+        key = (id(code), offset)
+        cached = self._offset_loc_cache.get(key)
+        if cached is not None:
+            return cached
+        self._code_keepalive.add(code)
+        line_number = self._offset_to_line(code, offset)
+        loc = self._format_loc(code.co_filename, line_number)
+        self._offset_loc_cache[key] = loc
+        return loc
+
+    def _format_line_loc(self, code: Any, line_number: int) -> str:
+        """Cache normalized source locations per (id(code), line_number)."""
+        key = (id(code), line_number)
+        cached = self._line_loc_cache.get(key)
+        if cached is not None:
+            return cached
+        self._code_keepalive.add(code)
+        loc = self._format_loc(code.co_filename, line_number)
+        self._line_loc_cache[key] = loc
+        return loc
+
     def _offset_to_line(self, code: Any, offset: int) -> int:
         ranges = self._instr_line_cache.get(code)
         if ranges is None:
@@ -349,6 +431,7 @@ class RewindMonitor:
         block_stacks: dict[int, list[Any]] = {}
         stack: list[Any] = []
         reachable = True
+        kw_names_pending = False
 
         def _pop_n(stk: list[Any], count: int) -> None:
             for _ in range(count):
@@ -380,9 +463,11 @@ class RewindMonitor:
                     reachable = True
                 elif len(stack) == len(saved):
                     stack = [a if a == b else _UNKNOWN_EXPR for a, b in zip(stack, saved)]
+                kw_names_pending = False
             elif not reachable:
                 stack = []
                 reachable = True
+                kw_names_pending = False
 
             opname = instr.opname
             arg = instr.arg
@@ -397,12 +482,62 @@ class RewindMonitor:
                     sys.version_info >= (3, 12) and ((arg or 0) & 1) != 0
                 )
                 if is_method:
-                    if argval in _CONTAINER_WRITE_METHODS:
+                    if argval in _KEYED_CONTAINER_METHODS:
+                        fallback_op = (
+                            "container_read" if argval in _KEYED_READ_METHODS else "container_write"
+                        )
+                        mem_ops[offset] = (fallback_op, base_expr, "*")
+                    elif argval in _CONTAINER_WRITE_METHODS:
                         mem_ops[offset] = ("container_write", base_expr, "*")
                     elif argval in _CONTAINER_READ_METHODS:
                         mem_ops[offset] = ("container_read", base_expr, "*")
                 else:
                     mem_ops[offset] = ("attr_read", base_expr, argval)
+            elif opname in (
+                "CALL",
+                "CALL_METHOD",
+                "CALL_KW",
+                "CALL_FUNCTION",
+                "CALL_FUNCTION_KW",
+                "CALL_FUNCTION_EX",
+            ):
+                pops = max(0, 1 - fall_eff)
+                if pops >= 2 and len(stack) >= pops:
+                    cand = stack[-pops]
+                    if (
+                        isinstance(cand, tuple)
+                        and len(cand) == 4
+                        and cand[0] == "bound_method"
+                    ):
+                        _, bm_base, mname, load_offset = cand
+                        is_read = mname in _KEYED_READ_METHODS
+                        argc = int(arg or 0)
+                        mem_ops.pop(load_offset, None)
+                        if (
+                            opname in ("CALL", "CALL_METHOD")
+                            and not kw_names_pending
+                            and argc in (1, 2)
+                            and len(stack) >= argc
+                        ):
+                            key_expr = stack[-argc]
+                            if key_expr != _UNKNOWN_EXPR:
+                                mem_ops[offset] = (
+                                    "subscr_read" if is_read else "subscr_write",
+                                    bm_base,
+                                    key_expr,
+                                )
+                            else:
+                                mem_ops[offset] = (
+                                    "container_read" if is_read else "container_write",
+                                    bm_base,
+                                    "*",
+                                )
+                        else:
+                            mem_ops[offset] = (
+                                "container_read" if is_read else "container_write",
+                                bm_base,
+                                "*",
+                            )
             elif opname in ("STORE_ATTR", "DELETE_ATTR"):
                 base_expr = stack[-1] if stack else _UNKNOWN_EXPR
                 mem_ops[offset] = ("attr_write", base_expr, argval)
@@ -470,9 +605,11 @@ class RewindMonitor:
                     sys.version_info >= (3, 12) and ((arg or 0) & 1) != 0
                 )
                 if is_method:
-                    if stack:
-                        stack.pop()
-                    stack.append(_UNKNOWN_EXPR)
+                    base_expr = stack.pop() if stack else _UNKNOWN_EXPR
+                    if argval in _KEYED_CONTAINER_METHODS:
+                        stack.append(("bound_method", base_expr, argval, offset))
+                    else:
+                        stack.append(_UNKNOWN_EXPR)
                     if fall_eff == 1:
                         stack.append(_UNKNOWN_EXPR)
                 else:
@@ -485,10 +622,69 @@ class RewindMonitor:
             else:
                 _apply_effect(stack, fall_eff, opname)
 
+            if opname == "KW_NAMES":
+                kw_names_pending = True
+            elif opname in ("CALL", "CALL_METHOD", "CALL_KW", "CALL_FUNCTION_EX"):
+                kw_names_pending = False
+
             if opname in _UNCONDITIONAL_TERM_OPS:
                 reachable = False
+                kw_names_pending = False
 
         return mem_ops
+
+    @staticmethod
+    def _analyze_code_pure_local(code: Any) -> tuple[frozenset[int], frozenset[int]]:
+        """Identify instruction offsets and lines that perform strictly pure-local operations."""
+        pure_offsets: set[int] = set()
+        line_stats: dict[int, list[bool]] = {}
+        try:
+            instrs = list(dis.get_instructions(code))
+            line_ranges = [
+                (start, end, line)
+                for start, end, line in code.co_lines()
+                if line is not None
+            ]
+        except Exception:
+            return frozenset(), frozenset()
+
+        r_idx = 0
+        n_ranges = len(line_ranges)
+        for instr in instrs:
+            offset = instr.offset
+            opname = instr.opname
+            is_pure = (opname in _PURE_LOCAL_OPNAMES) or (
+                opname == "BINARY_OP" and instr.arg != 26
+            )
+            if is_pure:
+                pure_offsets.add(offset)
+
+            while r_idx < n_ranges and line_ranges[r_idx][1] <= offset:
+                r_idx += 1
+            if r_idx < n_ranges and line_ranges[r_idx][0] <= offset < line_ranges[r_idx][1]:
+                line = line_ranges[r_idx][2]
+                flags = line_stats.get(line)
+                if flags is None:
+                    line_stats[line] = [is_pure, opname != "RESUME"]
+                else:
+                    if not is_pure:
+                        flags[0] = False
+                    if opname != "RESUME":
+                        flags[1] = True
+
+        pure_lines = frozenset(
+            line
+            for line, (all_pure, has_non_resume) in line_stats.items()
+            if all_pure and has_non_resume
+        )
+        return frozenset(pure_offsets), pure_lines
+
+    def _code_pure_local_for(self, code: Any) -> tuple[frozenset[int], frozenset[int]]:
+        cached = self._code_pure_local.get(code)
+        if cached is None:
+            cached = self._analyze_code_pure_local(code)
+            self._code_pure_local[code] = cached
+        return cached
 
     def _code_mem_ops_for(self, code: Any) -> dict[int, tuple[str, Any, Any]]:
         cached = self._code_mem_ops.get(code)
@@ -510,18 +706,30 @@ class RewindMonitor:
             return "*"
         return self.scheduler.alloc_race_obj_id(raw_key, type(raw_key).__name__)
 
+    def _race_monitoring_active(self) -> bool:
+        return bool(
+            self.scheduler.detect_races
+            or getattr(self.scheduler, "detect_check_then_act", False)
+        )
+
+    def _can_skip_race_check(self) -> bool:
+        if self.scheduler._next_tid <= 1:
+            return True
+        return self.scheduler.live_thread_count <= 1 and not getattr(
+            self.scheduler, "_has_unjoined_finished_threads", True
+        )
+
     def _handle_race_instruction(self, code: Any, offset: int, frame: Any) -> bool:
-        if not self.scheduler.detect_races:
+        if not self._race_monitoring_active():
             return False
         mem_op = self._code_mem_ops_for(code).get(offset)
         if mem_op is None:
             return False
-        if self.scheduler._next_tid <= 1:
+        if self._can_skip_race_check():
             return True
 
         op_kind, base_expr, attr_or_key_expr = mem_op
-        line_number = frame.f_lineno or self._offset_to_line(code, offset)
-        loc = self._format_loc(code.co_filename, line_number)
+        loc = self._format_offset_loc(code, offset)
 
         if op_kind in ("global_read", "global_write"):
             name = attr_or_key_expr
@@ -598,74 +806,102 @@ class RewindMonitor:
 
         return True
 
-    def _handle_step_event(
-        self,
-        *,
-        filename: str,
-        line_number: int,
-        func_name: str,
-        op: str,
-        ident: int,
+    def _report_unmanaged_and_abort(
+        self, ident: int, filename: str, line_number: int, func_name: str
     ) -> None:
         self._in_callback.add(ident)
         try:
-            if not self.scheduler.is_managed_os_thread(ident):
-                self.scheduler.report_unmanaged_thread(ident, filename, line_number, func_name)
-                raise RewindAbortError()
+            self.scheduler.report_unmanaged_thread(ident, filename, line_number, func_name)
+            raise RewindAbortError()
+        finally:
+            self._in_callback.discard(ident)
 
-            if self.scheduler.live_thread_count <= 1:
-                if self.scheduler.gc_chaos:
-                    loc = self._format_loc(filename, line_number)
+    def _maybe_yield_step(
+        self,
+        *,
+        ident: int,
+        op: str,
+        code: Any,
+        line_number: int,
+        offset: int | None = None,
+    ) -> None:
+        if self.scheduler.live_thread_count <= 1:
+            if self.scheduler.gc_chaos:
+                self._in_callback.add(ident)
+                try:
+                    loc = (
+                        self._format_offset_loc(code, offset)
+                        if offset is not None
+                        else self._format_line_loc(code, line_number)
+                    )
                     self.scheduler.maybe_run_gc_chaos(loc=loc)
-                return
+                finally:
+                    self._in_callback.discard(ident)
+            return
 
-            loc = self._format_loc(filename, line_number)
+        self._in_callback.add(ident)
+        try:
+            loc = (
+                self._format_offset_loc(code, offset)
+                if offset is not None
+                else self._format_line_loc(code, line_number)
+            )
             self.scheduler.yield_point(op=op, loc=loc, kind="STEP")
         finally:
             self._in_callback.discard(ident)
 
+    def _matches_conflict_site(self, loc: str) -> bool:
+        sites = self.scheduler.conflict_sites
+        return bool(sites) and any(site in loc for site in sites)
+
     def _on_line(self, code: Any, line_number: int) -> Any:
-        filename = code.co_filename
-        if self._is_ignored_file(filename):
+        if self._is_ignored_code(code):
+            return sys.monitoring.DISABLE
+        if self.granularity == "sync":
             return sys.monitoring.DISABLE
 
         ident = _orig.orig_get_ident()
         if ident in self._in_callback:
             return None
-
         if ident == self.scheduler.watchdog_ident:
             return sys.monitoring.DISABLE
-
         if self.scheduler._sched_lock_owner_tid == ident:
             return None
 
-        self._handle_step_event(
-            filename=filename,
-            line_number=line_number,
-            func_name=code.co_name,
-            op="line",
-            ident=ident,
-        )
+        if not self.scheduler.is_managed_os_thread(ident):
+            self._report_unmanaged_and_abort(ident, code.co_filename, line_number, code.co_name)
+
+        if not self.scheduler.gc_chaos:
+            _, pure_lines = self._code_pure_local_for(code)
+            if line_number in pure_lines:
+                if not self.scheduler.conflict_sites or not self._matches_conflict_site(
+                    self._format_line_loc(code, line_number)
+                ):
+                    return sys.monitoring.DISABLE
+
+        self._maybe_yield_step(ident=ident, op="line", code=code, line_number=line_number)
         return None
 
     def _on_instruction(self, code: Any, instruction_offset: int) -> Any:
-        filename = code.co_filename
-        if self._is_ignored_file(filename):
+        if self._is_ignored_code(code):
             return sys.monitoring.DISABLE
 
         ident = _orig.orig_get_ident()
         if ident in self._in_callback:
             return None
-
         if ident == self.scheduler.watchdog_ident:
             return sys.monitoring.DISABLE
-
         if self.scheduler._sched_lock_owner_tid == ident:
             return None
 
+        race_active = self._race_monitoring_active()
         if self.preempt_on != "instruction" or self.granularity == "sync":
-            if not self.scheduler.detect_races:
+            if not race_active:
                 return sys.monitoring.DISABLE
+            if instruction_offset not in self._code_mem_ops_for(code):
+                return sys.monitoring.DISABLE
+            if self._can_skip_race_check():
+                return None
             self._in_callback.add(ident)
             try:
                 try:
@@ -677,8 +913,27 @@ class RewindMonitor:
                 self._in_callback.discard(ident)
             return None if has_mem_op else sys.monitoring.DISABLE
 
-        line_number = self._offset_to_line(code, instruction_offset)
-        if self.scheduler.detect_races:
+        if not self.scheduler.is_managed_os_thread(ident):
+            self._report_unmanaged_and_abort(
+                ident,
+                code.co_filename,
+                self._offset_to_line(code, instruction_offset),
+                code.co_name,
+            )
+
+        if not self.scheduler.gc_chaos:
+            pure_offsets, _ = self._code_pure_local_for(code)
+            if instruction_offset in pure_offsets:
+                if not self.scheduler.conflict_sites or not self._matches_conflict_site(
+                    self._format_offset_loc(code, instruction_offset)
+                ):
+                    return sys.monitoring.DISABLE
+
+        if (
+            race_active
+            and not self._can_skip_race_check()
+            and instruction_offset in self._code_mem_ops_for(code)
+        ):
             self._in_callback.add(ident)
             try:
                 try:
@@ -689,20 +944,20 @@ class RewindMonitor:
                     self._handle_race_instruction(code, instruction_offset, frame)
             finally:
                 self._in_callback.discard(ident)
-        self._handle_step_event(
-            filename=filename,
-            line_number=line_number,
-            func_name=code.co_name,
-            op="instr",
+
+        self._maybe_yield_step(
             ident=ident,
+            op="instr",
+            code=code,
+            line_number=0,
+            offset=instruction_offset,
         )
         return None
 
     def _trace_dispatch(self, frame: Any, event: str, arg: Any) -> Any:
         if not self._use_settrace or event != "call":
             return None
-        filename = frame.f_code.co_filename
-        if self._is_ignored_file(filename):
+        if self._is_ignored_code(frame.f_code):
             return None
         ident = _orig.orig_get_ident()
         if ident == self.scheduler.watchdog_ident:
@@ -715,8 +970,7 @@ class RewindMonitor:
         if event not in ("line", "opcode"):
             return self._trace_local
         code = frame.f_code
-        filename = code.co_filename
-        if self._is_ignored_file(filename):
+        if self._is_ignored_code(code):
             return None
         ident = _orig.orig_get_ident()
         if ident in self._in_callback:
@@ -725,25 +979,23 @@ class RewindMonitor:
             return None
         if self.scheduler._sched_lock_owner_tid == ident:
             return self._trace_local
+        race_active = self._race_monitoring_active()
         if event == "opcode":
-            if self.scheduler.detect_races:
+            if race_active and not self._can_skip_race_check():
                 self._in_callback.add(ident)
                 try:
                     self._handle_race_instruction(code, frame.f_lasti, frame)
                 finally:
                     self._in_callback.discard(ident)
             return self._trace_local
-        if self.scheduler.detect_races:
+        if race_active:
             frame.f_trace_opcodes = True
         if self.granularity == "sync":
             return self._trace_local
-        self._handle_step_event(
-            filename=filename,
-            line_number=frame.f_lineno,
-            func_name=code.co_name,
-            op="line",
-            ident=ident,
-        )
+        line_number = frame.f_lineno
+        if not self.scheduler.is_managed_os_thread(ident):
+            self._report_unmanaged_and_abort(ident, code.co_filename, line_number, code.co_name)
+        self._maybe_yield_step(ident=ident, op="line", code=code, line_number=line_number)
         return self._trace_local
 
     def _start_monitoring(self) -> None:
@@ -766,7 +1018,7 @@ class RewindMonitor:
         elif self.preempt_on == "instruction":
             self._event_flag = m.events.INSTRUCTION
             m.register_callback(chosen_id, m.events.INSTRUCTION, self._on_instruction)
-        elif self.scheduler.detect_races:
+        elif self._race_monitoring_active():
             self._event_flag = m.events.LINE | m.events.INSTRUCTION
             m.register_callback(chosen_id, m.events.LINE, self._on_line)
             m.register_callback(chosen_id, m.events.INSTRUCTION, self._on_instruction)
@@ -783,7 +1035,7 @@ class RewindMonitor:
         sys.settrace(self._trace_dispatch)
 
     def start(self) -> None:
-        if self.granularity == "sync" and not self.scheduler.detect_races:
+        if self.granularity == "sync" and not self._race_monitoring_active():
             return
         if not self._force_settrace and hasattr(sys, "monitoring"):
             self._start_monitoring()

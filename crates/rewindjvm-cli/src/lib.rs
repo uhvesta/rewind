@@ -101,33 +101,11 @@ impl CliBackend for JvmBackend {
         let work_dir = std::env::current_dir()?;
 
         // Recover java, agent_jar, classpath, jvm_args, junit_mode from recorded command unless overridden.
-        let mut rec_agent: Option<PathBuf> = None;
-        let mut rec_cp: Option<String> = None;
-        let mut rec_junit = false;
-        let mut rec_jvm_args: Vec<String> = Vec::new();
-
-        let mut iter = record.command.iter().skip(1).peekable();
-        while let Some(arg) = iter.next() {
-            if let Some(jar_str) = arg.strip_prefix("-javaagent:") {
-                rec_agent = Some(PathBuf::from(jar_str));
-            } else if arg == "-cp" || arg == "-classpath" {
-                if let Some(cp_val) = iter.next() {
-                    rec_cp = Some(cp_val.clone());
-                }
-            } else if arg == "-Drewind.junit=true" {
-                rec_junit = true;
-            } else if arg.starts_with("-Drewind.granularity=")
-                || arg.starts_with("-Duser.timezone=")
-                || arg.starts_with("-Duser.language=")
-                || arg.starts_with("-Duser.country=")
-            {
-                // Forwarded from RunRequest on each execution.
-            } else if arg == "dev.rewind.agent.RewindRunner" {
-                break;
-            } else {
-                rec_jvm_args.push(arg.clone());
-            }
-        }
+        let recorded = parse_recorded_command(&record.command);
+        let rec_agent = recorded.agent;
+        let rec_cp = recorded.classpath;
+        let rec_junit = recorded.junit;
+        let rec_jvm_args = recorded.jvm_args;
 
         let java_exe = record
             .command
@@ -180,5 +158,100 @@ impl CliBackend for JvmBackend {
         };
 
         Ok((Box::new(adapter), target_kind, "line".to_string()))
+    }
+}
+
+struct RecordedJvmArgs {
+    agent: Option<PathBuf>,
+    classpath: Option<String>,
+    junit: bool,
+    jvm_args: Vec<String>,
+}
+
+fn parse_recorded_command(command: &[String]) -> RecordedJvmArgs {
+    let mut rec_agent: Option<PathBuf> = None;
+    let mut rec_cp: Option<String> = None;
+    let mut rec_junit = false;
+    let mut rec_jvm_args: Vec<String> = Vec::new();
+
+    let mut iter = command.iter().skip(1).peekable();
+    while let Some(arg) = iter.next() {
+        if let Some(jar_str) = arg.strip_prefix("-javaagent:") {
+            rec_agent = Some(PathBuf::from(jar_str));
+        } else if arg == "-cp" || arg == "-classpath" {
+            if let Some(cp_val) = iter.next() {
+                rec_cp = Some(cp_val.clone());
+            }
+        } else if arg == "-Drewind.junit=true" {
+            rec_junit = true;
+        } else if arg.starts_with("-Drewind.granularity=")
+            || arg.starts_with("-Duser.timezone=")
+            || arg.starts_with("-Duser.language=")
+            || arg.starts_with("-Duser.country=")
+            || arg == "-XX:TieredStopAtLevel=1"
+            || arg == "-XX:+UseSerialGC"
+            || arg == "-XX:-UsePerfData"
+        {
+            // Forwarded from RunRequest or injected as defaults by JvmWorker::build_command.
+        } else if arg == "dev.rewind.agent.RewindRunner" {
+            break;
+        } else {
+            rec_jvm_args.push(arg.clone());
+        }
+    }
+
+    RecordedJvmArgs {
+        agent: rec_agent,
+        classpath: rec_cp,
+        junit: rec_junit,
+        jvm_args: rec_jvm_args,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_recorded_command_skips_default_flags_and_preserves_overrides() {
+        let cmd = vec![
+            "/usr/bin/java".to_string(),
+            "-javaagent:/opt/rewind-agent-all.jar".to_string(),
+            "-Drewind.junit=true".to_string(),
+            "-Drewind.granularity=full".to_string(),
+            "-XX:TieredStopAtLevel=1".to_string(),
+            "-XX:+UseSerialGC".to_string(),
+            "-XX:-UsePerfData".to_string(),
+            "-Duser.timezone=UTC".to_string(),
+            "-Duser.language=".to_string(),
+            "-Duser.country=".to_string(),
+            "-Xmx512m".to_string(),
+            "-cp".to_string(),
+            "/tmp/classes".to_string(),
+            "dev.rewind.agent.RewindRunner".to_string(),
+            "--server".to_string(),
+        ];
+        let parsed = parse_recorded_command(&cmd);
+        assert_eq!(parsed.agent, Some(PathBuf::from("/opt/rewind-agent-all.jar")));
+        assert_eq!(parsed.classpath.as_deref(), Some("/tmp/classes"));
+        assert!(parsed.junit);
+        assert_eq!(parsed.jvm_args, vec!["-Xmx512m"]);
+
+        let override_cmd = vec![
+            "/usr/bin/java".to_string(),
+            "-javaagent:/opt/rewind-agent-all.jar".to_string(),
+            "-Drewind.granularity=sync".to_string(),
+            "-XX:-UsePerfData".to_string(),
+            "-XX:+UseG1GC".to_string(),
+            "-XX:TieredStopAtLevel=4".to_string(),
+            "-cp".to_string(),
+            "/tmp/classes".to_string(),
+            "dev.rewind.agent.RewindRunner".to_string(),
+        ];
+        let parsed_override = parse_recorded_command(&override_cmd);
+        assert_eq!(
+            parsed_override.jvm_args,
+            vec!["-XX:+UseG1GC", "-XX:TieredStopAtLevel=4"]
+        );
     }
 }

@@ -180,6 +180,7 @@ pub fn execute_bisect_order_with_backend(
             json: false,
             junit_xml: None,
             no_analyze: true,
+            no_cache: false,
             detect_external_io: args.detect_external_io,
             fail_on_external_io: args.fail_on_external_io,
             fault_inject: fault_inject.clone(),
@@ -227,6 +228,10 @@ pub fn execute_bisect_order_with_backend(
             perturbations: ctx.perturbations,
             pct_horizon: None,
             conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: false,
         };
 
         let rec = execute_single_run(&store, ctx.adapter.as_ref(), &req)?;
@@ -570,6 +575,10 @@ mod tests {
                     deadlock: None,
                     divergence: None,
                 }),
+                first_concurrent_step: None,
+                last_concurrent_step: None,
+                had_unmanaged: false,
+                had_external_io: false,
             };
             fs::write(
                 run_dir.join(".worker_result.json"),

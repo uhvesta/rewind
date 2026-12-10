@@ -161,6 +161,18 @@ pub struct CheckBuildArgs {
     #[arg(long)]
     pub stop_on_conflict: bool,
 
+    /// Use deterministic pairwise covering task-order generation.
+    #[arg(long)]
+    pub pairwise: bool,
+
+    /// Execute seeds concurrently in isolated copy-on-write workspace clones when `--jobs > 1`.
+    #[arg(long)]
+    pub parallel_clones: bool,
+
+    /// Parallel worker job count when `--parallel-clones` is enabled.
+    #[arg(long, value_name = "N")]
+    pub jobs: Option<usize>,
+
     /// Emit machine-readable JSON including `"next"` pointers.
     #[arg(long)]
     pub json: bool,
@@ -1133,6 +1145,9 @@ pub fn handle_check_build(args: &CheckBuildArgs) -> Result<i32> {
         gradle_args: args.gradle_args.clone(),
         output_files: args.output_files.clone(),
         stop_on_conflict: Some(args.stop_on_conflict),
+        pairwise: args.pairwise,
+        parallel_clones: args.parallel_clones,
+        jobs: args.jobs,
     })?;
 
     let dir_arg = if args.dir == Path::new(".") {
@@ -1407,5 +1422,89 @@ mod tests {
             ),
             RuntimeKind::Jvm
         );
+    }
+
+    #[test]
+    fn check_build_args_parses_pairwise_parallel_clones_and_jobs() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: CheckBuildArgs,
+        }
+
+        let parsed = Wrap::try_parse_from([
+            "check-build",
+            "--pairwise",
+            "--parallel-clones",
+            "--jobs",
+            "4",
+            "--",
+            ":a:taskA",
+            ":b:taskB",
+        ])
+        .unwrap();
+        assert!(parsed.args.pairwise);
+        assert!(parsed.args.parallel_clones);
+        assert_eq!(parsed.args.jobs, Some(4));
+        assert_eq!(
+            parsed.args.tasks,
+            vec![":a:taskA".to_string(), ":b:taskB".to_string()]
+        );
+
+        let defaults = Wrap::try_parse_from(["check-build"]).unwrap();
+        assert!(!defaults.args.pairwise);
+        assert!(!defaults.args.parallel_clones);
+        assert_eq!(defaults.args.jobs, None);
+    }
+
+    #[test]
+    fn unified_check_args_parses_wave4_flags_and_strategies() {
+        use clap::Parser;
+        use rewind_cli_common::cli::CliStrategy;
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: UnifiedCheckArgs,
+        }
+
+        let parsed = Wrap::try_parse_from([
+            "check",
+            "--collection-shuffle",
+            "--check-static-mutation",
+            "--detect-port-leaks",
+            "--detect-check-then-act",
+            "--detect-fragile-asserts",
+            "--shuffle-classpath",
+            "--no-cache",
+            "--strategy",
+            "exhaustive",
+            "--all-deterministic",
+            "--",
+            "tests/test_ex.py::test_a",
+        ])
+        .unwrap();
+
+        assert!(parsed.args.check.perturbations.collection_shuffle);
+        assert!(parsed.args.check.perturbations.check_static_mutation);
+        assert!(parsed.args.check.perturbations.detect_port_leaks);
+        assert!(parsed.args.check.perturbations.detect_check_then_act);
+        assert!(parsed.args.check.perturbations.detect_fragile_asserts);
+        assert!(parsed.args.check.perturbations.shuffle_classpath);
+        assert!(parsed.args.check.no_cache);
+        assert_eq!(parsed.args.check.strategy, CliStrategy::Exhaustive);
+        assert!(parsed.args.check.all_deterministic);
+
+        let guided = Wrap::try_parse_from([
+            "check",
+            "--strategy",
+            "guided",
+            "--",
+            "tests/test_ex.py::test_a",
+        ])
+        .unwrap();
+        assert_eq!(guided.args.check.strategy, CliStrategy::Guided);
     }
 }

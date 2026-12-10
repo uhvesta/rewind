@@ -1,6 +1,8 @@
 package dev.rewind.diagnose
 
+import org.gradle.api.Project
 import org.gradle.api.Task
+import org.gradle.api.artifacts.Configuration
 import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.testing.Test
 import java.io.File
@@ -82,6 +84,98 @@ internal object RewindCacheExplainAnalyzer {
         val absolutePathLeaks: List<AbsolutePathLeak>
     )
 
+    data class ChangedDependency(
+        val coordinate: String,
+        val changeKind: String,
+        val previousSha256: String?,
+        val currentSha256: String?
+    )
+
+    data class FingerprintsDocument(
+        val tasks: Map<String, TaskFingerprintRecord>,
+        val dependencyHashes: Map<String, String>
+    )
+
+    /**
+     * Collects resolved dependency artifact SHA-256 hashes from already-resolved
+     * configurations in [project] (never forcing resolution of unresolved configurations).
+     */
+    fun collectResolvedDependencyHashes(project: Project): Map<String, String> {
+        val hashes = TreeMap<String, String>()
+        val fileHashCache = HashMap<File, String>()
+        for (cfg in project.configurations) {
+            val state = runCatching { cfg.state }.getOrNull() ?: continue
+            if (state != Configuration.State.RESOLVED) continue
+            val artifacts = runCatching {
+                cfg.resolvedConfiguration.lenientConfiguration.artifacts
+            }.getOrNull() ?: continue
+            for (artifact in artifacts) {
+                val file = runCatching { artifact.file }.getOrNull() ?: continue
+                if (!file.isFile) continue
+                val id = runCatching { artifact.moduleVersion.id }.getOrNull() ?: continue
+                val group = id.group.orEmpty()
+                val name = id.name
+                val version = id.version.orEmpty()
+                if (name.isBlank()) continue
+                val baseCoord = if (group.isNotEmpty()) "$group:$name:$version" else "$name:$version"
+                val classifier = runCatching { artifact.classifier }.getOrNull()?.takeIf { it.isNotBlank() }
+                val coord = if (classifier != null) "$baseCoord:$classifier" else baseCoord
+                if (hashes.containsKey(coord)) continue
+                val sha = fileHashCache.getOrPut(file) { "sha256:${sha256Hex(file)}" }
+                hashes[coord] = sha
+            }
+        }
+        return hashes
+    }
+
+    fun mergeDependencyHashes(
+        previous: Map<String, String>,
+        current: Map<String, String>
+    ): Map<String, String> {
+        val merged = TreeMap<String, String>(previous)
+        merged.putAll(current)
+        return merged
+    }
+
+    fun diffDependencyHashes(
+        previous: Map<String, String>,
+        current: Map<String, String>
+    ): List<ChangedDependency> {
+        val allCoords = (previous.keys + current.keys).toSortedSet()
+        val changes = ArrayList<ChangedDependency>()
+        for (coord in allCoords) {
+            val prev = previous[coord]
+            val curr = current[coord]
+            when {
+                prev == null && curr != null -> changes.add(
+                    ChangedDependency(
+                        coordinate = coord,
+                        changeKind = "added",
+                        previousSha256 = null,
+                        currentSha256 = curr
+                    )
+                )
+                prev != null && curr == null -> changes.add(
+                    ChangedDependency(
+                        coordinate = coord,
+                        changeKind = "removed",
+                        previousSha256 = prev,
+                        currentSha256 = null
+                    )
+                )
+                prev != null && curr != null && prev != curr -> changes.add(
+                    ChangedDependency(
+                        coordinate = coord,
+                        changeKind = "changed",
+                        previousSha256 = prev,
+                        currentSha256 = curr
+                    )
+                )
+            }
+        }
+        return changes
+    }
+
     /**
      * Captures the sorted input files, safely stringified input properties, and any
      * absolute-path leaks for [task].
@@ -115,8 +209,20 @@ internal object RewindCacheExplainAnalyzer {
         inputProperties: Map<String, String>,
         projectDir: File,
         rootDir: File
+    ): List<AbsolutePathLeak> = detectAbsolutePathLeaksForValues(
+        isTestTask = task is Test,
+        properties = inputProperties,
+        projectDir = projectDir,
+        rootDir = rootDir
+    )
+
+    fun detectAbsolutePathLeaksForValues(
+        isTestTask: Boolean,
+        properties: Map<String, String>,
+        projectDir: File,
+        rootDir: File
     ): List<AbsolutePathLeak> {
-        if (inputProperties.isEmpty()) return emptyList()
+        if (properties.isEmpty()) return emptyList()
 
         val projectDirCandidates = collectPathCandidates(projectDir, rootDir)
         val userHome = System.getProperty("user.home")?.takeIf { it.isNotBlank() }
@@ -132,10 +238,9 @@ internal object RewindCacheExplainAnalyzer {
             emptyList()
         }
 
-        val isTestTask = task is Test
         val leaks = ArrayList<AbsolutePathLeak>()
 
-        for ((key, rawValue) in inputProperties) {
+        for ((key, rawValue) in properties) {
             val sanitized = sanitizeForLeakCheck(rawValue, isTestTask)
             if (sanitized.isBlank()) continue
 
@@ -227,7 +332,7 @@ internal object RewindCacheExplainAnalyzer {
         return normalizeIdentityHashes(rawText)
     }
 
-    private fun unwrapProvider(value: Any?, depth: Int): Any? {
+    internal fun unwrapProvider(value: Any?, depth: Int = 0): Any? {
         var current = value
         var remaining = MAX_PROVIDER_UNWRAP_DEPTH - depth
         while (remaining > 0) {
@@ -525,13 +630,17 @@ internal object RewindCacheExplainAnalyzer {
     fun formatFingerprintsJson(
         gradleVersion: String?,
         javaVersion: String?,
-        records: List<TaskFingerprintRecord>
+        records: List<TaskFingerprintRecord>,
+        dependencyHashes: Map<String, String> = emptyMap()
     ): String {
         val sb = StringBuilder(1024)
         sb.append("{\n")
         sb.append("  \"schemaVersion\": ").append(RewindDiagnoseService.jsonStringOrNull(FINGERPRINTS_SCHEMA_VERSION)).append(",\n")
         sb.append("  \"gradleVersion\": ").append(RewindDiagnoseService.jsonStringOrNull(gradleVersion)).append(",\n")
         sb.append("  \"javaVersion\": ").append(RewindDiagnoseService.jsonStringOrNull(javaVersion)).append(",\n")
+        sb.append("  \"dependencyHashes\": ")
+        appendStringMap(sb, dependencyHashes.toSortedMap(), indent = "  ")
+        sb.append(",\n")
         sb.append("  \"tasks\": ")
         if (records.isEmpty()) {
             sb.append("[]")
@@ -567,7 +676,8 @@ internal object RewindCacheExplainAnalyzer {
         gradleVersion: String?,
         javaVersion: String?,
         currentRecords: List<TaskFingerprintRecord>,
-        cacheMisses: List<CacheMissExplanation>
+        cacheMisses: List<CacheMissExplanation>,
+        changedDependencies: List<ChangedDependency> = emptyList()
     ): String {
         val relevant = currentRecords.filter {
             it.hasActions && it.taskPath.substringAfterLast(':') != "rewindExplainCache"
@@ -580,6 +690,7 @@ internal object RewindCacheExplainAnalyzer {
         val changedInputFilesCount = cacheMisses.sumOf { it.changedInputFiles.size }
         val changedInputPropertiesCount = cacheMisses.sumOf { it.changedInputProperties.size }
         val absolutePathLeaksCount = cacheMisses.sumOf { it.absolutePathLeaks.size }
+        val changedDependenciesCount = changedDependencies.size
         val status = if (cacheMisses.isEmpty()) "clean" else "cache_misses_explained"
 
         val sb = StringBuilder(1024)
@@ -596,8 +707,12 @@ internal object RewindCacheExplainAnalyzer {
         sb.append("    \"explainedMissCount\": ").append(explainedMissCount).append(",\n")
         sb.append("    \"changedInputFilesCount\": ").append(changedInputFilesCount).append(",\n")
         sb.append("    \"changedInputPropertiesCount\": ").append(changedInputPropertiesCount).append(",\n")
-        sb.append("    \"absolutePathLeaksCount\": ").append(absolutePathLeaksCount).append("\n")
+        sb.append("    \"absolutePathLeaksCount\": ").append(absolutePathLeaksCount).append(",\n")
+        sb.append("    \"changedDependenciesCount\": ").append(changedDependenciesCount).append("\n")
         sb.append("  },\n")
+        sb.append("  \"changedDependencies\": ")
+        appendChangedDependenciesArray(sb, changedDependencies, indent = "  ")
+        sb.append(",\n")
         sb.append("  \"cacheMisses\": ")
         if (cacheMisses.isEmpty()) {
             sb.append("[]")
@@ -629,10 +744,19 @@ internal object RewindCacheExplainAnalyzer {
         return sb.toString()
     }
 
+    fun parseFingerprintsJson(text: String): Map<String, TaskFingerprintRecord> =
+        parseFingerprintsDocument(text).tasks
+
     @Suppress("UNCHECKED_CAST")
-    fun parseFingerprintsJson(text: String): Map<String, TaskFingerprintRecord> {
+    fun parseFingerprintsDocument(text: String): FingerprintsDocument {
         val root = parseJsonObject(text)
-        val rawTasks = root["tasks"] as? List<Any?> ?: return emptyMap()
+        val rawDepHashes = (root["dependencyHashes"] as? Map<String, Any?>).orEmpty()
+        val dependencyHashes = TreeMap<String, String>()
+        for ((k, v) in rawDepHashes) {
+            val hash = v as? String ?: continue
+            dependencyHashes[k] = hash
+        }
+        val rawTasks = root["tasks"] as? List<Any?> ?: return FingerprintsDocument(emptyMap(), dependencyHashes)
         val result = LinkedHashMap<String, TaskFingerprintRecord>()
         for (item in rawTasks) {
             val obj = item as? Map<String, Any?> ?: continue
@@ -670,7 +794,27 @@ internal object RewindCacheExplainAnalyzer {
                 absolutePathLeaks = leaks
             )
         }
-        return result
+        return FingerprintsDocument(tasks = result, dependencyHashes = dependencyHashes)
+    }
+
+    private fun appendChangedDependenciesArray(sb: StringBuilder, items: List<ChangedDependency>, indent: String) {
+        if (items.isEmpty()) {
+            sb.append("[]")
+            return
+        }
+        val inner = "$indent  "
+        sb.append("[\n")
+        items.forEachIndexed { idx, item ->
+            sb.append(inner).append("{\n")
+            sb.append(inner).append("  \"coordinate\": ").append(RewindDiagnoseService.jsonStringOrNull(item.coordinate)).append(",\n")
+            sb.append(inner).append("  \"changeKind\": ").append(RewindDiagnoseService.jsonStringOrNull(item.changeKind)).append(",\n")
+            sb.append(inner).append("  \"previousSha256\": ").append(RewindDiagnoseService.jsonStringOrNull(item.previousSha256)).append(",\n")
+            sb.append(inner).append("  \"currentSha256\": ").append(RewindDiagnoseService.jsonStringOrNull(item.currentSha256)).append("\n")
+            sb.append(inner).append("}")
+            if (idx + 1 < items.size) sb.append(",")
+            sb.append("\n")
+        }
+        sb.append(indent).append("]")
     }
 
     private fun appendInputFilesArray(sb: StringBuilder, files: List<InputFileFingerprint>, indent: String) {

@@ -15,6 +15,7 @@ import concurrent.futures
 import concurrent.futures._base
 import concurrent.futures.thread
 import contextvars
+import datetime
 import gc
 import heapq
 import inspect
@@ -35,7 +36,7 @@ import time
 import types
 import uuid
 import weakref
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from . import _orig
 from .protocol import normalize_loc
@@ -44,6 +45,11 @@ from .scheduler import ManagedThread, get_active_scheduler
 _PATCHED = False
 _IN_CREATE_CONNECTION: set[int] = set()
 _IN_HERMETIC_FS_HOOK: set[int] = set()
+_IN_MANIFEST_HOOK: set[int] = set()
+_IN_ENV_HOOK: set[int] = set()
+_IN_ENTROPY_HOOK: set[int] = set()
+_IN_COLLECTION_HOOK: set[int] = set()
+_SENTINEL = object()
 _FS_INTERNAL_SKIP_PREFIXES = (
     "importlib",
     "_frozen_importlib",
@@ -85,10 +91,42 @@ _HERMETIC_WRAPPER_MODULES = (
     "ntpath",
     "genericpath",
 )
+_MANIFEST_INTERNAL_SKIP_PREFIXES = (
+    "rewindpy",
+    "_pytest",
+    "pytest",
+    "pluggy",
+    "importlib",
+    "_frozen_importlib",
+    "pkgutil",
+    "zipimport",
+    "linecache",
+    "traceback",
+    "warnings",
+    "logging",
+    "encodings",
+    "zoneinfo",
+    "locale",
+    "site",
+    "sysconfig",
+    "tempfile",
+    "queue",
+    "threading",
+    "concurrent",
+    "asyncio.base_events",
+)
 _STDLIB_DIRS = tuple(
     os.path.abspath(p)
     for p in (sysconfig.get_path("stdlib"), sysconfig.get_path("platstdlib"))
     if p
+)
+_STDLIB_CHECK_DIRS = tuple(
+    dict.fromkeys(
+        p
+        for raw in (sysconfig.get_path("stdlib"), sysconfig.get_path("platstdlib"))
+        if raw
+        for p in (os.path.abspath(raw), os.path.realpath(raw))
+    )
 )
 _IGNORED_TLS_MOD_PREFIXES = (
     "rewindpy",
@@ -930,8 +968,533 @@ class RewindSimpleQueue:
 
 
 # ----------------------------------------------------------------------
-# Virtual Time Functions
+# Virtual Time Functions, Tracked Timing Subclasses & Datetime
 # ----------------------------------------------------------------------
+
+
+def _make_delegating_meta(orig_type: type[Any]) -> type[type]:
+    """Create a metaclass delegating isinstance/issubclass checks to orig_type."""
+
+    class _DelegatingMeta(type):
+        def __instancecheck__(cls, instance: Any) -> bool:
+            return isinstance(instance, orig_type)
+
+        def __subclasscheck__(cls, subclass: type[Any]) -> bool:
+            return issubclass(subclass, orig_type)
+
+    _DelegatingMeta.__name__ = f"_Rewind{orig_type.__name__.capitalize()}Meta"
+    return _DelegatingMeta
+
+
+def _maybe_record_fragile_assert(
+    elapsed: float | int,
+    threshold: Any,
+    *,
+    start_depth: int = 3,
+) -> None:
+    if not isinstance(threshold, (int, float)) or isinstance(threshold, bool):
+        return
+    if threshold <= 0 or not math.isfinite(threshold) or not math.isfinite(elapsed):
+        return
+    ratio = abs(elapsed - threshold) / abs(threshold)
+    if ratio >= 0.10:
+        return
+    sched = get_active_scheduler()
+    if sched is None or not getattr(sched, "detect_fragile_asserts", False) or sched._should_bypass_sync():
+        return
+    rec = getattr(sched, "record_fragile_assert", None)
+    if rec is None:
+        return
+    ident = _orig.orig_get_ident()
+    if ident in _IN_MANIFEST_HOOK:
+        return
+    skip, loc = _inspect_user_caller(sched, start_depth=start_depth)
+    if not skip:
+        rec(elapsed, threshold, ratio * 100.0, loc=loc)
+
+
+def _maybe_record_mtime_drift(
+    mtime_val: float,
+    virtual_val: float,
+    *,
+    start_depth: int = 3,
+) -> None:
+    sched = get_active_scheduler()
+    if sched is None or not getattr(sched, "_clock_jumped", False) or sched._should_bypass_sync():
+        return
+    rec = getattr(sched, "record_mtime_drift", None)
+    if rec is None:
+        return
+    ident = _orig.orig_get_ident()
+    if ident in _IN_MANIFEST_HOOK:
+        return
+    skip, loc = _inspect_user_caller(sched, start_depth=start_depth)
+    if not skip:
+        rec(mtime_val, virtual_val, loc=loc)
+
+
+class _TrackedDurationFloat(float):
+    """Float duration produced by subtracting tracked clock values."""
+
+    def __lt__(self, other: Any) -> Any:
+        _maybe_record_fragile_assert(float(self), other, start_depth=3)
+        return super().__lt__(other)
+
+    def __le__(self, other: Any) -> Any:
+        _maybe_record_fragile_assert(float(self), other, start_depth=3)
+        return super().__le__(other)
+
+    def __gt__(self, other: Any) -> Any:
+        _maybe_record_fragile_assert(float(self), other, start_depth=3)
+        return super().__gt__(other)
+
+    def __ge__(self, other: Any) -> Any:
+        _maybe_record_fragile_assert(float(self), other, start_depth=3)
+        return super().__ge__(other)
+
+    def __mul__(self, other: Any) -> Any:
+        res = super().__mul__(other)
+        if (
+            res is not NotImplemented
+            and isinstance(other, (int, float))
+            and not isinstance(other, bool)
+            and other > 0
+        ):
+            return _TrackedDurationFloat(res)
+        return res
+
+    def __rmul__(self, other: Any) -> Any:
+        res = super().__rmul__(other)
+        if (
+            res is not NotImplemented
+            and isinstance(other, (int, float))
+            and not isinstance(other, bool)
+            and other > 0
+        ):
+            return _TrackedDurationFloat(res)
+        return res
+
+    def __truediv__(self, other: Any) -> Any:
+        res = super().__truediv__(other)
+        if (
+            res is not NotImplemented
+            and isinstance(other, (int, float))
+            and not isinstance(other, bool)
+            and other > 0
+        ):
+            return _TrackedDurationFloat(res)
+        return res
+
+
+class _TrackedDurationInt(int):
+    """Int nanosecond duration produced by subtracting tracked *_ns clock values."""
+
+    def __lt__(self, other: Any) -> Any:
+        _maybe_record_fragile_assert(int(self), other, start_depth=3)
+        return super().__lt__(other)
+
+    def __le__(self, other: Any) -> Any:
+        _maybe_record_fragile_assert(int(self), other, start_depth=3)
+        return super().__le__(other)
+
+    def __gt__(self, other: Any) -> Any:
+        _maybe_record_fragile_assert(int(self), other, start_depth=3)
+        return super().__gt__(other)
+
+    def __ge__(self, other: Any) -> Any:
+        _maybe_record_fragile_assert(int(self), other, start_depth=3)
+        return super().__ge__(other)
+
+    def __mul__(self, other: Any) -> Any:
+        res = super().__mul__(other)
+        if res is not NotImplemented and isinstance(other, int) and not isinstance(other, bool) and other > 0:
+            return _TrackedDurationInt(res)
+        if res is not NotImplemented and isinstance(other, float) and other > 0:
+            return _TrackedDurationFloat(res)
+        return res
+
+    def __rmul__(self, other: Any) -> Any:
+        res = super().__rmul__(other)
+        if res is not NotImplemented and isinstance(other, int) and not isinstance(other, bool) and other > 0:
+            return _TrackedDurationInt(res)
+        if res is not NotImplemented and isinstance(other, float) and other > 0:
+            return _TrackedDurationFloat(res)
+        return res
+
+    def __truediv__(self, other: Any) -> Any:
+        res = super().__truediv__(other)
+        if (
+            res is not NotImplemented
+            and isinstance(other, (int, float))
+            and not isinstance(other, bool)
+            and other > 0
+        ):
+            return _TrackedDurationFloat(res)
+        return res
+
+
+class _TrackedClockFloat(float):
+    """Float clock reading tracking duration subtractions and mtime comparisons."""
+
+    __hash__ = float.__hash__
+
+    def __sub__(self, other: Any) -> Any:
+        if isinstance(other, _TrackedNativeMtimeFloat):
+            _maybe_record_mtime_drift(float(other), float(self), start_depth=3)
+            return super().__sub__(other)
+        res = super().__sub__(other)
+        if res is NotImplemented:
+            return NotImplemented
+        if isinstance(other, (int, float)) and not isinstance(other, bool):
+            return _TrackedDurationFloat(res)
+        return res
+
+    def __rsub__(self, other: Any) -> Any:
+        if isinstance(other, _TrackedNativeMtimeFloat):
+            _maybe_record_mtime_drift(float(other), float(self), start_depth=3)
+            return super().__rsub__(other)
+        res = super().__rsub__(other)
+        if res is NotImplemented:
+            return NotImplemented
+        if isinstance(other, (int, float)) and not isinstance(other, bool):
+            return _TrackedDurationFloat(res)
+        return res
+
+    def __lt__(self, other: Any) -> Any:
+        if isinstance(other, _TrackedNativeMtimeFloat):
+            _maybe_record_mtime_drift(float(other), float(self), start_depth=3)
+        return super().__lt__(other)
+
+    def __le__(self, other: Any) -> Any:
+        if isinstance(other, _TrackedNativeMtimeFloat):
+            _maybe_record_mtime_drift(float(other), float(self), start_depth=3)
+        return super().__le__(other)
+
+    def __gt__(self, other: Any) -> Any:
+        if isinstance(other, _TrackedNativeMtimeFloat):
+            _maybe_record_mtime_drift(float(other), float(self), start_depth=3)
+        return super().__gt__(other)
+
+    def __ge__(self, other: Any) -> Any:
+        if isinstance(other, _TrackedNativeMtimeFloat):
+            _maybe_record_mtime_drift(float(other), float(self), start_depth=3)
+        return super().__ge__(other)
+
+    def __eq__(self, other: Any) -> Any:
+        if isinstance(other, _TrackedNativeMtimeFloat):
+            _maybe_record_mtime_drift(float(other), float(self), start_depth=3)
+        return super().__eq__(other)
+
+    def __ne__(self, other: Any) -> Any:
+        if isinstance(other, _TrackedNativeMtimeFloat):
+            _maybe_record_mtime_drift(float(other), float(self), start_depth=3)
+        return super().__ne__(other)
+
+
+class _TrackedClockInt(int):
+    """Int nanosecond clock reading tracking duration subtractions."""
+
+    def __sub__(self, other: Any) -> Any:
+        res = super().__sub__(other)
+        if res is NotImplemented:
+            if isinstance(other, float):
+                return _TrackedDurationFloat(float(self) - other)
+            return NotImplemented
+        if isinstance(other, int) and not isinstance(other, bool):
+            return _TrackedDurationInt(res)
+        return res
+
+    def __rsub__(self, other: Any) -> Any:
+        res = super().__rsub__(other)
+        if res is NotImplemented:
+            if isinstance(other, float):
+                return _TrackedDurationFloat(other - float(self))
+            return NotImplemented
+        if isinstance(other, int) and not isinstance(other, bool):
+            return _TrackedDurationInt(res)
+        return res
+
+
+class _TrackedNativeMtimeFloat(float):
+    """Float native filesystem mtime detecting comparisons/diffs with virtual clock."""
+
+    __hash__ = float.__hash__
+
+    def __sub__(self, other: Any) -> Any:
+        if isinstance(other, _TrackedClockFloat):
+            _maybe_record_mtime_drift(float(self), float(other), start_depth=3)
+        return super().__sub__(other)
+
+    def __rsub__(self, other: Any) -> Any:
+        if isinstance(other, _TrackedClockFloat):
+            _maybe_record_mtime_drift(float(self), float(other), start_depth=3)
+        return super().__rsub__(other)
+
+    def __lt__(self, other: Any) -> Any:
+        if isinstance(other, _TrackedClockFloat):
+            _maybe_record_mtime_drift(float(self), float(other), start_depth=3)
+        return super().__lt__(other)
+
+    def __le__(self, other: Any) -> Any:
+        if isinstance(other, _TrackedClockFloat):
+            _maybe_record_mtime_drift(float(self), float(other), start_depth=3)
+        return super().__le__(other)
+
+    def __gt__(self, other: Any) -> Any:
+        if isinstance(other, _TrackedClockFloat):
+            _maybe_record_mtime_drift(float(self), float(other), start_depth=3)
+        return super().__gt__(other)
+
+    def __ge__(self, other: Any) -> Any:
+        if isinstance(other, _TrackedClockFloat):
+            _maybe_record_mtime_drift(float(self), float(other), start_depth=3)
+        return super().__ge__(other)
+
+    def __eq__(self, other: Any) -> Any:
+        if isinstance(other, _TrackedClockFloat):
+            _maybe_record_mtime_drift(float(self), float(other), start_depth=3)
+        return super().__eq__(other)
+
+    def __ne__(self, other: Any) -> Any:
+        if isinstance(other, _TrackedClockFloat):
+            _maybe_record_mtime_drift(float(self), float(other), start_depth=3)
+        return super().__ne__(other)
+
+
+class _TrackedTimedelta(_orig.orig_timedelta):  # type: ignore[misc]
+    """Timedelta subclass detecting fragile timing-margin comparisons."""
+
+    def __lt__(self, other: Any) -> Any:
+        if isinstance(other, _orig.orig_timedelta):
+            _maybe_record_fragile_assert(
+                _orig.orig_timedelta.total_seconds(self),
+                _orig.orig_timedelta.total_seconds(other),
+                start_depth=3,
+            )
+        return super().__lt__(other)
+
+    def __le__(self, other: Any) -> Any:
+        if isinstance(other, _orig.orig_timedelta):
+            _maybe_record_fragile_assert(
+                _orig.orig_timedelta.total_seconds(self),
+                _orig.orig_timedelta.total_seconds(other),
+                start_depth=3,
+            )
+        return super().__le__(other)
+
+    def __gt__(self, other: Any) -> Any:
+        if isinstance(other, _orig.orig_timedelta):
+            _maybe_record_fragile_assert(
+                _orig.orig_timedelta.total_seconds(self),
+                _orig.orig_timedelta.total_seconds(other),
+                start_depth=3,
+            )
+        return super().__gt__(other)
+
+    def __ge__(self, other: Any) -> Any:
+        if isinstance(other, _orig.orig_timedelta):
+            _maybe_record_fragile_assert(
+                _orig.orig_timedelta.total_seconds(self),
+                _orig.orig_timedelta.total_seconds(other),
+                start_depth=3,
+            )
+        return super().__ge__(other)
+
+    def total_seconds(self) -> float:
+        return _TrackedDurationFloat(super().total_seconds())
+
+
+class _StatProxy:
+    """Proxy for os.stat_result wrapping st_mtime in _TrackedNativeMtimeFloat."""
+
+    __slots__ = ("_raw", "_st_mtime")
+
+    def __init__(self, raw: os.stat_result, tracked_mtime: _TrackedNativeMtimeFloat) -> None:
+        self._raw = raw
+        self._st_mtime = tracked_mtime
+
+    @property
+    def st_mtime(self) -> _TrackedNativeMtimeFloat:
+        return self._st_mtime
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._raw, name)
+
+    def __getitem__(self, idx: Any) -> Any:
+        if isinstance(idx, int) and (idx == 8 or idx == -2):
+            return self._st_mtime
+        return self._raw[idx]
+
+    def __len__(self) -> int:
+        return len(self._raw)
+
+    def __iter__(self) -> Iterator[Any]:
+        for i in range(len(self._raw)):
+            yield self[i]
+
+    def __repr__(self) -> str:
+        return repr(self._raw)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _StatProxy):
+            return bool(self._raw == other._raw)
+        return bool(self._raw == other)
+
+
+def _record_clock_manifest_only(sched: Any, api_name: str, *, start_depth: int = 3) -> None:
+    if not getattr(sched, "record_manifest", False) or sched._should_bypass_sync():
+        return
+    rec_clk = getattr(sched, "record_clock_read", None)
+    if rec_clk is None:
+        return
+    ident = _orig.orig_get_ident()
+    if ident in _IN_MANIFEST_HOOK:
+        return
+    skip, _ = _inspect_user_caller(sched, start_depth=start_depth)
+    if skip:
+        return
+    _IN_MANIFEST_HOOK.add(ident)
+    try:
+        rec_clk(api_name)
+    finally:
+        _IN_MANIFEST_HOOK.discard(ident)
+
+
+def _handle_clock_read(
+    sched: Any,
+    api_name: str,
+    val: int | float,
+    *,
+    is_int: bool,
+    start_depth: int = 3,
+) -> int | float:
+    need_manifest = bool(getattr(sched, "record_manifest", False))
+    need_track = bool(
+        getattr(sched, "detect_fragile_asserts", False) or getattr(sched, "_clock_jumped", False)
+    )
+    if not need_manifest and not need_track:
+        return val
+    ident = _orig.orig_get_ident()
+    if ident in _IN_MANIFEST_HOOK or sched._should_bypass_sync():
+        return val
+    skip, _ = _inspect_user_caller(sched, start_depth=start_depth)
+    if skip:
+        return val
+    if need_manifest:
+        rec_clk = getattr(sched, "record_clock_read", None)
+        if rec_clk is not None:
+            _IN_MANIFEST_HOOK.add(ident)
+            try:
+                rec_clk(api_name)
+            finally:
+                _IN_MANIFEST_HOOK.discard(ident)
+    if need_track:
+        return _TrackedClockInt(val) if is_int else _TrackedClockFloat(val)
+    return val
+
+
+class _RewindDate(_orig.orig_date, metaclass=_make_delegating_meta(_orig.orig_date)):  # type: ignore[misc]
+    """Deterministic replacement for datetime.date."""
+
+    @classmethod
+    def today(cls) -> Any:
+        sched = get_active_scheduler()
+        if sched is not None:
+            loc = _caller_loc(sched) if sched.clock_chaos else ""
+            wall_ns = sched.read_time_ns(loc=loc)
+            _record_clock_manifest_only(sched, "datetime.date.today", start_depth=3)
+            return cls.fromtimestamp(wall_ns // 1_000_000_000)
+        if cls is _RewindDate:
+            return _orig.orig_date.today()
+        if _RewindDate in getattr(cls, "__mro__", ()):
+            return super().today()
+        return _orig.orig_date.__dict__["today"].__get__(None, cls)()
+
+
+class _RewindDatetime(_orig.orig_datetime, metaclass=_make_delegating_meta(_orig.orig_datetime)):  # type: ignore[misc]
+    """Deterministic replacement for datetime.datetime with fragile-assert tracking."""
+
+    @classmethod
+    def now(cls, tz: datetime.tzinfo | None = None) -> Any:
+        sched = get_active_scheduler()
+        if sched is not None:
+            loc = _caller_loc(sched) if sched.clock_chaos else ""
+            wall_ns = sched.read_time_ns(loc=loc)
+            _record_clock_manifest_only(sched, "datetime.now", start_depth=3)
+            sec, rem_ns = divmod(wall_ns, 1_000_000_000)
+            return cls.fromtimestamp(sec, tz=tz) + _orig.orig_timedelta(microseconds=rem_ns // 1_000)
+        if cls is _RewindDatetime:
+            return _orig.orig_datetime.now(tz)
+        if _RewindDatetime in getattr(cls, "__mro__", ()):
+            return super().now(tz)
+        return _orig.orig_datetime.__dict__["now"].__get__(None, cls)(tz)
+
+    @classmethod
+    def utcnow(cls) -> Any:
+        sched = get_active_scheduler()
+        if sched is not None:
+            loc = _caller_loc(sched) if sched.clock_chaos else ""
+            wall_ns = sched.read_time_ns(loc=loc)
+            _record_clock_manifest_only(sched, "datetime.utcnow", start_depth=3)
+            sec, rem_ns = divmod(wall_ns, 1_000_000_000)
+            utc_dt = _orig.orig_datetime.fromtimestamp(sec, tz=datetime.timezone.utc)
+            return cls(
+                utc_dt.year,
+                utc_dt.month,
+                utc_dt.day,
+                utc_dt.hour,
+                utc_dt.minute,
+                utc_dt.second,
+                rem_ns // 1_000,
+            )
+        if cls is _RewindDatetime:
+            return _orig.orig_datetime.utcnow()
+        if _RewindDatetime in getattr(cls, "__mro__", ()):
+            return super().utcnow()
+        return _orig.orig_datetime.__dict__["utcnow"].__get__(None, cls)()
+
+    @classmethod
+    def today(cls) -> Any:
+        sched = get_active_scheduler()
+        if sched is not None:
+            loc = _caller_loc(sched) if sched.clock_chaos else ""
+            wall_ns = sched.read_time_ns(loc=loc)
+            _record_clock_manifest_only(sched, "datetime.today", start_depth=3)
+            sec, rem_ns = divmod(wall_ns, 1_000_000_000)
+            return cls.fromtimestamp(sec) + _orig.orig_timedelta(microseconds=rem_ns // 1_000)
+        if cls is _RewindDatetime:
+            return _orig.orig_datetime.today()
+        if _RewindDatetime in getattr(cls, "__mro__", ()):
+            return super().today()
+        return _orig.orig_date.__dict__["today"].__get__(None, cls)()
+
+    def __sub__(self, other: Any) -> Any:
+        res = _orig.orig_datetime.__sub__(self, other)
+        if type(res) is _orig.orig_timedelta:
+            sched = get_active_scheduler()
+            if (
+                sched is not None
+                and getattr(sched, "detect_fragile_asserts", False)
+                and not sched._should_bypass_sync()
+            ):
+                return _TrackedTimedelta(
+                    days=res.days, seconds=res.seconds, microseconds=res.microseconds
+                )
+        return res
+
+    def __rsub__(self, other: Any) -> Any:
+        res = _orig.orig_datetime.__rsub__(self, other)
+        if type(res) is _orig.orig_timedelta:
+            sched = get_active_scheduler()
+            if (
+                sched is not None
+                and getattr(sched, "detect_fragile_asserts", False)
+                and not sched._should_bypass_sync()
+            ):
+                return _TrackedTimedelta(
+                    days=res.days, seconds=res.seconds, microseconds=res.microseconds
+                )
+        return res
 
 
 def _rewind_sleep(seconds: float) -> None:
@@ -945,28 +1508,34 @@ def _rewind_sleep(seconds: float) -> None:
 def _rewind_monotonic_ns() -> int:
     sched = get_active_scheduler()
     if sched is not None:
-        return sched.read_monotonic_ns()
+        return _handle_clock_read(sched, "time.monotonic_ns", sched.read_monotonic_ns(), is_int=True)  # type: ignore[return-value]
     return _orig.orig_monotonic_ns()
 
 
 def _rewind_monotonic() -> float:
     sched = get_active_scheduler()
     if sched is not None:
-        return sched.read_monotonic_ns() / 1_000_000_000.0
+        return _handle_clock_read(
+            sched, "time.monotonic", sched.read_monotonic_ns() / 1_000_000_000.0, is_int=False
+        )
     return _orig.orig_monotonic()
 
 
 def _rewind_perf_counter_ns() -> int:
     sched = get_active_scheduler()
     if sched is not None:
-        return sched.read_monotonic_ns()
+        return _handle_clock_read(
+            sched, "time.perf_counter_ns", sched.read_monotonic_ns(), is_int=True
+        )  # type: ignore[return-value]
     return _orig.orig_perf_counter_ns()
 
 
 def _rewind_perf_counter() -> float:
     sched = get_active_scheduler()
     if sched is not None:
-        return sched.read_monotonic_ns() / 1_000_000_000.0
+        return _handle_clock_read(
+            sched, "time.perf_counter", sched.read_monotonic_ns() / 1_000_000_000.0, is_int=False
+        )
     return _orig.orig_perf_counter()
 
 
@@ -974,7 +1543,9 @@ def _rewind_time_ns() -> int:
     sched = get_active_scheduler()
     if sched is not None:
         loc = _caller_loc(sched) if sched.clock_chaos else ""
-        return sched.read_time_ns(loc=loc)
+        return _handle_clock_read(
+            sched, "time.time_ns", sched.read_time_ns(loc=loc), is_int=True
+        )  # type: ignore[return-value]
     return _orig.orig_time_ns()
 
 
@@ -982,7 +1553,9 @@ def _rewind_time() -> float:
     sched = get_active_scheduler()
     if sched is not None:
         loc = _caller_loc(sched) if sched.clock_chaos else ""
-        return sched.read_time_ns(loc=loc) / 1_000_000_000.0
+        return _handle_clock_read(
+            sched, "time.time", sched.read_time_ns(loc=loc) / 1_000_000_000.0, is_int=False
+        )
     return _orig.orig_time()
 
 
@@ -991,6 +1564,7 @@ def _rewind_localtime(secs: float | None = None) -> time.struct_time:
         sched = get_active_scheduler()
         if sched is not None:
             loc = _caller_loc(sched) if sched.clock_chaos else ""
+            _record_clock_manifest_only(sched, "time.localtime", start_depth=3)
             return _orig.orig_localtime(sched.read_time_ns(loc=loc) / 1_000_000_000.0)
     return _orig.orig_localtime(secs)
 
@@ -1000,6 +1574,7 @@ def _rewind_gmtime(secs: float | None = None) -> time.struct_time:
         sched = get_active_scheduler()
         if sched is not None:
             loc = _caller_loc(sched) if sched.clock_chaos else ""
+            _record_clock_manifest_only(sched, "time.gmtime", start_depth=3)
             return _orig.orig_gmtime(sched.read_time_ns(loc=loc) / 1_000_000_000.0)
     return _orig.orig_gmtime(secs)
 
@@ -1009,13 +1584,97 @@ def _rewind_ctime(secs: float | None = None) -> str:
         sched = get_active_scheduler()
         if sched is not None:
             loc = _caller_loc(sched) if sched.clock_chaos else ""
+            _record_clock_manifest_only(sched, "time.ctime", start_depth=3)
             return _orig.orig_ctime(sched.read_time_ns(loc=loc) / 1_000_000_000.0)
     return _orig.orig_ctime(secs)
+
+
+def _patched_os_stat(*args: Any, **kwargs: Any) -> Any:
+    ident = _orig.orig_get_ident()
+    if ident in _IN_MANIFEST_HOOK:
+        return _orig.orig_os_stat(*args, **kwargs)
+    raw = _orig.orig_os_stat(*args, **kwargs)
+    sched = get_active_scheduler()
+    if (
+        sched is not None
+        and not sched._should_bypass_sync()
+        and (getattr(sched, "detect_fragile_asserts", False) or getattr(sched, "_clock_jumped", False))
+    ):
+        skip, _ = _inspect_user_caller(sched, wrapper_modules=("pathlib",), start_depth=2)
+        if not skip:
+            return _StatProxy(raw, _TrackedNativeMtimeFloat(raw.st_mtime))
+    return raw
+
+
+def _patched_os_path_getmtime(filename: Any) -> float:
+    ident = _orig.orig_get_ident()
+    if ident in _IN_MANIFEST_HOOK:
+        return _orig.orig_os_path_getmtime(filename)
+    _IN_MANIFEST_HOOK.add(ident)
+    try:
+        raw_mtime = float(_orig.orig_os_path_getmtime(filename))
+    finally:
+        _IN_MANIFEST_HOOK.discard(ident)
+    sched = get_active_scheduler()
+    if (
+        sched is not None
+        and not sched._should_bypass_sync()
+        and (getattr(sched, "detect_fragile_asserts", False) or getattr(sched, "_clock_jumped", False))
+    ):
+        skip, _ = _inspect_user_caller(sched, start_depth=2)
+        if not skip:
+            return _TrackedNativeMtimeFloat(raw_mtime)
+    return raw_mtime
 
 
 # ----------------------------------------------------------------------
 # Deterministic Random, UUID, Secrets
 # ----------------------------------------------------------------------
+
+
+def _record_entropy_manifest(
+    sched: Any,
+    *,
+    start_depth: int = 3,
+    wrapper_modules: tuple[str, ...] = (),
+) -> None:
+    if sched is None or not getattr(sched, "record_manifest", False) or sched._should_bypass_sync():
+        return
+    rec = getattr(sched, "record_entropy_read", None)
+    if rec is None:
+        return
+    ident = _orig.orig_get_ident()
+    if ident in _IN_MANIFEST_HOOK:
+        return
+    skip, _ = _inspect_user_caller(
+        sched, wrapper_modules=wrapper_modules, start_depth=start_depth
+    )
+    if skip:
+        return
+    _IN_MANIFEST_HOOK.add(ident)
+    try:
+        rec()
+    finally:
+        _IN_MANIFEST_HOOK.discard(ident)
+
+
+def _make_global_random_wrapper(orig_method: Any) -> Any:
+    def _wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
+        ident = _orig.orig_get_ident()
+        if ident in _IN_ENTROPY_HOOK:
+            return orig_method(self, *args, **kwargs)
+        _IN_ENTROPY_HOOK.add(ident)
+        try:
+            _record_entropy_manifest(
+                get_active_scheduler(),
+                start_depth=3,
+                wrapper_modules=("random",),
+            )
+            return orig_method(self, *args, **kwargs)
+        finally:
+            _IN_ENTROPY_HOOK.discard(ident)
+
+    return _wrapped
 
 
 class _RewindGlobalRandom(_orig.orig_Random):
@@ -1042,30 +1701,50 @@ class _RewindGlobalRandom(_orig.orig_Random):
 
     def random(self) -> float:
         sched = get_active_scheduler()
-        if sched is not None:
-            exp = getattr(sched, "_explicit_random", None)
-            if exp is not None:
-                return exp.random()
-            val = sched.next_user_u64()
-            return (val >> 11) * (1.0 / (1 << 53))
-        return _orig.orig_random_inst.random()
+        ident = _orig.orig_get_ident()
+        already_guarded = ident in _IN_ENTROPY_HOOK
+        if not already_guarded:
+            _IN_ENTROPY_HOOK.add(ident)
+        try:
+            if sched is not None:
+                if not already_guarded:
+                    _record_entropy_manifest(sched, start_depth=3, wrapper_modules=("random",))
+                exp = getattr(sched, "_explicit_random", None)
+                if exp is not None:
+                    return exp.random()
+                val = sched.next_user_u64()
+                return (val >> 11) * (1.0 / (1 << 53))
+            return _orig.orig_random_inst.random()
+        finally:
+            if not already_guarded:
+                _IN_ENTROPY_HOOK.discard(ident)
 
     def getrandbits(self, k: int) -> int:
         if k < 0:
             raise ValueError("number of bits must be non-negative")
         sched = get_active_scheduler()
-        if sched is not None:
-            exp = getattr(sched, "_explicit_random", None)
-            if exp is not None:
-                return exp.getrandbits(k)
-            if k == 0:
-                return 0
-            words = (k + 63) // 64
-            acc = 0
-            for i in range(words):
-                acc |= sched.next_user_u64() << (64 * i)
-            return acc & ((1 << k) - 1)
-        return _orig.orig_random_inst.getrandbits(k)
+        ident = _orig.orig_get_ident()
+        already_guarded = ident in _IN_ENTROPY_HOOK
+        if not already_guarded:
+            _IN_ENTROPY_HOOK.add(ident)
+        try:
+            if sched is not None:
+                if not already_guarded:
+                    _record_entropy_manifest(sched, start_depth=3, wrapper_modules=("random",))
+                exp = getattr(sched, "_explicit_random", None)
+                if exp is not None:
+                    return exp.getrandbits(k)
+                if k == 0:
+                    return 0
+                words = (k + 63) // 64
+                acc = 0
+                for i in range(words):
+                    acc |= sched.next_user_u64() << (64 * i)
+                return acc & ((1 << k) - 1)
+            return _orig.orig_random_inst.getrandbits(k)
+        finally:
+            if not already_guarded:
+                _IN_ENTROPY_HOOK.discard(ident)
 
     def getstate(self) -> Any:
         sched = get_active_scheduler()
@@ -1092,6 +1771,17 @@ class _RewindGlobalRandom(_orig.orig_Random):
         _orig.orig_random_inst.setstate(state)
 
 
+for _rand_name in _orig.orig_random_funcs:
+    if _rand_name not in ("seed", "getstate", "setstate", "random", "getrandbits") and hasattr(
+        _orig.orig_Random, _rand_name
+    ):
+        setattr(
+            _RewindGlobalRandom,
+            _rand_name,
+            _make_global_random_wrapper(getattr(_orig.orig_Random, _rand_name)),
+        )
+
+
 _rewind_random_inst = _RewindGlobalRandom()
 
 
@@ -1100,6 +1790,13 @@ def _patched_Random_init(self: Any, x: Any = None) -> None:
         return
     sched = get_active_scheduler()
     if sched is not None and x is None:
+        ident = _orig.orig_get_ident()
+        if ident not in _IN_ENTROPY_HOOK:
+            _IN_ENTROPY_HOOK.add(ident)
+            try:
+                _record_entropy_manifest(sched, start_depth=3, wrapper_modules=("random",))
+            finally:
+                _IN_ENTROPY_HOOK.discard(ident)
         x = sched.next_user_seed(op="Random.__init__", loc=_caller_loc(sched))
     _orig.orig_Random_init(self, x)
 
@@ -1110,16 +1807,20 @@ def _rewind_os_urandom(size: int) -> bytes:
     if size < 0:
         raise ValueError("negative argument not allowed")
     sched = get_active_scheduler()
-    if sched is not None and sched.seed_entropy and not sched._should_bypass_sync():
-        data = sched.next_entropy_bytes(size)
-        sched.emit_random_event("os.urandom", loc=_caller_loc(sched), detail=f"size={size}")
-        return data
+    if sched is not None and not sched._should_bypass_sync():
+        if _orig.orig_get_ident() not in _IN_ENTROPY_HOOK:
+            _record_entropy_manifest(sched, start_depth=3)
+        if sched.seed_entropy:
+            data = sched.next_entropy_bytes(size)
+            sched.emit_random_event("os.urandom", loc=_caller_loc(sched), detail=f"size={size}")
+            return data
     return _orig.orig_os_urandom(size)
 
 
 def _rewind_uuid4() -> uuid.UUID:
     sched = get_active_scheduler()
     if sched is not None:
+        _record_entropy_manifest(sched, start_depth=3)
         if sched.seed_entropy:
             hi = sched.next_entropy_u64()
             lo = sched.next_entropy_u64()
@@ -1132,20 +1833,26 @@ def _rewind_uuid4() -> uuid.UUID:
     return _orig.orig_uuid4()
 
 
+def _secrets_token_bytes_impl(sched: Any, nbytes: int | None) -> bytes:
+    n = 32 if nbytes is None else nbytes
+    if n < 0:
+        raise ValueError("negative argument not allowed")
+    if sched.seed_entropy:
+        out_bytes = sched.next_entropy_bytes(n)
+    else:
+        out = bytearray()
+        while len(out) < n:
+            out.extend(sched.next_user_u64().to_bytes(8, "little"))
+        out_bytes = bytes(out[:n])
+    sched.emit_random_event("secrets.token_bytes", loc=_caller_loc(sched))
+    return out_bytes
+
+
 def _rewind_secrets_token_bytes(nbytes: int | None = None) -> bytes:
     sched = get_active_scheduler()
     if sched is not None:
-        n = 32 if nbytes is None else nbytes
-        if n < 0:
-            raise ValueError("negative argument not allowed")
-        if sched.seed_entropy:
-            out_bytes = sched.next_entropy_bytes(n)
-        else:
-            out = bytearray()
-            while len(out) < n:
-                out.extend(sched.next_user_u64().to_bytes(8, "little"))
-            out_bytes = bytes(out[:n])
-        sched.emit_random_event("secrets.token_bytes", loc=_caller_loc(sched))
+        out_bytes = _secrets_token_bytes_impl(sched, nbytes)
+        _record_entropy_manifest(sched, start_depth=3)
         return out_bytes
     return _orig.orig_secrets_token_bytes(nbytes)
 
@@ -1153,14 +1860,18 @@ def _rewind_secrets_token_bytes(nbytes: int | None = None) -> bytes:
 def _rewind_secrets_token_hex(nbytes: int | None = None) -> str:
     sched = get_active_scheduler()
     if sched is not None:
-        return _rewind_secrets_token_bytes(nbytes).hex()
+        out_bytes = _secrets_token_bytes_impl(sched, nbytes)
+        _record_entropy_manifest(sched, start_depth=3)
+        return out_bytes.hex()
     return _orig.orig_secrets_token_hex(nbytes)
 
 
 def _rewind_secrets_token_urlsafe(nbytes: int | None = None) -> str:
     sched = get_active_scheduler()
     if sched is not None:
-        return base64.urlsafe_b64encode(_rewind_secrets_token_bytes(nbytes)).rstrip(b"=").decode("ascii")
+        out_bytes = _secrets_token_bytes_impl(sched, nbytes)
+        _record_entropy_manifest(sched, start_depth=3)
+        return base64.urlsafe_b64encode(out_bytes).rstrip(b"=").decode("ascii")
     return _orig.orig_secrets_token_urlsafe(nbytes)
 
 
@@ -1169,6 +1880,7 @@ def _rewind_secrets_randbelow(exclusive_upper_bound: int) -> int:
     if sched is not None:
         if exclusive_upper_bound <= 0:
             raise ValueError("Upper bound must be positive.")
+        _record_entropy_manifest(sched, start_depth=3)
         sched.emit_random_event("secrets.randbelow", loc=_caller_loc(sched))
         if sched.seed_entropy:
             return sched.next_entropy_bound(exclusive_upper_bound)
@@ -1181,6 +1893,7 @@ def _rewind_secrets_choice(seq: Any) -> Any:
     if sched is not None:
         if not seq:
             raise IndexError("Cannot choose from an empty sequence")
+        _record_entropy_manifest(sched, start_depth=3)
         sched.emit_random_event("secrets.choice", loc=_caller_loc(sched))
         if sched.seed_entropy:
             return seq[sched.next_entropy_bound(len(seq))]
@@ -1332,29 +2045,101 @@ def _format_cmd(cmd_arg: Any) -> str:
 def _patched_socket_init(self: Any, *args: Any, **kwargs: Any) -> None:
     _orig.orig_socket_init(self, *args, **kwargs)
     sched = get_active_scheduler()
-    if sched is not None and sched.check_resource_leaks and not sched._should_bypass_sync():
+    if (
+        sched is not None
+        and not sched._should_bypass_sync()
+        and (
+            sched.check_resource_leaks
+            or getattr(sched, "detect_port_leaks", False)
+            or getattr(sched, "record_manifest", False)
+        )
+    ):
         sched.register_socket(self, loc=_external_caller_loc(sched))
 
 
 def _patched_socket_bind(self: Any, address: Any) -> Any:
     sched = get_active_scheduler()
+    host, port = _extract_host_port(address)
+    loc = _external_caller_loc(sched) if sched is not None else ""
     if sched is not None and sched.external_io_enabled:
-        host, port = _extract_host_port(address)
         if isinstance(port, int) and not isinstance(port, bool) and port > 0:
-            sched.on_external_net_bind(host=host, port=port, loc=_external_caller_loc(sched))
-    return _orig.orig_socket_bind(self, address)
+            sched.on_external_net_bind(host=host, port=port, loc=loc)
+    res = _orig.orig_socket_bind(self, address)
+    if sched is not None and not sched._should_bypass_sync():
+        on_bind = getattr(sched, "on_socket_bind", None)
+        if on_bind is not None:
+            try:
+                actual_host, actual_port = _extract_host_port(self.getsockname())
+            except Exception:
+                actual_host, actual_port = host, port
+            req_port = port if isinstance(port, int) and not isinstance(port, bool) else None
+            act_port = (
+                actual_port
+                if isinstance(actual_port, int) and not isinstance(actual_port, bool)
+                else None
+            )
+            on_bind(self, actual_host, act_port, requested_port=req_port, loc=loc)
+    return res
+
+
+def _patched_socket_listen(self: Any, *args: Any) -> None:
+    _orig.orig_socket_listen(self, *args)
+    sched = get_active_scheduler()
+    if sched is not None and not sched._should_bypass_sync():
+        on_listen = getattr(sched, "on_socket_listen", None)
+        if on_listen is not None:
+            on_listen(self, loc=_external_caller_loc(sched))
+
+
+def _run_socket_connect_with_audit(
+    sched: Any,
+    connect_fn: Callable[[], Any],
+    *,
+    host: str,
+    port: Any,
+    loc: str,
+    on_connect: Any,
+) -> Any:
+    """Execute a socket connect while recording endpoint attempts in the manifest."""
+    if on_connect is None:
+        return connect_fn()
+    port_val = port if isinstance(port, int) and not isinstance(port, bool) else None
+    try:
+        res = connect_fn()
+    except OSError:
+        manifest = getattr(sched, "manifest", None)
+        if manifest is not None and str(host or "").strip():
+            manifest.record_network_endpoint(
+                host, port_val, "connect", loopback_owned_by_tree=False
+            )
+        raise
+    on_connect(host, port_val, loc=loc)
+    return res
 
 
 def _patched_socket_connect(self: Any, address: Any) -> Any:
     sched = get_active_scheduler()
-    if sched is None or not sched.external_io_enabled:
+    if sched is None:
         return _orig.orig_socket_connect(self, address)
     ident = _orig.orig_get_ident()
-    if ident in _IN_CREATE_CONNECTION:
-        return _orig.orig_socket_connect(self, address)
+    in_create_conn = ident in _IN_CREATE_CONNECTION
     host, port = _extract_host_port(address)
-    sched.on_external_net_connect(host=host, port=port, loc=_external_caller_loc(sched))
-    return _orig.orig_socket_connect(self, address)
+    loc = _external_caller_loc(sched)
+    if sched.external_io_enabled and not in_create_conn:
+        sched.on_external_net_connect(host=host, port=port, loc=loc)
+    on_connect = (
+        None
+        if (in_create_conn or sched._should_bypass_sync())
+        else getattr(sched, "on_socket_connect", None)
+    )
+    return _run_socket_connect_with_audit(
+        sched,
+        lambda: _orig.orig_socket_connect(self, address),
+        host=host,
+        port=port,
+        loc=loc,
+        on_connect=on_connect,
+    )
 
 
 def _patched_socket_accept(self: Any) -> Any:
@@ -1479,17 +2264,27 @@ def _patched_create_connection(
     **kwargs: Any,
 ) -> Any:
     sched = get_active_scheduler()
-    if sched is None or not sched.external_io_enabled:
+    if sched is None:
         return _orig.orig_create_connection(
             address, timeout=timeout, source_address=source_address, **kwargs
         )
     host, port = _extract_host_port(address)
-    sched.on_external_net_connect(host=host, port=port, loc=_external_caller_loc(sched))
+    loc = _external_caller_loc(sched)
+    if sched.external_io_enabled:
+        sched.on_external_net_connect(host=host, port=port, loc=loc)
+    on_connect = None if sched._should_bypass_sync() else getattr(sched, "on_socket_connect", None)
     ident = _orig.orig_get_ident()
     _IN_CREATE_CONNECTION.add(ident)
     try:
-        return _orig.orig_create_connection(
-            address, timeout=timeout, source_address=source_address, **kwargs
+        return _run_socket_connect_with_audit(
+            sched,
+            lambda: _orig.orig_create_connection(
+                address, timeout=timeout, source_address=source_address, **kwargs
+            ),
+            host=host,
+            port=port,
+            loc=loc,
+            on_connect=on_connect,
         )
     finally:
         _IN_CREATE_CONNECTION.discard(ident)
@@ -1500,8 +2295,13 @@ class _RewindPopen(_orig.orig_Popen):  # type: ignore[type-arg]
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self._child_created = False
+        self._rewind_manifest_entry: list[Any] | None = None
+        self._rewind_manifest_sched: Any = None
         sched = get_active_scheduler()
-        if sched is None or (not sched.external_io_enabled and not sched.detect_subprocess):
+        record_manifest = bool(sched is not None and getattr(sched, "record_manifest", False))
+        if sched is None or (
+            not sched.external_io_enabled and not sched.detect_subprocess and not record_manifest
+        ):
             super().__init__(*args, **kwargs)
             self._waitpid_lock = _orig.orig_Lock()
             return
@@ -1525,6 +2325,30 @@ class _RewindPopen(_orig.orig_Popen):  # type: ignore[type-arg]
         self._waitpid_lock = _orig.orig_Lock()
         if sched.detect_external_io or sched.detect_subprocess:
             sched.register_spawned_process(self, cmd=cmd, loc=loc)
+        if record_manifest and not sched._should_bypass_sync():
+            rec_subproc = getattr(sched, "record_subprocess_spawn", None)
+            if rec_subproc is not None:
+                self._rewind_manifest_entry = rec_subproc(
+                    cmd_arg, cwd=kwargs.get("cwd"), proc=self
+                )
+                self._rewind_manifest_sched = sched
+
+    def _record_manifest_exit_code(self, rc: int | None) -> None:
+        if rc is not None:
+            entry = getattr(self, "_rewind_manifest_entry", None)
+            sched = getattr(self, "_rewind_manifest_sched", None)
+            if entry is not None and sched is not None:
+                sched.update_subprocess_exit_code(entry, rc)
+
+    def poll(self) -> int | None:
+        rc = super().poll()
+        self._record_manifest_exit_code(rc)
+        return rc
+
+    def wait(self, timeout: float | None = None) -> int:
+        rc = super().wait(timeout=timeout)
+        self._record_manifest_exit_code(rc)
+        return rc
 
 
 # ----------------------------------------------------------------------
@@ -1537,6 +2361,45 @@ def _is_module_in(mod_name: str, prefixes: tuple[str, ...]) -> bool:
         if mod_name == p or mod_name.startswith(p + "."):
             return True
     return False
+
+
+def _inspect_user_caller(
+    sched: Any,
+    *,
+    wrapper_modules: tuple[str, ...] = (),
+    start_depth: int = 2,
+    skip_stdlib: bool = False,
+) -> tuple[bool, str]:
+    try:
+        frame: Any = sys._getframe(start_depth)
+    except Exception:
+        return False, ""
+    project_root = getattr(sched, "project_root", None)
+    while frame is not None:
+        fn = frame.f_code.co_filename
+        f_globals = frame.f_globals
+        mod_name = f_globals.get("__name__", "") if f_globals else ""
+        if wrapper_modules and _is_module_in(mod_name, wrapper_modules):
+            frame = frame.f_back
+            continue
+        if fn.startswith("<frozen importlib") or _is_module_in(
+            mod_name, _MANIFEST_INTERNAL_SKIP_PREFIXES
+        ):
+            return True, ""
+        if skip_stdlib:
+            if fn.startswith("<frozen "):
+                return True, ""
+            if fn and not fn.startswith("<"):
+                abs_fn = os.path.abspath(fn)
+                if any(abs_fn == d or abs_fn.startswith(d + os.sep) for d in _STDLIB_CHECK_DIRS):
+                    return True, ""
+        return False, normalize_loc(fn, frame.f_lineno, project_root)
+    return False, ""
+
+
+def _inspect_env_caller(sched: Any, start_depth: int = 2) -> bool:
+    skip, _ = _inspect_user_caller(sched, start_depth=start_depth, skip_stdlib=True)
+    return not skip
 
 
 def _inspect_fs_caller(
@@ -1564,6 +2427,441 @@ def _inspect_fs_caller(
             return True, ""
         return False, normalize_loc(fn, frame.f_lineno, project_root)
     return False, ""
+
+
+# ----------------------------------------------------------------------
+# Import, Env, Collection-Shuffle & Weakref Manifest/Chaos Hooks
+# ----------------------------------------------------------------------
+
+
+def _patched_builtins_import(
+    name: str,
+    globals: Any = None,
+    locals: Any = None,
+    fromlist: Any = (),
+    level: int = 0,
+) -> Any:
+    mod = _orig.orig_builtins_import(name, globals, locals, fromlist, level)
+    sched = get_active_scheduler()
+    if sched is None or not getattr(sched, "record_manifest", False) or sched._should_bypass_sync():
+        return mod
+    rec_mod = getattr(sched, "record_module_loaded", None)
+    if rec_mod is None:
+        return mod
+    ident = _orig.orig_get_ident()
+    if ident in _IN_MANIFEST_HOOK:
+        return mod
+    _IN_MANIFEST_HOOK.add(ident)
+    try:
+        mod_name = getattr(mod, "__name__", None)
+        if isinstance(mod_name, str) and mod_name:
+            rec_mod(mod_name, getattr(mod, "__file__", None))
+        if level == 0 and isinstance(name, str) and name:
+            target = sys.modules.get(name)
+            if target is not None and target is not mod:
+                t_name = getattr(target, "__name__", name)
+                if isinstance(t_name, str) and t_name:
+                    rec_mod(t_name, getattr(target, "__file__", None))
+        if fromlist:
+            base = mod_name if isinstance(mod_name, str) and mod_name else name
+            try:
+                for sub in fromlist:
+                    if isinstance(sub, str) and sub and sub != "*":
+                        sub_full = f"{base}.{sub}" if base else sub
+                        sub_mod = sys.modules.get(sub_full)
+                        if sub_mod is not None:
+                            rec_mod(
+                                getattr(sub_mod, "__name__", sub_full),
+                                getattr(sub_mod, "__file__", None),
+                            )
+            except TypeError:
+                pass
+    finally:
+        _IN_MANIFEST_HOOK.discard(ident)
+    return mod
+
+
+def _maybe_record_env_read(key: Any, val_or_none: Any, *, start_depth: int = 3) -> None:
+    sched = get_active_scheduler()
+    if sched is None or not getattr(sched, "record_manifest", False) or sched._should_bypass_sync():
+        return
+    rec_env = getattr(sched, "record_env_read", None)
+    if rec_env is None:
+        return
+    if not _inspect_env_caller(sched, start_depth=start_depth):
+        return
+    key_str = os.fsdecode(key) if isinstance(key, bytes) else str(key)
+    if val_or_none is None:
+        val_str = None
+    elif isinstance(val_or_none, bytes):
+        val_str = os.fsdecode(val_or_none)
+    else:
+        val_str = str(val_or_none)
+    rec_env(key_str, val_str)
+
+
+def _patched_os_getenv(key: Any, default: Any = None) -> Any:
+    ident = _orig.orig_get_ident()
+    if ident in _IN_ENV_HOOK or ident in _IN_MANIFEST_HOOK:
+        return _orig.orig_os_getenv(key, default)
+    _IN_ENV_HOOK.add(ident)
+    try:
+        res = _orig.orig_os_getenv(key, default)
+        if default is None or res is not default:
+            env_val = res
+        else:
+            try:
+                env_val = _orig.orig_environ_getitem(os.environ, key)
+            except KeyError:
+                env_val = None
+        _maybe_record_env_read(key, env_val, start_depth=4)
+        return res
+    finally:
+        _IN_ENV_HOOK.discard(ident)
+
+
+def _patched_environ_getitem(self: Any, key: Any) -> Any:
+    ident = _orig.orig_get_ident()
+    if ident in _IN_ENV_HOOK or ident in _IN_MANIFEST_HOOK:
+        return _orig.orig_environ_getitem(self, key)
+    _IN_ENV_HOOK.add(ident)
+    try:
+        try:
+            val = _orig.orig_environ_getitem(self, key)
+        except KeyError:
+            _maybe_record_env_read(key, None, start_depth=4)
+            raise
+        _maybe_record_env_read(key, val, start_depth=4)
+        return val
+    finally:
+        _IN_ENV_HOOK.discard(ident)
+
+
+def _patched_environ_get(self: Any, key: Any, default: Any = None) -> Any:
+    ident = _orig.orig_get_ident()
+    if ident in _IN_ENV_HOOK or ident in _IN_MANIFEST_HOOK:
+        return _orig.orig_environ_get(self, key, default)
+    _IN_ENV_HOOK.add(ident)
+    try:
+        try:
+            env_val = self[key]
+            res = env_val
+        except KeyError:
+            env_val = None
+            res = default
+        _maybe_record_env_read(key, env_val, start_depth=4)
+        return res
+    finally:
+        _IN_ENV_HOOK.discard(ident)
+
+
+def _patched_environ_contains(self: Any, key: Any) -> bool:
+    ident = _orig.orig_get_ident()
+    if ident in _IN_ENV_HOOK or ident in _IN_MANIFEST_HOOK:
+        return _orig.orig_environ_contains(self, key)
+    _IN_ENV_HOOK.add(ident)
+    try:
+        try:
+            env_val = self[key]
+            present = True
+        except KeyError:
+            env_val = None
+            present = False
+        _maybe_record_env_read(key, env_val, start_depth=4)
+        return present
+    finally:
+        _IN_ENV_HOOK.discard(ident)
+
+
+def _iter_shuffled_impl(
+    collection: Any,
+    *,
+    raw_iter_fn: Any,
+    type_name: str,
+    start_depth: int = 3,
+) -> Iterator[Any]:
+    if len(collection) <= 1:
+        return raw_iter_fn(collection)
+    ident = _orig.orig_get_ident()
+    if ident in _IN_COLLECTION_HOOK or ident in _IN_MANIFEST_HOOK:
+        return raw_iter_fn(collection)
+    sched = get_active_scheduler()
+    if (
+        sched is None
+        or not getattr(sched, "collection_shuffle", False)
+        or sched._should_bypass_sync()
+    ):
+        return raw_iter_fn(collection)
+    shuffle_fn = getattr(sched, "shuffle_collection", None)
+    if shuffle_fn is None:
+        return raw_iter_fn(collection)
+    _IN_COLLECTION_HOOK.add(ident)
+    try:
+        skip, loc = _inspect_user_caller(sched, start_depth=start_depth)
+        if skip:
+            return raw_iter_fn(collection)
+        shuffled = shuffle_fn(raw_iter_fn(collection), type_name=type_name, loc=loc)
+        return _orig.orig_builtins_iter(shuffled)
+    finally:
+        _IN_COLLECTION_HOOK.discard(ident)
+
+
+def iter_shuffled(collection: Any) -> Iterator[Any]:
+    """Yield elements in deterministic shuffled order for sets/frozensets when enabled."""
+    if isinstance(collection, _orig.orig_builtins_set):
+        return _iter_shuffled_impl(
+            collection, raw_iter_fn=_orig.orig_builtins_set.__iter__, type_name="set", start_depth=3
+        )
+    if isinstance(collection, _orig.orig_builtins_frozenset):
+        return _iter_shuffled_impl(
+            collection,
+            raw_iter_fn=_orig.orig_builtins_frozenset.__iter__,
+            type_name="frozenset",
+            start_depth=3,
+        )
+    return _orig.orig_builtins_iter(collection)
+
+
+def _maybe_shuffle_raw_set(iterable: Any, *, start_depth: int = 3) -> Any:
+    it_type = type(iterable)
+    if it_type is not _orig.orig_builtins_set and it_type is not _orig.orig_builtins_frozenset:
+        return iterable
+    if len(iterable) <= 1:
+        return iterable
+    ident = _orig.orig_get_ident()
+    if ident in _IN_COLLECTION_HOOK or ident in _IN_MANIFEST_HOOK:
+        return iterable
+    sched = get_active_scheduler()
+    if (
+        sched is None
+        or not getattr(sched, "collection_shuffle", False)
+        or sched._should_bypass_sync()
+    ):
+        return iterable
+    shuffle_fn = getattr(sched, "shuffle_collection", None)
+    if shuffle_fn is None:
+        return iterable
+    _IN_COLLECTION_HOOK.add(ident)
+    try:
+        skip, loc = _inspect_user_caller(sched, start_depth=start_depth)
+        if skip:
+            return iterable
+        type_name = "frozenset" if it_type is _orig.orig_builtins_frozenset else "set"
+        return shuffle_fn(iterable, type_name=type_name, loc=loc)
+    finally:
+        _IN_COLLECTION_HOOK.discard(ident)
+
+
+class _RewindSet(_orig.orig_builtins_set, metaclass=_make_delegating_meta(_orig.orig_builtins_set)):  # type: ignore[misc]
+    """Deterministic iteration-shuffled replacement for builtins.set."""
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+        if cls is _RewindSet:
+            sched = get_active_scheduler()
+            if (
+                sched is None
+                or not getattr(sched, "collection_shuffle", False)
+                or sched._should_bypass_sync()
+                or _orig.orig_get_ident() in _IN_COLLECTION_HOOK
+            ):
+                return _orig.orig_builtins_set(*args, **kwargs)
+        return _orig.orig_builtins_set.__new__(cls, *args, **kwargs)
+
+    def __iter__(self) -> Iterator[Any]:
+        return _iter_shuffled_impl(
+            self, raw_iter_fn=_orig.orig_builtins_set.__iter__, type_name="set", start_depth=3
+        )
+
+    def __repr__(self) -> str:
+        if type(self) is _RewindSet:
+            if not self:
+                return "set()"
+            return "{" + ", ".join(repr(x) for x in _orig.orig_builtins_set.__iter__(self)) + "}"
+        return super().__repr__()
+
+    def pop(self) -> Any:
+        if len(self) <= 1:
+            return _orig.orig_builtins_set.pop(self)
+        ident = _orig.orig_get_ident()
+        sched = get_active_scheduler()
+        shuffle_fn = getattr(sched, "shuffle_collection", None) if sched is not None else None
+        if (
+            sched is not None
+            and shuffle_fn is not None
+            and getattr(sched, "collection_shuffle", False)
+            and not sched._should_bypass_sync()
+            and ident not in _IN_COLLECTION_HOOK
+            and ident not in _IN_MANIFEST_HOOK
+        ):
+            _IN_COLLECTION_HOOK.add(ident)
+            try:
+                skip, loc = _inspect_user_caller(sched, start_depth=2)
+                if not skip:
+                    items = shuffle_fn(_orig.orig_builtins_set.__iter__(self), type_name="set", loc=loc)
+                    if items:
+                        elem = items[0]
+                        _orig.orig_builtins_set.remove(self, elem)
+                        return elem
+            finally:
+                _IN_COLLECTION_HOOK.discard(ident)
+        return _orig.orig_builtins_set.pop(self)
+
+    def copy(self) -> Any:
+        return _RewindSet(_orig.orig_builtins_set.copy(self))
+
+    def __or__(self, other: Any) -> Any:
+        res = _orig.orig_builtins_set.__or__(self, other)
+        return NotImplemented if res is NotImplemented else _RewindSet(res)
+
+    def __and__(self, other: Any) -> Any:
+        res = _orig.orig_builtins_set.__and__(self, other)
+        return NotImplemented if res is NotImplemented else _RewindSet(res)
+
+    def __sub__(self, other: Any) -> Any:
+        res = _orig.orig_builtins_set.__sub__(self, other)
+        return NotImplemented if res is NotImplemented else _RewindSet(res)
+
+    def __xor__(self, other: Any) -> Any:
+        res = _orig.orig_builtins_set.__xor__(self, other)
+        return NotImplemented if res is NotImplemented else _RewindSet(res)
+
+    def union(self, *others: Any) -> Any:
+        return _RewindSet(_orig.orig_builtins_set.union(self, *others))
+
+    def intersection(self, *others: Any) -> Any:
+        return _RewindSet(_orig.orig_builtins_set.intersection(self, *others))
+
+    def difference(self, *others: Any) -> Any:
+        return _RewindSet(_orig.orig_builtins_set.difference(self, *others))
+
+    def symmetric_difference(self, other: Any) -> Any:
+        return _RewindSet(_orig.orig_builtins_set.symmetric_difference(self, other))
+
+
+class _RewindFrozenSet(
+    _orig.orig_builtins_frozenset, metaclass=_make_delegating_meta(_orig.orig_builtins_frozenset)  # type: ignore[misc]
+):
+    """Deterministic iteration-shuffled replacement for builtins.frozenset."""
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+        if cls is _RewindFrozenSet:
+            sched = get_active_scheduler()
+            if (
+                sched is None
+                or not getattr(sched, "collection_shuffle", False)
+                or sched._should_bypass_sync()
+                or _orig.orig_get_ident() in _IN_COLLECTION_HOOK
+            ):
+                return _orig.orig_builtins_frozenset(*args, **kwargs)
+        return _orig.orig_builtins_frozenset.__new__(cls, *args, **kwargs)
+
+    def __iter__(self) -> Iterator[Any]:
+        return _iter_shuffled_impl(
+            self,
+            raw_iter_fn=_orig.orig_builtins_frozenset.__iter__,
+            type_name="frozenset",
+            start_depth=3,
+        )
+
+    def __repr__(self) -> str:
+        if type(self) is _RewindFrozenSet:
+            if not self:
+                return "frozenset()"
+            return (
+                "frozenset({"
+                + ", ".join(repr(x) for x in _orig.orig_builtins_frozenset.__iter__(self))
+                + "})"
+            )
+        return super().__repr__()
+
+    def copy(self) -> Any:
+        return _RewindFrozenSet(_orig.orig_builtins_frozenset.copy(self))
+
+    def __or__(self, other: Any) -> Any:
+        res = _orig.orig_builtins_frozenset.__or__(self, other)
+        return NotImplemented if res is NotImplemented else _RewindFrozenSet(res)
+
+    def __and__(self, other: Any) -> Any:
+        res = _orig.orig_builtins_frozenset.__and__(self, other)
+        return NotImplemented if res is NotImplemented else _RewindFrozenSet(res)
+
+    def __sub__(self, other: Any) -> Any:
+        res = _orig.orig_builtins_frozenset.__sub__(self, other)
+        return NotImplemented if res is NotImplemented else _RewindFrozenSet(res)
+
+    def __xor__(self, other: Any) -> Any:
+        res = _orig.orig_builtins_frozenset.__xor__(self, other)
+        return NotImplemented if res is NotImplemented else _RewindFrozenSet(res)
+
+    def union(self, *others: Any) -> Any:
+        return _RewindFrozenSet(_orig.orig_builtins_frozenset.union(self, *others))
+
+    def intersection(self, *others: Any) -> Any:
+        return _RewindFrozenSet(_orig.orig_builtins_frozenset.intersection(self, *others))
+
+    def difference(self, *others: Any) -> Any:
+        return _RewindFrozenSet(_orig.orig_builtins_frozenset.difference(self, *others))
+
+    def symmetric_difference(self, other: Any) -> Any:
+        return _RewindFrozenSet(_orig.orig_builtins_frozenset.symmetric_difference(self, other))
+
+
+class _RewindList(
+    _orig.orig_builtins_list, metaclass=_make_delegating_meta(_orig.orig_builtins_list)  # type: ignore[misc]
+):
+    """Wrapper for builtins.list that shuffles raw set/frozenset inputs when enabled."""
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+        if cls is _RewindList:
+            if len(args) == 1 and not kwargs:
+                return _orig.orig_builtins_list(_maybe_shuffle_raw_set(args[0], start_depth=3))
+            return _orig.orig_builtins_list(*args, **kwargs)
+        return _orig.orig_builtins_list.__new__(cls, *args, **kwargs)
+
+
+class _RewindTuple(
+    _orig.orig_builtins_tuple, metaclass=_make_delegating_meta(_orig.orig_builtins_tuple)  # type: ignore[misc]
+):
+    """Wrapper for builtins.tuple that shuffles raw set/frozenset inputs when enabled."""
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+        if cls is _RewindTuple:
+            if len(args) == 1 and not kwargs:
+                return _orig.orig_builtins_tuple(_maybe_shuffle_raw_set(args[0], start_depth=3))
+            return _orig.orig_builtins_tuple(*args, **kwargs)
+        return _orig.orig_builtins_tuple.__new__(cls, *args, **kwargs)
+
+
+class _RewindEnumerate(
+    _orig.orig_builtins_enumerate,  # type: ignore[misc]
+    metaclass=_make_delegating_meta(_orig.orig_builtins_enumerate),
+):
+    """Wrapper for builtins.enumerate that shuffles raw set/frozenset inputs when enabled."""
+
+    def __new__(cls, iterable: Any, start: int = 0) -> Any:
+        if cls is _RewindEnumerate:
+            return _orig.orig_builtins_enumerate(
+                _maybe_shuffle_raw_set(iterable, start_depth=3), start
+            )
+        return _orig.orig_builtins_enumerate.__new__(cls, iterable, start)
+
+
+def _patched_builtins_iter(obj: Any, sentinel: Any = _SENTINEL) -> Any:
+    if sentinel is not _SENTINEL:
+        return _orig.orig_builtins_iter(obj, sentinel)
+    return _orig.orig_builtins_iter(_maybe_shuffle_raw_set(obj, start_depth=3))
+
+
+def _patched_weakref_finalize(obj: Any, func: Any, /, *args: Any, **kwargs: Any) -> Any:
+    fin = _orig.orig_weakref_finalize(obj, func, *args, **kwargs)
+    sched = get_active_scheduler()
+    if sched is not None and not sched._should_bypass_sync():
+        reg_fin = getattr(sched, "register_finalizer", None)
+        if reg_fin is not None:
+            skip, loc = _inspect_user_caller(sched, start_depth=2)
+            if not skip:
+                reg_fin(weakref.ref(obj), fin, loc=loc)
+    return fin
 
 
 class _RewindScandirIterator:
@@ -1631,25 +2929,66 @@ def _patched_scandir(path: Any = None) -> Any:
     return _RewindScandirIterator(entries)
 
 
-def _maybe_check_hermetic_fs(path: Any, op: str) -> None:
+def _before_fs_op(path: Any, op: str, *, start_depth: int = 3) -> tuple[Any, bool]:
     if isinstance(path, int):
-        return
+        return None, True
     sched = get_active_scheduler()
-    if sched is None or not sched.hermetic_fs_active or sched._should_bypass_sync():
+    if sched is None or sched._should_bypass_sync():
+        return None, True
+    ident = _orig.orig_get_ident()
+    if ident in _IN_HERMETIC_FS_HOOK or ident in _IN_MANIFEST_HOOK:
+        return None, True
+    need_hermetic = bool(sched.hermetic_fs_active)
+    need_temp = getattr(sched, "temp_tracker", None) is not None
+    need_manifest = bool(getattr(sched, "record_manifest", False))
+    if not (need_hermetic or need_temp or need_manifest):
+        return None, True
+    skip, loc = _inspect_fs_caller(
+        sched, _HERMETIC_WRAPPER_MODULES, _HERMETIC_INTERNAL_SKIP_PREFIXES, start_depth=start_depth
+    )
+    if skip:
+        return None, True
+    if need_hermetic:
+        _IN_HERMETIC_FS_HOOK.add(ident)
+        try:
+            sched.check_hermetic_fs(path, op=op, loc=loc)
+        finally:
+            _IN_HERMETIC_FS_HOOK.discard(ident)
+    if need_temp:
+        rec_temp = getattr(sched, "record_temp_access", None)
+        if rec_temp is not None:
+            _IN_MANIFEST_HOOK.add(ident)
+            try:
+                rec_temp(path, op, loc=loc)
+            finally:
+                _IN_MANIFEST_HOOK.discard(ident)
+    return sched, False
+
+
+def _after_fs_manifest(
+    sched: Any,
+    path: Any,
+    *,
+    record_read: bool = False,
+    record_write: bool = False,
+) -> None:
+    if sched is None or not getattr(sched, "record_manifest", False) or sched._should_bypass_sync():
         return
     ident = _orig.orig_get_ident()
-    if ident in _IN_HERMETIC_FS_HOOK:
+    if ident in _IN_MANIFEST_HOOK:
         return
-    _IN_HERMETIC_FS_HOOK.add(ident)
+    _IN_MANIFEST_HOOK.add(ident)
     try:
-        skip, loc = _inspect_fs_caller(
-            sched, _HERMETIC_WRAPPER_MODULES, _HERMETIC_INTERNAL_SKIP_PREFIXES, start_depth=2
-        )
-        if skip:
-            return
-        sched.check_hermetic_fs(path, op=op, loc=loc)
+        if record_read:
+            rec_read = getattr(sched, "record_file_read", None)
+            if rec_read is not None:
+                rec_read(path)
+        if record_write:
+            rec_acc = getattr(sched, "record_fs_access", None)
+            if rec_acc is not None:
+                rec_acc(path)
     finally:
-        _IN_HERMETIC_FS_HOOK.discard(ident)
+        _IN_MANIFEST_HOOK.discard(ident)
 
 
 def _patched_builtins_open(
@@ -1662,9 +3001,18 @@ def _patched_builtins_open(
     closefd: bool = True,
     opener: Any = None,
 ) -> Any:
-    op = "fs.write" if any(c in mode for c in ("w", "a", "x", "+")) else "fs.read"
-    _maybe_check_hermetic_fs(file, op)
-    return _orig.orig_builtins_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
+    mode_str = mode if isinstance(mode, str) else ""
+    op = "fs.write" if any(c in mode_str for c in ("w", "a", "x", "+")) else "fs.read"
+    sched, skip = _before_fs_op(file, op)
+    fp = _orig.orig_builtins_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
+    if not skip:
+        _after_fs_manifest(
+            sched,
+            file,
+            record_read=(op == "fs.read" or "+" in mode_str),
+            record_write=(op == "fs.write"),
+        )
+    return fp
 
 
 def _patched_io_open(
@@ -1677,74 +3025,128 @@ def _patched_io_open(
     closefd: bool = True,
     opener: Any = None,
 ) -> Any:
-    op = "fs.write" if any(c in mode for c in ("w", "a", "x", "+")) else "fs.read"
-    _maybe_check_hermetic_fs(file, op)
-    return _orig.orig_io_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
+    mode_str = mode if isinstance(mode, str) else ""
+    op = "fs.write" if any(c in mode_str for c in ("w", "a", "x", "+")) else "fs.read"
+    sched, skip = _before_fs_op(file, op)
+    fp = _orig.orig_io_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
+    if not skip:
+        _after_fs_manifest(
+            sched,
+            file,
+            record_read=(op == "fs.read" or "+" in mode_str),
+            record_write=(op == "fs.write"),
+        )
+    return fp
 
 
 def _patched_os_open(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+    sched: Any = None
+    skip = True
+    is_write = False
+    is_read = False
     if not isinstance(path, int) and (dir_fd is None or os.path.isabs(path)):
         write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
-        op = "fs.write" if (flags & write_flags) else "fs.read"
-        _maybe_check_hermetic_fs(path, op)
-    return _orig.orig_os_open(path, flags, mode, dir_fd=dir_fd)
+        is_write = bool(flags & write_flags)
+        is_read = (flags & os.O_ACCMODE) in (os.O_RDONLY, os.O_RDWR)
+        op = "fs.write" if is_write else "fs.read"
+        sched, skip = _before_fs_op(path, op)
+    fd = _orig.orig_os_open(path, flags, mode, dir_fd=dir_fd)
+    if not skip:
+        _after_fs_manifest(sched, path, record_read=is_read, record_write=is_write)
+    return fd
 
 
 def _patched_os_remove(path: Any, *, dir_fd: int | None = None) -> None:
+    sched: Any = None
+    skip = True
     if not isinstance(path, int) and (dir_fd is None or os.path.isabs(path)):
-        _maybe_check_hermetic_fs(path, "fs.delete")
+        sched, skip = _before_fs_op(path, "fs.delete")
     _orig.orig_os_remove(path, dir_fd=dir_fd)
+    if not skip:
+        _after_fs_manifest(sched, path, record_write=True)
 
 
 def _patched_os_unlink(path: Any, *, dir_fd: int | None = None) -> None:
+    sched: Any = None
+    skip = True
     if not isinstance(path, int) and (dir_fd is None or os.path.isabs(path)):
-        _maybe_check_hermetic_fs(path, "fs.delete")
+        sched, skip = _before_fs_op(path, "fs.delete")
     _orig.orig_os_unlink(path, dir_fd=dir_fd)
+    if not skip:
+        _after_fs_manifest(sched, path, record_write=True)
 
 
 def _patched_os_rmdir(path: Any, *, dir_fd: int | None = None) -> None:
+    sched: Any = None
+    skip = True
     if not isinstance(path, int) and (dir_fd is None or os.path.isabs(path)):
-        _maybe_check_hermetic_fs(path, "fs.delete")
+        sched, skip = _before_fs_op(path, "fs.delete")
     _orig.orig_os_rmdir(path, dir_fd=dir_fd)
+    if not skip:
+        _after_fs_manifest(sched, path, record_write=True)
 
 
 def _patched_os_mkdir(path: Any, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+    sched: Any = None
+    skip = True
     if not isinstance(path, int) and (dir_fd is None or os.path.isabs(path)):
-        _maybe_check_hermetic_fs(path, "fs.mkdir")
+        sched, skip = _before_fs_op(path, "fs.mkdir")
     _orig.orig_os_mkdir(path, mode, dir_fd=dir_fd)
+    if not skip:
+        _after_fs_manifest(sched, path, record_write=True)
 
 
 def _patched_os_makedirs(name: Any, mode: int = 0o777, exist_ok: bool = False) -> None:
-    _maybe_check_hermetic_fs(name, "fs.mkdir")
+    sched, skip = _before_fs_op(name, "fs.mkdir")
     ident = _orig.orig_get_ident()
     if ident in _IN_HERMETIC_FS_HOOK:
         _orig.orig_os_makedirs(name, mode, exist_ok)
         return
     _IN_HERMETIC_FS_HOOK.add(ident)
+    _IN_MANIFEST_HOOK.add(ident)
     try:
         _orig.orig_os_makedirs(name, mode, exist_ok)
     finally:
+        _IN_MANIFEST_HOOK.discard(ident)
         _IN_HERMETIC_FS_HOOK.discard(ident)
+    if not skip:
+        _after_fs_manifest(sched, name, record_write=True)
 
 
 def _patched_os_rename(
     src: Any, dst: Any, *, src_dir_fd: int | None = None, dst_dir_fd: int | None = None
 ) -> None:
+    sched1: Any = None
+    skip1 = True
+    sched2: Any = None
+    skip2 = True
     if not isinstance(src, int) and (src_dir_fd is None or os.path.isabs(src)):
-        _maybe_check_hermetic_fs(src, "fs.write")
+        sched1, skip1 = _before_fs_op(src, "fs.write")
     if not isinstance(dst, int) and (dst_dir_fd is None or os.path.isabs(dst)):
-        _maybe_check_hermetic_fs(dst, "fs.write")
+        sched2, skip2 = _before_fs_op(dst, "fs.write")
     _orig.orig_os_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+    if not skip1:
+        _after_fs_manifest(sched1, src, record_write=True)
+    if not skip2:
+        _after_fs_manifest(sched2, dst, record_write=True)
 
 
 def _patched_os_replace(
     src: Any, dst: Any, *, src_dir_fd: int | None = None, dst_dir_fd: int | None = None
 ) -> None:
+    sched1: Any = None
+    skip1 = True
+    sched2: Any = None
+    skip2 = True
     if not isinstance(src, int) and (src_dir_fd is None or os.path.isabs(src)):
-        _maybe_check_hermetic_fs(src, "fs.write")
+        sched1, skip1 = _before_fs_op(src, "fs.write")
     if not isinstance(dst, int) and (dst_dir_fd is None or os.path.isabs(dst)):
-        _maybe_check_hermetic_fs(dst, "fs.write")
+        sched2, skip2 = _before_fs_op(dst, "fs.write")
     _orig.orig_os_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+    if not skip1:
+        _after_fs_manifest(sched1, src, record_write=True)
+    if not skip2:
+        _after_fs_manifest(sched2, dst, record_write=True)
 
 
 # ----------------------------------------------------------------------
@@ -2183,6 +3585,50 @@ def _patched_BaseEventLoop_close(self: Any) -> Any:
     return _orig.orig_BaseEventLoop_close(self)
 
 
+def _register_loop_asyncgens(sched: Any, loop: Any) -> None:
+    reg_agen = getattr(sched, "register_asyncgen", None)
+    if reg_agen is None:
+        return
+    asyncgens = getattr(loop, "_asyncgens", None)
+    if not asyncgens:
+        return
+    for ag in _orig.orig_builtins_list(asyncgens):
+        reg_agen(ag)
+
+
+async def _patched_BaseEventLoop_shutdown_asyncgens(self: Any) -> None:
+    sched = get_active_scheduler()
+    permute_fn = getattr(sched, "permute_asyncgens", None) if sched is not None else None
+    if (
+        sched is None
+        or permute_fn is None
+        or sched._should_bypass_sync()
+        or len(self._asyncgens) <= 1
+    ):
+        await _orig.orig_BaseEventLoop_shutdown_asyncgens(self)
+        return
+
+    self._asyncgens_shutdown_called = True
+    closing_agens = _orig.orig_builtins_list(self._asyncgens)
+    self._asyncgens.clear()
+    if not closing_agens:
+        return
+    ordered = permute_fn(closing_agens, loc=_external_caller_loc(sched))
+    for agen in ordered:
+        try:
+            await agen.aclose()
+        except Exception as exc:
+            self.call_exception_handler(
+                {
+                    "message": (
+                        f"an error occurred during closing of asynchronous generator {agen!r}"
+                    ),
+                    "exception": exc,
+                    "asyncgen": agen,
+                }
+            )
+
+
 def _patched_BaseEventLoop_run_once(self: Any) -> None:
     sched = get_active_scheduler()
     if sched is None or sched._should_bypass_sync():
@@ -2190,6 +3636,11 @@ def _patched_BaseEventLoop_run_once(self: Any) -> None:
         return
 
     sched.register_asyncio_loop(self)
+    _register_loop_asyncgens(sched, self)
+    maybe_cleanup = getattr(sched, "maybe_run_deterministic_cleanups", None)
+    if maybe_cleanup is not None:
+        has_pending = bool(getattr(sched, "_tracked_finalizers", None))
+        maybe_cleanup(loc=_external_caller_loc(sched) if has_pending else "")
 
     min_sched = getattr(asyncio.base_events, "_MIN_SCHEDULED_TIMER_HANDLES", 100)
     min_frac = getattr(asyncio.base_events, "_MIN_CANCELLED_TIMER_HANDLES_FRACTION", 0.5)
@@ -2262,12 +3713,14 @@ def _patched_BaseEventLoop_run_once(self: Any) -> None:
 
     ready_len = len(self._ready)
     if ready_len == 0:
+        _register_loop_asyncgens(sched, self)
         return
     if ready_len == 1:
         handle = self._ready.popleft()
         if not handle._cancelled:
             _run_asyncio_handle(self, handle)
         handle = None
+        _register_loop_asyncgens(sched, self)
         return
 
     loc = _external_caller_loc(sched)
@@ -2281,6 +3734,7 @@ def _patched_BaseEventLoop_run_once(self: Any) -> None:
     if not handle._cancelled:
         _run_asyncio_handle(self, handle)
     handle = None
+    _register_loop_asyncgens(sched, self)
 
 
 # ----------------------------------------------------------------------
@@ -2336,7 +3790,7 @@ def install_patches(
     concurrent.futures.wait = _patched_cf_wait
     concurrent.futures._base.wait = _patched_cf_wait
 
-    # time
+    # time & datetime
     time.sleep = _rewind_sleep
     time.monotonic = _rewind_monotonic
     time.monotonic_ns = _rewind_monotonic_ns
@@ -2347,6 +3801,8 @@ def install_patches(
     time.localtime = _rewind_localtime
     time.gmtime = _rewind_gmtime
     time.ctime = _rewind_ctime
+    datetime.datetime = _RewindDatetime  # type: ignore[misc]
+    datetime.date = _RewindDate  # type: ignore[misc]
 
     # random
     random.Random.__init__ = _patched_Random_init  # type: ignore[method-assign]
@@ -2367,6 +3823,7 @@ def install_patches(
     # socket & subprocess
     socket.socket.__init__ = _patched_socket_init  # type: ignore[method-assign]
     socket.socket.bind = _patched_socket_bind  # type: ignore[method-assign]
+    socket.socket.listen = _patched_socket_listen  # type: ignore[method-assign]
     socket.socket.connect = _patched_socket_connect  # type: ignore[method-assign]
     socket.socket.accept = _patched_socket_accept  # type: ignore[method-assign]
     socket.socket.recv = _patched_socket_recv  # type: ignore[method-assign]
@@ -2374,9 +3831,11 @@ def install_patches(
     socket.create_connection = _patched_create_connection  # type: ignore[assignment]
     subprocess.Popen = _RewindPopen  # type: ignore[misc]
 
-    # filesystem ordering & hermetic filesystem auditing
+    # filesystem ordering, stat/mtime, & hermetic filesystem auditing
     os.listdir = _patched_listdir  # type: ignore[assignment]
     os.scandir = _patched_scandir  # type: ignore[assignment]
+    os.stat = _patched_os_stat  # type: ignore[assignment]
+    os.path.getmtime = _patched_os_path_getmtime  # type: ignore[assignment]
     builtins.open = _patched_builtins_open  # type: ignore[assignment]
     io.open = _patched_io_open  # type: ignore[assignment]
     os.open = _patched_os_open  # type: ignore[assignment]
@@ -2387,6 +3846,20 @@ def install_patches(
     os.makedirs = _patched_os_makedirs  # type: ignore[assignment]
     os.rename = _patched_os_rename  # type: ignore[assignment]
     os.replace = _patched_os_replace  # type: ignore[assignment]
+
+    # builtins (import, collections) & environ & weakref
+    builtins.__import__ = _patched_builtins_import  # type: ignore[assignment]
+    builtins.set = _RewindSet  # type: ignore[misc]
+    builtins.frozenset = _RewindFrozenSet  # type: ignore[misc]
+    builtins.iter = _patched_builtins_iter  # type: ignore[assignment]
+    builtins.list = _RewindList  # type: ignore[misc]
+    builtins.tuple = _RewindTuple  # type: ignore[misc]
+    builtins.enumerate = _RewindEnumerate  # type: ignore[misc]
+    os.getenv = _patched_os_getenv  # type: ignore[assignment]
+    _orig.orig_environ_cls.__getitem__ = _patched_environ_getitem  # type: ignore[method-assign]
+    _orig.orig_environ_cls.get = _patched_environ_get  # type: ignore[method-assign]
+    _orig.orig_environ_cls.__contains__ = _patched_environ_contains  # type: ignore[method-assign]
+    weakref.finalize = _patched_weakref_finalize  # type: ignore[misc]
 
     # os CPU count & select / selectors
     os.cpu_count = _rewind_cpu_count
@@ -2401,6 +3874,7 @@ def install_patches(
     asyncio.BaseEventLoop.run_until_complete = _patched_BaseEventLoop_run_until_complete  # type: ignore[method-assign]
     asyncio.BaseEventLoop.close = _patched_BaseEventLoop_close  # type: ignore[method-assign]
     asyncio.BaseEventLoop.create_task = _patched_BaseEventLoop_create_task  # type: ignore[method-assign]
+    asyncio.BaseEventLoop.shutdown_asyncgens = _patched_BaseEventLoop_shutdown_asyncgens  # type: ignore[method-assign]
     if _orig.orig_asyncio_cancel_all_tasks is not None:
         asyncio.runners._cancel_all_tasks = _patched_asyncio_cancel_all_tasks  # type: ignore[attr-defined]
     asyncio.wait_for = _patched_asyncio_wait_for  # type: ignore[assignment]
@@ -2461,7 +3935,7 @@ def uninstall_patches() -> None:
     concurrent.futures.wait = _orig.orig_cf_wait
     concurrent.futures._base.wait = _orig.orig_cf_base_wait
 
-    # time
+    # time & datetime
     time.sleep = _orig.orig_sleep
     time.monotonic = _orig.orig_monotonic
     time.monotonic_ns = _orig.orig_monotonic_ns
@@ -2472,6 +3946,8 @@ def uninstall_patches() -> None:
     time.localtime = _orig.orig_localtime
     time.gmtime = _orig.orig_gmtime
     time.ctime = _orig.orig_ctime
+    datetime.datetime = _orig.orig_datetime  # type: ignore[misc]
+    datetime.date = _orig.orig_date  # type: ignore[misc]
 
     # random
     random.Random.__init__ = _orig.orig_Random_init  # type: ignore[method-assign]
@@ -2491,6 +3967,7 @@ def uninstall_patches() -> None:
     # socket & subprocess
     socket.socket.__init__ = _orig.orig_socket_init  # type: ignore[method-assign]
     socket.socket.bind = _orig.orig_socket_bind  # type: ignore[method-assign]
+    socket.socket.listen = _orig.orig_socket_listen  # type: ignore[method-assign]
     socket.socket.connect = _orig.orig_socket_connect  # type: ignore[method-assign]
     socket.socket.accept = _orig.orig_socket_accept  # type: ignore[method-assign]
     socket.socket.recv = _orig.orig_socket_recv  # type: ignore[method-assign]
@@ -2498,9 +3975,11 @@ def uninstall_patches() -> None:
     socket.create_connection = _orig.orig_create_connection  # type: ignore[assignment]
     subprocess.Popen = _orig.orig_Popen  # type: ignore[misc]
 
-    # filesystem ordering & hermetic filesystem auditing
+    # filesystem ordering, stat/mtime, & hermetic filesystem auditing
     os.listdir = _orig.orig_listdir  # type: ignore[assignment]
     os.scandir = _orig.orig_scandir  # type: ignore[assignment]
+    os.stat = _orig.orig_os_stat  # type: ignore[assignment]
+    os.path.getmtime = _orig.orig_os_path_getmtime  # type: ignore[assignment]
     builtins.open = _orig.orig_builtins_open  # type: ignore[assignment]
     io.open = _orig.orig_io_open  # type: ignore[assignment]
     os.open = _orig.orig_os_open  # type: ignore[assignment]
@@ -2511,6 +3990,20 @@ def uninstall_patches() -> None:
     os.makedirs = _orig.orig_os_makedirs  # type: ignore[assignment]
     os.rename = _orig.orig_os_rename  # type: ignore[assignment]
     os.replace = _orig.orig_os_replace  # type: ignore[assignment]
+
+    # builtins (import, collections) & environ & weakref
+    builtins.__import__ = _orig.orig_builtins_import  # type: ignore[assignment]
+    builtins.set = _orig.orig_builtins_set  # type: ignore[misc]
+    builtins.frozenset = _orig.orig_builtins_frozenset  # type: ignore[misc]
+    builtins.iter = _orig.orig_builtins_iter  # type: ignore[assignment]
+    builtins.list = _orig.orig_builtins_list  # type: ignore[misc]
+    builtins.tuple = _orig.orig_builtins_tuple  # type: ignore[misc]
+    builtins.enumerate = _orig.orig_builtins_enumerate  # type: ignore[misc]
+    os.getenv = _orig.orig_os_getenv  # type: ignore[assignment]
+    _orig.orig_environ_cls.__getitem__ = _orig.orig_environ_getitem  # type: ignore[method-assign]
+    _orig.orig_environ_cls.get = _orig.orig_environ_get  # type: ignore[method-assign]
+    _orig.orig_environ_cls.__contains__ = _orig.orig_environ_contains  # type: ignore[method-assign]
+    weakref.finalize = _orig.orig_weakref_finalize  # type: ignore[misc]
 
     # os CPU count & select / selectors
     os.cpu_count = _orig.orig_cpu_count
@@ -2525,6 +4018,7 @@ def uninstall_patches() -> None:
     asyncio.BaseEventLoop.run_until_complete = _orig.orig_BaseEventLoop_run_until_complete  # type: ignore[method-assign]
     asyncio.BaseEventLoop.close = _orig.orig_BaseEventLoop_close  # type: ignore[method-assign]
     asyncio.BaseEventLoop.create_task = _orig.orig_BaseEventLoop_create_task  # type: ignore[method-assign]
+    asyncio.BaseEventLoop.shutdown_asyncgens = _orig.orig_BaseEventLoop_shutdown_asyncgens  # type: ignore[method-assign]
     if _orig.orig_asyncio_cancel_all_tasks is not None:
         asyncio.runners._cancel_all_tasks = _orig.orig_asyncio_cancel_all_tasks  # type: ignore[attr-defined]
     asyncio.wait_for = _orig.orig_asyncio_wait_for  # type: ignore[assignment]

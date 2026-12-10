@@ -12,6 +12,7 @@ import builtins as _builtins
 import concurrent.futures
 import concurrent.futures._base
 import concurrent.futures.thread
+import datetime as _datetime
 import io as _io
 import os as _os
 import queue as _queue
@@ -25,6 +26,7 @@ import _thread as _raw_thread
 import threading as _threading
 import time as _time
 import uuid as _uuid
+import weakref as _weakref
 
 # Original threading primitives
 orig_Thread = _threading.Thread
@@ -232,3 +234,25 @@ for _sel_name in (
     _sel_cls = getattr(_selectors, _sel_name, None)
     if _sel_cls is not None and _sel_cls not in orig_selector_selects:
         orig_selector_selects[_sel_cls] = _sel_cls.select
+
+# Original builtins / environ / stat / datetime / weakref / socket / asyncio primitives
+orig_builtins_import = _builtins.__import__
+orig_builtins_set = _builtins.set
+orig_builtins_frozenset = _builtins.frozenset
+orig_builtins_iter = _builtins.iter
+orig_builtins_list = _builtins.list
+orig_builtins_tuple = _builtins.tuple
+orig_builtins_enumerate = _builtins.enumerate
+orig_os_getenv = _os.getenv
+orig_environ_cls = type(_os.environ)
+orig_environ_getitem = orig_environ_cls.__getitem__
+orig_environ_get = orig_environ_cls.get
+orig_environ_contains = orig_environ_cls.__contains__
+orig_os_stat = _os.stat
+orig_os_path_getmtime = _os.path.getmtime
+orig_datetime = _datetime.datetime
+orig_date = _datetime.date
+orig_timedelta = _datetime.timedelta
+orig_weakref_finalize = _weakref.finalize
+orig_socket_listen = _socket.socket.listen
+orig_BaseEventLoop_shutdown_asyncgens = _asyncio.BaseEventLoop.shutdown_asyncgens

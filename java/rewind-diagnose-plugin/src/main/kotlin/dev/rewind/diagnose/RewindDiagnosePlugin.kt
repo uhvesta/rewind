@@ -9,12 +9,21 @@ import org.gradle.api.execution.TaskExecutionListener
 import org.gradle.api.file.Directory
 import org.gradle.api.invocation.Gradle
 import org.gradle.api.provider.Provider
+import org.gradle.api.tasks.AbstractCopyTask
+import org.gradle.api.tasks.AbstractExecTask
+import org.gradle.api.tasks.Delete
+import org.gradle.api.tasks.JavaExec
 import org.gradle.api.tasks.TaskState
+import org.gradle.api.tasks.bundling.AbstractArchiveTask
+import org.gradle.api.tasks.compile.AbstractCompile
+import org.gradle.api.tasks.javadoc.Javadoc
 import org.gradle.api.tasks.testing.Test
 import org.gradle.api.tasks.testing.TestDescriptor
 import org.gradle.api.tasks.testing.TestListener
 import org.gradle.api.tasks.testing.TestResult
+import org.gradle.api.tasks.wrapper.Wrapper
 import org.gradle.build.event.BuildEventsListenerRegistry
+import java.io.File
 import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
@@ -27,22 +36,37 @@ import javax.inject.Inject
  * failures into `build/reports/rewind/failure-report.json` without touching task caching,
  * JVM args, fork settings, or execution order.
  *
- * When `-Prewind.auditCache=true` or `-Prewind.auditTaskOverlap=true` (or `-Drewind.*`) is
- * passed, it passively observes task cache outcomes and/or static graph I/O overlaps and
- * writes `build/reports/rewind/hermeticity-report.json`.
+ * When `-Prewind.auditCache=true`, `-Prewind.auditTaskOverlap=true`, `-Prewind.auditConfigLeaks=true`,
+ * `-Prewind.auditConfigIo=true`, or `-Prewind.traceTaskIo=true` (or `-Drewind.*`) is passed, it
+ * passively observes task outcomes, overlaps, configuration/input leaks, and execution-time I/O
+ * and writes `build/reports/rewind/hermeticity-report.json`.
  */
 abstract class RewindDiagnosePlugin @Inject constructor(
     private val listenerRegistry: BuildEventsListenerRegistry
 ) : Plugin<Project> {
 
     private class BuildState {
+        val buildStartTimeMillis = System.currentTimeMillis()
         val hasRewindJvm = AtomicBoolean(false)
         val rootRewindJvmHooked = AtomicBoolean(false)
         val overlapHooked = AtomicBoolean(false)
-        val ccConfigLeakHooked = AtomicBoolean(false)
+        val graphSnapshotHooked = AtomicBoolean(false)
+        val graphConfigLeakHooked = AtomicBoolean(false)
+        val configIoWrapperHooked = AtomicBoolean(false)
+        val configIoHooked = AtomicBoolean(false)
         val taskListenerHooked = AtomicBoolean(false)
+        val serviceRealizeHooked = AtomicBoolean(false)
+
+        @Volatile
+        var configIoSysPropWrapper: RewindDiagnoseConfigLeakAnalyzer.TrackingPropertiesWrapper? = null
+        val capturedConfigSysProps: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
         val overlapFindingsJson = CopyOnWriteArrayList<String>()
+        val taskGraphNodesJson = CopyOnWriteArrayList<String>()
         val configLeakFindings = ConcurrentHashMap<String, RewindDiagnoseConfigLeakAnalyzer.ConfigLeakFinding>()
+        val configIoFindings = ConcurrentHashMap<String, RewindDiagnoseConfigLeakAnalyzer.ConfigIoFinding>()
+        val runtimeClasspathIgnorePatterns: MutableSet<String> = ConcurrentHashMap.newKeySet()
+        val projectDirs: MutableSet<String> = ConcurrentHashMap.newKeySet()
         val knownTestTaskPaths: MutableSet<String> = ConcurrentHashMap.newKeySet()
     }
 
@@ -64,8 +88,10 @@ abstract class RewindDiagnosePlugin @Inject constructor(
         val auditCache = isBooleanFlagEnabled(project, "rewind.auditCache")
         val auditTaskOverlap = isBooleanFlagEnabled(project, "rewind.auditTaskOverlap")
         val auditConfigLeaks = isBooleanFlagEnabled(project, "rewind.auditConfigLeaks")
+        val auditConfigIo = isBooleanFlagEnabled(project, "rewind.auditConfigIo")
+        val traceTaskIo = isBooleanFlagEnabled(project, "rewind.traceTaskIo")
         val explainCache = isBooleanFlagEnabled(project, "rewind.explainCache")
-        val auditEnabled = auditCache || auditTaskOverlap || auditConfigLeaks || explainCache
+        val auditEnabled = auditCache || auditTaskOverlap || auditConfigLeaks || auditConfigIo || traceTaskIo || explainCache
 
         val isOrchestratorTask = project.gradle.startParameter.taskNames.any { taskName ->
             taskName.substringAfterLast(':') in ORCHESTRATOR_TASK_NAMES
@@ -73,6 +99,7 @@ abstract class RewindDiagnosePlugin @Inject constructor(
 
         val buildState = if (auditEnabled) stateFor(project.gradle) else null
         if (buildState != null) {
+            buildState.projectDirs.add(project.projectDir.absolutePath)
             if (project.plugins.hasPlugin("dev.rewind.jvm")) {
                 buildState.hasRewindJvm.set(true)
             }
@@ -87,12 +114,40 @@ abstract class RewindDiagnosePlugin @Inject constructor(
                     buildState.hasRewindJvm.set(true)
                 }
             }
-            if (auditConfigLeaks) {
+
+            if (auditConfigIo && !isOrchestratorTask && buildState.configIoWrapperHooked.compareAndSet(false, true)) {
+                val capturedSet = buildState.capturedConfigSysProps
+                buildState.configIoSysPropWrapper =
+                    RewindDiagnoseConfigLeakAnalyzer.installPropertiesWrapper { propKey ->
+                        capturedSet.add(propKey)
+                    }
+            }
+
+            if (auditConfigLeaks || isolatedProjects) {
                 val configLeakMap = buildState.configLeakFindings
+                val rootDirForEval = rootProjectDir.asFile
                 val inspectProjectConfigs: (Project) -> Unit = { evaluatedProject ->
-                    val findings = RewindDiagnoseConfigLeakAnalyzer.inspectDynamicDependencies(evaluatedProject)
-                    findings.forEach { finding ->
-                        configLeakMap.putIfAbsent(finding.dedupKey(), finding)
+                    buildState.projectDirs.add(evaluatedProject.projectDir.absolutePath)
+                    if (auditConfigLeaks) {
+                        RewindDiagnoseConfigLeakAnalyzer.inspectDynamicDependencies(evaluatedProject)
+                            .forEach { configLeakMap.putIfAbsent(it.dedupKey(), it) }
+                        RewindDiagnoseConfigLeakAnalyzer.inspectMavenLocalRepositories(evaluatedProject)
+                            .forEach { configLeakMap.putIfAbsent(it.dedupKey(), it) }
+                        buildState.runtimeClasspathIgnorePatterns.addAll(
+                            RewindDiagnoseConfigLeakAnalyzer.extractRuntimeClasspathIgnorePatterns(evaluatedProject)
+                        )
+                        if (isolatedProjects) {
+                            RewindDiagnoseConfigLeakAnalyzer.inspectRuntimeClasspathNormalization(evaluatedProject)
+                                .forEach { configLeakMap.putIfAbsent(it.dedupKey(), it) }
+                            RewindDiagnoseConfigLeakAnalyzer.inspectBrokenProviderTaskWiring(
+                                listOf(evaluatedProject),
+                                rootDirForEval
+                            ).forEach { configLeakMap.putIfAbsent(it.dedupKey(), it) }
+                            RewindDiagnoseConfigLeakAnalyzer.inspectSharedBuildServices(
+                                evaluatedProject.gradle,
+                                listOf(evaluatedProject)
+                            ).forEach { configLeakMap.putIfAbsent(it.dedupKey(), it) }
+                        }
                     }
                 }
                 if (project.state.executed) {
@@ -108,6 +163,9 @@ abstract class RewindDiagnosePlugin @Inject constructor(
             RewindDiagnoseService::class.java
         ) {
             parameters.outputFile.set(outputFile)
+            parameters.rootDir.set(rootProjectDir)
+            parameters.gradleUserHomeDir.set(project.gradle.gradleUserHomeDir)
+            parameters.buildStartTimeMillis.set(buildState?.buildStartTimeMillis ?: System.currentTimeMillis())
             parameters.gradleVersion.set(project.gradle.gradleVersion)
             parameters.javaVersion.set(System.getProperty("java.version").orEmpty())
             parameters.taskOrderSeed.set(taskOrderSeedProvider)
@@ -115,6 +173,8 @@ abstract class RewindDiagnosePlugin @Inject constructor(
             parameters.auditCache.set(auditCache)
             parameters.auditTaskOverlap.set(auditTaskOverlap)
             parameters.auditConfigLeaks.set(auditConfigLeaks)
+            parameters.auditConfigIo.set(auditConfigIo)
+            parameters.traceTaskIo.set(traceTaskIo)
             parameters.explainCache.set(explainCache && !ccRequested)
             parameters.hermeticityOutputFile.set(hermeticityOutputFile)
             parameters.cacheFingerprintsFile.set(cacheFingerprintsFile)
@@ -124,7 +184,11 @@ abstract class RewindDiagnosePlugin @Inject constructor(
             if (buildState != null) {
                 val hasRewindJvmRef = buildState.hasRewindJvm
                 val overlapListRef = buildState.overlapFindingsJson
+                val graphNodesListRef = buildState.taskGraphNodesJson
                 val configLeakMapRef = buildState.configLeakFindings
+                val configIoMapRef = buildState.configIoFindings
+                val ignorePatternsRef = buildState.runtimeClasspathIgnorePatterns
+                val projectDirsRef = buildState.projectDirs
                 val testPathsRef = buildState.knownTestTaskPaths
 
                 parameters.buildTasks.set(project.gradle.startParameter.taskNames.toList())
@@ -136,12 +200,28 @@ abstract class RewindDiagnosePlugin @Inject constructor(
                 parameters.staticOverlapFindingsJson.set(
                     project.providers.provider { overlapListRef.toList() }
                 )
+                parameters.taskGraphNodesJson.set(
+                    project.providers.provider { graphNodesListRef.toList() }
+                )
                 parameters.staticConfigLeakFindingsJson.set(
                     project.providers.provider {
                         configLeakMapRef.entries
                             .sortedBy { it.key }
                             .map { it.value.toJson() }
                     }
+                )
+                parameters.staticConfigIoFindingsJson.set(
+                    project.providers.provider {
+                        configIoMapRef.entries
+                            .sortedBy { it.key }
+                            .map { it.value.toJson() }
+                    }
+                )
+                parameters.runtimeClasspathIgnorePatterns.set(
+                    project.providers.provider { ignorePatternsRef.sorted() }
+                )
+                parameters.projectDirs.set(
+                    project.providers.provider { projectDirsRef.sorted() }
                 )
                 parameters.knownTestTaskPaths.set(
                     project.providers.provider { testPathsRef.toList() }
@@ -152,13 +232,18 @@ abstract class RewindDiagnosePlugin @Inject constructor(
                 parameters.osArch.set("")
                 parameters.skipHermeticityReport.set(true)
                 parameters.staticOverlapFindingsJson.set(emptyList())
+                parameters.taskGraphNodesJson.set(emptyList())
                 parameters.staticConfigLeakFindingsJson.set(emptyList())
+                parameters.staticConfigIoFindingsJson.set(emptyList())
+                parameters.runtimeClasspathIgnorePatterns.set(emptyList())
+                parameters.projectDirs.set(emptyList())
                 parameters.knownTestTaskPaths.set(emptyList())
             }
         }
 
         if (buildState != null) {
             val rootDirForAnalysis = rootProjectDir.asFile
+
             if (auditTaskOverlap && !isolatedProjects && buildState.overlapHooked.compareAndSet(false, true)) {
                 val overlapListRef = buildState.overlapFindingsJson
                 project.gradle.taskGraph.whenReady(
@@ -171,55 +256,137 @@ abstract class RewindDiagnosePlugin @Inject constructor(
                     }
                 )
             }
-            if (ccRequested && auditConfigLeaks && !isolatedProjects && !isOrchestratorTask &&
-                buildState.ccConfigLeakHooked.compareAndSet(false, true)
+
+            if (traceTaskIo && !isolatedProjects && !isOrchestratorTask &&
+                buildState.graphSnapshotHooked.compareAndSet(false, true)
             ) {
-                val configLeakMapRef = buildState.configLeakFindings
-                val hasRewindJvmRef = buildState.hasRewindJvm
+                val graphNodesRef = buildState.taskGraphNodesJson
+                val stateRef = buildState
                 project.gradle.taskGraph.whenReady(
                     Action<TaskExecutionGraph> {
-                        if (hasRewindJvmRef.get()) return@Action
-                        for (task in allTasks) {
-                            RewindDiagnoseConfigLeakAnalyzer.inspectTaskInputProperties(task, rootDirForAnalysis)
-                                .forEach { finding -> configLeakMapRef.putIfAbsent(finding.dedupKey(), finding) }
-                            RewindDiagnoseConfigLeakAnalyzer.inspectMissingTaskOutputs(task)
-                                ?.let { finding -> configLeakMapRef.putIfAbsent(finding.dedupKey(), finding) }
+                        // Uninstall config-phase wrapper before installing execution-phase wrapper
+                        RewindDiagnoseConfigLeakAnalyzer.uninstallPropertiesWrapper(stateRef.configIoSysPropWrapper)
+                        stateRef.configIoSysPropWrapper = null
+
+                        val snapshots = RewindDiagnoseOverlapAnalyzer.captureGraphSnapshots(this)
+                        graphNodesRef.clear()
+                        snapshots.forEach { graphNodesRef.add(it.toJson()) }
+                        if (!ccRequested) {
+                            RewindDiagnoseTaskIoObserver.installExecutionSysPropWrapper()
                         }
                     }
                 )
             }
+
+            if (auditConfigIo && !isOrchestratorTask && buildState.configIoHooked.compareAndSet(false, true)) {
+                val stateRef = buildState
+                val rootGradle = project.gradle
+                project.gradle.taskGraph.whenReady(
+                    Action<TaskExecutionGraph> {
+                        RewindDiagnoseConfigLeakAnalyzer.uninstallPropertiesWrapper(stateRef.configIoSysPropWrapper)
+                        stateRef.configIoSysPropWrapper = null
+                        val projectsToScan = if (isolatedProjects) {
+                            listOf(project)
+                        } else {
+                            runCatching { rootGradle.rootProject.allprojects.toList() }.getOrDefault(listOf(project))
+                        }
+                        val findings = RewindDiagnoseConfigLeakAnalyzer.inspectConfigTimeHostStateLeaks(
+                            projects = projectsToScan,
+                            rootDir = rootDirForAnalysis,
+                            buildStartTimeMillis = stateRef.buildStartTimeMillis,
+                            capturedSysProps = stateRef.capturedConfigSysProps.toSet()
+                        )
+                        findings.forEach { stateRef.configIoFindings.putIfAbsent(it.dedupKey(), it) }
+                    }
+                )
+            }
+
+            if (auditConfigLeaks && !isolatedProjects && !isOrchestratorTask &&
+                buildState.graphConfigLeakHooked.compareAndSet(false, true)
+            ) {
+                val configLeakMapRef = buildState.configLeakFindings
+                val ignorePatternsRef = buildState.runtimeClasspathIgnorePatterns
+                val projectDirsRef = buildState.projectDirs
+                val hasRewindJvmRef = buildState.hasRewindJvm
+                val rootGradle = project.gradle
+                project.gradle.taskGraph.whenReady(
+                    Action<TaskExecutionGraph> {
+                        if (hasRewindJvmRef.get()) return@Action
+                        val allProjects = runCatching { rootGradle.rootProject.allprojects.toList() }
+                            .getOrDefault(listOf(project))
+                        for (p in allProjects) {
+                            projectDirsRef.add(p.projectDir.absolutePath)
+                            ignorePatternsRef.addAll(
+                                RewindDiagnoseConfigLeakAnalyzer.extractRuntimeClasspathIgnorePatterns(p)
+                            )
+                            RewindDiagnoseConfigLeakAnalyzer.inspectRuntimeClasspathNormalization(p)
+                                .forEach { configLeakMapRef.putIfAbsent(it.dedupKey(), it) }
+                        }
+                        RewindDiagnoseConfigLeakAnalyzer.inspectBrokenProviderTaskWiring(allProjects, rootDirForAnalysis)
+                            .forEach { configLeakMapRef.putIfAbsent(it.dedupKey(), it) }
+                        RewindDiagnoseConfigLeakAnalyzer.inspectSharedBuildServices(rootGradle, allProjects)
+                            .forEach { configLeakMapRef.putIfAbsent(it.dedupKey(), it) }
+
+                        for (task in allTasks) {
+                            inspectAllTaskConfigLeaks(task, rootDirForAnalysis).forEach { finding ->
+                                configLeakMapRef.putIfAbsent(finding.dedupKey(), finding)
+                            }
+                            if (ccRequested) {
+                                RewindDiagnoseConfigLeakAnalyzer.inspectMissingTaskOutputs(task)
+                                    ?.let { finding -> configLeakMapRef.putIfAbsent(finding.dedupKey(), finding) }
+                            }
+                        }
+                    }
+                )
+            }
+
             if (!ccRequested && !isolatedProjects && !isOrchestratorTask &&
-                (explainCache || auditConfigLeaks) &&
+                (explainCache || auditConfigLeaks || traceTaskIo) &&
                 buildState.taskListenerHooked.compareAndSet(false, true)
             ) {
                 val hasRewindJvmRef = buildState.hasRewindJvm
+                val stateRef = buildState
                 project.gradle.taskGraph.addTaskExecutionListener(
                     object : TaskExecutionListener {
                         override fun beforeExecute(task: Task) {
                             if (hasRewindJvmRef.get()) return
                             if (task.name == "rewindExplainCache") return
                             val service = serviceProvider.get()
+                            stateRef.configIoSysPropWrapper?.let { service.setConfigSysPropWrapper(it) }
+
                             if (explainCache && task.actions.isNotEmpty()) {
                                 val snapshot = RewindCacheExplainAnalyzer.snapshotTask(task, rootDirForAnalysis)
                                 service.recordTaskFingerprint(snapshot)
                             }
                             if (auditConfigLeaks && service.markTaskInputsInspected(task.path)) {
-                                RewindDiagnoseConfigLeakAnalyzer.inspectTaskInputProperties(task, rootDirForAnalysis)
+                                inspectAllTaskConfigLeaks(task, rootDirForAnalysis)
                                     .forEach { service.recordConfigLeakFinding(it) }
+                            }
+                            if (traceTaskIo) {
+                                recordTaskDeclaredIo(task)
+                                checkExecTaskUndeclaredExecutable(task, rootDirForAnalysis)
+                                RewindDiagnoseTaskIoObserver.enterTask(task.path)
                             }
                         }
 
                         override fun afterExecute(task: Task, state: TaskState) {
+                            if (traceTaskIo) {
+                                RewindDiagnoseTaskIoObserver.exitTask(task.path)
+                            }
                             if (hasRewindJvmRef.get()) return
                             if (task.name == "rewindExplainCache") return
                             val service = serviceProvider.get()
-                            if (explainCache && task.actions.isNotEmpty() && !service.hasTaskFingerprint(task.path)) {
-                                val snapshot = RewindCacheExplainAnalyzer.snapshotTask(task, rootDirForAnalysis)
-                                service.recordTaskFingerprint(snapshot)
+                            if (explainCache) {
+                                if (task.actions.isNotEmpty() && !service.hasTaskFingerprint(task.path)) {
+                                    val snapshot = RewindCacheExplainAnalyzer.snapshotTask(task, rootDirForAnalysis)
+                                    service.recordTaskFingerprint(snapshot)
+                                }
+                                val depHashes = RewindCacheExplainAnalyzer.collectResolvedDependencyHashes(task.project)
+                                service.recordDependencyHashes(depHashes)
                             }
                             if (auditConfigLeaks) {
                                 if (service.markTaskInputsInspected(task.path)) {
-                                    RewindDiagnoseConfigLeakAnalyzer.inspectTaskInputProperties(task, rootDirForAnalysis)
+                                    inspectAllTaskConfigLeaks(task, rootDirForAnalysis)
                                         .forEach { service.recordConfigLeakFinding(it) }
                                 }
                                 if (task.actions.isNotEmpty() && !state.skipped) {
@@ -235,6 +402,18 @@ abstract class RewindDiagnosePlugin @Inject constructor(
                     }
                 )
             }
+
+            if (!ccRequested && !isolatedProjects && !isOrchestratorTask &&
+                buildState.serviceRealizeHooked.compareAndSet(false, true)
+            ) {
+                project.gradle.taskGraph.whenReady(
+                    Action<TaskExecutionGraph> {
+                        if (!buildState.hasRewindJvm.get()) {
+                            serviceProvider.get()
+                        }
+                    }
+                )
+            }
         }
 
         listenerRegistry.onTaskCompletion(serviceProvider)
@@ -246,6 +425,131 @@ abstract class RewindDiagnosePlugin @Inject constructor(
             val junitXmlDirProvider = reports.junitXml.outputLocation
             addTestListener(DiagnoseTestListener(serviceProvider, taskPath, junitXmlDirProvider))
         }
+    }
+
+    private fun inspectAllTaskConfigLeaks(
+        task: Task,
+        rootDir: File
+    ): List<RewindDiagnoseConfigLeakAnalyzer.ConfigLeakFinding> {
+        val out = ArrayList<RewindDiagnoseConfigLeakAnalyzer.ConfigLeakFinding>()
+        out.addAll(RewindDiagnoseConfigLeakAnalyzer.inspectTaskInputProperties(task, rootDir))
+        out.addAll(RewindDiagnoseConfigLeakAnalyzer.inspectTaskInputNormalizersAndValues(task, rootDir))
+        out.addAll(RewindDiagnoseConfigLeakAnalyzer.inspectCustomTaskClassProperties(task, rootDir))
+        return out
+    }
+
+    private fun recordTaskDeclaredIo(task: Task) {
+        val inputFiles = runCatching { task.inputs.files.files.map { it.absolutePath } }.getOrDefault(emptyList())
+        val inputLeafFiles = LinkedHashSet<String>()
+        for (raw in inputFiles) {
+            val f = File(raw)
+            if (f.isFile) {
+                inputLeafFiles.add(f.absolutePath)
+            } else if (f.isDirectory) {
+                f.walkTopDown().filter { it.isFile }.forEach { child ->
+                    inputLeafFiles.add(child.absolutePath)
+                }
+            }
+        }
+        val classpathFiles = when (task) {
+            is AbstractCompile -> runCatching { task.classpath.files.map { it.absolutePath } }.getOrDefault(emptyList())
+            is Test -> runCatching { task.classpath.files.map { it.absolutePath } }.getOrDefault(emptyList())
+            is JavaExec -> runCatching { task.classpath.files.map { it.absolutePath } }.getOrDefault(emptyList())
+            else -> emptyList()
+        }
+        val outputFiles = runCatching { task.outputs.files.files.map { it.absolutePath } }.getOrDefault(emptyList())
+        val propKeys = runCatching { task.inputs.properties.keys.toSet() }.getOrDefault(emptySet())
+        val tempDirPath = runCatching { task.temporaryDir.absolutePath }.getOrNull()
+
+        RewindDiagnoseTaskIoObserver.recordTaskDeclaredSnapshot(
+            RewindDiagnoseTaskIoObserver.TaskDeclaredIoSnapshot(
+                taskPath = task.path,
+                declaredInputFiles = inputFiles,
+                declaredInputLeafFiles = inputLeafFiles.toList(),
+                declaredClasspathFiles = classpathFiles,
+                declaredOutputFiles = outputFiles,
+                declaredInputPropertyKeys = propKeys,
+                temporaryDirPath = tempDirPath,
+                isBuiltinTask = isBuiltinTaskForUnusedInputAudit(task)
+            )
+        )
+    }
+
+    private fun isBuiltinTaskForUnusedInputAudit(task: Task): Boolean {
+        if (task is AbstractCompile ||
+            task is AbstractArchiveTask ||
+            task is AbstractCopyTask ||
+            task is Test ||
+            task is Javadoc ||
+            task is Delete ||
+            task is Wrapper ||
+            task is JavaExec ||
+            task is AbstractExecTask<*>
+        ) {
+            return true
+        }
+        val unwrapped = RewindDiagnoseConfigLeakAnalyzer.unwrapDecoratedClass(task.javaClass)
+        return unwrapped != org.gradle.api.DefaultTask::class.java && unwrapped.name.startsWith("org.gradle.")
+    }
+
+    private fun checkExecTaskUndeclaredExecutable(task: Task, rootDir: File) {
+        if (task !is AbstractExecTask<*>) return
+        if (task.name.startsWith("rewind")) return
+        val rawExec = runCatching { task.executable }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: runCatching { task.commandLine.firstOrNull() }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: return
+
+        val workingDir = runCatching { task.workingDir }.getOrNull() ?: task.project.projectDir
+        val resolvedExecFile = resolveExecutableFile(rawExec, workingDir, task)
+        val canonicalRoot = RewindDiagnoseOverlapAnalyzer.normalizePath(rootDir)
+        val execNorm = RewindDiagnoseOverlapAnalyzer.normalizePath(resolvedExecFile)
+        if (execNorm.startsWith(canonicalRoot)) return
+
+        val declaredInputs = runCatching {
+            task.inputs.files.files.map { RewindDiagnoseOverlapAnalyzer.normalizePath(it) }
+        }.getOrDefault(emptyList())
+        if (declaredInputs.any { RewindDiagnoseOverlapAnalyzer.pathsOverlap(it, execNorm) }) return
+
+        val propKeys = runCatching { task.inputs.properties.keys }.getOrDefault(emptySet())
+        val hasToolFingerprintProp = propKeys.any { key ->
+            if (key == "executable") return@any false
+            val lower = key.lowercase()
+            lower.contains("version") ||
+                lower.contains("hash") ||
+                lower.contains("digest") ||
+                lower.contains("checksum") ||
+                lower.contains("executable") ||
+                lower.contains("tool")
+        }
+        if (hasToolFingerprintProp) return
+
+        RewindDiagnoseTaskIoObserver.recordUndeclaredExecutable(
+            RewindDiagnoseService.UndeclaredInputFinding(
+                kind = "undeclared_executable_input",
+                severity = "error",
+                taskPath = task.path,
+                path = resolvedExecFile.absolutePath,
+                key = rawExec,
+                detail = "Exec task ${task.path} invokes external executable '$rawExec' (${resolvedExecFile.absolutePath}) outside rootDir without declaring it in inputs.files or a tool version/hash input property.",
+                remediation = "Declare the tool executable in inputs.files or add a deterministic version/hash/digest input property on ${task.path}."
+            )
+        )
+    }
+
+    private fun resolveExecutableFile(rawExec: String, workingDir: File, task: AbstractExecTask<*>): File {
+        if (rawExec.contains('/') || rawExec.contains('\\')) {
+            val f = File(rawExec)
+            return if (f.isAbsolute) f else File(workingDir, rawExec)
+        }
+        val pathEnv = runCatching { task.environment["PATH"]?.toString() }.getOrNull()
+            ?: System.getenv("PATH")
+            ?: ""
+        for (dirStr in pathEnv.split(File.pathSeparatorChar)) {
+            if (dirStr.isBlank()) continue
+            val cand = File(dirStr, rawExec)
+            if (cand.isFile) return cand
+        }
+        return File(rawExec)
     }
 
     private fun isBooleanFlagEnabled(project: Project, propertyName: String): Boolean {

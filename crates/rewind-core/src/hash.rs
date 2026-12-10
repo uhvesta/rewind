@@ -146,6 +146,27 @@ pub fn feed_perturbations(hasher: &mut Sha256, perturbations: &PerturbationConfi
         hasher.update([u8::from(perturbations.interrupt_chaos)]);
         hasher.update(b"\0");
     }
+    if perturbations.collection_shuffle
+        || perturbations.check_static_mutation
+        || perturbations.detect_port_leaks
+        || perturbations.detect_check_then_act
+        || perturbations.detect_fragile_asserts
+        || perturbations.shuffle_classpath
+    {
+        hasher.update(b"perturbations-v4\0");
+        hasher.update([u8::from(perturbations.collection_shuffle)]);
+        hasher.update(b"\0");
+        hasher.update([u8::from(perturbations.check_static_mutation)]);
+        hasher.update(b"\0");
+        hasher.update([u8::from(perturbations.detect_port_leaks)]);
+        hasher.update(b"\0");
+        hasher.update([u8::from(perturbations.detect_check_then_act)]);
+        hasher.update(b"\0");
+        hasher.update([u8::from(perturbations.detect_fragile_asserts)]);
+        hasher.update(b"\0");
+        hasher.update([u8::from(perturbations.shuffle_classpath)]);
+        hasher.update(b"\0");
+    }
 }
 
 fn is_excluded_py_dir(entry: &DirEntry) -> bool {
@@ -755,6 +776,48 @@ mod tests {
                     ..Default::default()
                 },
             ),
+            (
+                "collection_shuffle",
+                PerturbationConfig {
+                    collection_shuffle: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "check_static_mutation",
+                PerturbationConfig {
+                    check_static_mutation: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "detect_port_leaks",
+                PerturbationConfig {
+                    detect_port_leaks: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "detect_check_then_act",
+                PerturbationConfig {
+                    detect_check_then_act: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "detect_fragile_asserts",
+                PerturbationConfig {
+                    detect_fragile_asserts: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "shuffle_classpath",
+                PerturbationConfig {
+                    shuffle_classpath: true,
+                    ..Default::default()
+                },
+            ),
         ];
 
         let mut seen_py = std::collections::HashSet::from([py_default_cfg]);
@@ -828,5 +891,20 @@ mod tests {
               perturbations-v2\0\x01\0\x00\0\x00\0\x00\0\x01\0",
         );
         assert_eq!(actual_v2.finalize(), expected_v2.finalize());
+
+        // Verify v3-only config does not append perturbations-v4.
+        let v3_only = PerturbationConfig {
+            spurious_wakeups: true,
+            interrupt_chaos: true,
+            ..Default::default()
+        };
+        let mut actual_v3 = Sha256::new();
+        feed_perturbations(&mut actual_v3, &v3_only);
+        let mut expected_v3 = Sha256::new();
+        expected_v3.update(
+            b"perturbations-v1\0\x00\00\0\x00\0\x00\0\x00\0\x00\0\x00\00\0\x00\0\x00\0\
+              perturbations-v3\0\x01\0\x00\0\x00\0\x01\0",
+        );
+        assert_eq!(actual_v3.finalize(), expected_v3.finalize());
     }
 }
