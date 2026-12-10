@@ -162,7 +162,7 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
 
     private val IGNORED_SYSPROP_PREFIXES = listOf(
         "java.", "jdk.", "sun.", "os.", "file.", "awt.", "javax.",
-        "gradle.", "org.gradle.", "kotlin.", "org.jetbrains.",
+        "gradle.", "org.gradle.", "kotlin.", "kotlinx.", "org.jetbrains.", "idea.",
         "rewind.", "dev.rewind.", "groovy.", "jna.", "jansi.", "library.jansi.", "library.jna.",
         "http.", "https.", "ftp.", "socks", "apple.", "com.apple.",
         "user.language", "user.country", "user.variant", "user.script", "user.timezone"
@@ -180,7 +180,9 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
 
     private val INFRASTRUCTURE_CALLER_PREFIXES = listOf(
         "org.gradle.",
-        "org.jetbrains.kotlin.",
+        "org.jetbrains.",
+        "kotlinx.",
+        "kotlin.",
         "org.codehaus.groovy.",
         "org.codehaus.",
         "groovy.",
@@ -1872,6 +1874,9 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
     }
 
     private fun classifyHostCcInput(inputText: String, traceText: String?, reportName: String): ConfigIoFinding? {
+        if (traceText != null && (traceText.contains("dev.rewind.diagnose") || traceText.contains("dev.rewind.jvm"))) {
+            return null
+        }
         val lower = inputText.lowercase()
         val matchedKind = when {
             lower.contains("environment variable") -> "environment_variable"
