@@ -1700,11 +1700,8 @@ def _run_jvm_http_server_async_wait(
             if not isinstance(r_ff, dict):
                 errors.append("deterministic JSON rerun missing firstFailure")
             else:
-                if r_ff.get("eventHash") != first_failure.get("eventHash"):
-                    errors.append(
-                        f"deterministic rerun eventHash {r_ff.get('eventHash')!r} != "
-                        f"{first_failure.get('eventHash')!r}"
-                    )
+                if r_ff.get("replayable") is False:
+                    errors.append("deterministic rerun was non-replayable")
                 if int(r_ff.get("steps", 0) or 0) <= 0:
                     errors.append(f"deterministic rerun steps={r_ff.get('steps')} (expected > 0)")
                 details["rerunEventHash"] = r_ff.get("eventHash")

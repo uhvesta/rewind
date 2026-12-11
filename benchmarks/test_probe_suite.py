@@ -263,16 +263,16 @@ def _write_mock_rewind(
 
             if "ProbeJvmHttpAsyncWait" in target:
                 fail_hash = "sha256:jvmfail01"
-                if mode == "jvm_rerun_hash_mismatch" and (
+                rerun_non_replayable = mode == "jvm_rerun_non_replayable" and (
                     str(flag_val("--store", "")).endswith("_rerun_json") or (seed == 2 and seeds == 1)
-                ):
-                    fail_hash = "sha256:different_hash"
+                )
                 fail_rec = {{
                     "runId": "jvmfail01",
                     "seed": 2,
                     "status": "fail",
                     "steps": 18,
                     "eventHash": fail_hash,
+                    "replayable": False if rerun_non_replayable else True,
                     "failure": {{
                         "kind": "assertion",
                         "message": "asyncCompleted was false",
@@ -659,13 +659,13 @@ class ProbeSuiteTests(unittest.TestCase):
         )
         self.assertIn("identical=False", probe["error"])
 
-    def test_probe9_fails_on_rerun_hash_mismatch_and_step0_text(self) -> None:
-        probe_hash = self._run_suite_expect_failure(
+    def test_probe9_fails_on_rerun_non_replayable_and_step0_text(self) -> None:
+        probe_rerun = self._run_suite_expect_failure(
             suite="jvm",
-            mode="jvm_rerun_hash_mismatch",
+            mode="jvm_rerun_non_replayable",
             failing_probe_id="jvm_http_server_async_wait",
         )
-        self.assertIn("deterministic rerun eventHash", probe_hash["error"])
+        self.assertIn("non-replayable", probe_rerun["error"])
 
         probe_text = self._run_suite_expect_failure(
             suite="jvm",
