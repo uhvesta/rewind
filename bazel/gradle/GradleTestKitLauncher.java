@@ -59,6 +59,10 @@ public final class GradleTestKitLauncher {
 
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.environment().put("GRADLE_USER_HOME", gradleUserHome.toString());
+        String javaHome = System.getProperty("java.home");
+        pb.environment().put("JAVA_HOME", javaHome);
+        String existingPath = pb.environment().getOrDefault("PATH", "/usr/bin:/bin");
+        pb.environment().put("PATH", Paths.get(javaHome, "bin").toString() + File.pathSeparator + existingPath);
         pb.inheritIO();
         Process proc = pb.start();
         System.exit(proc.waitFor());
