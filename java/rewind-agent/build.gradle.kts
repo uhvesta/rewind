@@ -169,7 +169,6 @@ tasks.test {
     dependsOn(tasks.shadowJar, junitJar)
     useJUnitPlatform()
     systemProperty("junit.jupiter.execution.timeout.default", "90 s")
-    systemProperty("junit.jupiter.execution.timeout.thread.mode.default", "SEPARATE_THREAD")
     testLogging {
         events("started", "failed", "skipped")
         exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
