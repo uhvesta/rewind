@@ -10,6 +10,7 @@ import os
 import runpy
 import shlex
 import sys
+import traceback
 import unittest
 from pathlib import Path
 from typing import Any, Callable
@@ -141,12 +142,21 @@ def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -
         def pytest_runtest_call(self, item: Any) -> None:
             mark_active_target_reached(getattr(item, "nodeid", None) or self.fallback_name)
 
+    base_args = ["-q", "--no-header", "-p", "no:cacheprovider"]
+    if not any(arg == "--tb" or arg.startswith("--tb=") for arg in pytest_args):
+        base_args.append("--tb=short")
+
     rc = pytest.main(
-        ["-q", "--no-header", "--no-summary", "-p", "no:cacheprovider", *pytest_args],
+        [*base_args, *pytest_args],
         plugins=[_TargetReachedPlugin(fallback_name)],
     )
     if rc not in (0, 5):
         raise AssertionError(f"pytest exited with code {rc}")
+
+
+def _log_target_failure(target: str) -> None:
+    """Print failing direct target name and short traceback to stdout."""
+    print(f"FAILED {target}\n{traceback.format_exc(limit=6)}", file=sys.stdout, flush=True)
 
 
 def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Callable[[], Any], list[Path]]:
@@ -255,7 +265,11 @@ def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Calla
                             @functools.wraps(fn)
                             def run_fn() -> Any:
                                 mark_active_target_reached(cfg.target)
-                                return fn()
+                                try:
+                                    return fn()
+                                except Exception:
+                                    _log_target_failure(cfg.target)
+                                    raise
 
                             return run_fn, include_paths
                 elif len(parts) == 3:
@@ -271,6 +285,9 @@ def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Calla
                                     mark_active_target_reached(cfg.target)
                                     try:
                                         method()
+                                    except Exception:
+                                        _log_target_failure(cfg.target)
+                                        raise
                                     finally:
                                         _call_lifecycle_hook(inst, "teardown_method", method)
                                 return run_method, include_paths

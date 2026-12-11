@@ -83,6 +83,8 @@ class ScheduleDecision:
 class ScheduleWriter:
     """Streaming writer for binary schedule.bin files."""
 
+    __slots__ = ("path", "_fp", "count")
+
     def __init__(self, path: str | Path, seed: int, flags: int = 0) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -97,6 +99,10 @@ class ScheduleWriter:
         decision_kind: int,
         clock_advance_ns: int | None = None,
     ) -> None:
+        if 0 <= thread_id < 128 and decision_kind != DECISION_CLOCK_JUMP:
+            self._fp.write(bytes((thread_id, decision_kind & 0xFF)))
+            self.count += 1
+            return
         buf = bytearray(encode_uleb128(thread_id))
         buf.append(decision_kind & 0xFF)
         if decision_kind == DECISION_CLOCK_JUMP:
@@ -146,6 +152,18 @@ _SPOOL_MEM_LIMIT = 262_144
 
 class EventWriter:
     """Streaming canonical events.jsonl writer computing SHA-256 eventHash."""
+
+    __slots__ = (
+        "path",
+        "defer_write",
+        "_hasher",
+        "count",
+        "_closed",
+        "_spool_mem",
+        "_spool_fp",
+        "_spool_path",
+        "_fp",
+    )
 
     def __init__(self, path: str | Path, *, defer_write: bool = False) -> None:
         self.path = Path(path)

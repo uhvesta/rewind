@@ -15,7 +15,10 @@ from typing import Any
 
 from . import _orig
 from .protocol import normalize_loc, normalize_preempt_on
-from .scheduler import RewindAbortError, RewindScheduler
+from .scheduler import _INTERNAL_OS_IDENTS, RewindAbortError, RewindScheduler
+
+_MONITORING_DISABLE = getattr(getattr(sys, "monitoring", None), "DISABLE", None)
+_orig_get_ident = _orig.orig_get_ident
 
 _REWINDPY_DIR = os.path.abspath(os.path.dirname(__file__))
 _STDLIB_DIRS = tuple(
@@ -70,6 +73,26 @@ _SHARED_PREEMPT_OPNAMES = frozenset(
         "BINARY_SUBSCR",
         "STORE_SUBSCR",
         "DELETE_SUBSCR",
+        "LOAD_SUPER_ATTR",
+        "LOAD_ZERO_SUPER_ATTR",
+        "LOAD_FROM_DICT_OR_GLOBALS",
+        "STORE_DEREF",
+        "DELETE_DEREF",
+        "BINARY_SLICE",
+        "STORE_SLICE",
+        "CALL",
+        "CALL_KW",
+        "CALL_FUNCTION_EX",
+        "CALL_METHOD",
+        "CALL_FUNCTION",
+        "CALL_FUNCTION_KW",
+    }
+)
+_DEREF_LOAD_OPNAMES = frozenset(
+    {
+        "LOAD_DEREF",
+        "LOAD_CLASSDEREF",
+        "LOAD_FROM_DICT_OR_DEREF",
     }
 )
 _PURE_LOCAL_OPNAMES = frozenset(
@@ -340,6 +363,8 @@ class RewindMonitor:
         self._code_pure_local: dict[Any, tuple[frozenset[int], frozenset[int]]] = {}
         self._code_shared_ops: dict[Any, frozenset[int]] = {}
         self._in_callback: set[int] = set()
+        self._sched_lock = getattr(scheduler, "_sched_lock", None)
+        self._os_to_managed = getattr(scheduler, "_os_to_managed", None)
 
     def _is_ignored_file(self, filename: str) -> bool:
         cached = self._ignored_file_cache.get(filename)
@@ -705,14 +730,21 @@ class RewindMonitor:
     def _analyze_code_shared_ops(code: Any) -> frozenset[int]:
         """Identify instruction offsets that access potentially shared attributes, globals, or subscripts."""
         try:
-            return frozenset(
-                instr.offset
-                for instr in dis.get_instructions(code)
-                if instr.opname in _SHARED_PREEMPT_OPNAMES
-                or (instr.opname == "BINARY_OP" and instr.arg == 26)
-            )
+            instrs = list(dis.get_instructions(code))
         except Exception:
             return frozenset()
+        mutated_derefs = {
+            instr.argval
+            for instr in instrs
+            if instr.opname in ("STORE_DEREF", "DELETE_DEREF")
+        }
+        return frozenset(
+            instr.offset
+            for instr in instrs
+            if instr.opname in _SHARED_PREEMPT_OPNAMES
+            or (instr.opname == "BINARY_OP" and instr.arg == 26)
+            or (instr.opname in _DEREF_LOAD_OPNAMES and instr.argval in mutated_derefs)
+        )
 
     def _code_shared_ops_for(self, code: Any) -> frozenset[int]:
         cached = self._code_shared_ops.get(code)
@@ -766,7 +798,6 @@ class RewindMonitor:
             return True
 
         op_kind, base_expr, attr_or_key_expr = mem_op
-        loc = self._format_offset_loc(code, offset)
 
         if op_kind in ("global_read", "global_write"):
             name = attr_or_key_expr
@@ -781,6 +812,7 @@ class RewindMonitor:
                     return True
                 if isinstance(f_globals[name], _IGNORED_OBJ_TYPES):
                     return True
+            loc = self._format_offset_loc(code, offset)
             mod_id = self.scheduler.alloc_race_obj_id(f_globals, "mod")
             obj_key = ("global", mod_id, name)
             obj_label = f"global:{mod_name}.{name}" if mod_name else f"global:{name}"
@@ -813,6 +845,7 @@ class RewindMonitor:
                     static_val = None
                 if isinstance(static_val, _ATTR_SKIP_STATIC_TYPES):
                     return True
+            loc = self._format_offset_loc(code, offset)
             obj_id = self.scheduler.alloc_race_obj_id(base_obj, type(base_obj).__name__)
             obj_key = ("attr", obj_id, attr_name)
             obj_label = f"{obj_id}.{attr_name}"
@@ -828,6 +861,7 @@ class RewindMonitor:
             mod_name = getattr(type(base_obj), "__module__", "") or ""
             if _is_ignored_mod(mod_name):
                 return True
+            loc = self._format_offset_loc(code, offset)
             cid = self.scheduler.alloc_race_obj_id(base_obj, type(base_obj).__name__)
             if op_kind in ("container_read", "container_write"):
                 k: Any = "*"
@@ -914,51 +948,81 @@ class RewindMonitor:
             self._in_callback.discard(ident)
 
     def _on_line(self, code: Any, line_number: int) -> Any:
-        if self._is_ignored_code(code):
-            return sys.monitoring.DISABLE
+        ignored_cache = self._ignored_code_cache
+        ignored = ignored_cache.get(code)
+        if ignored is None:
+            ignored = self._is_ignored_code(code)
+        if ignored:
+            return _MONITORING_DISABLE
         if self.granularity == "sync":
-            return sys.monitoring.DISABLE
+            return _MONITORING_DISABLE
 
-        ident = _orig.orig_get_ident()
-        if ident in self._in_callback:
+        ident = _orig_get_ident()
+        in_cb = self._in_callback
+        if ident in in_cb:
             return None
-        if self._is_internal_thread(ident):
-            return sys.monitoring.DISABLE
-        if self.scheduler._sched_lock_owner_tid == ident:
+        sched = self.scheduler
+        if ident == sched.watchdog_ident or ident in _INTERNAL_OS_IDENTS:
+            return _MONITORING_DISABLE
+        sched_lock = self._sched_lock
+        if sched_lock is not None and sched_lock.owner_tid == ident:
             return None
 
-        if not self.scheduler.is_managed_os_thread(ident):
+        os_to_managed = self._os_to_managed
+        if os_to_managed is not None:
+            if ident not in os_to_managed:
+                self._report_unmanaged_and_abort(ident, code.co_filename, line_number, code.co_name)
+        elif not sched.is_managed_os_thread(ident):
             self._report_unmanaged_and_abort(ident, code.co_filename, line_number, code.co_name)
 
-        if not self.scheduler.gc_chaos:
-            _, pure_lines = self._code_pure_local_for(code)
-            if line_number in pure_lines:
-                if not self.scheduler.conflict_sites or not self._matches_conflict_site(
+        gc_chaos = sched.gc_chaos
+        if not gc_chaos:
+            pure_entry = self._code_pure_local.get(code)
+            if pure_entry is None:
+                pure_entry = self._code_pure_local_for(code)
+            if line_number in pure_entry[1]:
+                conflict_sites = sched.conflict_sites
+                if not conflict_sites or not self._matches_conflict_site(
                     self._format_line_loc(code, line_number)
                 ):
-                    return sys.monitoring.DISABLE
+                    return _MONITORING_DISABLE
+
+        if sched.live_thread_count <= 1 and not gc_chaos:
+            sched._progress_counter += 1
+            return None
 
         self._maybe_yield_step(ident=ident, op="line", code=code, line_number=line_number)
         return None
 
     def _on_instruction(self, code: Any, instruction_offset: int) -> Any:
-        if self._is_ignored_code(code):
-            return sys.monitoring.DISABLE
+        ignored_cache = self._ignored_code_cache
+        ignored = ignored_cache.get(code)
+        if ignored is None:
+            ignored = self._is_ignored_code(code)
+        if ignored:
+            return _MONITORING_DISABLE
 
-        ident = _orig.orig_get_ident()
-        if ident in self._in_callback:
+        ident = _orig_get_ident()
+        in_cb = self._in_callback
+        if ident in in_cb:
             return None
-        if self._is_internal_thread(ident):
-            return sys.monitoring.DISABLE
-        if self.scheduler._sched_lock_owner_tid == ident:
+        sched = self.scheduler
+        if ident == sched.watchdog_ident or ident in _INTERNAL_OS_IDENTS:
+            return _MONITORING_DISABLE
+        sched_lock = self._sched_lock
+        if sched_lock is not None and sched_lock.owner_tid == ident:
             return None
 
-        race_active = self._race_monitoring_active()
-        if self.preempt_on == "line" or self.granularity == "sync":
+        race_active = sched.detect_races or getattr(sched, "detect_check_then_act", False)
+        preempt_on = self.preempt_on
+        if preempt_on == "line" or self.granularity == "sync":
             if not race_active:
-                return sys.monitoring.DISABLE
-            if instruction_offset not in self._code_mem_ops_for(code):
-                return sys.monitoring.DISABLE
+                return _MONITORING_DISABLE
+            mem_ops = self._code_mem_ops.get(code)
+            if mem_ops is None:
+                mem_ops = self._code_mem_ops_for(code)
+            if instruction_offset not in mem_ops:
+                return _MONITORING_DISABLE
             if self._can_skip_race_check():
                 return None
             try:
@@ -966,9 +1030,18 @@ class RewindMonitor:
             except ValueError:
                 return None
             has_mem_op = self._record_race_instruction(ident, code, instruction_offset, frame)
-            return None if has_mem_op else sys.monitoring.DISABLE
+            return None if has_mem_op else _MONITORING_DISABLE
 
-        if not self.scheduler.is_managed_os_thread(ident):
+        os_to_managed = self._os_to_managed
+        if os_to_managed is not None:
+            if ident not in os_to_managed:
+                self._report_unmanaged_and_abort(
+                    ident,
+                    code.co_filename,
+                    self._offset_to_line(code, instruction_offset),
+                    code.co_name,
+                )
+        elif not sched.is_managed_os_thread(ident):
             self._report_unmanaged_and_abort(
                 ident,
                 code.co_filename,
@@ -976,21 +1049,36 @@ class RewindMonitor:
                 code.co_name,
             )
 
-        if self.preempt_on == "shared-op":
-            is_shared = instruction_offset in self._code_shared_ops_for(code)
-            is_conflict = bool(self.scheduler.conflict_sites) and self._matches_conflict_site(
+        gc_chaos = sched.gc_chaos
+        conflict_sites = sched.conflict_sites
+        if preempt_on == "shared-op":
+            shared_ops = self._code_shared_ops.get(code)
+            if shared_ops is None:
+                shared_ops = self._code_shared_ops_for(code)
+            is_shared = instruction_offset in shared_ops
+            if not is_shared and not conflict_sites and not race_active and not gc_chaos:
+                return _MONITORING_DISABLE
+            is_conflict = bool(conflict_sites) and self._matches_conflict_site(
                 self._format_offset_loc(code, instruction_offset)
             )
-            has_race_op = race_active and instruction_offset in self._code_mem_ops_for(code)
-            if has_race_op and not self._can_skip_race_check():
-                try:
-                    frame = sys._getframe(1)
-                except ValueError:
-                    frame = None
-                if frame is not None:
-                    self._record_race_instruction(ident, code, instruction_offset, frame)
-            if not is_shared and not is_conflict and not self.scheduler.gc_chaos:
-                return None if has_race_op else sys.monitoring.DISABLE
+            has_race_op = False
+            if race_active:
+                mem_ops = self._code_mem_ops.get(code)
+                if mem_ops is None:
+                    mem_ops = self._code_mem_ops_for(code)
+                has_race_op = instruction_offset in mem_ops
+                if has_race_op and not sched._in_turbo_prefix and not self._can_skip_race_check():
+                    try:
+                        frame = sys._getframe(1)
+                    except ValueError:
+                        frame = None
+                    if frame is not None:
+                        self._record_race_instruction(ident, code, instruction_offset, frame)
+            if not is_shared and not is_conflict and not gc_chaos:
+                return None if has_race_op else _MONITORING_DISABLE
+            if sched.live_thread_count <= 1 and not gc_chaos:
+                sched._progress_counter += 1
+                return None
             self._maybe_yield_step(
                 ident=ident,
                 op="shared_op",
@@ -1000,22 +1088,33 @@ class RewindMonitor:
             )
             return None
 
-        has_race_op = race_active and instruction_offset in self._code_mem_ops_for(code)
-        if not self.scheduler.gc_chaos and not has_race_op:
-            pure_offsets, _ = self._code_pure_local_for(code)
-            if instruction_offset in pure_offsets:
-                if not self.scheduler.conflict_sites or not self._matches_conflict_site(
+        has_race_op = False
+        if race_active:
+            mem_ops = self._code_mem_ops.get(code)
+            if mem_ops is None:
+                mem_ops = self._code_mem_ops_for(code)
+            has_race_op = instruction_offset in mem_ops
+        if not gc_chaos and not has_race_op:
+            pure_entry = self._code_pure_local.get(code)
+            if pure_entry is None:
+                pure_entry = self._code_pure_local_for(code)
+            if instruction_offset in pure_entry[0]:
+                if not conflict_sites or not self._matches_conflict_site(
                     self._format_offset_loc(code, instruction_offset)
                 ):
-                    return sys.monitoring.DISABLE
+                    return _MONITORING_DISABLE
 
-        if has_race_op and not self._can_skip_race_check():
+        if has_race_op and not sched._in_turbo_prefix and not self._can_skip_race_check():
             try:
                 frame = sys._getframe(1)
             except ValueError:
                 frame = None
             if frame is not None:
                 self._record_race_instruction(ident, code, instruction_offset, frame)
+
+        if sched.live_thread_count <= 1 and not gc_chaos:
+            sched._progress_counter += 1
+            return None
 
         self._maybe_yield_step(
             ident=ident,

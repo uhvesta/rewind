@@ -347,6 +347,20 @@ public final class RewindHooks {
         }
     }
 
+    public static void clearSession() {
+        synchronized (SELECTOR_LOCK) {
+            SELECTOR_WAKEUPS.clear();
+            expungeStaleSelectorsLocked();
+        }
+        synchronized (TIMER_TASK_LOCK) {
+            TIMER_TASKS.clear();
+            expungeStaleTimerTasksLocked();
+        }
+        CURRENT_FJ_EXECUTOR.remove();
+        WORKER_TASK_TLS.remove();
+        RewindLoc.clear();
+    }
+
     public static String normalizeLoc(String owner, String sourceFile, int line) {
         return RewindLoc.normalizeLoc(owner, sourceFile, line);
     }
@@ -366,7 +380,7 @@ public final class RewindHooks {
         if (!RewindScheduler.isActive()) return;
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null) return;
-        if (sched.liveThreadCount > 1 || Thread.currentThread() != sched.getActiveJavaThread()) {
+        if (!sched.canFastSkipSingleThreadStep()) {
             sched.checkStep(normalizeLoc(owner, sourceFile, line), op);
         } else if (sched.isGcChaosEnabled()) {
             sched.maybeTriggerGcChaos(normalizeLoc(owner, sourceFile, line));
@@ -402,11 +416,7 @@ public final class RewindHooks {
     ) {
         if (!RewindScheduler.isActive()) return;
         RewindScheduler sched = RewindScheduler.current();
-        if (sched == null
-                || (sched.liveThreadCount <= 1
-                        && Thread.currentThread() == sched.getActiveJavaThread()
-                        && !((sched.isDetectRacesEnabled() || sched.isStaleReadsEnabled())
-                                && sched.hasSpawnedMultipleThreads()))) {
+        if (sched == null || sched.canFastSkipSingleThreadFieldAccess()) {
             return;
         }
         sched.onFieldAccess(target, owner, name, isWrite, isVolatile, normalizeLoc(owner, sourceFile, line));

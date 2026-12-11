@@ -279,6 +279,7 @@ pub struct RunRequest {
     pub port_range_size: Option<u16>,
     pub netns: bool,
     pub snapshot: crate::snapshot::SnapshotRunConfig,
+    pub no_warm_pool: bool,
 }
 
 /// Parse a wall-clock timeout string as milliseconds (`"5000"`) or duration (`ns`/`us`/`ms`/`s`/`m`/`h`).
@@ -576,6 +577,11 @@ pub trait WorkerAdapter: Send + Sync {
     /// Optional persistent JSON-RPC warm-worker command for amortizing runtime startup across seeds.
     fn build_server_command(&self, _req: &RunRequest) -> Result<Option<WorkerCommand>> {
         Ok(None)
+    }
+
+    /// Return `true` when this adapter can execute `req` via a persistent warm-worker pool.
+    fn supports_warm_pool(&self, req: &RunRequest) -> bool {
+        self.build_server_command(req).ok().flatten().is_some()
     }
 }
 
@@ -1704,13 +1710,47 @@ fn calibrate_conflict_sites_from_outcome(
     extract_conflict_sites(&events)
 }
 
-fn create_warm_pool_if_available(
+/// Return `true` when environment variable `name` is set to `"1"`, `"true"`, or `"yes"` (case-insensitive).
+pub fn env_is_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// Return `true` when `REWIND_KEEP_PROBES` is truthy (`1`, `true`, `yes`).
+pub fn keep_probes_enabled() -> bool {
+    env_is_truthy("REWIND_KEEP_PROBES")
+}
+
+/// Process-wide test lock serializing tests that mutate or assert on `REWIND_KEEP_PROBES`.
+#[cfg(test)]
+pub(crate) static KEEP_PROBES_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Create a [`WarmWorkerPool`] when warm pooling is enabled and supported for `template_req`.
+pub fn create_warm_pool_with_options(
     adapter: &dyn WorkerAdapter,
     template_req: &RunRequest,
-    num_seeds: u64,
+    num_runs: usize,
     jobs: Option<usize>,
+    no_warm_pool: bool,
+    verify_non_pass: bool,
 ) -> Result<Option<WarmWorkerPool>> {
-    if num_seeds <= 1 || template_req.debug || template_req.netns {
+    if num_runs <= 1
+        || no_warm_pool
+        || template_req.no_warm_pool
+        || env_is_truthy("REWIND_NO_WARM_POOL")
+        || template_req.debug
+        || template_req.netns
+        || matches!(
+            template_req.snapshot.mode,
+            crate::snapshot::SnapshotMode::Criu | crate::snapshot::SnapshotMode::Vm
+        )
+        || template_req.perturbations.scrub_env
+        || template_req.perturbations.shuffle_classpath
+    {
+        return Ok(None);
+    }
+    if !adapter.supports_warm_pool(template_req) {
         return Ok(None);
     }
     let Some(server_cmd) = adapter.build_server_command(template_req)? else {
@@ -1724,10 +1764,42 @@ fn create_warm_pool_if_available(
         server_cmd,
         WarmWorkerPoolConfig {
             max_workers,
+            verify_non_pass,
             wall_timeout_ms: effective_wall_timeout_ms(template_req.wall_timeout_ms),
             ..WarmWorkerPoolConfig::default()
         },
     )))
+}
+
+fn create_warm_pool_if_available(
+    adapter: &dyn WorkerAdapter,
+    template_req: &RunRequest,
+    num_seeds: u64,
+    jobs: Option<usize>,
+) -> Result<Option<WarmWorkerPool>> {
+    create_warm_pool_with_options(
+        adapter,
+        template_req,
+        usize::try_from(num_seeds).unwrap_or(usize::MAX),
+        jobs,
+        template_req.no_warm_pool,
+        true,
+    )
+}
+
+/// Execute `req` using `warm_pool` when provided, otherwise falling back to [`execute_single_run`].
+pub fn execute_run_with_optional_warm_pool(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    req: &RunRequest,
+    run_index: usize,
+    warm_pool: Option<&WarmWorkerPool>,
+) -> Result<RunRecord> {
+    if let Some(pool) = warm_pool {
+        Ok(pool.execute_run(store, adapter, req, run_index)?.record)
+    } else {
+        execute_single_run(store, adapter, req)
+    }
 }
 
 fn run_batch_item_with_range(
@@ -1789,10 +1861,53 @@ fn run_batch_item(
     }
 }
 
-fn finalize_batch_records(
+pub const MAX_FULL_TRACES_PER_CLUSTER: usize = 2;
+pub const BULKY_EVENTS_THRESHOLD_BYTES: u64 = 1024 * 1024;
+
+/// Retain full `events.jsonl` traces for at most `max_full_per_cluster` representatives per
+/// failure cluster, pruning bulky (`> bulky_threshold_bytes`) duplicate traces while keeping
+/// `run.json` (and writing `.cluster_frames.json` if frame extraction required `events.jsonl`).
+pub fn cap_redundant_cluster_traces(
+    store: &RunStore,
+    failed_runs: &[RunRecord],
+    max_full_per_cluster: usize,
+    bulky_threshold_bytes: u64,
+) {
+    let mut cluster_counts: std::collections::HashMap<(String, Vec<String>, String), usize> =
+        std::collections::HashMap::new();
+    for rec in failed_runs {
+        let cluster_key = crate::cluster::compute_failure_cluster_key(store, rec, None);
+        let count = cluster_counts.entry(cluster_key.clone()).or_insert(0);
+        *count += 1;
+        if *count <= max_full_per_cluster {
+            continue;
+        }
+        let Ok((_, run_dir)) = store.resolve_run(&rec.run_id) else {
+            continue;
+        };
+        let events_path = run_dir.join("events.jsonl");
+        let Ok(meta) = fs::metadata(&events_path) else {
+            continue;
+        };
+        if !events_path.is_file() || meta.len() <= bulky_threshold_bytes {
+            continue;
+        }
+        if !cluster_key.1.is_empty()
+            && crate::cluster::extract_top_frames_from_failure(rec.failure.as_ref()).is_empty()
+        {
+            if let Ok(bytes) = serde_json::to_vec(&cluster_key.1) {
+                let _ = fs::write(run_dir.join(".cluster_frames.json"), bytes);
+            }
+        }
+        let _ = fs::remove_file(&events_path);
+    }
+}
+
+fn finalize_batch_records_with_options(
     store: &RunStore,
     mut records: Vec<RunRecord>,
     keep_passing: usize,
+    debug: bool,
 ) -> CheckBatchResult {
     // Sort deterministically by seed order
     records.sort_by_key(|r| r.seed);
@@ -1821,11 +1936,29 @@ fn finalize_batch_records(
         }
     }
 
+    if !debug && !keep_probes_enabled() {
+        cap_redundant_cluster_traces(
+            store,
+            &failed_runs,
+            MAX_FULL_TRACES_PER_CLUSTER,
+            BULKY_EVENTS_THRESHOLD_BYTES,
+        );
+    }
+
     CheckBatchResult {
         records,
         retained_passing,
         failed_runs,
     }
+}
+
+#[cfg(test)]
+fn finalize_batch_records(
+    store: &RunStore,
+    records: Vec<RunRecord>,
+    keep_passing: usize,
+) -> CheckBatchResult {
+    finalize_batch_records_with_options(store, records, keep_passing, false)
 }
 
 pub fn execute_check_batch(
@@ -1853,7 +1986,12 @@ pub fn execute_check_batch(
         .collect();
 
     if seeds.is_empty() {
-        return Ok(finalize_batch_records(store, Vec::new(), keep_passing));
+        return Ok(finalize_batch_records_with_options(
+            store,
+            Vec::new(),
+            keep_passing,
+            template_req.debug,
+        ));
     }
 
     let warm_pool = create_warm_pool_if_available(adapter, template_req, num_seeds, jobs)?;
@@ -1878,10 +2016,11 @@ pub fn execute_check_batch(
             classify_outcome(&first_outcome.record),
             OutcomeClass::HarnessError | OutcomeClass::TargetNotReached
         ) {
-            return Ok(finalize_batch_records(
+            return Ok(finalize_batch_records_with_options(
                 store,
                 vec![first_outcome.record],
                 keep_passing,
+                template_req.debug,
             ));
         }
 
@@ -1945,7 +2084,12 @@ pub fn execute_check_batch(
         })?
     };
 
-    Ok(finalize_batch_records(store, records, keep_passing))
+    Ok(finalize_batch_records_with_options(
+        store,
+        records,
+        keep_passing,
+        template_req.debug,
+    ))
 }
 
 /// Execute a batch of `check` runs, optionally cycling through a deterministic strategy portfolio.
@@ -1981,7 +2125,12 @@ pub fn execute_check_batch_portfolio(
     };
 
     if num_seeds == 0 {
-        return Ok(finalize_batch_records(store, Vec::new(), keep_passing));
+        return Ok(finalize_batch_records_with_options(
+            store,
+            Vec::new(),
+            keep_passing,
+            template_req.debug,
+        ));
     }
 
     if num_seeds == 1 {
@@ -1991,7 +2140,12 @@ pub fn execute_check_batch_portfolio(
             .copied()
             .unwrap_or(StrategyKind::Wakeup);
         let rec = run_batch_item(store, adapter, &req, 0, None, port_allocator.as_ref())?.record;
-        return Ok(finalize_batch_records(store, vec![rec], keep_passing));
+        return Ok(finalize_batch_records_with_options(
+            store,
+            vec![rec],
+            keep_passing,
+            template_req.debug,
+        ));
     }
 
     let seeds: Vec<u64> = (0..num_seeds)
@@ -2016,10 +2170,11 @@ pub fn execute_check_batch_portfolio(
         classify_outcome(&first_outcome.record),
         OutcomeClass::HarnessError | OutcomeClass::TargetNotReached
     ) {
-        return Ok(finalize_batch_records(
+        return Ok(finalize_batch_records_with_options(
             store,
             vec![first_outcome.record],
             keep_passing,
+            template_req.debug,
         ));
     }
 
@@ -2064,7 +2219,12 @@ pub fn execute_check_batch_portfolio(
     all.push(first_outcome.record);
     all.extend(rest_records);
 
-    Ok(finalize_batch_records(store, all, keep_passing))
+    Ok(finalize_batch_records_with_options(
+        store,
+        all,
+        keep_passing,
+        template_req.debug,
+    ))
 }
 
 /// Return unique `(seed, strategy)` pairs from prior product test failures (`OutcomeClass::TargetFailure`)
@@ -2142,7 +2302,12 @@ pub fn execute_check_batch_with_prior(
     };
 
     if num_seeds == 0 {
-        return Ok(finalize_batch_records(store, Vec::new(), keep_passing));
+        return Ok(finalize_batch_records_with_options(
+            store,
+            Vec::new(),
+            keep_passing,
+            template_req.debug,
+        ));
     }
 
     let total_target = num_seeds as usize;
@@ -2191,7 +2356,12 @@ pub fn execute_check_batch_with_prior(
             req.pass_fast = false;
         }
         let rec = run_batch_item(store, adapter, &req, 0, None, port_allocator.as_ref())?.record;
-        return Ok(finalize_batch_records(store, vec![rec], keep_passing));
+        return Ok(finalize_batch_records_with_options(
+            store,
+            vec![rec],
+            keep_passing,
+            template_req.debug,
+        ));
     }
 
     let warm_pool = create_warm_pool_if_available(adapter, template_req, num_seeds, jobs)?;
@@ -2229,10 +2399,11 @@ pub fn execute_check_batch_with_prior(
                 OutcomeClass::HarnessError | OutcomeClass::TargetNotReached
             )
         {
-            return Ok(finalize_batch_records(
+            return Ok(finalize_batch_records_with_options(
                 store,
                 vec![first_outcome.record],
                 keep_passing,
+                template_req.debug,
             ));
         }
 
@@ -2310,7 +2481,12 @@ pub fn execute_check_batch_with_prior(
         })?
     };
 
-    Ok(finalize_batch_records(store, records, keep_passing))
+    Ok(finalize_batch_records_with_options(
+        store,
+        records,
+        keep_passing,
+        template_req.debug,
+    ))
 }
 
 fn xml_escape(s: &str) -> String {
@@ -2515,6 +2691,7 @@ fi
             port_range_size: None,
             netns: false,
             snapshot: crate::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
         }
     }
 
@@ -5115,5 +5292,126 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
         .unwrap();
         assert_eq!(batch4.records.len(), 3);
         assert_eq!(adapter4.calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn cap_redundant_cluster_traces_prunes_bulky_duplicates_and_preserves_clustering() {
+        let _keep_lock = KEEP_PROBES_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        let mut bulky_events = Vec::new();
+        for step in 1..=12000u64 {
+            bulky_events.push(CanonicalEvent {
+                step,
+                t: step * 10,
+                tid: "T1".to_string(),
+                kind: EventKind::MemRead,
+                op: "read".to_string(),
+                loc: "Noise.java:10".to_string(),
+                res: "x".to_string(),
+                detail: String::new(),
+            });
+        }
+        bulky_events.push(CanonicalEvent {
+            step: 12001,
+            t: 120010,
+            tid: "T1".to_string(),
+            kind: EventKind::Step,
+            op: "assert".to_string(),
+            loc: "Bug.java:42".to_string(),
+            res: "fail".to_string(),
+            detail: String::new(),
+        });
+        let bulky_bytes = crate::events::serialize_events(&bulky_events).unwrap();
+        assert!(bulky_bytes.len() as u64 > BULKY_EVENTS_THRESHOLD_BYTES);
+        let event_hash = crate::events::compute_event_hash(&bulky_bytes);
+
+        let mut records = Vec::new();
+        for seed in 0..5u64 {
+            let (run_id, run_dir) = store.allocate_run_dir(&format!("dup_{seed}")).unwrap();
+            fs::write(run_dir.join("events.jsonl"), &bulky_bytes).unwrap();
+            let rec = RunRecord {
+                format_version: 1,
+                run_id,
+                runtime: RuntimeKind::Jvm,
+                runtime_version: "21".to_string(),
+                target: "Suite#test".to_string(),
+                command: vec!["java".to_string()],
+                inputs_hash: "sha256:00".to_string(),
+                strategy: StrategyKind::Pct,
+                seed,
+                depth: 3,
+                max_steps: 10000,
+                timeout_virtual_ns: 1_000_000_000,
+                parent_run_id: None,
+                fork_from_step: None,
+                status: RunStatus::Fail,
+                exit_code: 1,
+                steps: bulky_events.len() as u64,
+                virtual_time_ns: 0,
+                event_count: bulky_events.len() as u64,
+                event_hash: event_hash.clone(),
+                failure: Some(FailureInfo {
+                    kind: "assertion_error".to_string(),
+                    message: "expected 1 got 2".to_string(),
+                    step: Some(12001),
+                    thread: Some("T1".to_string()),
+                    location: None,
+                    deadlock: None,
+                    divergence: None,
+                }),
+                started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+                duration_ms: 1,
+                detect_external_io: false,
+                fail_on_external_io: false,
+                fault_inject: Vec::new(),
+                granularity: "full".to_string(),
+                virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                timezone: DEFAULT_TIMEZONE.to_string(),
+                locale: DEFAULT_LOCALE.to_string(),
+                replayable: Some(true),
+                unmanaged_threads_observed: None,
+                unmanaged_thread_names: None,
+                target_reached: None,
+                target_name: None,
+                perturbations: PerturbationConfig::default(),
+            };
+            store.write_run_record(&run_dir, &rec).unwrap();
+            records.push(rec);
+        }
+
+        let batch = finalize_batch_records_with_options(&store, records, 1, false);
+        assert_eq!(batch.failed_runs.len(), 5);
+
+        for (idx, rec) in batch.failed_runs.iter().enumerate() {
+            let (_, run_dir) = store.resolve_run(&rec.run_id).unwrap();
+            assert!(run_dir.join("run.json").is_file());
+            if idx < MAX_FULL_TRACES_PER_CLUSTER {
+                assert!(
+                    run_dir.join("events.jsonl").is_file(),
+                    "representative {idx} should retain events.jsonl"
+                );
+            } else {
+                assert!(
+                    !run_dir.join("events.jsonl").exists(),
+                    "duplicate {idx} should have bulky events.jsonl pruned"
+                );
+                assert!(
+                    run_dir.join(".cluster_frames.json").is_file(),
+                    "duplicate {idx} should preserve .cluster_frames.json"
+                );
+            }
+        }
+
+        let report = crate::cluster::cluster_runs(
+            &store,
+            &batch.failed_runs,
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(report.distinct_bugs, 1);
+        assert_eq!(report.clusters.len(), 1);
+        assert_eq!(report.clusters[0].count, 5);
     }
 }

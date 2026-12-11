@@ -724,10 +724,15 @@ pub fn execute_gradle_task_order_with_snapshot_control(
     if reset_clean_before_run {
         args.push("--rerun-tasks".to_string());
     }
-    args.push("--no-build-cache".to_string());
     args.push("--no-daemon".to_string());
     args.push("--max-workers=2".to_string());
     args.extend(cfg.gradle_args.iter().cloned());
+    if !args
+        .iter()
+        .any(|a| a == "--build-cache" || a == "--no-build-cache")
+    {
+        args.push("--no-build-cache".to_string());
+    }
 
     let prefix_k = if reset_clean_before_run {
         Some(tasks_to_run.len())
@@ -785,6 +790,43 @@ pub fn execute_gradle_task_order_with_snapshot_control(
     })
 }
 
+fn run_bisect_tasks_with_cache<F>(
+    project_dir: &Path,
+    passing_order: &[String],
+    failing_order: &[String],
+    cfg: &BisectTasksConfig,
+    cache: &mut BuildPrefixSnapshotCache,
+    mut eval: F,
+) -> Result<BisectTasksReport>
+where
+    F: FnMut(&[String], bool) -> Result<TaskOrderEval>,
+{
+    let mut stats = BuildSnapshotStats::default();
+    let mut report = bisect_task_order_with_eval(
+        passing_order,
+        failing_order,
+        cfg.max_runs.max(1),
+        |order| {
+            let req = AcceleratedEvalRequest {
+                project_dir,
+                tasks: &cfg.tasks,
+                gradle_args: &cfg.gradle_args,
+                output_files: &cfg.output_files,
+                order,
+                snapshot: &cfg.snapshot,
+            };
+            evaluate_task_order_with_snapshot_cache(
+                cache,
+                &mut stats,
+                &req,
+                |tasks_to_run, reset_clean_before_run| eval(tasks_to_run, reset_clean_before_run),
+            )
+        },
+    )?;
+    report.snapshot_stats = Some(stats);
+    Ok(report)
+}
+
 /// Bisect a passing vs failing task ordering with optional CoW prefix snapshot acceleration.
 ///
 /// When `cfg.snapshot.mode == SnapshotMode::None`, behaves identically to
@@ -809,30 +851,17 @@ where
     }
 
     let mut cache = BuildPrefixSnapshotCache::new_temp("bisect-tasks-prefix")?;
-    let mut stats = BuildSnapshotStats::default();
-    let mut report = bisect_task_order_with_eval(
+    if cfg.snapshot.mode == SnapshotMode::Turbo {
+        let _ = cache.ensure_shared_build_cache()?;
+    }
+    run_bisect_tasks_with_cache(
+        project_dir,
         passing_order,
         failing_order,
-        cfg.max_runs.max(1),
-        |order| {
-            let req = AcceleratedEvalRequest {
-                project_dir,
-                tasks: &cfg.tasks,
-                gradle_args: &cfg.gradle_args,
-                output_files: &cfg.output_files,
-                order,
-                snapshot: &cfg.snapshot,
-            };
-            evaluate_task_order_with_snapshot_cache(
-                &mut cache,
-                &mut stats,
-                &req,
-                |tasks_to_run, reset_clean_before_run| eval(tasks_to_run, reset_clean_before_run),
-            )
-        },
-    )?;
-    report.snapshot_stats = Some(stats);
-    Ok(report)
+        cfg,
+        &mut cache,
+        eval,
+    )
 }
 
 fn flip_pair_in_order(order: &[String], earlier: &str, later: &str) -> Option<Vec<String>> {
@@ -883,6 +912,7 @@ pub fn run_bisect_tasks(cfg: &BisectTasksConfig) -> Result<BisectTasksReport> {
                 jobs: None,
                 snapshot: cfg.snapshot.clone(),
                 vm_offline: false,
+                targeted: false,
             })?;
 
             let p_opt = cfg
@@ -938,16 +968,29 @@ pub fn run_bisect_tasks(cfg: &BisectTasksConfig) -> Result<BisectTasksReport> {
             |order| execute_gradle_task_order(&project_dir, &gradlew, cfg, order),
         )?
     } else {
-        run_bisect_tasks_with_eval_and_snapshots(
+        let mut cache = BuildPrefixSnapshotCache::new_temp("bisect-tasks-prefix")?;
+        let mut effective_cfg = cfg.clone();
+        if cfg.snapshot.mode == SnapshotMode::Turbo
+            && !effective_cfg
+                .gradle_args
+                .iter()
+                .any(|a| a == "--build-cache" || a == "--no-build-cache")
+        {
+            effective_cfg
+                .gradle_args
+                .extend(cache.turbo_cache_gradle_args()?);
+        }
+        run_bisect_tasks_with_cache(
             &project_dir,
             &passing_order,
             &failing_order,
-            cfg,
+            &effective_cfg,
+            &mut cache,
             |tasks_to_run, reset_clean_before_run| {
                 execute_gradle_task_order_with_snapshot_control(
                     &project_dir,
                     &gradlew,
-                    cfg,
+                    &effective_cfg,
                     tasks_to_run,
                     reset_clean_before_run,
                 )
@@ -1319,11 +1362,27 @@ exit 0
                 line.contains("--rerun-tasks"),
                 "clean prefix run missing --rerun-tasks: {line}"
             );
+            assert!(
+                line.contains("--build-cache") && line.contains("--init-script"),
+                "Turbo prefix run missing warm --build-cache --init-script: {line}"
+            );
+            assert!(
+                !line.contains("--no-build-cache"),
+                "Turbo prefix run unexpectedly had --no-build-cache: {line}"
+            );
         }
         for line in suffix_lines {
             assert!(
                 !line.contains("--rerun-tasks"),
                 "suffix run unexpectedly had --rerun-tasks: {line}"
+            );
+            assert!(
+                line.contains("--build-cache") && line.contains("--init-script"),
+                "Turbo suffix run missing warm --build-cache --init-script: {line}"
+            );
+            assert!(
+                !line.contains("--no-build-cache"),
+                "Turbo suffix run unexpectedly had --no-build-cache: {line}"
             );
         }
     }

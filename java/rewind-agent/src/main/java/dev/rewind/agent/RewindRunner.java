@@ -118,6 +118,8 @@ public final class RewindRunner {
         Long cliQueueDelaySeed = null;
         Long cliForcedStep = null;
         Integer cliForcedTid = null;
+        Integer cliForcedHoldSteps = null;
+        Boolean cliSharedFieldsOnly = null;
         Boolean cliRecordBranchPoints = null;
         TrackCCliDefaults cliTrackC = new TrackCCliDefaults();
 
@@ -204,6 +206,19 @@ public final class RewindRunner {
                 cliForcedTid = parseTidIntOrNull(args[++i]);
             } else if (arg.startsWith("--forced-tid=")) {
                 cliForcedTid = parseTidIntOrNull(arg.substring("--forced-tid=".length()));
+            } else if ("--forced-hold-steps".equals(arg) && i + 1 < args.length) {
+                cliForcedHoldSteps = Integer.valueOf(Math.max(1, Integer.parseInt(args[++i].trim())));
+            } else if (arg.startsWith("--forced-hold-steps=")) {
+                cliForcedHoldSteps = Integer.valueOf(Math.max(1, Integer.parseInt(
+                        arg.substring("--forced-hold-steps=".length()).trim())));
+            } else if ("--shared-fields-only".equals(arg)) {
+                cliSharedFieldsOnly = Boolean.TRUE;
+            } else if (arg.startsWith("--shared-fields-only=")) {
+                Boolean b = parseBoolOrNull(arg.substring("--shared-fields-only=".length()));
+                if (b == null) {
+                    throw new IllegalArgumentException("Invalid --shared-fields-only value: " + arg);
+                }
+                cliSharedFieldsOnly = b;
             } else if ("--record-branch-points".equals(arg)) {
                 cliRecordBranchPoints = Boolean.TRUE;
             } else if (arg.startsWith("--record-branch-points=")) {
@@ -377,6 +392,17 @@ public final class RewindRunner {
             if (!isBlank(propForcedStep)) config.forcedStep = Long.parseLong(propForcedStep.trim());
             String propForcedTid = System.getProperty("rewind.forcedTid");
             if (!isBlank(propForcedTid)) config.forcedTid = parseTidIntOrNull(propForcedTid);
+            String propForcedHoldSteps = System.getProperty("rewind.forcedHoldSteps");
+            if (!isBlank(propForcedHoldSteps)) {
+                config.forcedHoldSteps = Math.max(1, Integer.parseInt(propForcedHoldSteps.trim()));
+            }
+            String propSharedFieldsOnly = System.getProperty("rewind.sharedFieldsOnly");
+            if (!isBlank(propSharedFieldsOnly)) {
+                Boolean b = parseBoolOrNull(propSharedFieldsOnly);
+                if (b != null) {
+                    config.sharedFieldsOnly = b.booleanValue();
+                }
+            }
             String propRecordBranchPoints = System.getProperty("rewind.recordBranchPoints");
             if (!isBlank(propRecordBranchPoints)) {
                 Boolean b = parseBoolOrNull(propRecordBranchPoints);
@@ -409,6 +435,8 @@ public final class RewindRunner {
             if (cliQueueDelaySeed != null) config.queueDelaySeed = cliQueueDelaySeed;
             if (cliForcedStep != null) config.forcedStep = cliForcedStep;
             if (cliForcedTid != null) config.forcedTid = cliForcedTid;
+            if (cliForcedHoldSteps != null) config.forcedHoldSteps = cliForcedHoldSteps.intValue();
+            if (cliSharedFieldsOnly != null) config.sharedFieldsOnly = cliSharedFieldsOnly.booleanValue();
             if (cliRecordBranchPoints != null) config.recordBranchPoints = cliRecordBranchPoints;
             applyTrackCCliOverrides(config, cliTrackC, null, null);
         } catch (Throwable t) {
@@ -725,6 +753,12 @@ public final class RewindRunner {
                         }
                     }
                 }
+                if (configMap.get("forkFromStep") == null) {
+                    Long forkStepEnv = parseLongOrNull(envMap.get("REWIND_FORK_FROM_STEP"));
+                    if (forkStepEnv != null) {
+                        config.forkFromStep = forkStepEnv;
+                    }
+                }
                 if (configMap.get("forcedStep") == null) {
                     Long forcedStepEnv = parseLongOrNull(envMap.get("REWIND_FORCED_STEP"));
                     if (forcedStepEnv != null) {
@@ -735,6 +769,18 @@ public final class RewindRunner {
                     Integer forcedTidEnv = parseTidIntOrNull(envMap.get("REWIND_FORCED_TID"));
                     if (forcedTidEnv != null) {
                         config.forcedTid = forcedTidEnv;
+                    }
+                }
+                if (configMap.get("forcedHoldSteps") == null) {
+                    Long fhsEnv = parseLongOrNull(envMap.get("REWIND_FORCED_HOLD_STEPS"));
+                    if (fhsEnv != null) {
+                        config.forcedHoldSteps = Math.max(1, (int) Math.min(Integer.MAX_VALUE, fhsEnv.longValue()));
+                    }
+                }
+                if (configMap.get("sharedFieldsOnly") == null) {
+                    Boolean sfoEnv = parseBoolOrNull(envMap.get("REWIND_SHARED_FIELDS_ONLY"));
+                    if (sfoEnv != null) {
+                        config.sharedFieldsOnly = sfoEnv.booleanValue();
                     }
                 }
                 if (configMap.get("recordBranchPoints") == null) {
@@ -784,6 +830,7 @@ public final class RewindRunner {
                     }
                 }
             }
+            applyForcedAndFilterSyspropFallbacks(config, configMap, envMap);
             applyTrackCSyspropFallbacks(config, configMap, envMap);
             applyTrackCCliOverrides(config, cliTrackC, configMap, envMap);
 
@@ -1512,7 +1559,7 @@ public final class RewindRunner {
         Long timeoutNs = longVal(m.get("timeoutVirtualNs"));
         if (timeoutNs != null) cfg.timeoutVirtualNs = timeoutNs;
 
-        cfg.forkFromStep = longVal(m.get("forkFromStep"));
+        cfg.forkFromStep = parseLongOrNull(m.get("forkFromStep"));
 
         String pSched = strVal(m.get("parentSchedulePath"));
         if (pSched != null) cfg.parentSchedulePath = Paths.get(pSched);
@@ -1695,6 +1742,14 @@ public final class RewindRunner {
 
         cfg.forcedStep = parseLongOrNull(m.get("forcedStep"));
         cfg.forcedTid = parseTidIntOrNull(m.get("forcedTid"));
+        Long fhs = parseLongOrNull(m.get("forcedHoldSteps"));
+        if (fhs != null) {
+            cfg.forcedHoldSteps = Math.max(1, (int) Math.min(Integer.MAX_VALUE, fhs.longValue()));
+        }
+        Boolean sfo = parseBoolOrNull(m.get("sharedFieldsOnly"));
+        if (sfo != null) {
+            cfg.sharedFieldsOnly = sfo.booleanValue();
+        }
         Boolean recordBranchPoints = parseBoolOrNull(m.get("recordBranchPoints"));
         if (recordBranchPoints != null) cfg.recordBranchPoints = recordBranchPoints;
 
@@ -1763,6 +1818,39 @@ public final class RewindRunner {
             return true;
         }
         return envMap != null && envMap.get(envKey) != null;
+    }
+
+    private static void applyForcedAndFilterSyspropFallbacks(
+            SessionConfig config,
+            Map<String, Object> configMap,
+            Map<String, Object> envMap) {
+        if (!hasConfigOrEnvKey(configMap, envMap, "forcedStep", "REWIND_FORCED_STEP")) {
+            String prop = System.getProperty("rewind.forcedStep");
+            if (!isBlank(prop)) {
+                config.forcedStep = Long.valueOf(Long.parseLong(prop.trim()));
+            }
+        }
+        if (!hasConfigOrEnvKey(configMap, envMap, "forcedTid", "REWIND_FORCED_TID")) {
+            String prop = System.getProperty("rewind.forcedTid");
+            if (!isBlank(prop)) {
+                config.forcedTid = parseTidIntOrNull(prop);
+            }
+        }
+        if (!hasConfigOrEnvKey(configMap, envMap, "forcedHoldSteps", "REWIND_FORCED_HOLD_STEPS")) {
+            String prop = System.getProperty("rewind.forcedHoldSteps");
+            if (!isBlank(prop)) {
+                config.forcedHoldSteps = Math.max(1, Integer.parseInt(prop.trim()));
+            }
+        }
+        if (!hasConfigOrEnvKey(configMap, envMap, "sharedFieldsOnly", "REWIND_SHARED_FIELDS_ONLY")) {
+            String prop = System.getProperty("rewind.sharedFieldsOnly");
+            if (!isBlank(prop)) {
+                Boolean b = parseBoolOrNull(prop);
+                if (b != null) {
+                    config.sharedFieldsOnly = b.booleanValue();
+                }
+            }
+        }
     }
 
     private static void applyTrackCSyspropFallbacks(
@@ -2071,6 +2159,13 @@ public final class RewindRunner {
         String forcedTidEnv = System.getenv("REWIND_FORCED_TID");
         if (!isBlank(forcedTidEnv)) {
             cfg.forcedTid = parseTidIntOrNull(forcedTidEnv);
+        }
+        String forcedHoldStepsEnv = System.getenv("REWIND_FORCED_HOLD_STEPS");
+        if (!isBlank(forcedHoldStepsEnv)) {
+            cfg.forcedHoldSteps = Math.max(1, Integer.parseInt(forcedHoldStepsEnv.trim()));
+        }
+        if (parseEnvBool("REWIND_SHARED_FIELDS_ONLY")) {
+            cfg.sharedFieldsOnly = true;
         }
         Boolean rbpEnv = parseBoolOrNull(System.getenv("REWIND_RECORD_BRANCH_POINTS"));
         if (rbpEnv != null) {

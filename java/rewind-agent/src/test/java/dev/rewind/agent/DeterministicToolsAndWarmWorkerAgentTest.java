@@ -35,14 +35,17 @@ import java.util.Arrays;
 import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import java.util.jar.Attributes;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 import java.util.jar.Manifest;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -1398,16 +1401,9 @@ public class DeterministicToolsAndWarmWorkerAgentTest {
         Path agentJar = resolveAgentJar(dir, isShadow);
         String cp = buildSubprocessClasspath(classesDir, isShadow[0], false);
 
-        java.util.LinkedHashSet<Path> candidateSet = new java.util.LinkedHashSet<>();
-        String currentJavaHome = System.getProperty("java.home");
-        if (currentJavaHome != null && !currentJavaHome.isBlank()) {
-            candidateSet.add(Path.of(currentJavaHome, "bin", "java"));
-        }
-        candidateSet.add(Path.of("/Library/Java/JavaVirtualMachines/jdk-17.0.5.jdk/Contents/Home/bin/java"));
-        candidateSet.add(Path.of("/Library/Java/JavaVirtualMachines/openjdk-21.jdk/Contents/Home/bin/java"));
-        candidateSet.add(Path.of("/Library/Java/JavaVirtualMachines/openjdk.jdk/Contents/Home/bin/java"));
-        List<Path> installedJdks = candidateSet.stream().filter(Files::isExecutable).toList();
-        assertFalse(installedJdks.isEmpty(), "Expected at least one installed JDK in " + candidateSet);
+        Map<Integer, Path> jdksByMajor = discoverAvailableJdksAtLeast11();
+        List<Path> installedJdks = new ArrayList<>(jdksByMajor.values());
+        assertFalse(installedJdks.isEmpty(), "Expected at least one installed JDK >= 11");
 
         for (int i = 0; i < installedJdks.size(); i++) {
             Path javaBin = installedJdks.get(i);
@@ -1460,5 +1456,789 @@ public class DeterministicToolsAndWarmWorkerAgentTest {
             assertEquals(0L, ((Number) parsed.get("exitCode")).longValue());
             assertTrue(((Number) parsed.get("eventCount")).longValue() > 0L);
         }
+    }
+
+    private static Map<Integer, Path> discoverAvailableJdksAtLeast11() {
+        Set<Path> candidates = new LinkedHashSet<>();
+        String currentJavaHome = System.getProperty("java.home");
+        if (currentJavaHome != null && !currentJavaHome.isBlank()) {
+            candidates.add(Path.of(currentJavaHome, "bin", "java"));
+        }
+        candidates.add(Path.of("/Library/Java/JavaVirtualMachines/jdk-17.0.5.jdk/Contents/Home/bin/java"));
+        candidates.add(Path.of("/Library/Java/JavaVirtualMachines/openjdk-21.jdk/Contents/Home/bin/java"));
+        candidates.add(Path.of("/Library/Java/JavaVirtualMachines/openjdk.jdk/Contents/Home/bin/java"));
+
+        Path jvmDir = Path.of("/Library/Java/JavaVirtualMachines");
+        if (Files.isDirectory(jvmDir)) {
+            try (Stream<Path> s = Files.list(jvmDir)) {
+                for (Path p : s.sorted().toList()) {
+                    candidates.add(p.resolve("Contents/Home/bin/java"));
+                }
+            } catch (IOException ignored) {
+            }
+        }
+        String userHome = System.getProperty("user.home");
+        if (userHome != null && !userHome.isBlank()) {
+            Path gradleJdks = Path.of(userHome, ".gradle", "jdks");
+            if (Files.isDirectory(gradleJdks)) {
+                try (Stream<Path> s = Files.list(gradleJdks)) {
+                    for (Path p : s.filter(Files::isDirectory).sorted().toList()) {
+                        candidates.add(p.resolve("Contents/Home/bin/java"));
+                        candidates.add(p.resolve("bin/java"));
+                        try (Stream<Path> sub = Files.list(p)) {
+                            for (Path child : sub.filter(Files::isDirectory).sorted().toList()) {
+                                candidates.add(child.resolve("Contents/Home/bin/java"));
+                                candidates.add(child.resolve("bin/java"));
+                            }
+                        } catch (IOException ignored) {
+                        }
+                    }
+                } catch (IOException ignored) {
+                }
+            }
+        }
+
+        Map<Integer, Path> byMajor = new TreeMap<>();
+        for (Path javaBin : candidates) {
+            if (!Files.isExecutable(javaBin)) {
+                continue;
+            }
+            int major = probeJavaMajor(javaBin);
+            if (major >= 11 && !byMajor.containsKey(major)) {
+                byMajor.put(major, javaBin);
+            }
+        }
+        return byMajor;
+    }
+
+    private static int probeJavaMajor(Path javaBin) {
+        try {
+            ProcessBuilder pb = new ProcessBuilder(javaBin.toAbsolutePath().toString(), "-version");
+            pb.redirectErrorStream(true);
+            Process proc = pb.start();
+            String output;
+            try (InputStream is = proc.getInputStream()) {
+                output = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+            }
+            if (!proc.waitFor(15, TimeUnit.SECONDS) || proc.exitValue() != 0) {
+                proc.destroyForcibly();
+                return -1;
+            }
+            for (String line : output.split("\\R")) {
+                int q1 = line.indexOf('"');
+                int q2 = q1 >= 0 ? line.indexOf('"', q1 + 1) : -1;
+                if (q1 >= 0 && q2 > q1) {
+                    String ver = line.substring(q1 + 1, q2);
+                    if (ver.startsWith("1.")) {
+                        ver = ver.substring(2);
+                    }
+                    int dot = ver.indexOf('.');
+                    int dash = ver.indexOf('-');
+                    int plus = ver.indexOf('+');
+                    int end = ver.length();
+                    if (dot >= 0) end = Math.min(end, dot);
+                    if (dash >= 0) end = Math.min(end, dash);
+                    if (plus >= 0) end = Math.min(end, plus);
+                    return Integer.parseInt(ver.substring(0, end));
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1;
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. Static Mutation Lambda / Identity-Hash Normalization Across Processes
+    // -------------------------------------------------------------------------
+
+    @Test
+    void staticMutationNormalizesLambdaIdentityHashesDeterministicallyAcrossProcesses(@TempDir Path dir)
+            throws Exception {
+        assertEquals(
+                "Polluter -> Foo.cb (null -> Foo$$Lambda@<id>)",
+                RewindStaticMutationTracker.normalizeMutationDetail(
+                        "Polluter -> Foo.cb (null -> Foo$$Lambda$42/0x0000000800c01000@62628e78)"));
+        assertEquals(
+                "Polluter -> Foo.cb (Foo$$Lambda@<id> -> Foo$$Lambda@<id>)",
+                RewindStaticMutationTracker.normalizeMutationDetail(
+                        "Polluter -> Foo.cb (Foo$$Lambda/0x00007f8a12345678@1a2b3c4d -> "
+                                + "Foo$$Lambda/0x00007f8a12349999@deadbeef)"));
+
+        Path classesDir = dir.resolve("statmut-lambda-classes");
+        String holderSrc = ""
+                + "package statmutlambda;\n"
+                + "public class CallbackHolder {\n"
+                + "    public static Runnable CALLBACK = null;\n"
+                + "    static {\n"
+                + "        CALLBACK = null;\n"
+                + "    }\n"
+                + "}\n";
+        String testSrc = ""
+                + "package statmutlambda;\n"
+                + "import org.junit.jupiter.api.Test;\n"
+                + "public class LambdaPolluterTest {\n"
+                + "    @Test\n"
+                + "    public void assignsLambda() {\n"
+                + "        CallbackHolder.CALLBACK = () -> {};\n"
+                + "    }\n"
+                + "}\n";
+        compileSources(classesDir, Map.of(
+                "statmutlambda/CallbackHolder.java", holderSrc,
+                "statmutlambda/LambdaPolluterTest.java", testSrc
+        ));
+
+        boolean[] isShadow = new boolean[1];
+        Path agentJar = resolveAgentJar(dir, isShadow);
+        String cp = buildSubprocessClasspath(classesDir, isShadow[0], true);
+        String javaExe = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+
+        Pattern rawHexId = Pattern.compile("@[0-9a-fA-F]+");
+        String[] details = new String[2];
+        String[] failureMsgs = new String[2];
+        String[] eventHashes = new String[2];
+
+        for (int p = 0; p < 2; p++) {
+            Path runDir = dir.resolve("sm-lambda-run-" + p);
+            Files.createDirectories(runDir);
+            Path cfgFile = dir.resolve("sm-lambda-cfg-" + p + ".json");
+            String cfgJson = "{"
+                    + "\"runId\":\"sm-lambda-" + p + "\","
+                    + "\"runDir\":\"" + escapeJson(runDir.toAbsolutePath().toString()) + "\","
+                    + "\"mode\":\"run\","
+                    + "\"strategy\":\"pct\","
+                    + "\"seed\":1,"
+                    + "\"target\":\"statmutlambda.LambdaPolluterTest\","
+                    + "\"targetKind\":\"junit\""
+                    + "}";
+            Files.writeString(cfgFile, cfgJson, StandardCharsets.UTF_8);
+
+            ProcessBuilder pb = new ProcessBuilder(
+                    javaExe,
+                    "-XX:+UseSerialGC",
+                    "-XX:-UsePerfData",
+                    "-javaagent:" + agentJar.toAbsolutePath(),
+                    "-cp", cp,
+                    "dev.rewind.agent.RewindRunner",
+                    "--check-static-mutation",
+                    "--config", cfgFile.toAbsolutePath().toString()
+            );
+            pb.redirectErrorStream(true);
+            pb.environment().put("REWIND_HOME", dir.resolve("sm-lambda-home-" + p).toAbsolutePath().toString());
+            Process proc = pb.start();
+            String out;
+            try (InputStream is = proc.getInputStream()) {
+                out = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+            }
+            int exit = proc.waitFor();
+            assertNotEquals(0, exit, "Process " + p + " should fail static mutation check:\n" + out);
+
+            Map<String, Object> result = RewindRunner.parseJsonObject(
+                    Files.readString(runDir.resolve(".worker_result.json"), StandardCharsets.UTF_8));
+            assertEquals("fail", result.get("status"));
+            @SuppressWarnings("unchecked")
+            Map<String, Object> failure = (Map<String, Object>) result.get("failure");
+            assertNotNull(failure, "Expected failure info for process " + p);
+            assertEquals("static_mutation", failure.get("kind"));
+
+            String failureMsg = String.valueOf(failure.get("message"));
+            assertFalse(rawHexId.matcher(failureMsg).find(),
+                    "Raw identity hash leaked into failure.message: " + failureMsg);
+            assertTrue(failureMsg.contains("CallbackHolder.CALLBACK"), failureMsg);
+            assertTrue(failureMsg.contains("$$Lambda@<id>"), failureMsg);
+
+            List<CanonicalEvent> mutEvents = readEventsByOp(runDir, "diag.static_mutation");
+            assertEquals(1, mutEvents.size(), "Expected 1 diag.static_mutation event: " + mutEvents);
+            String detail = mutEvents.get(0).detail;
+            assertFalse(rawHexId.matcher(detail).find(),
+                    "Raw identity hash leaked into diag.static_mutation detail: " + detail);
+            assertTrue(detail.contains("CallbackHolder.CALLBACK"), detail);
+            assertTrue(detail.contains("$$Lambda@<id>"), detail);
+
+            details[p] = detail;
+            failureMsgs[p] = failureMsg;
+            eventHashes[p] = String.valueOf(result.get("eventHash"));
+            assertFalse(eventHashes[p].isBlank());
+        }
+
+        assertEquals(details[0], details[1], "diag.static_mutation detail must be bit-identical across processes");
+        assertEquals(failureMsgs[0], failureMsgs[1], "failure.message must be bit-identical across processes");
+        assertEquals(eventHashes[0], eventHashes[1], "eventHash must be bit-identical across processes");
+    }
+
+    // -------------------------------------------------------------------------
+    // 11. Warm Worker FORK + REPLAY + Full Session State Reset Parity
+    // -------------------------------------------------------------------------
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void warmWorkerSupportsForkAndReplayAndResetsSessionStateCleanly(@TempDir Path dir) throws Exception {
+        Path classesDir = dir.resolve("warm-fork-classes");
+        String src = ""
+                + "package warmfork;\n"
+                + "import java.net.ServerSocket;\n"
+                + "import java.util.concurrent.CompletableFuture;\n"
+                + "import java.util.concurrent.ConcurrentHashMap;\n"
+                + "public class WarmForkRaceTarget {\n"
+                + "    public static volatile int sharedCounter = 0;\n"
+                + "    public static volatile boolean tornObserved = false;\n"
+                + "    public static final Object LOCK = new Object();\n"
+                + "    public static void main(String[] args) throws Exception {\n"
+                + "        ConcurrentHashMap<String, Integer> map = new ConcurrentHashMap<>();\n"
+                + "        map.put(\"a\", 1);\n"
+                + "        map.put(\"b\", 2);\n"
+                + "        map.put(\"c\", 3);\n"
+                + "        int[] mapSum = new int[1];\n"
+                + "        map.forEach((k, v) -> mapSum[0] += v);\n"
+                + "        if (mapSum[0] != 6) {\n"
+                + "            throw new AssertionError(\"ConcurrentHashMap sum mismatch: \" + mapSum[0]);\n"
+                + "        }\n"
+                + "        CompletableFuture<Integer> asyncVal = CompletableFuture.supplyAsync(() -> {\n"
+                + "            Thread.yield();\n"
+                + "            return 10;\n"
+                + "        });\n"
+                + "        try (ServerSocket sock = new ServerSocket(0)) {\n"
+                + "            if (sock.getLocalPort() <= 0) {\n"
+                + "                throw new AssertionError(\"Invalid port: \" + sock.getLocalPort());\n"
+                + "            }\n"
+                + "        }\n"
+                + "        Thread t1 = new Thread(() -> {\n"
+                + "            int cur = sharedCounter;\n"
+                + "            Thread.yield();\n"
+                + "            sharedCounter = cur + 1;\n"
+                + "            int check = sharedCounter;\n"
+                + "            if (check != cur + 1) {\n"
+                + "                tornObserved = true;\n"
+                + "            }\n"
+                + "            synchronized (LOCK) {\n"
+                + "                map.put(\"t1\", check);\n"
+                + "            }\n"
+                + "        }, \"fork-t1\");\n"
+                + "        Thread t2 = new Thread(() -> {\n"
+                + "            int cur = sharedCounter;\n"
+                + "            Thread.yield();\n"
+                + "            sharedCounter = cur + 1;\n"
+                + "            int check = sharedCounter;\n"
+                + "            if (check != cur + 1) {\n"
+                + "                tornObserved = true;\n"
+                + "            }\n"
+                + "            synchronized (LOCK) {\n"
+                + "                map.put(\"t2\", check);\n"
+                + "            }\n"
+                + "        }, \"fork-t2\");\n"
+                + "        t1.start();\n"
+                + "        t2.start();\n"
+                + "        t1.join();\n"
+                + "        t2.join();\n"
+                + "        int total = asyncVal.get() + sharedCounter;\n"
+                + "        if (total != 12 || tornObserved) {\n"
+                + "            throw new AssertionError(\"Race detected: sharedCounter=\" + sharedCounter\n"
+                + "                    + \" tornObserved=\" + tornObserved);\n"
+                + "        }\n"
+                + "    }\n"
+                + "}\n";
+        compileSources(classesDir, Map.of("warmfork/WarmForkRaceTarget.java", src));
+
+        boolean[] isShadow = new boolean[1];
+        Path agentJar = resolveAgentJar(dir, isShadow);
+        String cp = buildSubprocessClasspath(classesDir, isShadow[0], false);
+        String javaExe = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        Path warmHome = dir.resolve("warm-fork-home");
+
+        ProcessBuilder serverPb = new ProcessBuilder(
+                javaExe,
+                "-XX:+UseSerialGC",
+                "-XX:-UsePerfData",
+                "-javaagent:" + agentJar.toAbsolutePath(),
+                "-cp", cp,
+                "dev.rewind.agent.RewindRunner",
+                "--server"
+        );
+        serverPb.environment().put("REWIND_HOME", warmHome.toAbsolutePath().toString());
+        Process serverProc = serverPb.start();
+
+        long failingSeed = -1L;
+        Path failRunDir = null;
+        String failEventHash = null;
+        long failSteps = -1L;
+        Path parentSchedulePath;
+
+        long forkFromStep;
+        long forcedStep;
+        int forcedTid;
+        long turboPrefixUntilStep;
+
+        Map<String, Object> warmReplayInner;
+        Map<String, Object> warmForkInner;
+        Map<String, Object> warmResetRunInner;
+        String replayCfgJson;
+        String forkCfgJson;
+        String resetRunCfgJson;
+
+        try {
+            try (BufferedWriter stdin = new BufferedWriter(
+                    new OutputStreamWriter(serverProc.getOutputStream(), StandardCharsets.UTF_8));
+                 BufferedReader stdout = new BufferedReader(
+                         new InputStreamReader(serverProc.getInputStream(), StandardCharsets.UTF_8))) {
+
+            stdin.write("{\"op\":\"ping\"}\n");
+            stdin.flush();
+            Map<String, Object> pong = RewindRunner.parseFlatJsonObject(assertNonNullLine(stdout.readLine(), "pong"));
+            assertEquals("pong", pong.get("op"));
+            assertEquals(Boolean.TRUE, pong.get("ok"));
+
+            // 1) mode="run" -> find a failing seed producing schedule.bin + branch_points.json
+            for (long seed = 1L; seed <= 16L; seed++) {
+                Path runDir = dir.resolve("wf-run-" + seed);
+                Files.createDirectories(runDir);
+                String runCfg = "{"
+                        + "\"runId\":\"wf-run-" + seed + "\","
+                        + "\"runDir\":\"" + escapeJson(runDir.toAbsolutePath().toString()) + "\","
+                        + "\"mode\":\"run\","
+                        + "\"strategy\":\"random\","
+                        + "\"seed\":" + seed + ","
+                        + "\"maxSteps\":10000,"
+                        + "\"collectionShuffle\":true,"
+                        + "\"recordBranchPoints\":true,"
+                        + "\"portIsolation\":true,"
+                        + "\"portRangeStart\":20000,"
+                        + "\"portRangeEnd\":20999,"
+                        + "\"target\":\"warmfork.WarmForkRaceTarget\","
+                        + "\"targetKind\":\"main\""
+                        + "}";
+                stdin.write("{\"op\":\"run\",\"config\":" + runCfg + ",\"env\":{}}\n");
+                stdin.flush();
+                Map<String, Object> resp = RewindRunner.parseJsonObject(
+                        readRpcMessage(stdout, "wf-run-" + seed));
+                assertEquals("result", resp.get("op"));
+                assertEquals(Boolean.TRUE, resp.get("ok"));
+                Map<String, Object> inner = (Map<String, Object>) resp.get("result");
+                if ("fail".equals(inner.get("status"))) {
+                    failingSeed = seed;
+                    failRunDir = runDir;
+                    failEventHash = String.valueOf(inner.get("eventHash"));
+                    failSteps = ((Number) inner.get("steps")).longValue();
+                    break;
+                }
+            }
+            assertTrue(failingSeed > 0L && failRunDir != null,
+                    "Expected failing interleaving within seeds 1..16");
+            parentSchedulePath = failRunDir.resolve("schedule.bin");
+            assertTrue(Files.isRegularFile(parentSchedulePath), "Missing schedule.bin in " + failRunDir);
+            Path bpFile = failRunDir.resolve("branch_points.json");
+            assertTrue(Files.isRegularFile(bpFile), "Missing branch_points.json in " + failRunDir);
+
+            Map<String, Object> bpJson = RewindRunner.parseJsonObject(
+                    Files.readString(bpFile, StandardCharsets.UTF_8));
+            List<Object> branchPoints = (List<Object>) bpJson.get("branchPoints");
+            assertNotNull(branchPoints);
+            assertFalse(branchPoints.isEmpty(), "Expected recorded branch points");
+
+            Map<String, Object> chosenBp = null;
+            int altTid = -1;
+            for (Object item : branchPoints) {
+                Map<String, Object> bp = (Map<String, Object>) item;
+                long stepVal = ((Number) bp.get("step")).longValue();
+                int chosenTid = ((Number) bp.get("chosenTid")).intValue();
+                List<Object> alts = (List<Object>) bp.get("alternatives");
+                if (alts != null && alts.size() >= 2 && stepVal >= 2L) {
+                    for (Object a : alts) {
+                        int cand = ((Number) a).intValue();
+                        if (cand != chosenTid) {
+                            chosenBp = bp;
+                            altTid = cand;
+                            break;
+                        }
+                    }
+                    if (chosenBp != null) {
+                        break;
+                    }
+                }
+            }
+            assertNotNull(chosenBp, "Expected a multi-alternative branch point at step >= 2");
+            long bpStep = ((Number) chosenBp.get("step")).longValue();
+            forkFromStep = Math.max(0L, bpStep - 1L);
+            forcedStep = bpStep;
+            forcedTid = altTid;
+            turboPrefixUntilStep = Math.max(0L, bpStep - 2L);
+
+            // 2) mode="replay" (parentSchedulePath, passFast=true)
+            Path warmReplayDir = dir.resolve("wf-warm-replay");
+            Files.createDirectories(warmReplayDir);
+            replayCfgJson = "{"
+                    + "\"runId\":\"wf-replay\","
+                    + "\"runDir\":\"" + escapeJson(warmReplayDir.toAbsolutePath().toString()) + "\","
+                    + "\"mode\":\"replay\","
+                    + "\"strategy\":\"random\","
+                    + "\"seed\":" + failingSeed + ","
+                    + "\"maxSteps\":10000,"
+                    + "\"parentSchedulePath\":\"" + escapeJson(parentSchedulePath.toAbsolutePath().toString()) + "\","
+                    + "\"passFast\":true,"
+                    + "\"collectionShuffle\":true,"
+                    + "\"portIsolation\":true,"
+                    + "\"portRangeStart\":20000,"
+                    + "\"portRangeEnd\":20999,"
+                    + "\"target\":\"warmfork.WarmForkRaceTarget\","
+                    + "\"targetKind\":\"main\""
+                    + "}";
+            stdin.write("{\"op\":\"run\",\"config\":" + replayCfgJson + ",\"env\":{}}\n");
+            stdin.flush();
+            Map<String, Object> replayResp = RewindRunner.parseJsonObject(
+                    readRpcMessage(stdout, "wf-warm-replay"));
+            assertEquals("result", replayResp.get("op"));
+            assertEquals(Boolean.TRUE, replayResp.get("ok"));
+            warmReplayInner = (Map<String, Object>) replayResp.get("result");
+            assertEquals("fail", warmReplayInner.get("status"));
+            assertEquals(failSteps, ((Number) warmReplayInner.get("steps")).longValue());
+            assertEquals(failEventHash, String.valueOf(warmReplayInner.get("eventHash")));
+
+            // 3) mode="fork" (parentSchedulePath, forkFromStep, forcedStep, forcedTid, forcedHoldSteps=3, turboPrefixUntilStep)
+            Path warmForkDir = dir.resolve("wf-warm-fork");
+            Files.createDirectories(warmForkDir);
+            forkCfgJson = "{"
+                    + "\"runId\":\"wf-fork\","
+                    + "\"runDir\":\"" + escapeJson(warmForkDir.toAbsolutePath().toString()) + "\","
+                    + "\"mode\":\"fork\","
+                    + "\"strategy\":\"random\","
+                    + "\"seed\":" + (failingSeed + 100L) + ","
+                    + "\"maxSteps\":10000,"
+                    + "\"parentSchedulePath\":\"" + escapeJson(parentSchedulePath.toAbsolutePath().toString()) + "\","
+                    + "\"forkFromStep\":" + forkFromStep + ","
+                    + "\"forcedStep\":" + forcedStep + ","
+                    + "\"forcedTid\":" + forcedTid + ","
+                    + "\"forcedHoldSteps\":3,"
+                    + "\"turboPrefixUntilStep\":" + turboPrefixUntilStep + ","
+                    + "\"collectionShuffle\":true,"
+                    + "\"portIsolation\":true,"
+                    + "\"portRangeStart\":20000,"
+                    + "\"portRangeEnd\":20999,"
+                    + "\"target\":\"warmfork.WarmForkRaceTarget\","
+                    + "\"targetKind\":\"main\""
+                    + "}";
+            stdin.write("{\"op\":\"run\",\"config\":" + forkCfgJson + ",\"env\":{}}\n");
+            stdin.flush();
+            Map<String, Object> forkResp = RewindRunner.parseJsonObject(
+                    readRpcMessage(stdout, "wf-warm-fork"));
+            assertEquals("result", forkResp.get("op"));
+            assertEquals(Boolean.TRUE, forkResp.get("ok"));
+            warmForkInner = (Map<String, Object>) forkResp.get("result");
+            assertNotEquals("divergence", warmForkInner.get("status"),
+                    "Warm fork diverged: " + warmForkInner);
+
+            // 4) Subsequent mode="run" with a different seed -> clean reset of all boundaries/scheduler
+            Path warmResetDir = dir.resolve("wf-warm-reset-run");
+            Files.createDirectories(warmResetDir);
+            resetRunCfgJson = "{"
+                    + "\"runId\":\"wf-reset\","
+                    + "\"runDir\":\"" + escapeJson(warmResetDir.toAbsolutePath().toString()) + "\","
+                    + "\"mode\":\"run\","
+                    + "\"strategy\":\"random\","
+                    + "\"seed\":" + (failingSeed + 200L) + ","
+                    + "\"maxSteps\":10000,"
+                    + "\"collectionShuffle\":true,"
+                    + "\"portIsolation\":true,"
+                    + "\"portRangeStart\":20000,"
+                    + "\"portRangeEnd\":20999,"
+                    + "\"target\":\"warmfork.WarmForkRaceTarget\","
+                    + "\"targetKind\":\"main\""
+                    + "}";
+            stdin.write("{\"op\":\"run\",\"config\":" + resetRunCfgJson + ",\"env\":{}}\n");
+            stdin.flush();
+            Map<String, Object> resetResp = RewindRunner.parseJsonObject(
+                    readRpcMessage(stdout, "wf-warm-reset-run"));
+            assertEquals("result", resetResp.get("op"));
+            assertEquals(Boolean.TRUE, resetResp.get("ok"));
+            warmResetRunInner = (Map<String, Object>) resetResp.get("result");
+            for (CanonicalEvent ev : EventLog.readAll(warmResetDir.resolve("events.jsonl"))) {
+                assertNotEquals(EventKind.UNMANAGED, ev.kind, "Unexpected unmanaged event: " + ev.detail);
+            }
+
+            stdin.write("{\"op\":\"shutdown\"}\n");
+            stdin.flush();
+            Map<String, Object> shut = RewindRunner.parseFlatJsonObject(
+                    assertNonNullLine(stdout.readLine(), "shutdown"));
+            assertEquals("shutdown", shut.get("op"));
+            assertEquals(Boolean.TRUE, shut.get("ok"));
+        }
+            assertTrue(serverProc.waitFor(15, TimeUnit.SECONDS), "Warm worker did not exit cleanly");
+            assertEquals(0, serverProc.exitValue());
+        } finally {
+            if (serverProc.isAlive()) {
+                serverProc.destroyForcibly();
+            }
+        }
+
+        // Cold RewindRunner parity checks for replay, fork, and subsequent run
+        Path coldReplayDir = dir.resolve("wf-cold-replay");
+        Files.createDirectories(coldReplayDir);
+        Map<String, Object> coldReplay = runColdRunnerConfig(
+                javaExe, agentJar, cp, warmHome,
+                dir.resolve("wf-cold-replay.json"),
+                replayCfgJson.replace(
+                        escapeJson(dir.resolve("wf-warm-replay").toAbsolutePath().toString()),
+                        escapeJson(coldReplayDir.toAbsolutePath().toString())),
+                coldReplayDir, false);
+        assertEquals(warmReplayInner.get("status"), coldReplay.get("status"));
+        assertEquals(((Number) warmReplayInner.get("steps")).longValue(),
+                ((Number) coldReplay.get("steps")).longValue());
+        assertEquals(String.valueOf(warmReplayInner.get("eventHash")),
+                String.valueOf(coldReplay.get("eventHash")));
+
+        Path coldForkDir = dir.resolve("wf-cold-fork");
+        Files.createDirectories(coldForkDir);
+        Map<String, Object> coldFork = runColdRunnerConfig(
+                javaExe, agentJar, cp, warmHome,
+                dir.resolve("wf-cold-fork.json"),
+                forkCfgJson.replace(
+                        escapeJson(dir.resolve("wf-warm-fork").toAbsolutePath().toString()),
+                        escapeJson(coldForkDir.toAbsolutePath().toString())),
+                coldForkDir, true);
+        assertEquals(warmForkInner.get("status"), coldFork.get("status"),
+                "Warm vs cold fork status mismatch");
+        assertEquals(((Number) warmForkInner.get("steps")).longValue(),
+                ((Number) coldFork.get("steps")).longValue(),
+                "Warm vs cold fork steps mismatch");
+        assertEquals(String.valueOf(warmForkInner.get("eventHash")),
+                String.valueOf(coldFork.get("eventHash")),
+                "Warm vs cold fork eventHash mismatch");
+
+        Path coldResetDir = dir.resolve("wf-cold-reset-run");
+        Files.createDirectories(coldResetDir);
+        Map<String, Object> coldReset = runColdRunnerConfig(
+                javaExe, agentJar, cp, warmHome,
+                dir.resolve("wf-cold-reset.json"),
+                resetRunCfgJson.replace(
+                        escapeJson(dir.resolve("wf-warm-reset-run").toAbsolutePath().toString()),
+                        escapeJson(coldResetDir.toAbsolutePath().toString())),
+                coldResetDir, true);
+        assertEquals(warmResetRunInner.get("status"), coldReset.get("status"),
+                "Warm vs cold reset run status mismatch");
+        assertEquals(((Number) warmResetRunInner.get("steps")).longValue(),
+                ((Number) coldReset.get("steps")).longValue(),
+                "Warm vs cold reset run steps mismatch");
+        assertEquals(String.valueOf(warmResetRunInner.get("eventHash")),
+                String.valueOf(coldReset.get("eventHash")),
+                "Warm vs cold reset run eventHash mismatch (possible leaked boundary state)");
+    }
+
+    private static Map<String, Object> runColdRunnerConfig(
+            String javaExe,
+            Path agentJar,
+            String cp,
+            Path rewindHome,
+            Path cfgFile,
+            String cfgJson,
+            Path runDir,
+            boolean allowNonZeroExit,
+            String... extraArgs) throws Exception {
+        Files.writeString(cfgFile, cfgJson, StandardCharsets.UTF_8);
+        List<String> cmd = new ArrayList<>();
+        cmd.add(javaExe);
+        cmd.add("-XX:+UseSerialGC");
+        cmd.add("-XX:-UsePerfData");
+        cmd.add("-javaagent:" + agentJar.toAbsolutePath());
+        cmd.add("-cp");
+        cmd.add(cp);
+        cmd.add("dev.rewind.agent.RewindRunner");
+        for (String extra : extraArgs) {
+            cmd.add(extra);
+        }
+        cmd.add("--config");
+        cmd.add(cfgFile.toAbsolutePath().toString());
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.redirectErrorStream(true);
+        pb.environment().put("REWIND_HOME", rewindHome.toAbsolutePath().toString());
+        Process proc = pb.start();
+        String output;
+        try (InputStream is = proc.getInputStream()) {
+            output = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+        }
+        int exit = proc.waitFor();
+        if (!allowNonZeroExit) {
+            assertTrue(exit == 0 || exit == 1, "Unexpected cold RewindRunner exit=" + exit + ":\n" + output);
+        }
+        Path resPath = runDir.resolve(".worker_result.json");
+        assertTrue(Files.isRegularFile(resPath), "Missing .worker_result.json in " + runDir + ":\n" + output);
+        return RewindRunner.parseJsonObject(Files.readString(resPath, StandardCharsets.UTF_8));
+    }
+
+    // -------------------------------------------------------------------------
+    // 12. --shared-fields-only CLI & Warmup Step Reduction E2E
+    // -------------------------------------------------------------------------
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void sharedFieldsOnlyCliAndWarmupReductionE2E(@TempDir Path dir) throws Exception {
+        Path classesDir = dir.resolve("shared-fields-classes");
+        String src = ""
+                + "package fieldred;\n"
+                + "public class SharedFieldsOnlyTarget {\n"
+                + "    private static int warmupAcc = 0;\n"
+                + "    private static final int[] warmupArr = new int[64];\n"
+                + "    private static int localB = 1;\n"
+                + "    private static int localC = 2;\n"
+                + "    private static int localD = 3;\n"
+                + "    private static int localE = 4;\n"
+                + "    public static int sharedCounter = 0;\n"
+                + "    public static void main(String[] args) throws InterruptedException {\n"
+                + "        warmupAcc = 0;\n"
+                + "        localB = 1;\n"
+                + "        localC = 2;\n"
+                + "        localD = 3;\n"
+                + "        localE = 4;\n"
+                + "        sharedCounter = 0;\n"
+                + "        Thread tWarm = new Thread(() -> {\n"
+                + "            for (int i = 0; i < 10_000; i++) { warmupAcc += warmupArr[i & 63] + localB + localC + localD + localE; }\n"
+                + "            if (warmupAcc == -1) {\n"
+                + "                throw new AssertionError(\"Impossible warmupAcc\");\n"
+                + "            }\n"
+                + "        }, \"warmup-loop\");\n"
+                + "        Thread t1 = new Thread(() -> {\n"
+                + "            int cur = sharedCounter;\n"
+                + "            Thread.yield();\n"
+                + "            sharedCounter = cur + 1;\n"
+                + "        }, \"race-1\");\n"
+                + "        Thread t2 = new Thread(() -> {\n"
+                + "            int cur = sharedCounter;\n"
+                + "            Thread.yield();\n"
+                + "            sharedCounter = cur + 1;\n"
+                + "        }, \"race-2\");\n"
+                + "        tWarm.start();\n"
+                + "        t1.start();\n"
+                + "        t2.start();\n"
+                + "        tWarm.join();\n"
+                + "        t1.join();\n"
+                + "        t2.join();\n"
+                + "        if (sharedCounter != 2) {\n"
+                + "            throw new AssertionError(\"Shared-field race lost update: sharedCounter=\" + sharedCounter);\n"
+                + "        }\n"
+                + "    }\n"
+                + "}\n";
+        compileSources(classesDir, Map.of("fieldred/SharedFieldsOnlyTarget.java", src));
+
+        boolean[] isShadow = new boolean[1];
+        Path agentJar = resolveAgentJar(dir, isShadow);
+        String cp = buildSubprocessClasspath(classesDir, isShadow[0], false);
+        String javaExe = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        Path home = dir.resolve("shared-fields-home");
+
+        // Run seed=1 WITHOUT --shared-fields-only
+        Path withoutDir = dir.resolve("sfo-without-1");
+        Files.createDirectories(withoutDir);
+        String withoutCfg = "{"
+                + "\"runId\":\"sfo-without\","
+                + "\"runDir\":\"" + escapeJson(withoutDir.toAbsolutePath().toString()) + "\","
+                + "\"mode\":\"run\","
+                + "\"strategy\":\"random\","
+                + "\"seed\":1,"
+                + "\"maxSteps\":200000,"
+                + "\"target\":\"fieldred.SharedFieldsOnlyTarget\","
+                + "\"targetKind\":\"main\""
+                + "}";
+        Map<String, Object> withoutRes = runColdRunnerConfig(
+                javaExe, agentJar, cp, home,
+                dir.resolve("sfo-without-cfg.json"), withoutCfg, withoutDir, true);
+        long stepsWithout = ((Number) withoutRes.get("steps")).longValue();
+        assertTrue(stepsWithout >= 50_000L,
+                "Expected >= 50,000 steps without --shared-fields-only, got " + stepsWithout);
+        long localFieldEventsWithout = 0L;
+        for (CanonicalEvent ev : EventLog.readAll(withoutDir.resolve("events.jsonl"))) {
+            if ((ev.kind == EventKind.MEM_READ || ev.kind == EventKind.MEM_WRITE)
+                    && (ev.res.endsWith(".warmupAcc")
+                    || ev.res.endsWith(".warmupArr")
+                    || ev.res.endsWith(".localB")
+                    || ev.res.endsWith(".localC")
+                    || ev.res.endsWith(".localD")
+                    || ev.res.endsWith(".localE"))) {
+                localFieldEventsWithout++;
+            }
+        }
+        assertTrue(localFieldEventsWithout >= 50_000L,
+                "Expected >= 50,000 thread-local field events without --shared-fields-only, got "
+                        + localFieldEventsWithout);
+
+        // Run WITH --shared-fields-only across seeds 1..8: verify huge step reduction & race detection
+        long stepsWithSeed1 = -1L;
+        long failingSeed = -1L;
+        String failingHash = null;
+        long failingSteps = -1L;
+        for (long seed = 1L; seed <= 8L; seed++) {
+            Path withDir = dir.resolve("sfo-with-" + seed);
+            Files.createDirectories(withDir);
+            String withCfg = "{"
+                    + "\"runId\":\"sfo-with-" + seed + "\","
+                    + "\"runDir\":\"" + escapeJson(withDir.toAbsolutePath().toString()) + "\","
+                    + "\"mode\":\"run\","
+                    + "\"strategy\":\"random\","
+                    + "\"seed\":" + seed + ","
+                    + "\"maxSteps\":200000,"
+                    + "\"target\":\"fieldred.SharedFieldsOnlyTarget\","
+                    + "\"targetKind\":\"main\""
+                    + "}";
+            Map<String, Object> withRes = runColdRunnerConfig(
+                    javaExe, agentJar, cp, home,
+                    dir.resolve("sfo-with-cfg-" + seed + ".json"), withCfg, withDir, true,
+                    "--shared-fields-only");
+            long stepsWith = ((Number) withRes.get("steps")).longValue();
+            if (seed == 1L) {
+                stepsWithSeed1 = stepsWith;
+            }
+            assertTrue(stepsWith < 11_000L,
+                    "Expected < 11,000 steps with --shared-fields-only on seed=" + seed + ", got " + stepsWith);
+            assertTrue(stepsWith * 4L < stepsWithout,
+                    "Expected >4x step reduction: with=" + stepsWith + " vs without=" + stepsWithout);
+
+            boolean sawSharedFieldEvent = false;
+            for (CanonicalEvent ev : EventLog.readAll(withDir.resolve("events.jsonl"))) {
+                if (ev.kind == EventKind.MEM_READ || ev.kind == EventKind.MEM_WRITE) {
+                    assertFalse(ev.res.endsWith(".warmupAcc")
+                                    || ev.res.endsWith(".warmupArr")
+                                    || ev.res.endsWith(".localB")
+                                    || ev.res.endsWith(".localC")
+                                    || ev.res.endsWith(".localD")
+                                    || ev.res.endsWith(".localE"),
+                            "Unexpected thread-local field event under --shared-fields-only: " + ev.res);
+                    if (ev.res.endsWith(".sharedCounter")) {
+                        sawSharedFieldEvent = true;
+                    }
+                }
+            }
+            assertTrue(sawSharedFieldEvent,
+                    "Expected sharedCounter MEM_READ/MEM_WRITE events under --shared-fields-only on seed=" + seed);
+
+            if ("fail".equals(withRes.get("status"))) {
+                Map<String, Object> failure = (Map<String, Object>) withRes.get("failure");
+                assertNotNull(failure);
+                assertEquals("assertion", failure.get("kind"));
+                assertTrue(String.valueOf(failure.get("message")).contains("Shared-field race lost update"));
+                failingSeed = seed;
+                failingHash = String.valueOf(withRes.get("eventHash"));
+                failingSteps = stepsWith;
+                break;
+            }
+        }
+        assertTrue(stepsWithSeed1 > 0L && stepsWithSeed1 * 4L < stepsWithout);
+        assertTrue(failingSeed > 0L,
+                "Expected --shared-fields-only to still expose shared-field race within seeds 1..8");
+
+        // Re-run the failing seed with --shared-fields-only to verify deterministic replay/hash
+        Path repDir = dir.resolve("sfo-with-rep");
+        Files.createDirectories(repDir);
+        String repCfg = "{"
+                + "\"runId\":\"sfo-with-rep\","
+                + "\"runDir\":\"" + escapeJson(repDir.toAbsolutePath().toString()) + "\","
+                + "\"mode\":\"run\","
+                + "\"strategy\":\"random\","
+                + "\"seed\":" + failingSeed + ","
+                + "\"maxSteps\":200000,"
+                + "\"target\":\"fieldred.SharedFieldsOnlyTarget\","
+                + "\"targetKind\":\"main\""
+                + "}";
+        Map<String, Object> repRes = runColdRunnerConfig(
+                javaExe, agentJar, cp, home,
+                dir.resolve("sfo-with-rep-cfg.json"), repCfg, repDir, true,
+                "--shared-fields-only");
+        assertEquals("fail", repRes.get("status"));
+        assertEquals(failingSteps, ((Number) repRes.get("steps")).longValue());
+        assertEquals(failingHash, String.valueOf(repRes.get("eventHash")));
     }
 }

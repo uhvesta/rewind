@@ -36,6 +36,8 @@ pub struct GradleCheckBuildParams {
     pub snapshot: crate::snapshot::SnapshotRunConfig,
     #[serde(default)]
     pub vm_offline: bool,
+    #[serde(default)]
+    pub targeted: bool,
 }
 
 impl Default for GradleCheckBuildParams {
@@ -53,6 +55,7 @@ impl Default for GradleCheckBuildParams {
             jobs: None,
             snapshot: crate::snapshot::SnapshotRunConfig::default(),
             vm_offline: false,
+            targeted: false,
         }
     }
 }
@@ -570,6 +573,303 @@ struct BuildRunSpec {
     explicit_task_order: Option<Vec<String>>,
 }
 
+fn normalize_overlap_path(project_dir: &Path, canonical_project: &Path, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return String::new();
+    }
+    let p = Path::new(trimmed);
+    let rel = if p.is_absolute() {
+        p.strip_prefix(project_dir)
+            .or_else(|_| p.strip_prefix(canonical_project))
+            .map(|r| r.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| trimmed.to_string())
+    } else {
+        trimmed.to_string()
+    };
+    rel.replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn collect_manifest_io_paths(
+    val: Option<&Value>,
+    project_dir: &Path,
+    canonical_project: &Path,
+) -> Vec<String> {
+    let Some(val) = val else {
+        return Vec::new();
+    };
+    let mut out = BTreeSet::new();
+    match val {
+        Value::Array(items) => {
+            for item in items {
+                let raw = match item {
+                    Value::String(s) => Some(s.as_str()),
+                    Value::Object(obj) => obj
+                        .get("path")
+                        .or_else(|| obj.get("filePath"))
+                        .and_then(|v| v.as_str()),
+                    _ => None,
+                };
+                if let Some(s) = raw {
+                    let norm = normalize_overlap_path(project_dir, canonical_project, s);
+                    if !norm.is_empty() {
+                        out.insert(norm);
+                    }
+                }
+            }
+        }
+        Value::Object(obj) => {
+            for k in obj.keys() {
+                let norm = normalize_overlap_path(project_dir, canonical_project, k);
+                if !norm.is_empty() {
+                    out.insert(norm);
+                }
+            }
+        }
+        _ => {}
+    }
+    out.into_iter().collect()
+}
+
+fn overlap_paths_match(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'))
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Discover conflicting `(writer, reader)` or overlapping `(taskA, taskB)` task pairs
+/// from `hermeticity-report.json` and `task-io-manifest.json` under `project_dir`.
+pub fn discover_targeted_overlap_pairs(project_dir: &Path) -> Vec<(String, String)> {
+    let canonical_project =
+        fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+    let mut pairs: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut task_inputs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut task_outputs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for rel in [
+        "build/reports/rewind/hermeticity-report.json",
+        ".rewind/hermeticity-report.json",
+    ] {
+        let path = project_dir.join(rel);
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(root) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if let Some(overlaps) = root.get("taskOverlaps").and_then(|v| v.as_array()) {
+            for item in overlaps {
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
+                let task_a = obj
+                    .get("taskA")
+                    .or_else(|| obj.get("task_a"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let task_b = obj
+                    .get("taskB")
+                    .or_else(|| obj.get("task_b"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !task_a.is_empty() && !task_b.is_empty() && task_a != task_b {
+                    pairs.insert((task_a.to_string(), task_b.to_string()));
+                }
+            }
+        }
+        if let Some(undeclared) = root.get("undeclaredOutputs").and_then(|v| v.as_array()) {
+            for item in undeclared {
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
+                let writer = obj
+                    .get("writerTaskPath")
+                    .or_else(|| obj.get("taskPath"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let file_path = obj
+                    .get("filePath")
+                    .or_else(|| obj.get("path"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let norm = normalize_overlap_path(project_dir, &canonical_project, file_path);
+                if !writer.is_empty() && !norm.is_empty() {
+                    task_outputs
+                        .entry(writer.to_string())
+                        .or_default()
+                        .insert(norm);
+                }
+            }
+        }
+    }
+
+    for rel in [
+        "build/reports/rewind/task-io-manifest.json",
+        ".rewind/task-io-manifest.json",
+    ] {
+        let path = project_dir.join(rel);
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(root) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(tasks) = root.get("tasks").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for task in tasks {
+            let Some(obj) = task.as_object() else {
+                continue;
+            };
+            let task_path = obj
+                .get("taskPath")
+                .or_else(|| obj.get("task_path"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if task_path.is_empty() {
+                continue;
+            }
+            let ins_entry = task_inputs.entry(task_path.to_string()).or_default();
+            for key in ["inputFiles", "inputs", "declaredInputs"] {
+                for p in collect_manifest_io_paths(obj.get(key), project_dir, &canonical_project) {
+                    ins_entry.insert(p);
+                }
+            }
+            let outs_entry = task_outputs.entry(task_path.to_string()).or_default();
+            for key in ["outputFiles", "outputDirs", "outputs", "declaredOutputs"] {
+                for p in collect_manifest_io_paths(obj.get(key), project_dir, &canonical_project) {
+                    outs_entry.insert(p);
+                }
+            }
+        }
+    }
+
+    // Match writer outputs against reader inputs.
+    for (writer, outs) in &task_outputs {
+        for (reader, ins) in &task_inputs {
+            if writer == reader {
+                continue;
+            }
+            if outs
+                .iter()
+                .any(|o| ins.iter().any(|i| overlap_paths_match(o, i)))
+            {
+                pairs.insert((writer.clone(), reader.clone()));
+            }
+        }
+    }
+
+    // Match writer outputs against other writer outputs.
+    let writers: Vec<(&String, &BTreeSet<String>)> = task_outputs.iter().collect();
+    for i in 0..writers.len() {
+        for j in (i + 1)..writers.len() {
+            let (w1, outs1) = writers[i];
+            let (w2, outs2) = writers[j];
+            if outs1
+                .iter()
+                .any(|p1| outs2.iter().any(|p2| overlap_paths_match(p1, p2)))
+            {
+                pairs.insert((w1.clone(), w2.clone()));
+            }
+        }
+    }
+
+    pairs.into_iter().collect()
+}
+
+fn resolve_targeted_task_name(candidate: &str, observed: &[String]) -> Option<String> {
+    if let Some(exact) = observed.iter().find(|t| t.as_str() == candidate) {
+        return Some(exact.clone());
+    }
+    let cand_leaf = candidate.rsplit(':').next().unwrap_or(candidate);
+    if cand_leaf.is_empty() {
+        return None;
+    }
+    observed
+        .iter()
+        .find(|t| t.rsplit(':').next() == Some(cand_leaf))
+        .cloned()
+}
+
+fn build_order_with_pair_first(base_order: &[String], first: &str, second: &str) -> Option<Vec<String>> {
+    let idx_first = base_order.iter().position(|t| t == first)?;
+    let idx_second = base_order.iter().position(|t| t == second)?;
+    let mut order = base_order.to_vec();
+    if idx_first > idx_second {
+        order.swap(idx_first, idx_second);
+    }
+    Some(order)
+}
+
+fn build_targeted_task_orders(
+    observed_tasks: &[String],
+    covered_pairs: &BTreeSet<(String, String)>,
+    raw_pairs: &[(String, String)],
+) -> Vec<Vec<String>> {
+    let mut working_tasks = observed_tasks.to_vec();
+    let mut working_set: HashSet<String> = working_tasks.iter().cloned().collect();
+    let mut matched: Vec<(String, String)> = Vec::new();
+
+    for (w, r) in raw_pairs {
+        if let (Some(mw), Some(mr)) = (
+            resolve_targeted_task_name(w, &working_tasks),
+            resolve_targeted_task_name(r, &working_tasks),
+        ) {
+            if mw != mr {
+                matched.push((mw, mr));
+            }
+        }
+    }
+
+    if matched.is_empty() {
+        for (w, r) in raw_pairs {
+            if working_set.insert(w.clone()) {
+                working_tasks.push(w.clone());
+            }
+            if working_set.insert(r.clone()) {
+                working_tasks.push(r.clone());
+            }
+            if w != r {
+                matched.push((w.clone(), r.clone()));
+            }
+        }
+    }
+
+    let mut orders = Vec::new();
+    let mut seen_orders: BTreeSet<Vec<String>> = BTreeSet::new();
+
+    for (w, r) in matched {
+        if !covered_pairs.contains(&(r.clone(), w.clone())) {
+            if let Some(order_rw) = build_order_with_pair_first(&working_tasks, &r, &w) {
+                if seen_orders.insert(order_rw.clone()) {
+                    orders.push(order_rw);
+                }
+            }
+        }
+        if !covered_pairs.contains(&(w.clone(), r.clone())) {
+            if let Some(order_wr) = build_order_with_pair_first(&working_tasks, &w, &r) {
+                if seen_orders.insert(order_wr.clone()) {
+                    orders.push(order_wr);
+                }
+            }
+        }
+    }
+
+    orders
+}
+
 fn prepend_path_env(existing_path: Option<&str>, bin_dir: &Path) -> String {
     let bin_str = bin_dir.to_string_lossy();
     match existing_path {
@@ -669,6 +969,7 @@ fn execute_single_gradle_run(
     gradlew: &Path,
     params: &GradleCheckBuildParams,
     spec: &BuildRunSpec,
+    turbo_cache_init: Option<&Path>,
 ) -> Result<SeedBuildOutcome> {
     let task_order_path = work_dir.join("build/reports/rewind/task-order.txt");
     if task_order_path.exists() {
@@ -677,7 +978,19 @@ fn execute_single_gradle_run(
 
     let mut args = params.tasks.clone();
     args.push("--rerun-tasks".to_string());
-    args.push("--no-build-cache".to_string());
+    let has_cache_flag = params
+        .gradle_args
+        .iter()
+        .any(|a| a == "--build-cache" || a == "--no-build-cache");
+    if !has_cache_flag {
+        if let Some(init_script) = turbo_cache_init {
+            args.extend(crate::build_snapshot::build_turbo_cache_gradle_args(
+                init_script,
+            ));
+        } else {
+            args.push("--no-build-cache".to_string());
+        }
+    }
     args.push(format!("-Prewind.taskOrderSeed={}", spec.seed));
     if let Some(order) = &spec.explicit_task_order {
         if !order.is_empty() {
@@ -864,6 +1177,7 @@ fn execute_wave(
     clones_root: Option<&Path>,
     pool: Option<&rayon::ThreadPool>,
     wave_seq: &mut u64,
+    turbo_cache_init: Option<&Path>,
 ) -> Result<Vec<SeedBuildOutcome>> {
     if let (Some(root), Some(thread_pool)) = (clones_root, pool) {
         if specs.len() > 1 {
@@ -885,7 +1199,13 @@ fn execute_wave(
                     .zip(clone_dirs.par_iter())
                     .map(|(spec, clone_dir)| {
                         let clone_gradlew = resolve_gradlew(clone_dir)?;
-                        execute_single_gradle_run(clone_dir, &clone_gradlew, params, spec)
+                        execute_single_gradle_run(
+                            clone_dir,
+                            &clone_gradlew,
+                            params,
+                            spec,
+                            turbo_cache_init,
+                        )
                     })
                     .collect()
             });
@@ -909,6 +1229,7 @@ fn execute_wave(
                 &clone_gradlew,
                 params,
                 spec,
+                turbo_cache_init,
             )?);
         } else {
             out.push(execute_single_gradle_run(
@@ -916,6 +1237,7 @@ fn execute_wave(
                 gradlew,
                 params,
                 spec,
+                turbo_cache_init,
             )?);
         }
     }
@@ -980,10 +1302,27 @@ pub fn run_gradle_check_build(params: &GradleCheckBuildParams) -> Result<GradleC
         (None, None, None)
     };
 
+    let turbo_cache_init = if params.snapshot.mode == crate::snapshot::SnapshotMode::Turbo {
+        if let Some(ref root) = clones_root {
+            let (_, init_script) = crate::build_snapshot::prepare_turbo_build_cache(root)?;
+            Some(init_script)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let raw_targeted_pairs = if params.targeted {
+        discover_targeted_overlap_pairs(&project_dir)
+    } else {
+        Vec::new()
+    };
+
     let mut tracker = CheckBuildTracker::new(has_output_files, params.seeds as usize);
     let mut wave_seq = 0u64;
 
-    if !params.pairwise {
+    if !params.pairwise && raw_targeted_pairs.is_empty() {
         let specs: Vec<BuildRunSpec> = (0..params.seeds)
             .map(|offset| BuildRunSpec {
                 seed: params.base_seed.wrapping_add(offset),
@@ -1000,6 +1339,7 @@ pub fn run_gradle_check_build(params: &GradleCheckBuildParams) -> Result<GradleC
                 clones_root.as_deref(),
                 pool.as_ref(),
                 &mut wave_seq,
+                turbo_cache_init.as_deref(),
             )?;
             for outcome in wave_outcomes {
                 tracker.record(outcome);
@@ -1023,6 +1363,7 @@ pub fn run_gradle_check_build(params: &GradleCheckBuildParams) -> Result<GradleC
             clones_root.as_deref(),
             pool.as_ref(),
             &mut wave_seq,
+            turbo_cache_init.as_deref(),
         )?;
         for outcome in first_outcomes {
             tracker.record(outcome);
@@ -1032,7 +1373,22 @@ pub fn run_gradle_check_build(params: &GradleCheckBuildParams) -> Result<GradleC
             tracker.seed_observed_tasks(&params.tasks);
         }
 
-        let pairwise_orders = generate_pairwise_task_orders(&tracker.observed_tasks, &[])?;
+        let targeted_orders = if !raw_targeted_pairs.is_empty() {
+            build_targeted_task_orders(
+                &tracker.observed_tasks,
+                &tracker.covered_pairs,
+                &raw_targeted_pairs,
+            )
+        } else {
+            Vec::new()
+        };
+        let mut targeted_idx = 0usize;
+
+        let pairwise_orders = if params.pairwise {
+            generate_pairwise_task_orders(&tracker.observed_tasks, &[])?
+        } else {
+            Vec::new()
+        };
         let mut pairwise_idx = 0usize;
         let candidate_start = params.base_seed.wrapping_add(1);
 
@@ -1040,7 +1396,8 @@ pub fn run_gradle_check_build(params: &GradleCheckBuildParams) -> Result<GradleC
             if stop_on_conflict && tracker.conflict_detected() {
                 break;
             }
-            if tracker.all_pairs_covered() {
+            if params.pairwise && targeted_idx >= targeted_orders.len() && tracker.all_pairs_covered()
+            {
                 break;
             }
 
@@ -1051,54 +1408,77 @@ pub fn run_gradle_check_build(params: &GradleCheckBuildParams) -> Result<GradleC
                 1
             };
 
-            while pairwise_idx < pairwise_orders.len()
-                && !has_uncovered_pair(&pairwise_orders[pairwise_idx], &tracker.covered_pairs)
-            {
-                pairwise_idx += 1;
-            }
-
             let mut wave = Vec::with_capacity(max_wave);
             let mut provisional_covered = tracker.covered_pairs.clone();
 
-            if pairwise_idx < pairwise_orders.len() {
-                while wave.len() < max_wave && pairwise_idx < pairwise_orders.len() {
-                    let order = &pairwise_orders[pairwise_idx];
-                    pairwise_idx += 1;
-                    if !has_uncovered_pair(order, &provisional_covered) {
-                        continue;
-                    }
-                    let seed = match select_next_pairwise_seed(
-                        &tracker.observed_tasks,
-                        &provisional_covered,
-                        &tracker.used_seeds,
-                        candidate_start,
-                    ) {
-                        Some((s, _)) => s,
-                        None => next_unused_seed(candidate_start, &tracker.used_seeds),
-                    };
-                    tracker.used_seeds.insert(seed);
-                    record_pairs_from_order(order, &mut provisional_covered);
-                    wave.push(BuildRunSpec {
-                        seed,
-                        explicit_task_order: Some(order.clone()),
-                    });
-                }
+            while wave.len() < max_wave && targeted_idx < targeted_orders.len() {
+                let order = &targeted_orders[targeted_idx];
+                targeted_idx += 1;
+                let seed = next_unused_seed(candidate_start, &tracker.used_seeds);
+                tracker.used_seeds.insert(seed);
+                record_pairs_from_order(order, &mut provisional_covered);
+                wave.push(BuildRunSpec {
+                    seed,
+                    explicit_task_order: Some(order.clone()),
+                });
             }
 
-            if wave.is_empty() {
-                while wave.len() < max_wave {
-                    let seed = match select_next_pairwise_seed(
-                        &tracker.observed_tasks,
-                        &provisional_covered,
-                        &tracker.used_seeds,
-                        candidate_start,
-                    ) {
-                        Some((s, predicted_order)) => {
-                            record_pairs_from_order(&predicted_order, &mut provisional_covered);
-                            s
+            if params.pairwise {
+                while pairwise_idx < pairwise_orders.len()
+                    && !has_uncovered_pair(&pairwise_orders[pairwise_idx], &tracker.covered_pairs)
+                {
+                    pairwise_idx += 1;
+                }
+
+                if wave.is_empty() && pairwise_idx < pairwise_orders.len() {
+                    while wave.len() < max_wave && pairwise_idx < pairwise_orders.len() {
+                        let order = &pairwise_orders[pairwise_idx];
+                        pairwise_idx += 1;
+                        if !has_uncovered_pair(order, &provisional_covered) {
+                            continue;
                         }
-                        None => next_unused_seed(candidate_start, &tracker.used_seeds),
-                    };
+                        let seed = match select_next_pairwise_seed(
+                            &tracker.observed_tasks,
+                            &provisional_covered,
+                            &tracker.used_seeds,
+                            candidate_start,
+                        ) {
+                            Some((s, _)) => s,
+                            None => next_unused_seed(candidate_start, &tracker.used_seeds),
+                        };
+                        tracker.used_seeds.insert(seed);
+                        record_pairs_from_order(order, &mut provisional_covered);
+                        wave.push(BuildRunSpec {
+                            seed,
+                            explicit_task_order: Some(order.clone()),
+                        });
+                    }
+                }
+
+                if wave.is_empty() {
+                    while wave.len() < max_wave {
+                        let seed = match select_next_pairwise_seed(
+                            &tracker.observed_tasks,
+                            &provisional_covered,
+                            &tracker.used_seeds,
+                            candidate_start,
+                        ) {
+                            Some((s, predicted_order)) => {
+                                record_pairs_from_order(&predicted_order, &mut provisional_covered);
+                                s
+                            }
+                            None => next_unused_seed(candidate_start, &tracker.used_seeds),
+                        };
+                        tracker.used_seeds.insert(seed);
+                        wave.push(BuildRunSpec {
+                            seed,
+                            explicit_task_order: None,
+                        });
+                    }
+                }
+            } else if wave.is_empty() {
+                while wave.len() < max_wave {
+                    let seed = next_unused_seed(candidate_start, &tracker.used_seeds);
                     tracker.used_seeds.insert(seed);
                     wave.push(BuildRunSpec {
                         seed,
@@ -1115,6 +1495,7 @@ pub fn run_gradle_check_build(params: &GradleCheckBuildParams) -> Result<GradleC
                 clones_root.as_deref(),
                 pool.as_ref(),
                 &mut wave_seq,
+                turbo_cache_init.as_deref(),
             )?;
             for outcome in wave_outcomes {
                 tracker.record(outcome);
@@ -3876,6 +4257,7 @@ fi
             }
 
             // 6. Turbo snapshot mode enables CoW baseline cloning even without parallel_clones.
+            let _tmp_guard = PARALLEL_CLONE_TMP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let turbo_proj = tempdir().unwrap();
             let tgw = turbo_proj.path().join("gradlew");
             fs::write(
@@ -3901,6 +4283,189 @@ fi
             let report = run_gradle_check_build(&turbo_params).unwrap();
             assert_eq!(report.passed, 2);
             assert!(!turbo_proj.path().join("build").exists());
+
+            // 7. Turbo snapshot mode passes warm --build-cache --init-script instead of --no-build-cache.
+            let cache_proj = tempfile::tempdir().unwrap();
+            let cache_log = cache_proj.path().join("args.log");
+            let cgw = cache_proj.path().join("gradlew");
+            fs::write(
+                &cgw,
+                format!(
+                    "#!/bin/sh\necho \"$*\" >> \"{}\"\nmkdir -p build/reports/rewind\nprintf \":a\\n:b\\n\" > build/reports/rewind/task-order.txt\nexit 0\n",
+                    cache_log.display()
+                ),
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&cgw).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&cgw, perms).unwrap();
+
+            let none_params = GradleCheckBuildParams {
+                project_dir: cache_proj.path().to_string_lossy().into_owned(),
+                tasks: vec!["build".to_string()],
+                seeds: 1,
+                ..Default::default()
+            };
+            let _ = run_gradle_check_build(&none_params).unwrap();
+            let turbo_cache_params = GradleCheckBuildParams {
+                project_dir: cache_proj.path().to_string_lossy().into_owned(),
+                tasks: vec!["build".to_string()],
+                seeds: 1,
+                snapshot: SnapshotRunConfig {
+                    mode: SnapshotMode::Turbo,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let _ = run_gradle_check_build(&turbo_cache_params).unwrap();
+
+            let logged = fs::read_to_string(&cache_log).unwrap();
+            let lines: Vec<&str> = logged.lines().collect();
+            assert_eq!(lines.len(), 2);
+            assert!(lines[0].contains("--no-build-cache"));
+            assert!(lines[1].contains("--build-cache"));
+            assert!(lines[1].contains("--init-script"));
+            assert!(lines[1].contains("rewind-local-cache.init.gradle"));
+            assert!(!lines[1].contains("--no-build-cache"));
         }
+    }
+
+    #[test]
+    fn discover_targeted_overlap_pairs_parses_hermeticity_and_task_io_manifest() {
+        let proj = tempfile::tempdir().unwrap();
+        let reports = proj.path().join("build/reports/rewind");
+        fs::create_dir_all(&reports).unwrap();
+
+        fs::write(
+            reports.join("hermeticity-report.json"),
+            serde_json::to_string_pretty(&json!({
+                "taskOverlaps": [
+                    { "taskA": ":sub-a:pack", "taskB": ":sub-b:pack" },
+                    { "task_a": ":sub-a:pack", "task_b": ":sub-b:pack" }
+                ],
+                "undeclaredOutputs": [
+                    { "writerTaskPath": ":sub-a:genExtra", "filePath": "build/generated/extra.txt" }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        fs::write(
+            reports.join("task-io-manifest.json"),
+            serde_json::to_string_pretty(&json!({
+                "tasks": [
+                    {
+                        "taskPath": ":sub-a:genSchema",
+                        "inputFiles": { "src/schema.yaml": "sha256:1" },
+                        "outputDirs": ["build/generated/schema"]
+                    },
+                    {
+                        "taskPath": ":sub-b:compileJava",
+                        "declaredInputs": [
+                            "build/generated/schema/Model.java",
+                            "build/generated/extra.txt"
+                        ],
+                        "outputFiles": { "build/classes/App.class": "sha256:2" }
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let pairs = discover_targeted_overlap_pairs(proj.path());
+        assert_eq!(
+            pairs,
+            vec![
+                (":sub-a:genExtra".to_string(), ":sub-b:compileJava".to_string()),
+                (":sub-a:genSchema".to_string(), ":sub-b:compileJava".to_string()),
+                (":sub-a:pack".to_string(), ":sub-b:pack".to_string()),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_gradle_check_build_targeted_flips_conflicting_pair_on_second_run() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let proj = tempfile::tempdir().unwrap();
+        let reports = proj.path().join("build/reports/rewind");
+        fs::create_dir_all(&reports).unwrap();
+        fs::write(
+            reports.join("task-io-manifest.json"),
+            serde_json::to_string_pretty(&json!({
+                "tasks": [
+                    {
+                        "taskPath": ":gen",
+                        "inputFiles": {},
+                        "outputFiles": { "build/gen/out.txt": "sha256:aaa" }
+                    },
+                    {
+                        "taskPath": ":use",
+                        "inputFiles": { "build/gen/out.txt": "sha256:aaa" },
+                        "outputFiles": {}
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let order_log = proj.path().join("orders.log");
+        let gradlew = proj.path().join("gradlew");
+        let script = format!(
+            r#"#!/bin/sh
+order=""
+for arg in "$@"; do
+  case "$arg" in
+    -Prewind.taskOrder=*) order="${{arg#-Prewind.taskOrder=}}" ;;
+  esac
+done
+if [ -z "$order" ]; then
+  order=":p1,:p2,:gen,:use,:post"
+fi
+echo "$order" >> "{}"
+mkdir -p build/reports/rewind
+printf "%s\n" "$order" | tr ',' '\n' > build/reports/rewind/task-order.txt
+case "$order" in
+  *":use"*":gen"*)
+    echo "Consumer :use ran before producer :gen" >&2
+    exit 1
+    ;;
+esac
+exit 0
+"#,
+            order_log.display()
+        );
+        fs::write(&gradlew, script).unwrap();
+        let mut perms = fs::metadata(&gradlew).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&gradlew, perms).unwrap();
+
+        let report = run_gradle_check_build(&GradleCheckBuildParams {
+            project_dir: proj.path().to_string_lossy().into_owned(),
+            tasks: vec!["build".to_string()],
+            seeds: 10,
+            stop_on_conflict: Some(true),
+            targeted: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert_eq!(report.total_seeds, 2, "expected targeted flip on run 2: {report:?}");
+        assert_eq!(report.passed, 1);
+        assert_eq!(report.failed, 1);
+        assert!(report
+            .conflicting_task_pairs
+            .iter()
+            .any(|p| p.earlier_in_pass == ":gen" && p.later_in_pass == ":use"));
+
+        let logged = fs::read_to_string(&order_log).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], ":p1,:p2,:gen,:use,:post");
+        assert_eq!(lines[1], ":p1,:p2,:use,:gen,:post");
     }
 }

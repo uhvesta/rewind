@@ -197,6 +197,10 @@ pub struct CheckBuildArgs {
     #[arg(long)]
     pub pairwise: bool,
 
+    /// Prioritize task pairs with detected file/I/O overlaps from hermeticity / BuildFS reports.
+    #[arg(long)]
+    pub targeted: bool,
+
     /// Execute seeds concurrently in isolated copy-on-write workspace clones when `--jobs > 1`.
     #[arg(long)]
     pub parallel_clones: bool,
@@ -1954,6 +1958,7 @@ pub fn handle_check_build(args: &CheckBuildArgs) -> Result<i32> {
         jobs: args.jobs,
         snapshot,
         vm_offline: args.vm_offline,
+        targeted: args.targeted,
     })?;
 
     let dir_arg = if args.dir == Path::new(".") {
@@ -2275,6 +2280,7 @@ mod tests {
         let parsed = Wrap::try_parse_from([
             "check-build",
             "--pairwise",
+            "--targeted",
             "--parallel-clones",
             "--jobs",
             "4",
@@ -2284,6 +2290,7 @@ mod tests {
         ])
         .unwrap();
         assert!(parsed.args.pairwise);
+        assert!(parsed.args.targeted);
         assert!(parsed.args.parallel_clones);
         assert_eq!(parsed.args.jobs, Some(4));
         assert_eq!(
@@ -2293,6 +2300,7 @@ mod tests {
 
         let defaults = Wrap::try_parse_from(["check-build"]).unwrap();
         assert!(!defaults.args.pairwise);
+        assert!(!defaults.args.targeted);
         assert!(!defaults.args.parallel_clones);
         assert_eq!(defaults.args.jobs, None);
     }
@@ -2511,6 +2519,7 @@ mod tests {
                 max_preemptions: 1,
                 explored: 5,
                 pruned_equivalent: 2,
+                pruned_equivalent_schedules: 0,
                 pruned_preemption_bound: 3,
                 exhaustive_proven: false,
                 budget_exhausted: false,

@@ -21,6 +21,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Pattern;
 
 /**
  * Single-pass snapshot and diff tracker for mutable non-final, non-synthetic {@code static}
@@ -32,6 +33,11 @@ public final class RewindStaticMutationTracker {
     private static final int MAX_COLLECTION_ELEMENTS = 4096;
     private static final int MAX_STRING_INLINE = 128;
     private static final int MAX_DISPLAY_STRING = 48;
+
+    private static final Pattern LAMBDA_CLASS_PATTERN =
+            Pattern.compile("(\\$\\$Lambda)(?:\\$\\d+)?/0x[0-9a-fA-F]+");
+    private static final Pattern IDENTITY_HASH_PATTERN =
+            Pattern.compile("@[0-9a-fA-F]+");
 
     private static final String[] EXCLUDED_LOGGING_PREFIXES = {
             "org/slf4j/",
@@ -302,7 +308,10 @@ public final class RewindStaticMutationTracker {
         }
         if (val instanceof AtomicReference<?>) {
             if (depth >= MAX_DEPTH || seen.containsKey(val)) {
-                return new FieldValue("AtomicReference@" + idHex + ":<cycle>", "AtomicReference@" + idHex);
+                return new FieldValue(
+                        "AtomicReference@" + idHex + ":<cycle>",
+                        normalizeMutationDetail("AtomicReference@" + idHex)
+                );
             }
             seen.put(val, Boolean.TRUE);
             try {
@@ -319,7 +328,7 @@ public final class RewindStaticMutationTracker {
         if (depth >= MAX_DEPTH) {
             return new FieldValue(
                     "obj:" + val.getClass().getName() + "@" + idHex,
-                    simpleClassName(val.getClass()) + "@" + idHex
+                    normalizeMutationDetail(simpleClassName(val.getClass()) + "@" + idHex)
             );
         }
 
@@ -335,7 +344,7 @@ public final class RewindStaticMutationTracker {
 
         return new FieldValue(
                 "obj:" + val.getClass().getName() + "@" + idHex,
-                simpleClassName(val.getClass()) + "@" + idHex
+                normalizeMutationDetail(simpleClassName(val.getClass()) + "@" + idHex)
         );
     }
 
@@ -371,7 +380,10 @@ public final class RewindStaticMutationTracker {
             String disp = simple + "(size=" + size + ",#" + shortHash + ")";
             return new FieldValue(fp, disp);
         } catch (Throwable t) {
-            return new FieldValue("Collection:" + clsName + "@" + idHex + ":err", simple + "@" + idHex);
+            return new FieldValue(
+                    "Collection:" + clsName + "@" + idHex + ":err",
+                    normalizeMutationDetail(simple + "@" + idHex)
+            );
         } finally {
             seen.remove(col);
         }
@@ -409,7 +421,10 @@ public final class RewindStaticMutationTracker {
             String disp = simple + "(size=" + size + ",#" + shortHash + ")";
             return new FieldValue(fp, disp);
         } catch (Throwable t) {
-            return new FieldValue("Map:" + clsName + "@" + idHex + ":err", simple + "@" + idHex);
+            return new FieldValue(
+                    "Map:" + clsName + "@" + idHex + ":err",
+                    normalizeMutationDetail(simple + "@" + idHex)
+            );
         } finally {
             seen.remove(map);
         }
@@ -521,17 +536,30 @@ public final class RewindStaticMutationTracker {
         return s.substring(0, maxLen) + "...";
     }
 
+    /**
+     * Normalizes volatile JVM lambda class suffixes ({@code $$Lambda$123/0x...}) and object
+     * identity hashes ({@code @1a2b3c}) in mutation detail strings.
+     */
+    public static String normalizeMutationDetail(String detail) {
+        if (detail == null || detail.isEmpty()) {
+            return detail;
+        }
+        String norm = LAMBDA_CLASS_PATTERN.matcher(detail).replaceAll("$1");
+        return IDENTITY_HASH_PATTERN.matcher(norm).replaceAll("@<id>");
+    }
+
     private static String simpleClassName(Class<?> cls) {
         if (cls == null) {
             return "Object";
         }
         String simple = cls.getSimpleName();
         if (!simple.isEmpty()) {
-            return simple;
+            return normalizeMutationDetail(simple);
         }
         String name = cls.getName();
         int dot = name.lastIndexOf('.');
-        return dot >= 0 ? name.substring(dot + 1) : name;
+        String base = dot >= 0 ? name.substring(dot + 1) : name;
+        return normalizeMutationDetail(base);
     }
 
     static boolean isExcludedLoggingClass(String internalName) {

@@ -198,6 +198,7 @@ pub fn execute_bisect_order_with_backend(
             port_range_base: None,
             port_range_size: None,
             netns: false,
+            no_warm_pool: false,
             // Keep test_order_seed=None for candidate runs so workers execute `seq` verbatim.
             perturbations: args.perturbations.to_perturbation_args(None),
             target: seq.to_vec(),
@@ -254,6 +255,7 @@ pub fn execute_bisect_order_with_backend(
             port_range_size: None,
             netns: false,
             snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
         };
 
         let rec = execute_single_run(&store, ctx.adapter.as_ref(), &req)?;

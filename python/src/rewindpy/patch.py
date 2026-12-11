@@ -3212,19 +3212,6 @@ class _RewindFrozenSet(
         return _RewindFrozenSet(_orig.orig_builtins_frozenset.symmetric_difference(self, other))
 
 
-class _RewindList(
-    _orig.orig_builtins_list, metaclass=_make_delegating_meta(_orig.orig_builtins_list)  # type: ignore[misc]
-):
-    """Wrapper for builtins.list that shuffles raw set/frozenset inputs when enabled."""
-
-    def __new__(cls, *args: Any, **kwargs: Any) -> Any:
-        if cls is _RewindList:
-            if len(args) == 1 and not kwargs:
-                return _orig.orig_builtins_list(_maybe_shuffle_raw_set(args[0], start_depth=3))
-            return _orig.orig_builtins_list(*args, **kwargs)
-        return _orig.orig_builtins_list.__new__(cls, *args, **kwargs)
-
-
 class _RewindEnumerate(
     _orig.orig_builtins_enumerate,  # type: ignore[misc]
     metaclass=_make_delegating_meta(_orig.orig_builtins_enumerate),
@@ -4988,7 +4975,6 @@ def install_patches(
     builtins.set = _RewindSet  # type: ignore[misc]
     builtins.frozenset = _RewindFrozenSet  # type: ignore[misc]
     builtins.iter = _patched_builtins_iter  # type: ignore[assignment]
-    builtins.list = _RewindList  # type: ignore[misc]
     builtins.enumerate = _RewindEnumerate  # type: ignore[misc]
     os.getenv = _patched_os_getenv  # type: ignore[assignment]
     _orig.orig_environ_cls.__getitem__ = _patched_environ_getitem  # type: ignore[method-assign]
@@ -5158,7 +5144,6 @@ def uninstall_patches() -> None:
     builtins.set = _orig.orig_builtins_set  # type: ignore[misc]
     builtins.frozenset = _orig.orig_builtins_frozenset  # type: ignore[misc]
     builtins.iter = _orig.orig_builtins_iter  # type: ignore[assignment]
-    builtins.list = _orig.orig_builtins_list  # type: ignore[misc]
     builtins.enumerate = _orig.orig_builtins_enumerate  # type: ignore[misc]
     os.getenv = _orig.orig_os_getenv  # type: ignore[assignment]
     _orig.orig_environ_cls.__getitem__ = _orig.orig_environ_getitem  # type: ignore[method-assign]

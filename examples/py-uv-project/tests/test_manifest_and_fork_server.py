@@ -733,6 +733,253 @@ def test_fork_server_fallbacks_in_process_and_subprocess(
             uninstall_patches()
 
 
+def test_fork_server_check_replay_and_fork_event_hash_parity(tmp_path: Path) -> None:
+    if not hasattr(os, "fork") or os.name != "posix":
+        pytest.skip("os.fork() requires POSIX")
+
+    proj_dir = tmp_path / "proj"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    target_file = proj_dir / "test_fixture_race.py"
+    target_file.write_text(
+        "\n".join(
+            [
+                "from __future__ import annotations",
+                "import threading",
+                "import pytest",
+                "",
+                "class Counter:",
+                "    def __init__(self) -> None:",
+                "        self.n = 0",
+                "",
+                "@pytest.fixture",
+                "def counter() -> Counter:",
+                "    return Counter()",
+                "",
+                "def test_shared_counter_race(counter: Counter) -> None:",
+                "    def worker() -> None:",
+                "        for _ in range(10):",
+                "            counter.n += 1",
+                "",
+                "    t1 = threading.Thread(target=worker)",
+                "    t2 = threading.Thread(target=worker)",
+                "    t1.start()",
+                "    t2.start()",
+                "    t1.join()",
+                "    t2.join()",
+                "    assert counter.n == 20, f'lost update: {counter.n}'",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    target_spec = f"{target_file}::test_shared_counter_race"
+    run_env = {"REWIND_CLI_PROTOCOL_VERSION": "1", "PYTHONPATH": str(proj_dir)}
+
+    server_env = dict(os.environ)
+    server_env["REWIND_PARENT_PID"] = "0"
+    server_env["REWIND_STDIN_SENTINEL"] = "0"
+
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "rewindpy.fork_server",
+            "--project-root",
+            str(proj_dir),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=str(proj_dir),
+        env=server_env,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+
+    def make_cfg(
+        run_dir: Path,
+        *,
+        run_id: str,
+        mode: str,
+        seed: int,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        cfg: dict[str, Any] = {
+            "runId": run_id,
+            "runDir": str(run_dir),
+            "mode": mode,
+            "strategy": "pct",
+            "seed": seed,
+            "depth": 3,
+            "target": target_spec,
+            "projectRoot": str(proj_dir),
+        }
+        if extra:
+            cfg.update(extra)
+        return cfg
+
+    try:
+        def rpc(payload: dict[str, Any]) -> dict[str, Any]:
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(json.dumps(payload) + "\n")
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            assert line, f"fork_server exited prematurely; stderr={proc.stderr.read() if proc.stderr else ''}"
+            return json.loads(line)
+
+        pong = rpc({"op": "ping"})
+        assert pong["ok"] is True
+        assert pong["type"] == "pong"
+        assert pong["canFork"] is True
+
+        fail_seed: int | None = None
+        fail_dir: Path | None = None
+        fail_resp: dict[str, Any] | None = None
+        check_extra = {"recordBranchPoints": True}
+        for seed in range(30):
+            cand_dir = tmp_path / f"fork_check_{seed}"
+            resp = rpc(
+                {
+                    "op": "run",
+                    "config": make_cfg(
+                        cand_dir,
+                        run_id=f"check-{seed}",
+                        mode="check",
+                        seed=seed,
+                        extra=check_extra,
+                    ),
+                    "env": run_env,
+                }
+            )
+            assert resp["ok"] is True, resp
+            assert resp["mode"] == "fork"
+            if resp["status"] == "fail":
+                fail_seed = seed
+                fail_dir = cand_dir
+                fail_resp = resp
+                break
+
+        assert fail_seed is not None and fail_dir is not None and fail_resp is not None
+        assert (fail_dir / ".worker_result.json").is_file()
+        assert (fail_dir / "schedule.bin").is_file()
+        assert (fail_dir / "events.jsonl").is_file()
+        assert int(fail_resp["steps"]) > 1
+
+        bp_payload = json.loads((fail_dir / "branch_points.json").read_text(encoding="utf-8"))
+        branch_points = [bp for bp in bp_payload["branchPoints"] if bp.get("alternatives")]
+        assert branch_points, f"Expected at least one branch point in {fail_dir / 'branch_points.json'}"
+        chosen_bp = branch_points[len(branch_points) // 2]
+        fork_step = int(chosen_bp["step"])
+        alt_tid = int(chosen_bp["alternatives"][0])
+
+        parent_sched = str(fail_dir / "schedule.bin")
+        parent_events = str(fail_dir / "events.jsonl")
+
+        replay_extra: dict[str, Any] = {
+            "parentSchedulePath": parent_sched,
+            "parentEventsPath": parent_events,
+            "turboPrefixUntilStep": max(1, int(fail_resp["steps"]) // 2),
+            "passFast": False,
+        }
+        fork_replay_dir = tmp_path / "fork_replay"
+        fork_replay_resp = rpc(
+            {
+                "op": "run",
+                "config": make_cfg(
+                    fork_replay_dir,
+                    run_id="replay-0",
+                    mode="replay",
+                    seed=fail_seed,
+                    extra=replay_extra,
+                ),
+                "env": run_env,
+            }
+        )
+        assert fork_replay_resp["ok"] is True, fork_replay_resp
+        assert fork_replay_resp["mode"] == "fork"
+        assert fork_replay_resp["eventHash"] == fail_resp["eventHash"]
+
+        fork_extra: dict[str, Any] = {
+            "parentSchedulePath": parent_sched,
+            "parentEventsPath": parent_events,
+            "forkFromStep": fork_step,
+            "forcedStep": fork_step,
+            "forcedTid": alt_tid,
+            "turboPrefixUntilStep": fork_step,
+            "passFast": True,
+        }
+        fork_cf_dir = tmp_path / "fork_cf"
+        fork_cf_resp = rpc(
+            {
+                "op": "run",
+                "config": make_cfg(
+                    fork_cf_dir,
+                    run_id="fork-0",
+                    mode="fork",
+                    seed=fail_seed,
+                    extra=fork_extra,
+                ),
+                "env": run_env,
+            }
+        )
+        assert fork_cf_resp["ok"] is True, fork_cf_resp
+        assert fork_cf_resp["mode"] == "fork"
+
+        shut = rpc({"op": "shutdown"})
+        assert shut == {"ok": True, "type": "shutdown"}
+        assert proc.wait(timeout=15) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    def run_cold_worker(run_dir: Path, cfg_dict: dict[str, Any]) -> dict[str, Any]:
+        cfg_path = _write_json(run_dir / ".worker_config.json", cfg_dict)
+        cold_env = dict(os.environ)
+        cold_env.update(run_env)
+        cold_env["REWIND_CONFIG"] = str(cfg_path)
+        cold_env["REWIND_PARENT_PID"] = "0"
+        cold_env["REWIND_STDIN_SENTINEL"] = "0"
+        cold_proc = subprocess.run(
+            [sys.executable, "-m", "rewindpy.worker"],
+            cwd=str(proj_dir),
+            env=cold_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        res_file = run_dir / ".worker_result.json"
+        assert res_file.is_file(), f"cold worker missing result (rc={cold_proc.returncode}): {cold_proc.stderr}"
+        return json.loads(res_file.read_text(encoding="utf-8"))
+
+    cold_check_dir = tmp_path / "cold_check"
+    cold_check_res = run_cold_worker(
+        cold_check_dir,
+        make_cfg(cold_check_dir, run_id=f"check-{fail_seed}", mode="check", seed=fail_seed, extra=check_extra),
+    )
+    cold_replay_dir = tmp_path / "cold_replay"
+    cold_replay_res = run_cold_worker(
+        cold_replay_dir,
+        make_cfg(cold_replay_dir, run_id="replay-0", mode="replay", seed=fail_seed, extra=replay_extra),
+    )
+    cold_fork_dir = tmp_path / "cold_fork"
+    cold_fork_res = run_cold_worker(
+        cold_fork_dir,
+        make_cfg(cold_fork_dir, run_id="fork-0", mode="fork", seed=fail_seed, extra=fork_extra),
+    )
+
+    for label, warm_resp, warm_dir, cold_res in (
+        ("check", fail_resp, fail_dir, cold_check_res),
+        ("replay", fork_replay_resp, fork_replay_dir, cold_replay_res),
+        ("fork", fork_cf_resp, fork_cf_dir, cold_fork_res),
+    ):
+        warm_disk = json.loads((warm_dir / ".worker_result.json").read_text(encoding="utf-8"))
+        for field in ("eventHash", "steps", "status", "failure"):
+            assert warm_resp[field] == cold_res[field], f"{label} RPC mismatch on {field}: {warm_resp[field]} != {cold_res[field]}"
+            assert warm_disk[field] == cold_res[field], f"{label} disk mismatch on {field}: {warm_disk[field]} != {cold_res[field]}"
+
+
 # ----------------------------------------------------------------------
 # 4. Patch Symmetry
 # ----------------------------------------------------------------------
@@ -744,7 +991,6 @@ def _snapshot_track12_hooks() -> dict[str, Any]:
         "builtins.set": builtins.set,
         "builtins.frozenset": builtins.frozenset,
         "builtins.iter": builtins.iter,
-        "builtins.list": builtins.list,
         "builtins.enumerate": builtins.enumerate,
         "os.getenv": os.getenv,
         "os._Environ.__getitem__": os._Environ.__getitem__,  # type: ignore[attr-defined]
@@ -765,7 +1011,6 @@ _ORIG_TRACK12_HOOKS: dict[str, Any] = {
     "builtins.set": _orig.orig_builtins_set,
     "builtins.frozenset": _orig.orig_builtins_frozenset,
     "builtins.iter": _orig.orig_builtins_iter,
-    "builtins.list": _orig.orig_builtins_list,
     "builtins.enumerate": _orig.orig_builtins_enumerate,
     "os.getenv": _orig.orig_os_getenv,
     "os._Environ.__getitem__": _orig.orig_environ_getitem,
@@ -791,6 +1036,7 @@ def test_uninstall_patches_restores_all_track12_hooks() -> None:
             uninstall_patches()
         assert is_patched() is False
 
+        assert builtins.list is _orig.orig_builtins_list
         assert builtins.tuple is _orig.orig_builtins_tuple
         orig_hooks = _snapshot_track12_hooks()
         for name, expected_orig in _ORIG_TRACK12_HOOKS.items():
@@ -799,6 +1045,7 @@ def test_uninstall_patches_restores_all_track12_hooks() -> None:
         install_patches()
         try:
             assert is_patched() is True
+            assert builtins.list is _orig.orig_builtins_list
             assert builtins.tuple is _orig.orig_builtins_tuple
             current_hooks = _snapshot_track12_hooks()
             for name, orig_val in orig_hooks.items():
@@ -807,6 +1054,7 @@ def test_uninstall_patches_restores_all_track12_hooks() -> None:
             uninstall_patches()
 
         assert is_patched() is False
+        assert builtins.list is _orig.orig_builtins_list
         assert builtins.tuple is _orig.orig_builtins_tuple
         restored_hooks = _snapshot_track12_hooks()
         for name, orig_val in orig_hooks.items():

@@ -362,6 +362,231 @@ class CausalProofRuntimeTest {
         assertEquals(res1.eventHash, fallbackFork.eventHash);
     }
 
+    @Test
+    void forcedHoldStepsConfigAndSystemPropertyParsing() {
+        RewindScheduler.SessionConfig defaultCfg = new RewindScheduler.SessionConfig();
+        assertEquals(1, defaultCfg.forcedHoldSteps);
+
+        RewindScheduler.SessionConfig emptyCfg = RewindRunner.buildConfig(Map.of());
+        assertEquals(1, emptyCfg.forcedHoldSteps);
+
+        assertEquals(3, RewindRunner.buildConfig(Map.of("forcedHoldSteps", 3)).forcedHoldSteps);
+        assertEquals(4, RewindRunner.buildConfig(Map.of("forcedHoldSteps", "4")).forcedHoldSteps);
+        assertEquals(1, RewindRunner.buildConfig(Map.of("forcedHoldSteps", 0)).forcedHoldSteps);
+        assertEquals(1, RewindRunner.buildConfig(Map.of("forcedHoldSteps", "-2")).forcedHoldSteps);
+
+        String prevHold = System.getProperty("rewind.forcedHoldSteps");
+        try {
+            System.setProperty("rewind.forcedHoldSteps", "5");
+            RewindScheduler.SessionConfig propCfg = new RewindScheduler.SessionConfig();
+            RewindScheduler.applySystemProperties(propCfg);
+            assertEquals(5, propCfg.forcedHoldSteps);
+
+            System.setProperty("rewind.forcedHoldSteps", "0");
+            RewindScheduler.SessionConfig clampZeroCfg = new RewindScheduler.SessionConfig();
+            RewindScheduler.applySystemProperties(clampZeroCfg);
+            assertEquals(1, clampZeroCfg.forcedHoldSteps);
+
+            System.setProperty("rewind.forcedHoldSteps", "-2");
+            RewindScheduler.SessionConfig clampNegCfg = new RewindScheduler.SessionConfig();
+            RewindScheduler.applySystemProperties(clampNegCfg);
+            assertEquals(1, clampNegCfg.forcedHoldSteps);
+        } finally {
+            restoreProp("rewind.forcedHoldSteps", prevHold);
+        }
+    }
+
+    @Test
+    void forcedHoldStepsHoldsTurnAndStopsEarlyOnExitOrBlock(@TempDir Path dir) throws Exception {
+        // Part A: Multi-step hold across 3-step critical section under Strategy.RANDOM in Mode.RUN and Mode.FORK
+        final long k = 1L;
+        long switchSeed = -1L;
+        Path hold1Dir = null;
+        for (long seed = 0L; seed < 64L; seed++) {
+            Path probeDir = dir.resolve("hold1-probe-" + seed);
+            RewindScheduler.SessionResult res = runFourStepHoldWorkload(
+                    probeDir, "hold1-" + seed, RewindScheduler.Mode.RUN, seed,
+                    null, null, k, 1, 1);
+            assertEquals("pass", res.status);
+            ScheduleCodec.ScheduleData sched1 = ScheduleCodec.read(probeDir.resolve("schedule.bin"));
+            assertEquals(1, sched1.records.get((int) k - 1).threadId);
+            if (sched1.records.get((int) k).threadId != 1) {
+                switchSeed = seed;
+                hold1Dir = probeDir;
+                break;
+            }
+        }
+        assertTrue(switchSeed >= 0L, "Expected a seed in [0..63] where RANDOM switches away from T1 at k+1");
+        assertNotNull(hold1Dir);
+
+        // Mode.RUN with forcedHoldSteps = 3 holds T1 across k, k+1, k+2 (indices k-1, k, k+1)
+        Path runHold3Dir = dir.resolve("hold3-run");
+        RewindScheduler.SessionResult runHold3 = runFourStepHoldWorkload(
+                runHold3Dir, "hold3-run", RewindScheduler.Mode.RUN, switchSeed,
+                null, null, k, 1, 3);
+        assertEquals("pass", runHold3.status);
+        ScheduleCodec.ScheduleData runHold3Sched = ScheduleCodec.read(runHold3Dir.resolve("schedule.bin"));
+        assertEquals(1, runHold3Sched.records.get((int) k - 1).threadId);
+        assertEquals(1, runHold3Sched.records.get((int) k).threadId);
+        assertEquals(1, runHold3Sched.records.get((int) k + 1).threadId);
+
+        // Mode.FORK with forkFromStep = k and forcedHoldSteps = 3 also holds T1 across k, k+1, k+2
+        Path forkHold3Dir = dir.resolve("hold3-fork");
+        RewindScheduler.SessionResult forkHold3 = runFourStepHoldWorkload(
+                forkHold3Dir, "hold3-fork", RewindScheduler.Mode.FORK, switchSeed,
+                k, hold1Dir.resolve("schedule.bin"), k, 1, 3);
+        assertEquals("pass", forkHold3.status);
+        ScheduleCodec.ScheduleData forkHold3Sched = ScheduleCodec.read(forkHold3Dir.resolve("schedule.bin"));
+        assertEquals(1, forkHold3Sched.records.get((int) k - 1).threadId);
+        assertEquals(1, forkHold3Sched.records.get((int) k).threadId);
+        assertEquals(1, forkHold3Sched.records.get((int) k + 1).threadId);
+
+        // Replay the forcedHoldSteps = 3 run via Mode.REPLAY (forcedStep = null, forcedHoldSteps = 1)
+        Path replayHold3Dir = dir.resolve("hold3-replay");
+        RewindScheduler.SessionResult replayHold3 = runFourStepHoldWorkload(
+                replayHold3Dir, "hold3-replay", RewindScheduler.Mode.REPLAY, switchSeed,
+                null, runHold3Dir.resolve("schedule.bin"), null, null, 1);
+        assertEquals("pass", replayHold3.status);
+        assertEquals(runHold3.eventHash, replayHold3.eventHash);
+
+        // Part B1: Early stop when forcedTid exits right after step k
+        Path exitDir = dir.resolve("early-exit");
+        RewindScheduler.SessionConfig exitCfg = new RewindScheduler.SessionConfig();
+        exitCfg.runId = "early-exit";
+        exitCfg.runDir = exitDir;
+        exitCfg.strategy = RewindScheduler.Strategy.RANDOM;
+        exitCfg.seed = switchSeed;
+        exitCfg.forcedStep = 1L;
+        exitCfg.forcedTid = 1;
+        exitCfg.forcedHoldSteps = 5;
+        RewindScheduler exitSched = RewindScheduler.startSession(exitCfg);
+        Throwable exitErr = null;
+        try {
+            RewindThread t1 = new RewindThread(() -> {
+                // Exits immediately after t1.start() (step k=1)
+            });
+            t1.start();
+            RewindHooks.onStep("EarlyExit", "EarlyExit.java", 20, "line");
+            RewindHooks.threadJoin(t1, "EarlyExit.java", 21);
+        } catch (Throwable t) {
+            exitErr = t;
+        }
+        RewindScheduler.SessionResult exitRes = exitSched.endSession(exitErr);
+        assertEquals("pass", exitRes.status);
+        ScheduleCodec.ScheduleData exitSchedData = ScheduleCodec.read(exitDir.resolve("schedule.bin"));
+        assertEquals(1, exitSchedData.records.get(0).threadId);
+        assertEquals(0, exitSchedData.records.get(1).threadId);
+
+        // Part B2: Early stop when forcedTid blocks on RewindCountDownLatch right after step k
+        long blockSeed = -1L;
+        for (long seed = 0L; seed < 32L; seed++) {
+            Path probeDir = dir.resolve("early-block-probe-" + seed);
+            RewindScheduler.SessionResult probeRes = runLatchBlockWorkload(
+                    probeDir, "block-probe-" + seed, seed, null, null, 1);
+            assertEquals("pass", probeRes.status);
+            ScheduleCodec.ScheduleData probeSched = ScheduleCodec.read(probeDir.resolve("schedule.bin"));
+            if (probeSched.records.get(0).threadId == 1) {
+                blockSeed = seed;
+                break;
+            }
+        }
+        assertTrue(blockSeed >= 0L, "Expected a seed in [0..31] where step 1 picks T1");
+
+        // At step k=2, T1 is at lock.try inside latch.await() and blocks on cond.await() at k+1=3
+        final long blockK = 2L;
+        Path blockDir = dir.resolve("early-block-hold5");
+        RewindScheduler.SessionResult blockRes = runLatchBlockWorkload(
+                blockDir, "early-block-hold5", blockSeed, blockK, 1, 5);
+        assertEquals("pass", blockRes.status);
+        ScheduleCodec.ScheduleData blockSchedData = ScheduleCodec.read(blockDir.resolve("schedule.bin"));
+        assertEquals(1, blockSchedData.records.get((int) blockK - 1).threadId);
+        assertEquals(0, blockSchedData.records.get((int) blockK).threadId);
+    }
+
+    private static RewindScheduler.SessionResult runFourStepHoldWorkload(
+            Path runDir,
+            String runId,
+            RewindScheduler.Mode mode,
+            long seed,
+            Long forkFromStep,
+            Path parentSchedulePath,
+            Long forcedStep,
+            Integer forcedTid,
+            int forcedHoldSteps
+    ) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runId = runId;
+        cfg.runDir = runDir;
+        cfg.mode = mode;
+        cfg.strategy = RewindScheduler.Strategy.RANDOM;
+        cfg.seed = seed;
+        cfg.forkFromStep = forkFromStep;
+        cfg.parentSchedulePath = parentSchedulePath;
+        cfg.forcedStep = forcedStep;
+        cfg.forcedTid = forcedTid;
+        cfg.forcedHoldSteps = forcedHoldSteps;
+
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            RewindThread t1 = new RewindThread(() -> {
+                RewindHooks.onStep("HoldTest", "HoldTest.java", 10, "line");
+                RewindHooks.onStep("HoldTest", "HoldTest.java", 11, "line");
+                RewindHooks.onStep("HoldTest", "HoldTest.java", 12, "line");
+                RewindHooks.onStep("HoldTest", "HoldTest.java", 13, "line");
+            });
+            t1.start();
+            for (int i = 0; i < 4; i++) {
+                RewindHooks.onStep("HoldTest", "HoldTest.java", 20 + i, "line");
+            }
+            RewindHooks.threadJoin(t1, "HoldTest.java", 30);
+        } catch (Throwable t) {
+            err = t;
+        }
+        return sched.endSession(err);
+    }
+
+    private static RewindScheduler.SessionResult runLatchBlockWorkload(
+            Path runDir,
+            String runId,
+            long seed,
+            Long forcedStep,
+            Integer forcedTid,
+            int forcedHoldSteps
+    ) throws Exception {
+        RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+        cfg.runId = runId;
+        cfg.runDir = runDir;
+        cfg.strategy = RewindScheduler.Strategy.RANDOM;
+        cfg.seed = seed;
+        cfg.forcedStep = forcedStep;
+        cfg.forcedTid = forcedTid;
+        cfg.forcedHoldSteps = forcedHoldSteps;
+
+        RewindScheduler sched = RewindScheduler.startSession(cfg);
+        Throwable err = null;
+        try {
+            RewindCountDownLatch latch = new RewindCountDownLatch(1);
+            RewindThread t1 = new RewindThread(() -> {
+                try {
+                    latch.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+            });
+            t1.start();
+            for (int i = 0; i < 4; i++) {
+                RewindHooks.onStep("EarlyBlock", "EarlyBlock.java", 20 + i, "line");
+            }
+            latch.countDown();
+            RewindHooks.threadJoin(t1, "EarlyBlock.java", 30);
+        } catch (Throwable t) {
+            err = t;
+        }
+        return sched.endSession(err);
+    }
+
     private static RewindScheduler.SessionResult runPassingWorkload(
             Path runDir,
             String runId,

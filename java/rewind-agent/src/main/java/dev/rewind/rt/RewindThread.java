@@ -7,6 +7,7 @@ public class RewindThread extends Thread {
 
     private volatile boolean virtualThread = false;
     private volatile boolean internalJvmBypass = false;
+    private volatile boolean exiting = false;
     private String callLoc = "";
 
     public RewindThread() {
@@ -65,6 +66,14 @@ public class RewindThread extends Thread {
         this.callLoc = callLoc == null ? "" : callLoc;
     }
 
+    public void markExiting() {
+        this.exiting = true;
+    }
+
+    public boolean isExiting() {
+        return exiting;
+    }
+
     @Override
     public void start() {
         if (internalJvmBypass) {
@@ -102,6 +111,7 @@ public class RewindThread extends Thread {
         } catch (RewindAbortError ignored) {
             // Unwound cleanly on abort/deadlock/timeout
         } finally {
+            markExiting();
             if (!internalJvmBypass && (active || RewindScheduler.isActive())) {
                 RewindHooks.onThreadBodyExit();
             }

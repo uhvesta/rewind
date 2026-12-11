@@ -6,6 +6,7 @@ import dev.rewind.rt.RewindCountDownLatch;
 import dev.rewind.rt.RewindHooks;
 import dev.rewind.rt.RewindScheduler;
 import dev.rewind.rt.RewindThread;
+import dev.rewind.rt.StateSnapshot;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtensionContext;
 import org.junit.jupiter.api.io.TempDir;
@@ -14,6 +15,7 @@ import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 
+import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -25,7 +27,13 @@ import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -424,6 +432,163 @@ public class OrderAndLeakAgentTest {
         assertNotNull(res.failure);
         assertEquals("state_leak", res.failure.kind);
         assertTrue(res.failure.message.contains("leaked-worker-thread"));
+    }
+
+    @Test
+    void checkStateLeakDrainsExitingExecutorWorkersWithoutFalsePositiveWhileCatchingLeakedPool(@TempDir Path dir)
+            throws Exception {
+        // 1) Instrumented fixed thread pool (RewindThreadPoolExecutor) across 15 repeated iterations
+        for (int iter = 0; iter < 15; iter++) {
+            RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+            cfg.runDir = dir.resolve("inst-pool-" + iter);
+            cfg.seed = iter + 1L;
+            cfg.checkStateLeak = true;
+
+            RewindScheduler sched = RewindScheduler.startSession(cfg);
+            ExecutorService exec = RewindHooks.newFixedThreadPool(4);
+            AtomicInteger completed = new AtomicInteger(0);
+            Throwable err = null;
+            RewindScheduler.SessionResult res;
+            try {
+                List<Future<?>> futures = new ArrayList<>(8);
+                for (int t = 0; t < 8; t++) {
+                    futures.add(exec.submit(completed::incrementAndGet));
+                }
+                for (Future<?> f : futures) {
+                    RewindHooks.futureGet(f, 5L, TimeUnit.SECONDS, "OrderAndLeakAgentTest.java", 458);
+                }
+                exec.shutdown();
+                assertTrue(exec.awaitTermination(5, TimeUnit.SECONDS),
+                        "Instrumented pool did not terminate on iter=" + iter);
+                assertEquals(8, completed.get());
+            } catch (Throwable t) {
+                err = t;
+                exec.shutdownNow();
+                throw t;
+            } finally {
+                res = sched.endSession(err);
+            }
+            assertEquals("pass", res.status,
+                    "Unexpected state_leak on instrumented pool iter=" + iter
+                            + (res.failure != null ? ": " + res.failure.message : ""));
+            assertNull(res.failure);
+            assertTrue(EventLog.readAll(cfg.runDir.resolve("events.jsonl")).stream()
+                    .noneMatch(e -> "state.leak".equals(e.op)),
+                    "Unexpected state.leak event on instrumented pool iter=" + iter);
+        }
+
+        // 2) Uninstrumented JDK ThreadPoolExecutor across 15 repeated iterations
+        for (int iter = 0; iter < 15; iter++) {
+            RewindScheduler.SessionConfig cfg = new RewindScheduler.SessionConfig();
+            cfg.runDir = dir.resolve("raw-tpe-" + iter);
+            cfg.seed = iter + 100L;
+            cfg.checkStateLeak = true;
+
+            RewindScheduler sched = RewindScheduler.startSession(cfg);
+            ThreadPoolExecutor exec = new ThreadPoolExecutor(
+                    1, 4, 1L, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
+            AtomicInteger completed = new AtomicInteger(0);
+            Throwable err = null;
+            RewindScheduler.SessionResult res;
+            try {
+                List<Future<?>> futures = new ArrayList<>(8);
+                for (int t = 0; t < 8; t++) {
+                    futures.add(exec.submit(completed::incrementAndGet));
+                }
+                for (Future<?> f : futures) {
+                    RewindHooks.futureGet(f, 5L, TimeUnit.SECONDS, "OrderAndLeakAgentTest.java", 458);
+                }
+                exec.shutdown();
+                assertTrue(exec.awaitTermination(5, TimeUnit.SECONDS),
+                        "Uninstrumented ThreadPoolExecutor did not terminate on iter=" + iter);
+                assertEquals(8, completed.get());
+            } catch (Throwable t) {
+                err = t;
+                exec.shutdownNow();
+                throw t;
+            } finally {
+                res = sched.endSession(err);
+            }
+            assertEquals("pass", res.status,
+                    "Unexpected state_leak on uninstrumented ThreadPoolExecutor iter=" + iter
+                            + (res.failure != null ? ": " + res.failure.message : ""));
+            assertNull(res.failure);
+            assertTrue(EventLog.readAll(cfg.runDir.resolve("events.jsonl")).stream()
+                    .noneMatch(e -> "state.leak".equals(e.op)),
+                    "Unexpected state.leak event on uninstrumented ThreadPoolExecutor iter=" + iter);
+        }
+
+        // 3) Unit assertions on StateSnapshot.isExitingThread(...)
+        Method isExitingMethod = StateSnapshot.class.getDeclaredMethod(
+                "isExitingThread", Thread.class, StackTraceElement[].class, RewindScheduler.class);
+        isExitingMethod.setAccessible(true);
+        Thread aliveThread = Thread.currentThread();
+
+        StackTraceElement[] threadExitStack = {
+                new StackTraceElement("java.lang.Thread", "exit", "Thread.java", 1000)
+        };
+        assertTrue((Boolean) isExitingMethod.invoke(null, aliveThread, threadExitStack, null),
+                "java.lang.Thread.exit stack should be classified as exiting");
+
+        StackTraceElement[] processWorkerExitStack = {
+                new StackTraceElement("jdk.internal.misc.Unsafe", "park", "Unsafe.java", -2),
+                new StackTraceElement("java.util.concurrent.ThreadPoolExecutor", "processWorkerExit",
+                        "ThreadPoolExecutor.java", 1000),
+                new StackTraceElement("java.util.concurrent.ThreadPoolExecutor$Worker", "run",
+                        "ThreadPoolExecutor.java", 635)
+        };
+        assertTrue((Boolean) isExitingMethod.invoke(null, aliveThread, processWorkerExitStack, null),
+                "ThreadPoolExecutor.processWorkerExit stack should be classified as exiting");
+
+        StackTraceElement[] shortWorkerRunStack = {
+                new StackTraceElement("java.util.concurrent.ThreadPoolExecutor$Worker", "run",
+                        "ThreadPoolExecutor.java", 635),
+                new StackTraceElement("java.lang.Thread", "run", "Thread.java", 833)
+        };
+        assertTrue((Boolean) isExitingMethod.invoke(null, aliveThread, shortWorkerRunStack, null),
+                "Short ThreadPoolExecutor$Worker.run stack (len <= 2) should be classified as exiting");
+
+        StackTraceElement[] blockedUserStack = {
+                new StackTraceElement("java.lang.Object", "wait", "Object.java", -2),
+                new StackTraceElement("com.example.AppWorker", "awaitWork", "AppWorker.java", 42),
+                new StackTraceElement("java.lang.Thread", "run", "Thread.java", 833)
+        };
+        assertFalse((Boolean) isExitingMethod.invoke(null, aliveThread, blockedUserStack, null),
+                "Object.wait with user frame must NOT be classified as exiting");
+
+        StackTraceElement[] activeUserStack = {
+                new StackTraceElement("com.example.AppWorker", "doWork", "AppWorker.java", 17)
+        };
+        assertFalse((Boolean) isExitingMethod.invoke(null, aliveThread, activeUserStack, null),
+                "Active user frame must NOT be classified as exiting");
+
+        // 4) Positive control: leaked non-daemon pool (shutdown() never called) must fail with state_leak
+        RewindScheduler.SessionConfig leakCfg = new RewindScheduler.SessionConfig();
+        leakCfg.runDir = dir.resolve("leaked-pool-positive");
+        leakCfg.seed = 1L;
+        leakCfg.checkStateLeak = true;
+        RewindScheduler leakSched = RewindScheduler.startSession(leakCfg);
+        ThreadPoolExecutor leakedPool = new ThreadPoolExecutor(
+                1, 1, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
+        RewindScheduler.SessionResult leakRes;
+        try {
+            CountDownLatch ran = new CountDownLatch(1);
+            Future<?> f = leakedPool.submit(ran::countDown);
+            assertTrue(ran.await(5, TimeUnit.SECONDS));
+            f.get(5, TimeUnit.SECONDS);
+            // Intentionally do NOT call shutdown() so worker remains alive and parked waiting for tasks
+            leakRes = leakSched.endSession(null);
+        } finally {
+            leakedPool.shutdownNow();
+            assertTrue(leakedPool.awaitTermination(5, TimeUnit.SECONDS),
+                    "Leaked pool cleanup did not terminate");
+        }
+        assertEquals("fail", leakRes.status);
+        assertEquals(1, leakRes.exitCode);
+        assertNotNull(leakRes.failure);
+        assertEquals("state_leak", leakRes.failure.kind);
+        assertTrue(leakRes.failure.message.contains("thread="),
+                "Expected leaked pool worker thread in message: " + leakRes.failure.message);
     }
 
     // ---- Config & RewindExtension wiring tests ----

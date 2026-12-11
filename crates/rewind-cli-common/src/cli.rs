@@ -635,6 +635,10 @@ pub struct CheckArgs {
     #[arg(long)]
     pub netns: bool,
 
+    /// Disable persistent warm-worker process pooling (`REWIND_NO_WARM_POOL=1`).
+    #[arg(long)]
+    pub no_warm_pool: bool,
+
     #[command(flatten)]
     pub perturbations: PerturbationArgs,
 
@@ -851,6 +855,10 @@ pub struct ForkSweepArgs {
     /// Write debug schedule.txt artifacts.
     #[arg(long)]
     pub debug: bool,
+
+    /// Disable persistent warm-worker process pooling (`REWIND_NO_WARM_POOL=1`).
+    #[arg(long)]
+    pub no_warm_pool: bool,
 
     /// Keypoint snapshot acceleration options.
     #[command(flatten)]

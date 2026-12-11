@@ -173,6 +173,7 @@ pub fn execute_bisect_parallel_with_backend(
             port_range_base: None,
             port_range_size: None,
             netns: false,
+            no_warm_pool: false,
             perturbations: args.perturbations.clone(),
             target: vec![t.to_string()],
         };
@@ -229,6 +230,7 @@ pub fn execute_bisect_parallel_with_backend(
             port_range_size: None,
             netns: false,
             snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
         };
 
         let rec = execute_single_run(&store, ctx.adapter.as_ref(), &req)?;

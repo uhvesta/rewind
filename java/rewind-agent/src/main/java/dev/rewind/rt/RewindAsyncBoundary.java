@@ -135,6 +135,8 @@ public final class RewindAsyncBoundary {
             POOL_BUSY_COUNTS.clear();
             expungeStalePoolsLocked();
         }
+        LAST_SUBMIT_TOKEN.remove();
+        ACTIVE_RUN_TOKENS.remove();
     }
 
     public static boolean isRewindManagedExecutor(Object executor) {

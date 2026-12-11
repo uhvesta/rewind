@@ -6,7 +6,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use walkdir::{DirEntry, WalkDir};
 
 /// Category of static flakiness smell detected by [`scan_directory`].
@@ -682,17 +682,196 @@ fn extract_java_kotlin_package(src: &str) -> Option<String> {
     None
 }
 
-fn suggest_target_for_file(rel_file: &str, path: &Path, lang: Lang, src: &str) -> Option<String> {
-    match lang {
-        Lang::Python => Some(rel_file.to_string()),
-        Lang::Java | Lang::Kotlin => {
-            let stem = path.file_stem()?.to_str()?;
-            if let Some(pkg) = extract_java_kotlin_package(src) {
-                Some(format!("{pkg}.{stem}"))
-            } else {
-                Some(stem.to_string())
+fn jvm_target_from_src(path: &Path, src: &str) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    if let Some(pkg) = extract_java_kotlin_package(src) {
+        Some(format!("{pkg}.{stem}"))
+    } else {
+        Some(stem.to_string())
+    }
+}
+
+fn is_python_test_filename(file_name: &str) -> bool {
+    (file_name.starts_with("test_") && file_name.ends_with(".py"))
+        || file_name.ends_with("_test.py")
+}
+
+fn is_python_test_file(rel_file: &str) -> bool {
+    if rel_file.split('/').any(|seg| seg == "tests" || seg == "test") {
+        return true;
+    }
+    let file_name = rel_file.rsplit('/').next().unwrap_or(rel_file);
+    is_python_test_filename(file_name)
+}
+
+fn is_jvm_test_stem(stem: &str) -> bool {
+    stem.ends_with("Test")
+        || stem.ends_with("Tests")
+        || stem.ends_with("IT")
+        || stem.ends_with("Spec")
+}
+
+fn is_jvm_test_file(rel_file: &str, path: &Path) -> bool {
+    if rel_file.starts_with("src/test/") || rel_file.contains("/src/test/") {
+        return true;
+    }
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(is_jvm_test_stem)
+}
+
+fn resolve_python_test_target(
+    root: &Path,
+    rel_file: &str,
+    path: &Path,
+    all_files: &[(String, PathBuf, Lang)],
+) -> String {
+    if is_python_test_file(rel_file) {
+        return rel_file.to_string();
+    }
+
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let test_prefix_name = format!("test_{stem}.py");
+    let test_suffix_name = format!("{stem}_test.py");
+
+    let mut py_test_dir_files: Vec<&str> = all_files
+        .iter()
+        .filter(|(rf, _, l)| {
+            *l == Lang::Python && (rf.starts_with("tests/") || rf.starts_with("test/"))
+        })
+        .map(|(rf, _, _)| rf.as_str())
+        .collect();
+    // Prefer `tests/` entries before `test/` entries, preserving deterministic order within each.
+    py_test_dir_files.sort_by_key(|rf| (!rf.starts_with("tests/"), *rf));
+
+    if !stem.is_empty() {
+        if let Some(matched) = py_test_dir_files.iter().find(|rf| {
+            let name = rf.rsplit('/').next().unwrap_or(rf);
+            name == test_prefix_name || name == test_suffix_name
+        }) {
+            return (*matched).to_string();
+        }
+    }
+
+    if let Some(concrete) = py_test_dir_files.iter().find(|rf| {
+        let name = rf.rsplit('/').next().unwrap_or(rf);
+        is_python_test_filename(name)
+    }) {
+        return (*concrete).to_string();
+    }
+
+    if root.join("tests").is_dir() {
+        return "tests/".to_string();
+    }
+    if root.join("test").is_dir() {
+        return "test/".to_string();
+    }
+
+    rel_file.to_string()
+}
+
+fn resolve_jvm_test_target(
+    rel_file: &str,
+    path: &Path,
+    src: &str,
+    all_files: &[(String, PathBuf, Lang)],
+) -> Option<String> {
+    let default_target = jvm_target_from_src(path, src)?;
+    if is_jvm_test_file(rel_file, path) {
+        return Some(default_target);
+    }
+
+    let module_prefix = if rel_file.starts_with("src/main/") {
+        ""
+    } else if let Some(idx) = rel_file.find("/src/main/") {
+        &rel_file[..idx + 1]
+    } else {
+        ""
+    };
+
+    let test_java_prefix = format!("{module_prefix}src/test/java/");
+    let test_kt_prefix = format!("{module_prefix}src/test/kotlin/");
+
+    let test_files: Vec<(&str, &Path)> = all_files
+        .iter()
+        .filter(|(rf, _, l)| {
+            matches!(l, Lang::Java | Lang::Kotlin)
+                && (rf.starts_with(&test_java_prefix) || rf.starts_with(&test_kt_prefix))
+        })
+        .map(|(rf, p, _)| (rf.as_str(), p.as_path()))
+        .collect();
+
+    if test_files.is_empty() {
+        return Some(default_target);
+    }
+
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let main_pkg = extract_java_kotlin_package(src);
+
+    let read_target = |test_path: &Path| -> Option<(Option<String>, String)> {
+        let test_src = fs::read_to_string(test_path).ok()?;
+        let pkg = extract_java_kotlin_package(&test_src);
+        let target = jvm_target_from_src(test_path, &test_src)?;
+        Some((pkg, target))
+    };
+
+    let pick_best = |candidates: Vec<&Path>| -> Option<String> {
+        let mut fallback: Option<String> = None;
+        for cand_path in candidates {
+            if let Some((pkg, target)) = read_target(cand_path) {
+                if main_pkg.is_some() && pkg == main_pkg {
+                    return Some(target);
+                }
+                if fallback.is_none() {
+                    fallback = Some(target);
+                }
             }
         }
+        fallback
+    };
+
+    if !stem.is_empty() {
+        for suffix in ["Test", "Tests", "IT", "Spec"] {
+            let expected_stem = format!("{stem}{suffix}");
+            let matching: Vec<&Path> = test_files
+                .iter()
+                .filter(|(_, p)| p.file_stem().and_then(|s| s.to_str()) == Some(&expected_stem))
+                .map(|(_, p)| *p)
+                .collect();
+            if let Some(target) = pick_best(matching) {
+                return Some(target);
+            }
+        }
+    }
+
+    let concrete_tests: Vec<&Path> = test_files
+        .iter()
+        .filter(|(_, p)| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(is_jvm_test_stem)
+        })
+        .map(|(_, p)| *p)
+        .collect();
+    if let Some(target) = pick_best(concrete_tests) {
+        return Some(target);
+    }
+
+    let any_in_test: Vec<&Path> = test_files.iter().map(|(_, p)| *p).collect();
+    pick_best(any_in_test).or(Some(default_target))
+}
+
+fn suggest_target_for_file(
+    root: &Path,
+    rel_file: &str,
+    path: &Path,
+    lang: Lang,
+    src: &str,
+    all_files: &[(String, PathBuf, Lang)],
+) -> Option<String> {
+    match lang {
+        Lang::Python => Some(resolve_python_test_target(root, rel_file, path, all_files)),
+        Lang::Java | Lang::Kotlin => resolve_jvm_test_target(rel_file, path, src, all_files),
     }
 }
 
@@ -791,7 +970,10 @@ pub fn scan_directory(root: &Path) -> Result<ScanReport> {
             continue;
         }
         if let Some(lang) = Lang::from_path(entry.path()) {
-            files.push((entry.into_path(), lang));
+            let path = entry.into_path();
+            let rel_path = path.strip_prefix(root).unwrap_or(&path);
+            let rel_file = rel_path.to_string_lossy().replace('\\', "/");
+            files.push((rel_file, path, lang));
         }
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -799,12 +981,13 @@ pub fn scan_directory(root: &Path) -> Result<ScanReport> {
     let mut findings = Vec::new();
     let files_scanned = files.len();
 
-    for (path, lang) in files {
-        let src = fs::read_to_string(&path)
+    for (rel_file_ref, path, lang) in &files {
+        let lang = *lang;
+        let rel_file = rel_file_ref.clone();
+        let src = fs::read_to_string(path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        let rel_path = path.strip_prefix(root).unwrap_or(&path);
-        let rel_file = rel_path.to_string_lossy().replace('\\', "/");
-        let suggested_target = suggest_target_for_file(&rel_file, &path, lang, &src);
+        let suggested_target =
+            suggest_target_for_file(root, &rel_file, path, lang, &src, &files);
 
         let (no_comments, no_strings) = match lang {
             Lang::Java => strip_c_style_comments(&src, false),
@@ -1090,5 +1273,119 @@ public class StaticImportTest {
             .collect();
         assert_eq!(mutable_statics.len(), 1, "findings: {mutable_statics:#?}");
         assert!(mutable_statics[0].snippet.contains("badCounter"));
+    }
+
+    #[test]
+    fn maps_library_and_main_findings_to_matching_test_targets() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        // Python library file with matching tests/test_metrics.py and unrelated tests/test_suite.py
+        fs::create_dir_all(root.join("prometheus_client")).unwrap();
+        fs::create_dir_all(root.join("src/lib")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("prometheus_client/metrics.py"),
+            "import time\ntime.sleep(0.05)\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib/worker.py"),
+            "import random\nx = random.random()\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_metrics.py"),
+            "def test_metrics():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_suite.py"),
+            "def test_suite():\n    assert True\n",
+        )
+        .unwrap();
+
+        // Java main file with matching src/test/java/com/acme/FooTest.java
+        fs::create_dir_all(root.join("src/main/java/com/acme")).unwrap();
+        fs::create_dir_all(root.join("src/test/java/com/acme")).unwrap();
+        fs::write(
+            root.join("src/main/java/com/acme/Foo.java"),
+            r#"package com.acme;
+public class Foo {
+    public void run() throws Exception {
+        Thread.sleep(10);
+    }
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/test/java/com/acme/FooTest.java"),
+            r#"package com.acme;
+public class FooTest {
+    public void testFoo() {}
+}
+"#,
+        )
+        .unwrap();
+
+        let report = scan_directory(root).unwrap();
+
+        let metrics_finding = report
+            .findings
+            .iter()
+            .find(|f| f.file == "prometheus_client/metrics.py")
+            .expect("expected metrics.py finding");
+        assert_eq!(
+            metrics_finding.suggested_target.as_deref(),
+            Some("tests/test_metrics.py")
+        );
+
+        let worker_finding = report
+            .findings
+            .iter()
+            .find(|f| f.file == "src/lib/worker.py")
+            .expect("expected worker.py finding");
+        assert_eq!(
+            worker_finding.suggested_target.as_deref(),
+            Some("tests/test_metrics.py")
+        );
+
+        let foo_finding = report
+            .findings
+            .iter()
+            .find(|f| f.file == "src/main/java/com/acme/Foo.java")
+            .expect("expected Foo.java finding");
+        assert_eq!(
+            foo_finding.suggested_target.as_deref(),
+            Some("com.acme.FooTest")
+        );
+
+        // next_targets must be deduplicated and preserve score-ranked order:
+        // Sleep (90) on metrics.py and Foo.java before UnseededRandom (80) on worker.py.
+        assert_eq!(
+            report.next_targets,
+            vec![
+                "tests/test_metrics.py".to_string(),
+                "com.acme.FooTest".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn maps_python_library_to_tests_dir_when_tests_dir_has_no_test_files() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("src/pkg")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("src/pkg/runner.py"),
+            "import time\ntime.sleep(0.1)\n",
+        )
+        .unwrap();
+
+        let report = scan_directory(root).unwrap();
+        assert_eq!(report.next_targets, vec!["tests/".to_string()]);
     }
 }

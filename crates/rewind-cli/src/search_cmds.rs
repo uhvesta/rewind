@@ -396,6 +396,7 @@ fn build_check_args(
         port_range_base: None,
         port_range_size: None,
         netns: false,
+        no_warm_pool: false,
         perturbations: PerturbationArgs::default(),
         target,
     }
@@ -463,6 +464,7 @@ fn build_run_request_from_ctx(
         port_range_size: None,
         netns: false,
         snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
+        no_warm_pool: false,
     };
 
     (ctx.adapter, req)
@@ -1687,13 +1689,27 @@ fn handle_cluster_to_writer(args: &ClusterArgs, out: &mut impl Write) -> Result<
 // 7. rewind scan
 // ============================================================================
 
+fn is_python_dir_target(report_root: &str, target: &str) -> bool {
+    target.ends_with('/')
+        || matches!(target.trim_end_matches('/'), "tests" | "test")
+        || Path::new(report_root).join(target).is_dir()
+}
+
 fn build_scan_next_pointers(report: &ScanReport) -> Vec<String> {
     let mut next = Vec::new();
     for target in report.next_targets.iter().take(5) {
-        next.push(format!(
-            "rewind check --all-deterministic --seeds 50 -- {}",
-            shell_quote_arg(target)
-        ));
+        let cmd = if is_python_dir_target(&report.root, target) {
+            format!(
+                "rewind check --runtime python --all-deterministic --seeds 50 -- {}",
+                shell_quote_arg(target)
+            )
+        } else {
+            format!(
+                "rewind check --all-deterministic --seeds 50 -- {}",
+                shell_quote_arg(target)
+            )
+        };
+        next.push(cmd);
     }
     if next.is_empty() {
         next.push("rewind check --all-deterministic --seeds 50 -- <target>".to_string());
@@ -2171,6 +2187,79 @@ public class TimerTest {
     }
 
     #[test]
+    fn handle_scan_emits_test_targets_for_library_and_main_files() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("prometheus_client")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("prometheus_client/metrics.py"),
+            "import time\ntime.sleep(0.05)\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_metrics.py"),
+            "def test_metrics():\n    assert True\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(root.join("src/main/java/com/acme")).unwrap();
+        fs::create_dir_all(root.join("src/test/java/com/acme")).unwrap();
+        fs::write(
+            root.join("src/main/java/com/acme/Foo.java"),
+            "package com.acme;\npublic class Foo {\n    void run() throws Exception { Thread.sleep(10); }\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/test/java/com/acme/FooTest.java"),
+            "package com.acme;\npublic class FooTest {}\n",
+        )
+        .unwrap();
+
+        let args = ScanArgs {
+            dir: root.to_path_buf(),
+            limit: 50,
+            json: false,
+        };
+        let mut buf = Vec::new();
+        assert_eq!(handle_scan_to_writer(&args, &mut buf).unwrap(), 0);
+        let text = String::from_utf8(buf).unwrap();
+        assert!(
+            text.contains("next: rewind check --all-deterministic --seeds 50 -- tests/test_metrics.py"),
+            "unexpected scan output:\n{text}"
+        );
+        assert!(
+            text.contains("next: rewind check --all-deterministic --seeds 50 -- com.acme.FooTest"),
+            "unexpected scan output:\n{text}"
+        );
+
+        // Plain directory fallback emits `--runtime python` so `rewind check` selects Python cleanly.
+        let dir_only = tempdir().unwrap();
+        fs::create_dir_all(dir_only.path().join("src/pkg")).unwrap();
+        fs::create_dir_all(dir_only.path().join("tests")).unwrap();
+        fs::write(
+            dir_only.path().join("src/pkg/worker.py"),
+            "import time\ntime.sleep(0.05)\n",
+        )
+        .unwrap();
+        let dir_args = ScanArgs {
+            dir: dir_only.path().to_path_buf(),
+            limit: 50,
+            json: false,
+        };
+        let mut dir_buf = Vec::new();
+        assert_eq!(handle_scan_to_writer(&dir_args, &mut dir_buf).unwrap(), 0);
+        let dir_text = String::from_utf8(dir_buf).unwrap();
+        assert!(
+            dir_text.contains(
+                "next: rewind check --runtime python --all-deterministic --seeds 50 -- tests/"
+            ),
+            "unexpected dir fallback output:\n{dir_text}"
+        );
+    }
+
+    #[test]
     fn handle_cluster_filters_run_ids_and_prints_summary_predicates_and_next() {
         let dir = tempdir().unwrap();
         let store_path = dir.path().join("runs");
@@ -2530,6 +2619,7 @@ public class TimerTest {
             port_range_size: None,
             netns: false,
             snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
         };
 
         let next = build_queue_delay_next_pointers(&report, &req, None);

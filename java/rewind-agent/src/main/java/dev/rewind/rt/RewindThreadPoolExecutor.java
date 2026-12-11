@@ -364,6 +364,10 @@ public class RewindThreadPoolExecutor extends ThreadPoolExecutor {
                     activeCount--;
                 }
                 workers.remove(Thread.currentThread());
+                Thread currWorker = Thread.currentThread();
+                if (currWorker instanceof RewindThread) {
+                    ((RewindThread) currWorker).markExiting();
+                }
                 if (!aborted && !shutdownNow && maximumPoolSize > 0
                         && ((!isQueuesEmptyLocked() && workers.isEmpty())
                         || (completedAbruptly && !shutdown && workers.size() < corePoolSize))) {

@@ -1732,6 +1732,8 @@ mod tests {
             probes_executed: 4,
             outcome_breakdown: OutcomeBreakdown::default(),
             snapshot_stats: None,
+            replay_target: None,
+            replay_config: None,
         }
     }
 

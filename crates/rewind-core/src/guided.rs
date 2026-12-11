@@ -870,6 +870,7 @@ mod tests {
             port_range_size: None,
             netns: false,
             snapshot: crate::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
         }
     }
 

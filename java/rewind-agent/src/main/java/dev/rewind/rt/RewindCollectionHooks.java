@@ -132,6 +132,13 @@ public final class RewindCollectionHooks {
         }
     }
 
+    static void clearSession() {
+        synchronized (ALIAS_LOCK) {
+            SHADOW_MUTEX_ALIASES.clear();
+            expungeAliasesLocked();
+        }
+    }
+
     private static Object resolveMutexLocked(Object obj) {
         expungeAliasesLocked();
         WeakReference<Object> ref = SHADOW_MUTEX_ALIASES.get(new WeakIdentityKey(obj, null));

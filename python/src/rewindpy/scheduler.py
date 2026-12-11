@@ -400,6 +400,17 @@ def should_watch_stdin_eof(*, default_piped: bool = False) -> bool:
 class ProcessWatchdog:
     """Daemon-free internal OS watchdog that enforces parent liveness, stdin EOF, and wall-clock ceiling."""
 
+    __slots__ = (
+        "_parent_pids",
+        "wall_timeout_s",
+        "_explicit_stdin_sentinel",
+        "_stdin_fd",
+        "_initial_ppid",
+        "_stop",
+        "_done",
+        "_started",
+    )
+
     def __init__(
         self,
         *,
@@ -520,7 +531,7 @@ class ProcessWatchdog:
             self._done.wait(timeout=0.5)
 
 
-@dataclass
+@dataclass(slots=True)
 class ManagedThread:
     tid: int
     name: str
@@ -582,7 +593,7 @@ class _TrackedLock:
         self.release()
 
 
-@dataclass
+@dataclass(slots=True)
 class LockState:
     res_id: str
     is_reentrant: bool = False
@@ -591,14 +602,14 @@ class LockState:
     waiters: deque[int] = field(default_factory=deque)
 
 
-@dataclass
+@dataclass(slots=True)
 class ConditionState:
     res_id: str
     waiters: deque[int] = field(default_factory=deque)
     notify_vc: list[int] = field(default_factory=list)
 
 
-@dataclass
+@dataclass(slots=True)
 class EventState:
     res_id: str
     flag: bool = False
@@ -606,7 +617,7 @@ class EventState:
     set_vc: list[int] = field(default_factory=list)
 
 
-@dataclass
+@dataclass(slots=True)
 class SemaphoreState:
     res_id: str
     value: int
@@ -616,7 +627,7 @@ class SemaphoreState:
     release_vc: list[int] = field(default_factory=list)
 
 
-@dataclass
+@dataclass(slots=True)
 class BarrierState:
     res_id: str
     parties: int
@@ -951,6 +962,7 @@ class RewindScheduler:
 
         self._sched_lock = _TrackedLock()
         self._threads: dict[int, ManagedThread] = {}
+        self._threads_ordered: list[ManagedThread] = []
         self._os_to_managed: dict[int, ManagedThread] = {}
         self._worker_done_events: list[Any] = []
         self._next_tid: int = 1
@@ -1021,16 +1033,19 @@ class RewindScheduler:
                     eff_parent_events = cand
             if eff_parent_events is not None:
                 try:
+                    json_loads = json.loads
+                    append_turbo = self._turbo_parent_events.append
+                    turbo_until = self.turbo_prefix_until_step
                     with _orig.orig_builtins_open(eff_parent_events, "r", encoding="utf-8") as fp:
                         for raw_line in fp:
                             line = raw_line.strip()
                             if not line:
                                 continue
-                            rec = json.loads(line)
-                            ev_step = int(rec.get("step", 0))
-                            if ev_step > self.turbo_prefix_until_step:
+                            rec = json_loads(line)
+                            ev_step = int(rec["step"])
+                            if ev_step > turbo_until:
                                 break
-                            self._turbo_parent_events.append(
+                            append_turbo(
                                 (
                                     ev_step,
                                     int(rec.get("t", 0)),
@@ -1141,6 +1156,7 @@ class RewindScheduler:
             vc=[1],
         )
         self._threads[0] = t0
+        self._threads_ordered = [t0]
         self._os_to_managed[t0.os_thread_ident] = t0
 
     # ------------------------------------------------------------------
@@ -1292,26 +1308,33 @@ class RewindScheduler:
             return loc
 
         if self._has_turbo_parent_events and self._turbo_parent_idx < len(self._turbo_parent_events):
-            self._flush_turbo_diag_before_locked(step - 1, stop_at_step=step)
             events = self._turbo_parent_events
-            n = len(events)
             idx = self._turbo_parent_idx
-            scan = idx
-            leading_diags: list[tuple[int, int, str, str, str, str, str, str]] = []
-            while scan < n and events[scan][0] == step:
-                rec = events[scan]
-                _p_step, _p_t, p_tid, p_kind, p_op, p_loc, _p_res, _p_detail = rec
-                if p_tid == tid and p_kind == kind and p_op == op:
-                    for drec in leading_diags:
-                        self._emit_turbo_diag_record_locked(drec)
-                    if not loc:
-                        loc = p_loc
-                    idx = scan + 1
-                    break
-                if p_op.startswith("diag."):
-                    leading_diags.append(rec)
-                scan += 1
-            self._turbo_parent_idx = idx
+            fast_rec = events[idx]
+            if fast_rec[0] == step and fast_rec[2] == tid and fast_rec[3] == kind and fast_rec[4] == op:
+                if not loc:
+                    loc = fast_rec[5]
+                self._turbo_parent_idx = idx + 1
+            else:
+                self._flush_turbo_diag_before_locked(step - 1, stop_at_step=step)
+                n = len(events)
+                idx = self._turbo_parent_idx
+                scan = idx
+                leading_diags: list[tuple[int, int, str, str, str, str, str, str]] = []
+                while scan < n and events[scan][0] == step:
+                    rec = events[scan]
+                    _p_step, _p_t, p_tid, p_kind, p_op, p_loc, _p_res, _p_detail = rec
+                    if p_tid == tid and p_kind == kind and p_op == op:
+                        for drec in leading_diags:
+                            self._emit_turbo_diag_record_locked(drec)
+                        if not loc:
+                            loc = p_loc
+                        idx = scan + 1
+                        break
+                    if p_op.startswith("diag."):
+                        leading_diags.append(rec)
+                    scan += 1
+                self._turbo_parent_idx = idx
         self.event_writer.emit(
             step=step,
             t=t,
@@ -2167,6 +2190,11 @@ class RewindScheduler:
                 vc=child_vc,
             )
             self._threads[tid] = mt
+            if not self._threads_ordered or tid > self._threads_ordered[-1].tid:
+                self._threads_ordered.append(mt)
+            else:
+                self._threads_ordered.append(mt)
+                self._threads_ordered.sort(key=lambda x: x.tid)
             thread_obj._managed = mt
             self.live_thread_count += 1
             self._worker_done_events.append(done_event)
@@ -6509,7 +6537,7 @@ class RewindScheduler:
             if self.live_thread_count == 1 and caller.state == "runnable" and not self._in_prefix:
                 runnable = [caller]
             else:
-                runnable = [t for t in sorted(self._threads.values(), key=lambda x: x.tid) if t.state == "runnable"]
+                runnable = [t for t in self._threads_ordered if t.state == "runnable"]
             if self.step_cost_ns > 0:
                 had_other_runnable = bool(runnable)
                 self.virtual_time_ns += self.step_cost_ns
@@ -6519,7 +6547,7 @@ class RewindScheduler:
                 if had_other_runnable and (woken_sleep or woken_timed):
                     self._record_timing_margin_threads_locked(*woken_sleep, *woken_timed)
                 if woken_sleep or woken_timed:
-                    runnable = [t for t in sorted(self._threads.values(), key=lambda x: x.tid) if t.state == "runnable"]
+                    runnable = [t for t in self._threads_ordered if t.state == "runnable"]
 
             if not runnable:
                 timed = [
@@ -6552,7 +6580,7 @@ class RewindScheduler:
 
                     self._wake_expired_timers_locked()
 
-                    runnable = [t for t in sorted(self._threads.values(), key=lambda x: x.tid) if t.state == "runnable"]
+                    runnable = [t for t in self._threads_ordered if t.state == "runnable"]
 
             if not runnable:
                 blocked = [t for t in self._threads.values() if t.state == "blocked"]
@@ -6744,7 +6772,7 @@ class RewindScheduler:
     def _wake_expired_timers_locked(self) -> tuple[list[ManagedThread], list[ManagedThread]]:
         woken_sleep: list[ManagedThread] = []
         woken_timed: list[ManagedThread] = []
-        for t in sorted(self._threads.values(), key=lambda x: x.tid):
+        for t in self._threads_ordered:
             if t.state == "sleeping" and t.wake_time_ns is not None and t.wake_time_ns <= self.virtual_time_ns:
                 t.state = "runnable"
                 t.wake_time_ns = None

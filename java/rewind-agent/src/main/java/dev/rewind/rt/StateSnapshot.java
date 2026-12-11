@@ -60,8 +60,9 @@ public final class StateSnapshot {
         String workDir = Paths.get("").toAbsolutePath().normalize().toString();
 
         Map<Long, String> threads = new LinkedHashMap<>();
-        for (Thread t : Thread.getAllStackTraces().keySet()) {
-            if (isTrackedUserThread(t, sched)) {
+        for (Map.Entry<Thread, StackTraceElement[]> entry : Thread.getAllStackTraces().entrySet()) {
+            Thread t = entry.getKey();
+            if (isTrackedUserThread(t, entry.getValue(), sched)) {
                 threads.put(t.getId(), t.getName() != null ? t.getName() : "");
             }
         }
@@ -79,28 +80,124 @@ public final class StateSnapshot {
     }
 
     static boolean isTrackedUserThread(Thread t, RewindScheduler sched) {
+        return isTrackedUserThread(t, t != null ? t.getStackTrace() : null, sched);
+    }
+
+    static boolean isTrackedUserThread(Thread t, StackTraceElement[] stack, RewindScheduler sched) {
         if (t == null || !t.isAlive() || t.isDaemon()) {
             return false;
         }
+        if (isIgnoredNonUserThread(t)) {
+            return false;
+        }
+        if (isExitingThread(t, stack, sched)) {
+            return false;
+        }
+        return true;
+    }
+
+    private static boolean isIgnoredNonUserThread(Thread t) {
         String name = t.getName();
         if (RewindScheduler.isJvmInternalThread(name)
                 || (name != null && (INTERNAL_THREAD_NAMES.contains(name)
                 || name.startsWith("junit-jupiter-timeout-watcher")))) {
-            return false;
+            return true;
         }
         if (name != null && name.startsWith("rewind-")) {
-            return false;
+            return true;
         }
         if (RewindExecutor.isIdleWorker(t)) {
-            return false;
+            return true;
         }
         if (RewindAsyncBoundary.isIdleExternalWorker(t)) {
-            return false;
+            return true;
+        }
+        return false;
+    }
+
+    static boolean isExitingThread(Thread t, StackTraceElement[] stack, RewindScheduler sched) {
+        if (t == null || !t.isAlive() || t.getState() == Thread.State.TERMINATED) {
+            return true;
+        }
+        if (t instanceof RewindThread && ((RewindThread) t).isExiting()) {
+            return true;
         }
         if (sched != null && sched.isManagedThreadExited(t)) {
-            return false;
+            return true;
         }
-        return true;
+        if (stack != null) {
+            if (stack.length == 0) {
+                return true;
+            }
+            String topCls = stack[0].getClassName();
+            boolean internalTop = topCls != null
+                    && (topCls.startsWith("java.")
+                    || topCls.startsWith("jdk.")
+                    || topCls.startsWith("sun.")
+                    || topCls.startsWith("dev.rewind.rt."));
+            if (internalTop) {
+                if (stack.length <= 2
+                        && "java.util.concurrent.ThreadPoolExecutor$Worker".equals(topCls)
+                        && "run".equals(stack[0].getMethodName())) {
+                    return true;
+                }
+                for (int i = 0; i < stack.length; i++) {
+                    StackTraceElement frame = stack[i];
+                    String cls = frame.getClassName();
+                    String method = frame.getMethodName();
+                    if (("java.lang.Thread".equals(cls) && "exit".equals(method))
+                            || ("java.util.concurrent.ThreadPoolExecutor".equals(cls) && "processWorkerExit".equals(method))
+                            || ("java.util.concurrent.ForkJoinPool".equals(cls) && "deregisterWorker".equals(method))
+                            || ("dev.rewind.rt.RewindScheduler".equals(cls) && "onThreadBodyExit".equals(method))) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Waits briefly (up to {@code maxWaitMs}) for pool/managed workers that are already
+     * in their exit path to finish dying so snapshot leak checks do not flake on teardown races.
+     * Threads that are not exiting (e.g. parked/leaked pools or user threads) are never joined.
+     */
+    public static void drainExitingPoolWorkers(RewindScheduler sched, StateSnapshot baseline, long maxWaitMs) {
+        if (maxWaitMs <= 0L) {
+            return;
+        }
+        long waitNs = maxWaitMs > Long.MAX_VALUE / 1_000_000L ? Long.MAX_VALUE / 2L : maxWaitMs * 1_000_000L;
+        long deadlineNs = System.nanoTime() + waitNs;
+        Thread self = Thread.currentThread();
+        for (Map.Entry<Thread, StackTraceElement[]> entry : Thread.getAllStackTraces().entrySet()) {
+            long remainingNs = deadlineNs - System.nanoTime();
+            if (remainingNs <= 0L) {
+                break;
+            }
+            Thread t = entry.getKey();
+            if (t == null || t == self || !t.isAlive() || t.isDaemon()) {
+                continue;
+            }
+            if (baseline != null && baseline.liveUserThreads.containsKey(Long.valueOf(t.getId()))) {
+                continue;
+            }
+            if (isIgnoredNonUserThread(t)) {
+                continue;
+            }
+            if (!isExitingThread(t, entry.getValue(), sched)) {
+                continue;
+            }
+            if (sched != null && sched.isThreadWaitingInScheduler(t)) {
+                continue;
+            }
+            long remainingSliceMs = Math.max(1L, (remainingNs + 999_999L) / 1_000_000L);
+            try {
+                t.join(remainingSliceMs);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
     }
 
     /**

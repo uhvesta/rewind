@@ -1,4 +1,7 @@
-use crate::runner::{execute_single_run, RunMode, RunRequest, WorkerAdapter};
+use crate::runner::{
+    create_warm_pool_with_options, execute_run_with_optional_warm_pool, RunMode, RunRequest,
+    WorkerAdapter,
+};
 use crate::schema::{
     classify_outcome, OutcomeBreakdown, OutcomeClass, RunRecord, StrategyKind, DEFAULT_LOCALE,
     DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
@@ -8,7 +11,7 @@ use anyhow::{bail, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Configuration for a windowed fork sweep across `[from_step, to_step]`.
 #[derive(Clone, Debug)]
@@ -32,6 +35,7 @@ pub struct ForkSweepConfig {
     pub unmanaged_block_ms: u64,
     pub wall_timeout_ms: u64,
     pub snapshot: crate::snapshot::SnapshotRunConfig,
+    pub no_warm_pool: bool,
 }
 
 impl Default for ForkSweepConfig {
@@ -56,6 +60,7 @@ impl Default for ForkSweepConfig {
             unmanaged_block_ms: 2000,
             wall_timeout_ms: crate::schema::DEFAULT_WALL_TIMEOUT_MS,
             snapshot: crate::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
         }
     }
 }
@@ -202,15 +207,38 @@ pub fn execute_fork_sweep(
         port_range_size: None,
         netns: false,
         snapshot: cfg.snapshot.clone(),
+        no_warm_pool: cfg.no_warm_pool,
+    };
+
+    let warm_pool = if tasks.len() > 1 {
+        let sample_req = build_req(tasks[0].0, tasks[0].1);
+        create_warm_pool_with_options(
+            adapter,
+            &sample_req,
+            tasks.len(),
+            cfg.jobs,
+            cfg.no_warm_pool,
+            cfg.stop_on_fail,
+        )?
+    } else {
+        None
     };
 
     let stop_flag = AtomicBool::new(false);
+    let run_seq = AtomicUsize::new(0);
     let run_task = |(fork_step, seed): (u64, u64)| -> Result<Option<(u64, u64, RunRecord)>> {
         if cfg.stop_on_fail && stop_flag.load(Ordering::Acquire) {
             return Ok(None);
         }
         let req = build_req(fork_step, seed);
-        let rec = match execute_single_run(store, adapter, &req) {
+        let run_index = run_seq.fetch_add(1, Ordering::Relaxed);
+        let rec = match execute_run_with_optional_warm_pool(
+            store,
+            adapter,
+            &req,
+            run_index,
+            warm_pool.as_ref(),
+        ) {
             Ok(r) => r,
             Err(err) => {
                 stop_flag.store(true, Ordering::Release);
@@ -699,5 +727,162 @@ EOF
             *adapter.seen_modes.lock().unwrap(),
             vec![crate::snapshot::SnapshotMode::Turbo]
         );
+    }
+
+    #[test]
+    fn fork_sweep_reuses_warm_worker_pool_and_respects_no_warm_pool() {
+        use std::collections::BTreeSet;
+        use std::fs;
+
+        struct WarmSweepAdapter {
+            pid_log: std::path::PathBuf,
+        }
+
+        impl WorkerAdapter for WarmSweepAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = format!(
+                    r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+fork_step=$(sed -n 's/.*"forkFromStep": *\([0-9]*\).*/\1/p' "$cfg")
+if [ -z "$fork_step" ]; then fork_step=0; fi
+echo "oneshot:$$" >> "{log}"
+cat > "$run_dir/events.jsonl" <<EOF
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}}
+EOF
+i=1
+while [ "$i" -le "$fork_step" ]; do
+  echo "{{\"step\":$i,\"t\":0,\"tid\":\"T0\",\"kind\":\"STEP\",\"op\":\"line\",\"loc\":\"x.py:$i\",\"res\":\"\",\"detail\":\"\"}}" >> "$run_dir/events.jsonl"
+  i=$((i + 1))
+done
+if [ "$fork_step" -eq 4 ]; then
+  cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"fail","exitCode":1,"steps":$fork_step,"virtualTimeNs":0,"failure":{{"kind":"assertion","message":"boom","step":$fork_step,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}
+EOF
+  exit 1
+else
+  cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"pass","exitCode":0,"steps":$fork_step,"virtualTimeNs":0,"failure":null}}
+EOF
+  exit 0
+fi
+"#,
+                    log = self.pid_log.display()
+                );
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+
+            fn build_server_command(&self, _req: &RunRequest) -> Result<Option<WorkerCommand>> {
+                let script = format!(
+                    r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"op":"ping"'*)
+      printf '{{"ok":true}}\n'
+      ;;
+    *'"op":"shutdown"'*)
+      exit 0
+      ;;
+    *'"op":"run"'*)
+      run_dir=$(printf '%s\n' "$line" | sed -n 's/.*"runDir":"\([^"]*\)".*/\1/p')
+      fork_step=$(printf '%s\n' "$line" | sed -n 's/.*"forkFromStep":\([0-9]*\).*/\1/p')
+      if [ -z "$fork_step" ]; then fork_step=0; fi
+      echo "warm:$$" >> "{log}"
+      cat > "$run_dir/events.jsonl" <<EOF
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}}
+EOF
+      i=1
+      while [ "$i" -le "$fork_step" ]; do
+        echo "{{\"step\":$i,\"t\":0,\"tid\":\"T0\",\"kind\":\"STEP\",\"op\":\"line\",\"loc\":\"x.py:$i\",\"res\":\"\",\"detail\":\"\"}}" >> "$run_dir/events.jsonl"
+        i=$((i + 1))
+      done
+      if [ "$fork_step" -eq 4 ]; then
+        printf '{{"status":"fail","exitCode":1,"steps":%s,"virtualTimeNs":0,"failure":{{"kind":"assertion","message":"boom","step":%s,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}\n' "$fork_step" "$fork_step"
+      else
+        printf '{{"status":"pass","exitCode":0,"steps":%s,"virtualTimeNs":0,"failure":null}}\n' "$fork_step"
+      fi
+      ;;
+  esac
+done
+"#,
+                    log = self.pid_log.display()
+                );
+                Ok(Some(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    env: Vec::new(),
+                    cwd: None,
+                }))
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store1 = RunStore::new(dir.path().join("runs1"));
+        let (parent1, parent_dir1) = seed_parent_run(&store1, 6);
+        let pid_log1 = dir.path().join("pids1.log");
+        let adapter1 = WarmSweepAdapter {
+            pid_log: pid_log1.clone(),
+        };
+
+        let cfg1 = ForkSweepConfig {
+            from_step: 1,
+            to_step: 5,
+            stride: 1,
+            seeds_per_step: 1,
+            stop_on_fail: false,
+            jobs: Some(1),
+            ..Default::default()
+        };
+        let res1 = execute_fork_sweep(&store1, &adapter1, &parent1, &parent_dir1, &cfg1).unwrap();
+        assert_eq!(res1.total_executed, 5);
+        assert_eq!(res1.failed_runs.len(), 1);
+        assert_eq!(res1.failed_runs[0].fork_from_step, Some(4));
+
+        let log1 = fs::read_to_string(&pid_log1).unwrap();
+        let warm_pids: BTreeSet<&str> = log1
+            .lines()
+            .filter_map(|l| l.strip_prefix("warm:"))
+            .collect();
+        assert_eq!(warm_pids.len(), 1, "expected 1 warm server PID: {log1}");
+        assert_eq!(
+            log1.lines().filter(|l| l.starts_with("warm:")).count(),
+            5,
+            "expected all 5 steps to run on warm server: {log1}"
+        );
+
+        let store2 = RunStore::new(dir.path().join("runs2"));
+        let (parent2, parent_dir2) = seed_parent_run(&store2, 6);
+        let pid_log2 = dir.path().join("pids2.log");
+        let adapter2 = WarmSweepAdapter {
+            pid_log: pid_log2.clone(),
+        };
+
+        let cfg2 = ForkSweepConfig {
+            from_step: 1,
+            to_step: 5,
+            stride: 1,
+            seeds_per_step: 1,
+            stop_on_fail: false,
+            jobs: Some(1),
+            no_warm_pool: true,
+            ..Default::default()
+        };
+        let res2 = execute_fork_sweep(&store2, &adapter2, &parent2, &parent_dir2, &cfg2).unwrap();
+        assert_eq!(res2.total_executed, 5);
+        assert_eq!(res2.failed_runs.len(), 1);
+
+        let log2 = fs::read_to_string(&pid_log2).unwrap();
+        assert!(!log2.lines().any(|l| l.starts_with("warm:")));
+        assert_eq!(log2.lines().filter(|l| l.starts_with("oneshot:")).count(), 5);
     }
 }

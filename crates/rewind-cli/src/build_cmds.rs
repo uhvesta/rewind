@@ -12,7 +12,7 @@ use rewind_core::build_snapshot::{
     audit_build_syscalls, AuditBuildSyscallsConfig, AuditBuildSyscallsReport, BuildSyscallFinding,
 };
 use rewind_core::classpath_audit::{
-    audit_classpath, discover_project_classpath, ClasspathAuditReport,
+    audit_classpath_with_options, discover_project_classpath, ClasspathAuditReport,
 };
 use rewind_core::git_bisect::{
     bisect_change, check_history, BisectChangeConfig, BisectChangeReport, CheckHistoryConfig,
@@ -320,6 +320,10 @@ pub struct AuditClasspathArgs {
     #[arg(long = "error", value_name = "MSG")]
     pub error: Vec<String>,
 
+    /// Include benign metadata files (META-INF/*, module-info.class, LICENSE*, NOTICE*, DEPENDENCIES, COPYRIGHT.txt).
+    #[arg(long)]
+    pub include_metadata: bool,
+
     /// Emit machine-readable JSON including `"next"` pointers.
     #[arg(long)]
     pub json: bool,
@@ -438,7 +442,7 @@ fn write_audit_classpath_output(
 pub fn handle_audit_classpath(args: &AuditClasspathArgs) -> Result<i32> {
     let entries = resolve_classpath_entries(args);
     let queries = collect_classpath_queries(args);
-    let report = audit_classpath(&entries, &queries)?;
+    let report = audit_classpath_with_options(&entries, &queries, args.include_metadata)?;
     let next = build_audit_classpath_next_pointers(&report);
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
@@ -1854,6 +1858,7 @@ mod tests {
             dir: None,
             symbol: vec!["com.acme.Svc".to_string()],
             error: Vec::new(),
+            include_metadata: false,
             json: false,
         };
         assert_eq!(handle_audit_classpath(&ok_args).unwrap(), 0);
@@ -1863,11 +1868,16 @@ mod tests {
             dir: None,
             symbol: vec!["com.acme.DoesNotExist".to_string()],
             error: Vec::new(),
+            include_metadata: false,
             json: false,
         };
         assert_eq!(handle_audit_classpath(&miss_args).unwrap(), 1);
 
-        let report = audit_classpath(&[jar_a, jar_b], &["com.acme.DoesNotExist".to_string()]).unwrap();
+        let report = rewind_core::classpath_audit::audit_classpath(
+            &[jar_a, jar_b],
+            &["com.acme.DoesNotExist".to_string()],
+        )
+        .unwrap();
         assert_eq!(report.duplicates.len(), 1);
         assert!(report.duplicates[0].bytes_differ);
         let next = build_audit_classpath_next_pointers(&report);
@@ -1877,6 +1887,90 @@ mod tests {
         assert!(text.contains("duplicate [class] com/acme/Svc.class bytes_differ=true"));
         assert!(text.contains("shadowed:"));
         assert!(text.contains("next: rewind diff-artifacts"));
+    }
+
+    #[test]
+    fn handle_audit_classpath_respects_include_metadata_flag() {
+        let dir = tempdir().unwrap();
+        let jar_a = dir.path().join("a.jar");
+        let jar_b = dir.path().join("b.jar");
+        fs::write(
+            &jar_a,
+            build_test_jar(&[
+                ("module-info.class", b"mod-a"),
+                ("META-INF/LICENSE.txt", b"lic-a"),
+                ("COPYRIGHT.txt", b"copy-a"),
+                ("com/acme/Svc.class", b"v1"),
+            ]),
+        )
+        .unwrap();
+        fs::write(
+            &jar_b,
+            build_test_jar(&[
+                ("module-info.class", b"mod-b"),
+                ("META-INF/LICENSE.txt", b"lic-b"),
+                ("COPYRIGHT.txt", b"copy-b"),
+                ("com/acme/Svc.class", b"v2"),
+            ]),
+        )
+        .unwrap();
+
+        let cp = std::env::join_paths([&jar_a, &jar_b])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let default_args = AuditClasspathArgs {
+            cp: Some(cp.clone()),
+            dir: None,
+            symbol: Vec::new(),
+            error: Vec::new(),
+            include_metadata: false,
+            json: true,
+        };
+        let mut default_buf = Vec::new();
+        let entries = resolve_classpath_entries(&default_args);
+        let default_report = audit_classpath_with_options(
+            &entries,
+            &collect_classpath_queries(&default_args),
+            default_args.include_metadata,
+        )
+        .unwrap();
+        write_audit_classpath_output(
+            &default_report,
+            &build_audit_classpath_next_pointers(&default_report),
+            true,
+            &mut default_buf,
+        )
+        .unwrap();
+        let default_json: serde_json::Value = serde_json::from_slice(&default_buf).unwrap();
+        assert_eq!(default_json["duplicates"].as_array().unwrap().len(), 1);
+
+        let include_args = AuditClasspathArgs {
+            cp: Some(cp),
+            dir: None,
+            symbol: Vec::new(),
+            error: Vec::new(),
+            include_metadata: true,
+            json: true,
+        };
+        assert_eq!(handle_audit_classpath(&include_args).unwrap(), 0);
+        let include_report = audit_classpath_with_options(
+            &resolve_classpath_entries(&include_args),
+            &collect_classpath_queries(&include_args),
+            include_args.include_metadata,
+        )
+        .unwrap();
+        let mut include_buf = Vec::new();
+        write_audit_classpath_output(
+            &include_report,
+            &build_audit_classpath_next_pointers(&include_report),
+            true,
+            &mut include_buf,
+        )
+        .unwrap();
+        let include_json: serde_json::Value = serde_json::from_slice(&include_buf).unwrap();
+        assert_eq!(include_json["duplicates"].as_array().unwrap().len(), 4);
     }
 
     #[test]

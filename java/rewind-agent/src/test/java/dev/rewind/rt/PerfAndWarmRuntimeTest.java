@@ -1128,4 +1128,228 @@ class PerfAndWarmRuntimeTest {
             Files.deleteIfExists(fixedTemp);
         }
     }
+
+    // ---- 8. Lock-Free Fast-Path Guards & sharedFieldsOnly Filtering ----
+
+    private static void assertSingleThreadFastPathTimerAndIoGuards(RewindScheduler sched) {
+        assertTrue(sched.canFastSkipSingleThreadStep());
+        assertTrue(sched.canFastSkipSingleThreadFieldAccess());
+
+        sched.adjustPendingVirtualTimers(1);
+        assertFalse(sched.canFastSkipSingleThreadStep());
+        assertFalse(sched.canFastSkipSingleThreadFieldAccess());
+        sched.adjustPendingVirtualTimers(-1);
+        assertTrue(sched.canFastSkipSingleThreadStep());
+        assertTrue(sched.canFastSkipSingleThreadFieldAccess());
+
+        sched.onHttpExchangeStarted();
+        assertFalse(sched.canFastSkipSingleThreadStep());
+        assertFalse(sched.canFastSkipSingleThreadFieldAccess());
+        sched.onHttpExchangeFinished();
+        assertTrue(sched.canFastSkipSingleThreadStep());
+        assertTrue(sched.canFastSkipSingleThreadFieldAccess());
+
+        sched.onAsyncHttpIoStarted();
+        assertFalse(sched.canFastSkipSingleThreadStep());
+        assertFalse(sched.canFastSkipSingleThreadFieldAccess());
+        sched.onAsyncHttpIoFinished();
+        assertTrue(sched.canFastSkipSingleThreadStep());
+        assertTrue(sched.canFastSkipSingleThreadFieldAccess());
+    }
+
+    @Test
+    void lockFreeFastPathGuardsTransitionsTimersExternalIoAndModes(@TempDir Path dir) throws Exception {
+        final Object fieldBox = new Object();
+        SessionBody modeWorkload = sched -> {
+            assertEquals(1, sched.liveThreadCount);
+            assertSingleThreadFastPathTimerAndIoGuards(sched);
+
+            for (int i = 0; i < 20_000; i++) {
+                sched.checkStep("FastPath.java:10", "line");
+                sched.onFieldAccess(fieldBox, "pkg/FastPath", "local", true, false, "FastPath.java:11");
+            }
+            assertEquals(0L, sched.getStep());
+
+            AtomicInteger done = new AtomicInteger(0);
+            RewindThread t1 = new RewindThread(done::incrementAndGet);
+            t1.start();
+            RewindHooks.threadJoin(t1, "FastPath.java", 20);
+            assertEquals(1, done.get());
+        };
+
+        // 1. Mode.RUN (debug=false)
+        Path runDir = dir.resolve("fp-run");
+        RewindScheduler.SessionConfig runCfg = newConfig(runDir, 42L);
+        runCfg.maxSteps = 500L;
+        runCfg.debug = false;
+        SessionOutcome runOut = runSession(runCfg, modeWorkload);
+        assertEquals("pass", runOut.result.status);
+        assertTrue(runOut.result.steps > 0L && runOut.result.steps < 500L);
+
+        // 2. Mode.RUN (debug=true)
+        Path debugDir = dir.resolve("fp-debug");
+        RewindScheduler.SessionConfig debugCfg = newConfig(debugDir, 42L);
+        debugCfg.maxSteps = 500L;
+        debugCfg.debug = true;
+        SessionOutcome debugOut = runSession(debugCfg, modeWorkload);
+        assertEquals("pass", debugOut.result.status);
+        assertEquals(runOut.result.eventHash, debugOut.result.eventHash);
+        assertEquals(runOut.result.steps, debugOut.result.steps);
+
+        // 3. Mode.REPLAY
+        Path replayDir = dir.resolve("fp-replay");
+        RewindScheduler.SessionConfig replayCfg = newConfig(replayDir, 42L);
+        replayCfg.maxSteps = 500L;
+        replayCfg.mode = RewindScheduler.Mode.REPLAY;
+        replayCfg.parentSchedulePath = runDir.resolve("schedule.bin");
+        SessionOutcome replayOut = runSession(replayCfg, modeWorkload);
+        assertEquals("pass", replayOut.result.status);
+        assertEquals(runOut.result.eventHash, replayOut.result.eventHash);
+        assertEquals(runOut.result.steps, replayOut.result.steps);
+
+        // 4. Mode.FORK (forkFromStep=1, same seed)
+        Path forkDir = dir.resolve("fp-fork");
+        RewindScheduler.SessionConfig forkCfg = newConfig(forkDir, 42L);
+        forkCfg.maxSteps = 500L;
+        forkCfg.mode = RewindScheduler.Mode.FORK;
+        forkCfg.forkFromStep = 1L;
+        forkCfg.parentSchedulePath = runDir.resolve("schedule.bin");
+        SessionOutcome forkOut = runSession(forkCfg, modeWorkload);
+        assertEquals("pass", forkOut.result.status);
+        assertEquals(runOut.result.eventHash, forkOut.result.eventHash);
+        assertEquals(runOut.result.steps, forkOut.result.steps);
+
+        // 5. detectRaces=true: field-access fast-skip stays true before 2nd thread spawns,
+        //    then stays false even after 2nd thread exits & joins (nextThreadId > 1, liveThreadCount == 1).
+        RewindScheduler.SessionConfig raceCfg = newConfig(dir.resolve("fp-race-transition"), 7L);
+        raceCfg.detectRaces = true;
+        SessionOutcome raceOut = runSession(raceCfg, sched -> {
+            assertEquals(1, sched.liveThreadCount);
+            assertFalse(sched.hasSpawnedMultipleThreads());
+            assertTrue(sched.canFastSkipSingleThreadStep());
+            assertTrue(sched.canFastSkipSingleThreadFieldAccess());
+            assertSingleThreadFastPathTimerAndIoGuards(sched);
+
+            RewindThread worker = new RewindThread(() ->
+                    RewindHooks.onStep("FastPath", "FastPath.java", 30, "line"));
+            worker.start();
+            RewindHooks.threadJoin(worker, "FastPath.java", 31);
+
+            assertEquals(1, sched.liveThreadCount);
+            assertTrue(sched.hasSpawnedMultipleThreads());
+            assertTrue(sched.canFastSkipSingleThreadStep());
+            assertFalse(sched.canFastSkipSingleThreadFieldAccess());
+        });
+        assertEquals("pass", raceOut.result.status);
+    }
+
+    @Test
+    void sharedFieldsOnlyReducesThreadLocalWarmupStepsWhileCatchingSharedDataRace(@TempDir Path dir) throws Exception {
+        final Object localWarmA = new Object();
+        final Object localWarmB = new Object();
+        final Object sharedRaceObj = new Object();
+        final int[] sharedCounter = {0};
+
+        SessionBody warmupAndRaceBody = sched -> {
+            RewindThread t1 = new RewindThread(() -> {
+                for (int i = 0; i < 5_000; i++) {
+                    RewindHooks.onFieldAccess(localWarmB, "LocalWarmB", "y", true, false, "LocalWarmB.java", 10);
+                }
+                RewindHooks.onFieldAccess(sharedRaceObj, "SharedRace", "counter", true, false, "SharedRace.java", 20);
+                sharedCounter[0] = 1;
+                RewindHooks.onFieldAccess(sharedRaceObj, "SharedRace", "counter", false, false, "SharedRace.java", 21);
+                int tmp = sharedCounter[0];
+                RewindHooks.onFieldAccess(sharedRaceObj, "SharedRace", "counter", true, false, "SharedRace.java", 22);
+                sharedCounter[0] = tmp + 1;
+            });
+            t1.start();
+            for (int i = 0; i < 5_000; i++) {
+                RewindHooks.onFieldAccess(localWarmA, "LocalWarmA", "x", true, false, "LocalWarmA.java", 30);
+            }
+            RewindHooks.onFieldAccess(sharedRaceObj, "SharedRace", "counter", true, false, "SharedRace.java", 40);
+            sharedCounter[0] = 10;
+            RewindHooks.onFieldAccess(sharedRaceObj, "SharedRace", "counter", false, false, "SharedRace.java", 41);
+            int mainTmp = sharedCounter[0];
+            RewindHooks.onFieldAccess(sharedRaceObj, "SharedRace", "counter", true, false, "SharedRace.java", 42);
+            sharedCounter[0] = mainTmp + 1;
+            RewindHooks.threadJoin(t1, "SharedRace.java", 45);
+        };
+
+        // 1. Baseline with sharedFieldsOnly=false
+        Path baselineDir = dir.resolve("sfo-baseline");
+        RewindScheduler.SessionConfig baselineCfg = newConfig(baselineDir, 19L);
+        baselineCfg.maxSteps = 100_000L;
+        baselineCfg.sharedFieldsOnly = false;
+        baselineCfg.detectRaces = true;
+        SessionOutcome baselineOut = runSession(baselineCfg, warmupAndRaceBody);
+        assertEquals("pass", baselineOut.result.status);
+        long baselineSteps = baselineOut.result.steps;
+        assertTrue(baselineSteps >= 10_000L, "Expected >= 10_000 baseline steps, got " + baselineSteps);
+
+        // 2. Filtered with sharedFieldsOnly=true & detectRaces=true
+        Path filteredDir = dir.resolve("sfo-filtered");
+        RewindScheduler.SessionConfig filteredCfg = newConfig(filteredDir, 19L);
+        filteredCfg.maxSteps = 100_000L;
+        filteredCfg.sharedFieldsOnly = true;
+        filteredCfg.detectRaces = true;
+        SessionOutcome filteredOut = runSession(filteredCfg, warmupAndRaceBody);
+        assertEquals("pass", filteredOut.result.status);
+        assertTrue(filteredOut.result.steps < baselineSteps / 10L,
+                "Expected >90% step reduction: filtered=" + filteredOut.result.steps + ", baseline=" + baselineSteps);
+
+        List<EventLog.CanonicalEvent> raceEvents = eventsWithOp(filteredDir, "diag.data_race");
+        assertTrue(raceEvents.stream().anyMatch(ev -> ev.res != null && ev.res.contains("SharedRace#counter")),
+                "Expected diag.data_race for SharedRace#counter, found: " + raceEvents);
+
+        // 3. Torn-read assertion race with sharedFieldsOnly=true across seeds [0..31] + Mode.REPLAY
+        SessionBody tornReadBody = sched -> {
+            final int[] val = {0};
+            final Object target = new Object();
+            RewindThread t1 = new RewindThread(() -> {
+                RewindHooks.onFieldAccess(target, "SharedRace", "counter", true, false, "TornShared.java", 10);
+                val[0] = 1;
+                RewindHooks.onStep("TornShared", "TornShared.java", 11, "line");
+                RewindHooks.onFieldAccess(target, "SharedRace", "counter", true, false, "TornShared.java", 12);
+                val[0] = 2;
+            });
+            t1.start();
+            RewindHooks.onFieldAccess(target, "SharedRace", "counter", false, false, "TornShared.java", 20);
+            int observed = val[0];
+            if (observed == 1) {
+                throw new AssertionError("Observed torn SharedRace#counter=1");
+            }
+            RewindHooks.threadJoin(t1, "TornShared.java", 25);
+        };
+
+        long failingSeed = -1L;
+        Path failingDir = null;
+        SessionOutcome failingOut = null;
+        for (long seed = 0L; seed < 32L; seed++) {
+            Path probeDir = dir.resolve("sfo-torn-" + seed);
+            RewindScheduler.SessionConfig probeCfg = newConfig(probeDir, seed);
+            probeCfg.strategy = RewindScheduler.Strategy.RANDOM;
+            probeCfg.sharedFieldsOnly = true;
+            probeCfg.detectRaces = true;
+            SessionOutcome out = runSession(probeCfg, tornReadBody);
+            if ("fail".equals(out.result.status)) {
+                failingSeed = seed;
+                failingDir = probeDir;
+                failingOut = out;
+                break;
+            }
+        }
+        assertTrue(failingSeed >= 0L, "Expected torn-read race to fail within seeds [0..31] under sharedFieldsOnly=true");
+        assertNotNull(failingOut);
+
+        Path replayDir = dir.resolve("sfo-torn-replay");
+        RewindScheduler.SessionConfig replayCfg = newConfig(replayDir, failingSeed);
+        replayCfg.strategy = RewindScheduler.Strategy.RANDOM;
+        replayCfg.sharedFieldsOnly = true;
+        replayCfg.detectRaces = true;
+        replayCfg.mode = RewindScheduler.Mode.REPLAY;
+        replayCfg.parentSchedulePath = failingDir.resolve("schedule.bin");
+        SessionOutcome replayOut = runSession(replayCfg, tornReadBody);
+        assertEquals("fail", replayOut.result.status);
+        assertEquals(failingOut.result.eventHash, replayOut.result.eventHash);
+    }
 }

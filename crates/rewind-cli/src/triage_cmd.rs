@@ -168,6 +168,7 @@ fn build_request_from_record(
         port_range_size: None,
         netns: false,
         snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
+        no_warm_pool: false,
     }
     .with_seed(args.seed)
 }
@@ -368,6 +369,7 @@ pub fn handle_triage(args: &TriageArgs) -> Result<i32> {
             port_range_base: None,
             port_range_size: None,
             netns: false,
+            no_warm_pool: false,
             perturbations: PerturbationArgs::default(),
             target: args.target.clone(),
         };
@@ -431,6 +433,7 @@ pub fn handle_triage(args: &TriageArgs) -> Result<i32> {
             port_range_size: None,
             netns: false,
             snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
         };
         let store = RunStore::new(resolve_store_dir(args.store.as_deref()));
         let suite_tests = if args.target.len() > 1 && args.suite.is_none() {

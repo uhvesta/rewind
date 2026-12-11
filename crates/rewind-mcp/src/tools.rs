@@ -1554,6 +1554,7 @@ fn run_rewind_prove(p: ProveParams) -> Result<Value> {
             max_probes: p.max_probes,
             out_path,
             snapshot: Default::default(),
+            targeted: false,
         };
         let proof = prove_build_causation(&cfg)?;
         return Ok(serde_json::to_value(&proof)?);

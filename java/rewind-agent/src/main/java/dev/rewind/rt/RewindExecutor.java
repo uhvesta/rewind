@@ -358,6 +358,10 @@ public final class RewindExecutor extends AbstractExecutorService {
             try {
                 activeWorkers--;
                 workers.remove(Thread.currentThread());
+                Thread currWorker = Thread.currentThread();
+                if (currWorker instanceof RewindThread) {
+                    ((RewindThread) currWorker).markExiting();
+                }
                 if (!aborted && !shutdownNow
                         && ((!queue.isEmpty() && workers.isEmpty())
                         || (completedAbruptly && !shutdown && !virtualThreads && workers.size() < maxPoolSize))) {

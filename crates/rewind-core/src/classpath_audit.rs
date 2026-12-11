@@ -313,14 +313,37 @@ fn is_archive_candidate(path: &Path, bytes: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
-fn should_skip_resource(norm_path: &str) -> bool {
-    norm_path.is_empty()
-        || norm_path.ends_with('/')
-        || norm_path == "META-INF"
-        || norm_path.starts_with("META-INF/")
+fn is_benign_metadata_resource(norm_path: &str) -> bool {
+    if norm_path == "META-INF" || norm_path.starts_with("META-INF/") {
+        return true;
+    }
+    if norm_path == "module-info.class" || norm_path.ends_with("/module-info.class") {
+        return true;
+    }
+    let lower = norm_path.to_ascii_lowercase();
+    if lower == "copyright.txt" || lower.ends_with("/copyright.txt") {
+        return true;
+    }
+    if !norm_path.contains('/') && !lower.ends_with(".class") {
+        let upper = norm_path.to_ascii_uppercase();
+        if upper.starts_with("LICENSE") || upper.starts_with("NOTICE") || upper == "DEPENDENCIES" {
+            return true;
+        }
+    }
+    false
 }
 
-fn scan_classpath(entries: &[PathBuf]) -> Result<BTreeMap<String, Vec<ScannedCopy>>> {
+fn should_skip_resource(norm_path: &str, include_metadata: bool) -> bool {
+    if norm_path.is_empty() || norm_path.ends_with('/') {
+        return true;
+    }
+    !include_metadata && is_benign_metadata_resource(norm_path)
+}
+
+fn scan_classpath(
+    entries: &[PathBuf],
+    include_metadata: bool,
+) -> Result<BTreeMap<String, Vec<ScannedCopy>>> {
     let mut index: BTreeMap<String, Vec<ScannedCopy>> = BTreeMap::new();
 
     for (cp_idx, entry) in entries.iter().enumerate() {
@@ -341,7 +364,7 @@ fn scan_classpath(entries: &[PathBuf]) -> Result<BTreeMap<String, Vec<ScannedCop
                     format!("failed stripping prefix '{}'", entry.display())
                 })?;
                 let norm = rel.to_string_lossy().replace('\\', "/");
-                if should_skip_resource(&norm) {
+                if should_skip_resource(&norm, include_metadata) {
                     continue;
                 }
                 files.push((norm, item.path().to_path_buf()));
@@ -371,7 +394,7 @@ fn scan_classpath(entries: &[PathBuf]) -> Result<BTreeMap<String, Vec<ScannedCop
             let mut seen_in_jar = BTreeSet::new();
             for (info, data) in zip_entries {
                 let norm = info.name.replace('\\', "/");
-                if should_skip_resource(&norm) || !seen_in_jar.insert(norm.clone()) {
+                if should_skip_resource(&norm, include_metadata) || !seen_in_jar.insert(norm.clone()) {
                     continue;
                 }
                 let sha256 = info
@@ -480,10 +503,21 @@ fn duplicates_from_index(index: &BTreeMap<String, Vec<ScannedCopy>>) -> Vec<Clas
     duplicates
 }
 
-/// Scan classpath JARs/ZIPs and directories and report duplicate `.class` files and non-`META-INF/` resources.
-pub fn detect_classpath_duplicates(entries: &[PathBuf]) -> Result<Vec<ClasspathDuplicate>> {
-    let index = scan_classpath(entries)?;
+/// Scan classpath JARs/ZIPs and directories and report duplicate `.class` files and resources.
+///
+/// When `include_metadata` is `false`, benign metadata (`META-INF/*`, `module-info.class`,
+/// `COPYRIGHT.txt`, and root-level `LICENSE*` / `NOTICE*` / `DEPENDENCIES`) is skipped.
+pub fn detect_classpath_duplicates_with_options(
+    entries: &[PathBuf],
+    include_metadata: bool,
+) -> Result<Vec<ClasspathDuplicate>> {
+    let index = scan_classpath(entries, include_metadata)?;
     Ok(duplicates_from_index(&index))
+}
+
+/// Scan classpath JARs/ZIPs and directories and report duplicate `.class` files and non-metadata resources.
+pub fn detect_classpath_duplicates(entries: &[PathBuf]) -> Result<Vec<ClasspathDuplicate>> {
+    detect_classpath_duplicates_with_options(entries, false)
 }
 
 /// Kind of JVM linkage error or member lookup query.
@@ -940,8 +974,14 @@ fn resolve_query(
 }
 
 /// Audit a JVM classpath for duplicates, ABI drift, and linkage error resolution.
-pub fn audit_classpath(entries: &[PathBuf], queries: &[String]) -> Result<ClasspathAuditReport> {
-    let index = scan_classpath(entries)?;
+///
+/// When `include_metadata` is `false`, benign metadata entries are excluded from indexing and duplicate checks.
+pub fn audit_classpath_with_options(
+    entries: &[PathBuf],
+    queries: &[String],
+    include_metadata: bool,
+) -> Result<ClasspathAuditReport> {
+    let index = scan_classpath(entries, include_metadata)?;
     let duplicates = duplicates_from_index(&index);
 
     let mut resolutions = Vec::new();
@@ -962,6 +1002,11 @@ pub fn audit_classpath(entries: &[PathBuf], queries: &[String]) -> Result<Classp
         duplicates,
         resolutions,
     })
+}
+
+/// Audit a JVM classpath for duplicates, ABI drift, and linkage error resolution.
+pub fn audit_classpath(entries: &[PathBuf], queries: &[String]) -> Result<ClasspathAuditReport> {
+    audit_classpath_with_options(entries, queries, false)
 }
 
 fn collect_jars_in_dir(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -1518,5 +1563,85 @@ mod tests {
             report.resolutions[0].winner_entry.as_deref(),
             Some(classes_dir.to_string_lossy().as_ref())
         );
+    }
+
+    #[test]
+    fn filters_benign_metadata_by_default_and_includes_when_opted_in() {
+        let dir = tempdir().unwrap();
+        let jar_a = dir.path().join("lib-a.jar");
+        let jar_b = dir.path().join("lib-b.jar");
+
+        let cls_a = build_minimal_class("com/acme/Real", "java/lang/Object", &[], &[], &[], false);
+        let cls_b = build_minimal_class("com/acme/Real", "java/lang/Object", &[], &[], &[], true);
+
+        fs::write(
+            &jar_a,
+            build_stored_jar(&[
+                ("module-info.class", b"\xCA\xFE\xBA\xBEmod1"),
+                ("META-INF/LICENSE.txt", b"Apache 2.0"),
+                ("META-INF/NOTICE.txt", b"Notice A"),
+                ("META-INF/DEPENDENCIES", b"Deps A"),
+                ("COPYRIGHT.txt", b"Copyright A"),
+                ("LICENSE.md", b"MIT A"),
+                ("NOTICE", b"Notice root A"),
+                ("DEPENDENCIES", b"Root deps A"),
+                ("com/acme/Real.class", &cls_a),
+                ("shared.properties", b"a=1"),
+            ]),
+        )
+        .unwrap();
+        fs::write(
+            &jar_b,
+            build_stored_jar(&[
+                ("module-info.class", b"\xCA\xFE\xBA\xBEmod2"),
+                ("META-INF/LICENSE.txt", b"MIT"),
+                ("META-INF/NOTICE.txt", b"Notice B"),
+                ("META-INF/DEPENDENCIES", b"Deps B"),
+                ("COPYRIGHT.txt", b"Copyright B"),
+                ("LICENSE.md", b"MIT B"),
+                ("NOTICE", b"Notice root B"),
+                ("DEPENDENCIES", b"Root deps B"),
+                ("com/acme/Real.class", &cls_b),
+                ("shared.properties", b"b=2"),
+            ]),
+        )
+        .unwrap();
+
+        let entries = vec![jar_a, jar_b];
+
+        // Default excludes all benign metadata while keeping real class/resource duplicates.
+        let default_dups = detect_classpath_duplicates(&entries).unwrap();
+        let default_paths: Vec<&str> = default_dups
+            .iter()
+            .map(|d| d.resource_path.as_str())
+            .collect();
+        assert_eq!(default_paths, vec!["com/acme/Real.class", "shared.properties"]);
+
+        let default_report = audit_classpath(&entries, &[]).unwrap();
+        assert_eq!(default_report.duplicates.len(), 2);
+
+        // Opt-in reports all metadata duplicates too.
+        let all_dups = detect_classpath_duplicates_with_options(&entries, true).unwrap();
+        let all_paths: Vec<&str> = all_dups.iter().map(|d| d.resource_path.as_str()).collect();
+        for expected in [
+            "module-info.class",
+            "META-INF/LICENSE.txt",
+            "META-INF/NOTICE.txt",
+            "META-INF/DEPENDENCIES",
+            "COPYRIGHT.txt",
+            "LICENSE.md",
+            "NOTICE",
+            "DEPENDENCIES",
+            "com/acme/Real.class",
+            "shared.properties",
+        ] {
+            assert!(
+                all_paths.contains(&expected),
+                "expected '{expected}' in include_metadata=true duplicates: {all_paths:?}"
+            );
+        }
+
+        let all_report = audit_classpath_with_options(&entries, &[], true).unwrap();
+        assert_eq!(all_report.duplicates.len(), 10);
     }
 }

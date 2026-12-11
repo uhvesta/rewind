@@ -158,7 +158,19 @@ def _parse_run_request(raw: dict[str, Any]) -> tuple[Path, WorkerConfig, dict[st
 
     if isinstance(raw.get("config"), dict):
         cfg_dict = dict(raw["config"])
-        for opt_key in ("turboPrefixUntilStep", "snapshotKeypointStep", "snapshotControlPipe", "passFast"):
+        for opt_key in (
+            "parentSchedulePath",
+            "parentEventsPath",
+            "forkFromStep",
+            "forcedStep",
+            "forcedTid",
+            "turboPrefixUntilStep",
+            "snapshotKeypointStep",
+            "snapshotControlPipe",
+            "passFast",
+            "firstConcurrentStep",
+            "lastConcurrentStep",
+        ):
             if opt_key not in cfg_dict and opt_key in raw:
                 cfg_dict[opt_key] = raw[opt_key]
     elif "runDir" in raw and ("target" in raw or "runId" in raw):
@@ -208,18 +220,23 @@ def _build_run_response(mode: str, cfg: WorkerConfig, pid: int, result_dict: dic
 
 
 def _redirect_child_fds(run_dir: Path) -> None:
-    """Redirect fd 1/2 and sys.stdout/sys.stderr to worker log files in forked child."""
+    """Redirect fd 0/1/2 and sys.stdin/sys.stdout/sys.stderr in forked child."""
     _orig.orig_os_makedirs(run_dir, exist_ok=True)
+    in_fd = _orig.orig_os_open(os.devnull, os.O_RDONLY)
     stdout_log = run_dir / "worker.stdout.log"
     stderr_log = run_dir / "worker.stderr.log"
     out_fd = _orig.orig_os_open(str(stdout_log), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
     err_fd = _orig.orig_os_open(str(stderr_log), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    os.dup2(in_fd, 0)
     os.dup2(out_fd, 1)
     os.dup2(err_fd, 2)
+    if in_fd > 2:
+        os.close(in_fd)
     if out_fd > 2:
         os.close(out_fd)
     if err_fd > 2:
         os.close(err_fd)
+    sys.stdin = os.fdopen(0, "r", encoding="utf-8", closefd=False)
     sys.stdout = os.fdopen(1, "w", encoding="utf-8", closefd=False)
     sys.stderr = os.fdopen(2, "w", encoding="utf-8", closefd=False)
 
@@ -255,11 +272,20 @@ def _execute_forked(
             install_patches()
         raise
 
+    eff_cfg = cfg
     if pid == 0:
         exit_code = 1
         set_active_process_watchdog(None)
         child_pw: ProcessWatchdog | None = None
         try:
+            for key, val in extra_env.items():
+                os.environ[key] = val
+            pythonpath = extra_env.get("PYTHONPATH")
+            if pythonpath:
+                for entry in reversed(pythonpath.split(os.pathsep)):
+                    if entry and entry not in sys.path:
+                        sys.path.insert(0, entry)
+            eff_cfg = _apply_extra_env_to_cfg(cfg, cfg_path, extra_env)
             if hasattr(threading, "_active_limbo_lock"):
                 threading._active_limbo_lock = _orig.orig_RLock()  # type: ignore[attr-defined]
             child_pw = ProcessWatchdog(
@@ -270,9 +296,6 @@ def _execute_forked(
                 watch_stdin=False,
             )
             set_active_process_watchdog(child_pw)
-            for key, val in extra_env.items():
-                os.environ[key] = val
-            eff_cfg = _apply_extra_env_to_cfg(cfg, cfg_path, extra_env)
             install_patches(
                 virtual_cpus=eff_cfg.virtual_cpus,
                 timezone=eff_cfg.timezone,
@@ -287,7 +310,7 @@ def _execute_forked(
         except BaseException as exc:
             try:
                 sys.stderr.write(f"rewindpy.fork_server child error: {exc}\n")
-                _read_or_write_crash_result(cfg, f"Forked child error: {exc}")
+                _read_or_write_crash_result(eff_cfg, f"Forked child error: {exc}")
             except BaseException:
                 pass
             exit_code = 1
@@ -345,10 +368,10 @@ def _execute_forked(
                 break
 
     result_dict = _read_or_write_crash_result(
-        cfg,
+        eff_cfg,
         f"Forked worker pid={pid} exited unexpectedly (wait_status={wait_status}) without writing .worker_result.json",
     )
-    return _build_run_response("fork", cfg, pid, result_dict)
+    return _build_run_response("fork", eff_cfg, pid, result_dict)
 
 
 def _execute_in_process(

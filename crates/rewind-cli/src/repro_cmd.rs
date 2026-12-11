@@ -274,6 +274,7 @@ impl JvmReproExecutor {
             port_range_size: None,
             netns: false,
             snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
         };
 
         Ok((worker, req))

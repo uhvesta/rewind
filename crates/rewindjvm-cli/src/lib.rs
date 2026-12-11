@@ -277,7 +277,19 @@ fn parse_recorded_command(command: &[String]) -> RecordedJvmArgs {
     let mut iter = command.iter().skip(1).peekable();
     while let Some(arg) = iter.next() {
         if let Some(jar_str) = arg.strip_prefix("-javaagent:") {
-            rec_agent = Some(PathBuf::from(jar_str));
+            let jar_path = PathBuf::from(jar_str);
+            let is_byte_buddy = jar_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(worker::is_byte_buddy_agent_jar_name);
+            if is_byte_buddy {
+                // Skip auto-added byte-buddy-agent so replay/fork do not lose or duplicate
+                // the primary Rewind agent JAR (`JvmWorker::build_command` re-adds it on JDK 21+).
+            } else if rec_agent.is_none() {
+                rec_agent = Some(jar_path);
+            } else {
+                rec_jvm_args.push(arg.clone());
+            }
         } else if arg == "-cp" || arg == "-classpath" {
             if let Some(cp_val) = iter.next() {
                 rec_cp = Some(cp_val.clone());
@@ -352,6 +364,27 @@ mod tests {
         assert_eq!(
             parsed_override.jvm_args,
             vec!["-XX:+UseG1GC", "-XX:TieredStopAtLevel=4"]
+        );
+    }
+
+    #[test]
+    fn parse_recorded_command_preserves_rewind_agent_when_byte_buddy_agent_follows() {
+        let cmd = vec![
+            "/usr/lib/jvm/jdk-21/bin/java".to_string(),
+            "-javaagent:/opt/rewind-agent-all.jar".to_string(),
+            "-javaagent:/m2/byte-buddy-agent-1.14.17.jar".to_string(),
+            "-Drewind.granularity=full".to_string(),
+            "-Xmx512m".to_string(),
+            "-cp".to_string(),
+            "/tmp/classes:/m2/byte-buddy-agent-1.14.17.jar".to_string(),
+            "dev.rewind.agent.RewindRunner".to_string(),
+        ];
+        let parsed = parse_recorded_command(&cmd);
+        assert_eq!(parsed.agent, Some(PathBuf::from("/opt/rewind-agent-all.jar")));
+        assert_eq!(parsed.jvm_args, vec!["-Xmx512m"]);
+        assert_eq!(
+            parsed.classpath.as_deref(),
+            Some("/tmp/classes:/m2/byte-buddy-agent-1.14.17.jar")
         );
     }
 
@@ -431,6 +464,7 @@ mod tests {
             port_range_size: None,
             netns: false,
             snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
         }
     }
 

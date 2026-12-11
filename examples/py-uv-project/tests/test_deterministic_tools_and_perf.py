@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import dis
+import importlib.util
 import json
 import os
 import socket
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import warnings
 import weakref
 from pathlib import Path
@@ -464,7 +466,7 @@ def test_collection_shuffle_sets_permuted_dicts_preserved_and_replay_parity(tmp_
         )
         return {
             "set_iter": [x for x in s],
-            "list_s": list(raw_s),
+            "list_s": list(s),
             "tuple_s": list(tuple(s)),
             "iter_s": list(iter(raw_s)),
             "enum_s": [x for _, x in enumerate(raw_s)],
@@ -1343,3 +1345,339 @@ def test_native_mtime_vs_virtual_clock_drift_warning(tmp_path: Path) -> None:
     assert safe_res.status == "pass"
     assert not any(ev["op"] == "diag.mtime_drift" for ev in _read_events(safe_dir))
     assert not [w for w in caught if issubclass(w.category, RuntimeWarning) and "Native file mtime" in str(w.message)]
+
+
+# ----------------------------------------------------------------------
+# 11. shared-op Per-Offset Disable, Speedup & Race Detection
+# ----------------------------------------------------------------------
+
+
+def test_shared_op_per_offset_disable_speedup_and_race_detection(tmp_path: Path) -> None:
+    if get_active_scheduler() is not None:
+        pytest.skip("Already inside active RewindSession")
+    if not hasattr(sys, "monitoring"):
+        pytest.skip("sys.monitoring requires Python >= 3.12")
+
+    mod_path = tmp_path / "shared_op_workload.py"
+    mod_path.write_text(
+        "\n".join(
+            [
+                "import threading",
+                "",
+                "class Counter:",
+                "    def __init__(self) -> None:",
+                "        self.n = 0",
+                "",
+                "def tight_loop() -> int:",
+                "    acc = 0",
+                "    for i in range(100_000):",
+                "        acc += i",
+                "    return acc",
+                "",
+                "def while_loop() -> int:",
+                "    i = 0",
+                "    acc = 0",
+                "    while i < 100:",
+                "        acc += i",
+                "        i += 1",
+                "    return acc",
+                "",
+                "def attr_race() -> None:",
+                "    c = Counter()",
+                "    def worker() -> None:",
+                "        for _ in range(5):",
+                "            c.n += 1",
+                "    t1 = threading.Thread(target=worker)",
+                "    t2 = threading.Thread(target=worker)",
+                "    t1.start()",
+                "    t2.start()",
+                "    t1.join()",
+                "    t2.join()",
+                "    assert c.n == 10",
+                "",
+                "def closure_race() -> None:",
+                "    n = 0",
+                "    def worker() -> None:",
+                "        nonlocal n",
+                "        for _ in range(5):",
+                "            n += 1",
+                "    t1 = threading.Thread(target=worker)",
+                "    t2 = threading.Thread(target=worker)",
+                "    t1.start()",
+                "    t2.start()",
+                "    t1.join()",
+                "    t2.join()",
+                "    assert n == 10",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    mod_name = f"_rewind_shared_op_workload_{abs(hash(str(tmp_path)))}"
+    spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+
+        tight_code = mod.tight_loop.__code__
+        while_code = mod.while_loop.__code__
+        attr_worker_code = next(
+            c
+            for c in mod.attr_race.__code__.co_consts
+            if isinstance(c, types.CodeType) and c.co_name == "worker"
+        )
+        closure_worker_code = next(
+            c
+            for c in mod.closure_race.__code__.co_consts
+            if isinstance(c, types.CodeType) and c.co_name == "worker"
+        )
+
+        # 1) Unit checks on RewindMonitor(preempt_on="shared-op" / "instruction" / "line")
+        sched_dir = tmp_path / "mon-unit"
+        sched_dir.mkdir(parents=True, exist_ok=True)
+        sw = ScheduleWriter(sched_dir / "schedule.bin", seed=0)
+        ew = EventWriter(sched_dir / "events.jsonl")
+        sched = RewindScheduler(
+            mode="run",
+            strategy="pct",
+            seed=0,
+            depth=3,
+            max_steps=10_000,
+            timeout_virtual_ns=10_000_000_000,
+            schedule_writer=sw,
+            event_writer=ew,
+            project_root=str(tmp_path),
+            unmanaged_block_ms=0,
+            detect_races=False,
+        )
+        sched.start()
+        try:
+            mon_shared = RewindMonitor(
+                sched, preempt_on="shared-op", include_paths=[tmp_path], project_root=tmp_path
+            )
+            mon_instr = RewindMonitor(
+                sched, preempt_on="instruction", include_paths=[tmp_path], project_root=tmp_path
+            )
+            mon_line = RewindMonitor(
+                sched, preempt_on="line", include_paths=[tmp_path], project_root=tmp_path
+            )
+
+            pure_op_prefixes = ("LOAD_FAST", "STORE_FAST", "POP_JUMP_")
+            pure_op_exact = {
+                "LOAD_CONST",
+                "LOAD_SMALL_INT",
+                "COMPARE_OP",
+                "JUMP_BACKWARD",
+                "FOR_ITER",
+                "RETURN_VALUE",
+                "RESUME",
+            }
+            seen_pure_opnames: set[str] = set()
+            for code in (tight_code, while_code):
+                shared_offsets = mon_shared._code_shared_ops_for(code)
+                for instr in dis.get_instructions(code):
+                    is_pure_local = (
+                        instr.opname.startswith(pure_op_prefixes)
+                        or instr.opname in pure_op_exact
+                        or (instr.opname == "BINARY_OP" and instr.arg != 26)
+                    )
+                    if is_pure_local:
+                        seen_pure_opnames.add(instr.opname)
+                        assert instr.offset not in shared_offsets
+                        assert (
+                            mon_shared._on_instruction(code, instr.offset)
+                            is sys.monitoring.DISABLE
+                        ), f"Expected DISABLE for {instr.opname} at {instr.offset}"
+
+            for expected in (
+                "BINARY_OP",
+                "COMPARE_OP",
+                "JUMP_BACKWARD",
+                "FOR_ITER",
+                "RETURN_VALUE",
+                "RESUME",
+            ):
+                assert expected in seen_pure_opnames, f"Missing expected opcode {expected}"
+            assert any(op.startswith("LOAD_FAST") for op in seen_pure_opnames)
+            assert any(op.startswith("STORE_FAST") for op in seen_pure_opnames)
+            assert any(op.startswith("POP_JUMP_") for op in seen_pure_opnames)
+            assert "LOAD_CONST" in seen_pure_opnames or "LOAD_SMALL_INT" in seen_pure_opnames
+
+            always_shared_opnames = {
+                "LOAD_ATTR",
+                "STORE_ATTR",
+                "LOAD_GLOBAL",
+                "STORE_DEREF",
+                "CALL",
+            }
+            seen_shared_opnames: set[str] = set()
+            seen_closure_load_deref = False
+            seen_attr_load_deref = False
+            for code in (tight_code, attr_worker_code, closure_worker_code):
+                shared_offsets = mon_shared._code_shared_ops_for(code)
+                for instr in dis.get_instructions(code):
+                    if instr.opname in always_shared_opnames:
+                        seen_shared_opnames.add(instr.opname)
+                        assert instr.offset in shared_offsets
+                        assert (
+                            mon_shared._on_instruction(code, instr.offset)
+                            is not sys.monitoring.DISABLE
+                        ), f"Expected active callback for {instr.opname} at {instr.offset}"
+                    elif instr.opname == "LOAD_DEREF":
+                        if code is closure_worker_code:
+                            seen_closure_load_deref = True
+                            seen_shared_opnames.add(instr.opname)
+                            assert instr.offset in shared_offsets
+                            assert (
+                                mon_shared._on_instruction(code, instr.offset)
+                                is not sys.monitoring.DISABLE
+                            ), f"Expected active callback for mutated LOAD_DEREF at {instr.offset}"
+                        elif code is attr_worker_code:
+                            seen_attr_load_deref = True
+                            assert instr.offset not in shared_offsets
+                            assert (
+                                mon_shared._on_instruction(code, instr.offset)
+                                is sys.monitoring.DISABLE
+                            ), f"Expected DISABLE for read-only LOAD_DEREF at {instr.offset}"
+
+            assert always_shared_opnames <= seen_shared_opnames
+            assert seen_closure_load_deref
+            assert seen_attr_load_deref
+
+            # Under preempt_on="instruction" and "line", loop/call boundaries are NOT disabled.
+            for instr in dis.get_instructions(tight_code):
+                if instr.opname in {"FOR_ITER", "JUMP_BACKWARD", "CALL"}:
+                    assert (
+                        mon_instr._on_instruction(tight_code, instr.offset)
+                        is not sys.monitoring.DISABLE
+                    )
+                    lineno = mon_line._offset_to_line(tight_code, instr.offset)
+                    assert mon_line._on_line(tight_code, lineno) is not sys.monitoring.DISABLE
+            for instr in dis.get_instructions(while_code):
+                if instr.opname == "JUMP_BACKWARD":
+                    assert (
+                        mon_instr._on_instruction(while_code, instr.offset)
+                        is not sys.monitoring.DISABLE
+                    )
+                if instr.opname in {"COMPARE_OP", "JUMP_BACKWARD"}:
+                    lineno = mon_line._offset_to_line(while_code, instr.offset)
+                    assert mon_line._on_line(while_code, lineno) is not sys.monitoring.DISABLE
+        finally:
+            sched.finish(None)
+
+        # 2) Speedup & callback count measurement on tight_loop()
+        _ = mod.tight_loop()  # warm-up
+        t0 = time.perf_counter()
+        assert mod.tight_loop() == 4_999_950_000
+        baseline_sec = time.perf_counter() - t0
+
+        t0 = time.perf_counter()
+        shared_res = RewindSession(
+            run_dir=tmp_path / "bench-shared-op",
+            mode="run",
+            strategy="pct",
+            seed=0,
+            preempt_on="shared-op",
+            include_paths=[tmp_path],
+            project_root=tmp_path,
+        ).run(mod.tight_loop)
+        shared_op_sec = time.perf_counter() - t0
+        assert shared_res.status == "pass"
+
+        t0 = time.perf_counter()
+        instr_res = RewindSession(
+            run_dir=tmp_path / "bench-instruction",
+            mode="run",
+            strategy="pct",
+            seed=0,
+            preempt_on="instruction",
+            include_paths=[tmp_path],
+            project_root=tmp_path,
+        ).run(mod.tight_loop)
+        instruction_sec = time.perf_counter() - t0
+        assert instr_res.status == "pass"
+
+        speedup = instruction_sec / shared_op_sec
+        print(
+            f"\n[shared-op benchmark] baseline_ms={baseline_sec * 1000:.2f} "
+            f"shared_op_ms={shared_op_sec * 1000:.2f} "
+            f"instruction_ms={instruction_sec * 1000:.2f} "
+            f"speedup={speedup:.2f}x"
+        )
+        assert speedup >= 5.0
+
+        def count_instruction_callbacks(preempt_on: str, run_dir: Path) -> int:
+            orig_on_instr = RewindMonitor._on_instruction
+            calls = 0
+
+            def counting_on_instr(self: RewindMonitor, code: Any, offset: int) -> Any:
+                nonlocal calls
+                calls += 1
+                return orig_on_instr(self, code, offset)
+
+            RewindMonitor._on_instruction = counting_on_instr  # type: ignore[method-assign]
+            try:
+                res = RewindSession(
+                    run_dir=run_dir,
+                    mode="run",
+                    strategy="pct",
+                    seed=0,
+                    preempt_on=preempt_on,
+                    include_paths=[tmp_path],
+                    project_root=tmp_path,
+                ).run(mod.tight_loop)
+                assert res.status == "pass"
+            finally:
+                RewindMonitor._on_instruction = orig_on_instr  # type: ignore[method-assign]
+            return calls
+
+        shared_op_callbacks = count_instruction_callbacks("shared-op", tmp_path / "count-shared-op")
+        instruction_callbacks = count_instruction_callbacks(
+            "instruction", tmp_path / "count-instruction"
+        )
+        assert shared_op_callbacks < 5_000
+        assert instruction_callbacks > 100_000
+
+        # 3) Correctness & replay parity on attr_race and closure_race
+        for race_name, race_fn in (("attr_race", mod.attr_race), ("closure_race", mod.closure_race)):
+            failing_seed: int | None = None
+            fail_dir: Path | None = None
+            fail_res: WorkerResult | None = None
+            for seed in range(30):
+                run_dir = tmp_path / f"{race_name}-seed-{seed}"
+                res = RewindSession(
+                    run_dir=run_dir,
+                    mode="run",
+                    strategy="pct",
+                    seed=seed,
+                    preempt_on="shared-op",
+                    include_paths=[tmp_path],
+                    project_root=tmp_path,
+                ).run(race_fn)
+                if res.status == "fail":
+                    failing_seed = seed
+                    fail_dir = run_dir
+                    fail_res = res
+                    break
+
+            assert failing_seed is not None, f"{race_name} did not fail within 30 seeds"
+            assert fail_dir is not None and fail_res is not None
+
+            replay_res = RewindSession(
+                run_dir=tmp_path / f"{race_name}-replay-{failing_seed}",
+                mode="replay",
+                strategy="pct",
+                seed=failing_seed,
+                preempt_on="shared-op",
+                include_paths=[tmp_path],
+                project_root=tmp_path,
+                parent_schedule_path=fail_dir / "schedule.bin",
+            ).run(race_fn)
+            assert replay_res.status == "fail"
+            assert replay_res.event_hash == fail_res.event_hash
+            assert replay_res.steps == fail_res.steps
+    finally:
+        sys.modules.pop(mod_name, None)

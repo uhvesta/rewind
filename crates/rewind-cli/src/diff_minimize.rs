@@ -72,6 +72,10 @@ pub struct MinimizeArgs {
     #[arg(long, value_name = "N")]
     pub jobs: Option<usize>,
 
+    /// Disable persistent warm-worker process pooling (`REWIND_NO_WARM_POOL=1`).
+    #[arg(long)]
+    pub no_warm_pool: bool,
+
     #[command(flatten)]
     pub jvm: JvmCliExtra,
 
@@ -343,6 +347,7 @@ fn build_minimize_config(
         debug: args.debug,
         jobs: args.jobs,
         snapshot: args.snapshot.to_run_config(),
+        no_warm_pool: args.no_warm_pool,
     }
 }
 
@@ -691,6 +696,7 @@ mod tests {
             runtime: RuntimeChoice::Auto,
             debug: false,
             jobs: None,
+            no_warm_pool: false,
             jvm: JvmCliExtra::default(),
             python: PythonCliExtra::default(),
             snapshot: SnapshotCliArgs::default(),

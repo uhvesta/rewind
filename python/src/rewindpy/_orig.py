@@ -58,6 +58,8 @@ orig_local = _threading.local
 class RawEvent:
     """Unpatched OS-level Event using only _thread.allocate_lock and Condition(Lock())."""
 
+    __slots__ = ("_lock", "_cond", "_flag")
+
     def __init__(self) -> None:
         self._lock = orig_Lock()
         self._cond = orig_Condition(self._lock)

@@ -77,6 +77,84 @@ fn env_is_truthy(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Parse a JVM version string (such as `"1.8.0_412"`, `"17.0.5"`, `"21"`, `"21-ea"`, or `"25.0.1"`)
+/// into its major feature release number.
+pub fn parse_java_major_version(version_str: &str) -> Option<u16> {
+    let s = version_str.trim().trim_matches('"').trim_matches('\'');
+    if s.is_empty() {
+        return None;
+    }
+    let first_digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if first_digits.is_empty() {
+        return None;
+    }
+    let first: u16 = first_digits.parse().ok()?;
+    if first == 1 {
+        let rest = s.get(first_digits.len()..)?;
+        if let Some(after_dot) = rest.strip_prefix('.') {
+            let second_digits: String = after_dot
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if !second_digits.is_empty() {
+                return second_digits.parse().ok();
+            }
+        }
+    }
+    Some(first)
+}
+
+fn read_jdk_release_major_version(java_exe: &Path) -> Option<u16> {
+    let release_path = java_exe.parent()?.parent()?.join("release");
+    let contents = std::fs::read_to_string(release_path).ok()?;
+    for line in contents.lines() {
+        if let Some(val) = line.trim().strip_prefix("JAVA_VERSION=") {
+            if let Some(ver) = parse_java_major_version(val) {
+                return Some(ver);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_jdk_major_version(java_exe: &Path, req: &RunRequest) -> Option<u16> {
+    if let Some(v) = req.snapshot.jdk_version {
+        return Some(v);
+    }
+    if !req.runtime_version.trim().is_empty() {
+        if let Some(v) = parse_java_major_version(&req.runtime_version) {
+            return Some(v);
+        }
+    }
+    read_jdk_release_major_version(java_exe)
+}
+
+pub(crate) fn is_byte_buddy_agent_jar_name(name: &str) -> bool {
+    let jar_name = name.split('=').next().unwrap_or(name);
+    jar_name.starts_with("byte-buddy-agent")
+        && jar_name.to_ascii_lowercase().ends_with(".jar")
+}
+
+fn has_byte_buddy_agent_arg(jvm_args: &[String]) -> bool {
+    jvm_args.iter().any(|arg| {
+        arg.strip_prefix("-javaagent:").is_some_and(|path_str| {
+            Path::new(path_str)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(is_byte_buddy_agent_jar_name)
+        })
+    })
+}
+
+fn find_byte_buddy_agent_jar(classpath: &str) -> Option<PathBuf> {
+    env::split_paths(classpath).find(|entry| {
+        entry
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_byte_buddy_agent_jar_name)
+    })
+}
+
 impl WorkerAdapter for JvmWorker {
     fn build_command(
         &self,
@@ -84,8 +162,21 @@ impl WorkerAdapter for JvmWorker {
         _run_dir: &Path,
         _config_path: &Path,
     ) -> Result<WorkerCommand> {
+        let effective_cp = if req.perturbations.shuffle_classpath {
+            shuffle_classpath_for_seed(&self.classpath, &self.agent_jar, req.seed)
+        } else {
+            self.classpath.clone()
+        };
+
         let mut args = Vec::new();
         args.push(format!("-javaagent:{}", self.agent_jar.display()));
+        if resolve_jdk_major_version(&self.java_exe, req).is_some_and(|v| v >= 21)
+            && !has_byte_buddy_agent_arg(&self.jvm_args)
+        {
+            if let Some(bb_jar) = find_byte_buddy_agent_jar(&effective_cp) {
+                args.push(format!("-javaagent:{}", bb_jar.display()));
+            }
+        }
         if self.junit_mode {
             args.push("-Drewind.junit=true".to_string());
         }
@@ -153,11 +244,6 @@ impl WorkerAdapter for JvmWorker {
         for jvm_arg in &self.jvm_args {
             args.push(jvm_arg.clone());
         }
-        let effective_cp = if req.perturbations.shuffle_classpath {
-            shuffle_classpath_for_seed(&self.classpath, &self.agent_jar, req.seed)
-        } else {
-            self.classpath.clone()
-        };
         args.push("-cp".to_string());
         args.push(effective_cp);
         args.push("dev.rewind.agent.RewindRunner".to_string());
@@ -266,6 +352,7 @@ mod tests {
             port_range_size: None,
             netns: false,
             snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
         }
     }
 
@@ -477,5 +564,97 @@ mod tests {
         );
         let parts: Vec<PathBuf> = env::split_paths(&cmd_shuffled.args[cp_idx_s]).collect();
         assert_eq!(parts.last(), Some(&agent));
+    }
+
+    #[test]
+    fn parse_java_major_version_handles_legacy_lts_and_ea_formats() {
+        assert_eq!(parse_java_major_version("1.8.0_412"), Some(8));
+        assert_eq!(parse_java_major_version("17.0.5"), Some(17));
+        assert_eq!(parse_java_major_version("21"), Some(21));
+        assert_eq!(parse_java_major_version("21.0.5"), Some(21));
+        assert_eq!(parse_java_major_version("21-ea"), Some(21));
+        assert_eq!(parse_java_major_version("25.0.1"), Some(25));
+        assert_eq!(parse_java_major_version("\"21.0.5\""), Some(21));
+        assert_eq!(parse_java_major_version(""), None);
+    }
+
+    #[test]
+    fn jvm_worker_auto_forwards_byte_buddy_agent_on_jdk_21_plus_only_without_duplicates() {
+        let bb_jar = PathBuf::from("/m2/byte-buddy-agent-1.14.17.jar");
+        let cp = env::join_paths([
+            Path::new("/tmp/classes"),
+            bb_jar.as_path(),
+            Path::new("/opt/rewind-agent-all.jar"),
+        ])
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+        // 1. JDK 21+ forwards byte-buddy-agent right after rewind-agent-all.jar.
+        let mut worker = sample_worker(vec!["-Xmx256m"]);
+        worker.classpath = cp.clone();
+        let mut req21 = sample_req();
+        req21.runtime_version = "21.0.5".to_string();
+        let cmd21 = worker
+            .build_command(&req21, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .unwrap();
+        assert_eq!(cmd21.args[0], "-javaagent:/opt/rewind-agent-all.jar");
+        assert_eq!(
+            cmd21.args[1],
+            format!("-javaagent:{}", bb_jar.display())
+        );
+
+        // 2. JDK 17 does NOT forward byte-buddy-agent.
+        let mut req17 = sample_req();
+        req17.runtime_version = "17.0.5".to_string();
+        let cmd17 = worker
+            .build_command(&req17, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .unwrap();
+        assert_eq!(cmd17.args[0], "-javaagent:/opt/rewind-agent-all.jar");
+        assert!(!cmd17
+            .args
+            .iter()
+            .any(|a| a.starts_with("-javaagent:") && a.contains("byte-buddy-agent")));
+
+        // 3. Does not duplicate when user already supplied byte-buddy-agent in jvm_args.
+        let mut dup_worker = sample_worker(vec!["-javaagent:/custom/byte-buddy-agent-1.14.17.jar"]);
+        dup_worker.classpath = cp.clone();
+        let cmd_dup = dup_worker
+            .build_command(&req21, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .unwrap();
+        let bb_count = cmd_dup
+            .args
+            .iter()
+            .filter(|a| a.starts_with("-javaagent:") && a.contains("byte-buddy-agent"))
+            .count();
+        assert_eq!(bb_count, 1);
+
+        // 4. Falls back to JAVA_HOME/release when runtime_version is empty and snapshot.jdk_version is None.
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let fake_jdk = std::env::temp_dir().join(format!(
+            "rewind_jdk21_release_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        std::fs::create_dir_all(fake_jdk.join("bin")).unwrap();
+        std::fs::write(fake_jdk.join("release"), "JAVA_VERSION=\"21.0.4\"\n").unwrap();
+        let mut release_worker = sample_worker(Vec::new());
+        release_worker.java_exe = fake_jdk.join("bin/java");
+        release_worker.classpath = cp;
+        let mut req_empty = sample_req();
+        req_empty.runtime_version.clear();
+        req_empty.snapshot.jdk_version = None;
+        let cmd_release = release_worker
+            .build_command(&req_empty, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .unwrap();
+        assert_eq!(cmd_release.args[0], "-javaagent:/opt/rewind-agent-all.jar");
+        assert_eq!(
+            cmd_release.args[1],
+            format!("-javaagent:{}", bb_jar.display())
+        );
+        let _ = std::fs::remove_dir_all(&fake_jdk);
     }
 }

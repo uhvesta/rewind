@@ -52,6 +52,8 @@ pub struct ExhaustiveReport {
     pub max_preemptions: u32,
     pub explored: usize,
     pub pruned_equivalent: usize,
+    #[serde(default)]
+    pub pruned_equivalent_schedules: usize,
     pub pruned_preemption_bound: usize,
     pub exhaustive_proven: bool,
     pub budget_exhausted: bool,
@@ -206,6 +208,139 @@ fn candidate_decision_steps(events: &[CanonicalEvent]) -> Vec<u64> {
     steps.into_iter().collect()
 }
 
+fn is_sync_kind(kind: EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::SyncTry
+            | EventKind::SyncAcquire
+            | EventKind::SyncBlock
+            | EventKind::SyncRelease
+    )
+}
+
+fn is_step_provably_independent(parent_events: &[CanonicalEvent], step: u64) -> bool {
+    let step_events: Vec<&CanonicalEvent> = parent_events
+        .iter()
+        .filter(|ev| ev.step == step)
+        .collect();
+    if step_events.is_empty() {
+        return false;
+    }
+
+    for ev in step_events {
+        if !matches!(ev.kind, EventKind::MemRead | EventKind::MemWrite)
+            || ev.tid.is_empty()
+            || ev.res.is_empty()
+        {
+            return false;
+        }
+
+        for other in parent_events {
+            if matches!(other.kind, EventKind::RunStart | EventKind::RunEnd) {
+                continue;
+            }
+            if other.tid == ev.tid {
+                continue;
+            }
+            // (a) Never prune if another thread has unknown resource identity.
+            if matches!(
+                other.kind,
+                EventKind::Step | EventKind::ExternalIo | EventKind::Unmanaged
+            ) || ((matches!(other.kind, EventKind::MemRead | EventKind::MemWrite)
+                || is_sync_kind(other.kind))
+                && other.res.is_empty())
+            {
+                return false;
+            }
+            // (b) Never prune if another thread has a conflicting access on `ev.res`.
+            if other.res == ev.res {
+                match ev.kind {
+                    EventKind::MemWrite => return false,
+                    EventKind::MemRead => {
+                        if other.kind == EventKind::MemWrite || is_sync_kind(other.kind) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+        }
+    }
+
+    true
+}
+
+fn events_commute(a: &CanonicalEvent, b: &CanonicalEvent) -> bool {
+    if !matches!(a.kind, EventKind::MemRead | EventKind::MemWrite)
+        || !matches!(b.kind, EventKind::MemRead | EventKind::MemWrite)
+    {
+        return false;
+    }
+    if a.tid.is_empty() || b.tid.is_empty() || a.tid == b.tid {
+        return false;
+    }
+    if a.res.is_empty() || b.res.is_empty() {
+        return false;
+    }
+    a.res != b.res || (a.kind == EventKind::MemRead && b.kind == EventKind::MemRead)
+}
+
+/// Compute the canonical Mazurkiewicz trace SHA-256 hex digest for `events`.
+///
+/// Adjacent independent events (`MemRead | MemWrite` from distinct non-empty
+/// `tid`s on disjoint non-empty `res`s, or two `MemRead`s) are normalized into
+/// their deterministic lexicographic dependence-DAG normal form while
+/// preserving all non-commuting orderings (`Step`, `Sync*`, `Thread*`, etc.).
+pub fn canonical_trace_digest(events: &[CanonicalEvent]) -> String {
+    let filtered: Vec<&CanonicalEvent> = events
+        .iter()
+        .filter(|ev| !matches!(ev.kind, EventKind::RunStart | EventKind::RunEnd))
+        .collect();
+    let m = filtered.len();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); m];
+    let mut in_deg = vec![0usize; m];
+
+    for i in 0..m {
+        for j in (i + 1)..m {
+            if !events_commute(filtered[i], filtered[j]) {
+                adj[i].push(j);
+                in_deg[j] += 1;
+            }
+        }
+    }
+
+    let mut ready: BTreeSet<(String, usize)> = (0..m)
+        .filter(|&i| in_deg[i] == 0)
+        .map(|i| (filtered[i].tid.clone(), i))
+        .collect();
+
+    let mut hasher = Sha256::new();
+    while let Some((_, idx)) = ready.pop_first() {
+        let ev = filtered[idx];
+        hasher.update(ev.tid.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(ev.kind.to_string().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(ev.op.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(ev.loc.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(ev.res.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(ev.detail.as_bytes());
+        hasher.update(b"\n");
+
+        for &next in &adj[idx] {
+            in_deg[next] -= 1;
+            if in_deg[next] == 0 {
+                ready.insert((filtered[next].tid.clone(), next));
+            }
+        }
+    }
+
+    hex::encode(hasher.finalize())
+}
+
 struct ProbeTask {
     fork_step: u64,
     prefix_digest: String,
@@ -259,6 +394,7 @@ pub fn execute_exhaustive_check(
             max_preemptions: cfg.max_preemptions,
             explored: 0,
             pruned_equivalent: 0,
+            pruned_equivalent_schedules: 0,
             pruned_preemption_bound: 0,
             exhaustive_proven: false,
             budget_exhausted: true,
@@ -282,12 +418,17 @@ pub fn execute_exhaustive_check(
 
     let mut explored = 1usize;
     let mut pruned_equivalent = 0usize;
+    let mut pruned_equivalent_schedules = 0usize;
     let mut pruned_preemption_bound = 0usize;
     let mut budget_exhausted = false;
 
     let mut records = vec![root_rec.clone()];
     let mut visited_event_hashes: BTreeSet<String> = BTreeSet::new();
     visited_event_hashes.insert(root_rec.event_hash.clone());
+    let mut visited_canonical_traces: BTreeSet<String> = BTreeSet::new();
+    if !root_events.is_empty() {
+        visited_canonical_traces.insert(canonical_trace_digest(&root_events));
+    }
     let mut visited_branch_keys: BTreeSet<(String, u64, String)> = BTreeSet::new();
     let mut probed_prefix_forks: BTreeSet<(String, u64)> = BTreeSet::new();
 
@@ -325,6 +466,11 @@ pub fn execute_exhaustive_check(
             }
             if count_preemptions_up_to(&parent_events, fork_step) > cfg.max_preemptions {
                 pruned_preemption_bound += 1;
+                continue;
+            }
+            if is_step_provably_independent(&parent_events, step) {
+                pruned_equivalent += 1;
+                pruned_equivalent_schedules += 1;
                 continue;
             }
 
@@ -389,6 +535,13 @@ pub fn execute_exhaustive_check(
                 pruned_equivalent += 1;
                 continue;
             }
+            if !child_events.is_empty()
+                && !visited_canonical_traces.insert(canonical_trace_digest(&child_events))
+            {
+                pruned_equivalent += 1;
+                pruned_equivalent_schedules += 1;
+                continue;
+            }
 
             let child_outcome = classify_outcome(&child_rec);
             if !matches!(
@@ -444,6 +597,7 @@ pub fn execute_exhaustive_check(
         max_preemptions: cfg.max_preemptions,
         explored,
         pruned_equivalent,
+        pruned_equivalent_schedules,
         pruned_preemption_bound,
         exhaustive_proven,
         budget_exhausted,
@@ -518,6 +672,7 @@ mod tests {
             port_range_size: None,
             netns: false,
             snapshot: crate::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
         }
     }
 
@@ -1069,5 +1224,298 @@ exit 2
         assert_eq!(rep_h.explored, 1);
         assert_eq!(rep_h.outcome_breakdown.harness_error, 1);
         assert!(!rep_h.exhaustive_proven);
+    }
+
+    #[test]
+    fn canonical_trace_digest_commutes_only_provably_independent_mem_events() {
+        let trace_a = vec![
+            make_ev(0, "T0", EventKind::RunStart, "", ""),
+            make_ev(1, "T2", EventKind::MemWrite, "A.java:1", "a"),
+            make_ev(2, "T0", EventKind::MemWrite, "B.java:1", "a"),
+            make_ev(3, "T1", EventKind::MemWrite, "C.java:1", "b"),
+            make_ev(4, "T0", EventKind::RunEnd, "", ""),
+        ];
+        let trace_b = vec![
+            make_ev(0, "T0", EventKind::RunStart, "", ""),
+            make_ev(1, "T1", EventKind::MemWrite, "C.java:1", "b"),
+            make_ev(2, "T2", EventKind::MemWrite, "A.java:1", "a"),
+            make_ev(3, "T0", EventKind::MemWrite, "B.java:1", "a"),
+            make_ev(4, "T0", EventKind::RunEnd, "", ""),
+        ];
+        assert_eq!(
+            canonical_trace_digest(&trace_a),
+            canonical_trace_digest(&trace_b),
+            "disjoint MemWrite on b should commute past conflicting writes on a"
+        );
+
+        // Two MemReads on the same resource commute, while Read vs Write does not.
+        let rr_1 = vec![
+            make_ev(1, "T0", EventKind::MemRead, "a:1", "x"),
+            make_ev(2, "T1", EventKind::MemRead, "b:1", "x"),
+        ];
+        let rr_2 = vec![
+            make_ev(1, "T1", EventKind::MemRead, "b:1", "x"),
+            make_ev(2, "T0", EventKind::MemRead, "a:1", "x"),
+        ];
+        assert_eq!(canonical_trace_digest(&rr_1), canonical_trace_digest(&rr_2));
+
+        let rw_1 = vec![
+            make_ev(1, "T0", EventKind::MemWrite, "a:1", "x"),
+            make_ev(2, "T1", EventKind::MemRead, "b:1", "x"),
+        ];
+        let rw_2 = vec![
+            make_ev(1, "T1", EventKind::MemRead, "b:1", "x"),
+            make_ev(2, "T0", EventKind::MemWrite, "a:1", "x"),
+        ];
+        assert_ne!(canonical_trace_digest(&rw_1), canonical_trace_digest(&rw_2));
+
+        // Never commute across Step, SyncAcquire, or empty-res MemWrite.
+        let step_1 = vec![
+            make_ev(1, "T0", EventKind::Step, "a:1", ""),
+            make_ev(2, "T1", EventKind::MemWrite, "b:1", "y"),
+        ];
+        let step_2 = vec![
+            make_ev(1, "T1", EventKind::MemWrite, "b:1", "y"),
+            make_ev(2, "T0", EventKind::Step, "a:1", ""),
+        ];
+        assert_ne!(canonical_trace_digest(&step_1), canonical_trace_digest(&step_2));
+
+        let sync_1 = vec![
+            make_ev(1, "T0", EventKind::SyncAcquire, "a:1", "L1"),
+            make_ev(2, "T1", EventKind::MemWrite, "b:1", "y"),
+        ];
+        let sync_2 = vec![
+            make_ev(1, "T1", EventKind::MemWrite, "b:1", "y"),
+            make_ev(2, "T0", EventKind::SyncAcquire, "a:1", "L1"),
+        ];
+        assert_ne!(canonical_trace_digest(&sync_1), canonical_trace_digest(&sync_2));
+
+        let empty_res_1 = vec![
+            make_ev(1, "T0", EventKind::MemWrite, "a:1", ""),
+            make_ev(2, "T1", EventKind::MemWrite, "b:1", "y"),
+        ];
+        let empty_res_2 = vec![
+            make_ev(1, "T1", EventKind::MemWrite, "b:1", "y"),
+            make_ev(2, "T0", EventKind::MemWrite, "a:1", ""),
+        ];
+        assert_ne!(
+            canonical_trace_digest(&empty_res_1),
+            canonical_trace_digest(&empty_res_2)
+        );
+    }
+
+    #[test]
+    fn exhaustive_dpor_prunes_independent_disjoint_writes() {
+        // T0 and T1 write disjoint buffers (t0_buf and t1_buf) with multiple steps.
+        // Without DPOR, each MemWrite decision step triggers branch probes; with DPOR,
+        // independent MemWrite steps are pruned before forking and commuting traces are deduped.
+        struct IndependentWorkAdapter;
+        impl WorkerAdapter for IndependentWorkAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+mode=$(sed -n 's/.*"mode": *"\([^"]*\)".*/\1/p' "$cfg")
+fork_step=$(sed -n 's/.*"forkFromStep": *\([0-9]*\).*/\1/p' "$cfg")
+strategy=$(sed -n 's/.*"strategy": *"\([^"]*\)".*/\1/p' "$cfg")
+parent_events=$(sed -n 's/.*"parentEventsPath": *"\([^"]*\)".*/\1/p' "$cfg")
+
+parent_t1_first=0
+if [ -n "$parent_events" ] && grep -q '"detail":"t1_first"' "$parent_events"; then
+  parent_t1_first=1
+fi
+
+if [ "$parent_t1_first" = "1" ] || { [ "$mode" = "fork" ] && [ "$fork_step" = "0" ] && [ "$strategy" = "starve" ]; }; then
+  # Commuting interleaving: T1 writes t1_buf before T0 writes t0_buf
+  cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":10,"tid":"T0","kind":"THREAD_CREATE","op":"spawn","loc":"Indep.java:10","res":"T1","detail":""}
+{"step":2,"t":20,"tid":"T1","kind":"THREAD_START","op":"start","loc":"Indep.java:20","res":"","detail":"t1_first"}
+{"step":3,"t":30,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"Indep.java:21","res":"t1_buf","detail":"w1"}
+{"step":4,"t":40,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"Indep.java:22","res":"t1_buf","detail":"w2"}
+{"step":5,"t":50,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"Indep.java:23","res":"t1_buf","detail":"w3"}
+{"step":6,"t":60,"tid":"T1","kind":"THREAD_END","op":"end","loc":"Indep.java:24","res":"","detail":""}
+{"step":7,"t":70,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"Indep.java:11","res":"t0_buf","detail":"w1"}
+{"step":8,"t":80,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"Indep.java:12","res":"t0_buf","detail":"w2"}
+{"step":9,"t":90,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"Indep.java:13","res":"t0_buf","detail":"w3"}
+{"step":10,"t":100,"tid":"T0","kind":"THREAD_END","op":"end","loc":"Indep.java:14","res":"","detail":""}
+{"step":11,"t":110,"tid":"T0","kind":"RUN_END","op":"end","loc":"","res":"","detail":""}
+EOF
+else
+  cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":10,"tid":"T0","kind":"THREAD_CREATE","op":"spawn","loc":"Indep.java:10","res":"T1","detail":""}
+{"step":2,"t":20,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"Indep.java:11","res":"t0_buf","detail":"w1"}
+{"step":3,"t":30,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"Indep.java:12","res":"t0_buf","detail":"w2"}
+{"step":4,"t":40,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"Indep.java:13","res":"t0_buf","detail":"w3"}
+{"step":5,"t":50,"tid":"T0","kind":"THREAD_END","op":"end","loc":"Indep.java:14","res":"","detail":""}
+{"step":6,"t":60,"tid":"T1","kind":"THREAD_START","op":"start","loc":"Indep.java:20","res":"","detail":""}
+{"step":7,"t":70,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"Indep.java:21","res":"t1_buf","detail":"w1"}
+{"step":8,"t":80,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"Indep.java:22","res":"t1_buf","detail":"w2"}
+{"step":9,"t":90,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"Indep.java:23","res":"t1_buf","detail":"w3"}
+{"step":10,"t":100,"tid":"T1","kind":"THREAD_END","op":"end","loc":"Indep.java:24","res":"","detail":""}
+{"step":11,"t":110,"tid":"T0","kind":"RUN_END","op":"end","loc":"","res":"","detail":""}
+EOF
+fi
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":11,"virtualTimeNs":110,"failure":null}
+EOF
+exit 0
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let rep = execute_exhaustive_check(
+            &store,
+            &IndependentWorkAdapter,
+            &base_req(0),
+            &ExhaustiveConfig {
+                max_preemptions: 1,
+                max_runs: 100,
+                keep_passing: 1,
+                jobs: Some(1),
+                branch_probe_seeds: 4,
+            },
+        )
+        .unwrap();
+
+        assert!(
+            rep.exhaustive_proven,
+            "expected exhaustive_proven, got rep: explored={}, passed={}, failed={}, pruned_eq={}, pruned_sched={}, pruned_bound={}, budget_exhausted={}, breakdown={:?}",
+            rep.explored,
+            rep.passed,
+            rep.failed,
+            rep.pruned_equivalent,
+            rep.pruned_equivalent_schedules,
+            rep.pruned_preemption_bound,
+            rep.budget_exhausted,
+            rep.outcome_breakdown
+        );
+        assert_eq!(rep.failed, 0);
+        assert!(
+            rep.pruned_equivalent_schedules > 0,
+            "expected DPOR to prune independent steps, got {rep:?}"
+        );
+        // Root has 4 non-independent decision steps (THREAD_CREATE, T0 THREAD_END, T1 THREAD_START, T1 THREAD_END)
+        // vs 10 total decision steps without DPOR (1 + 10*4 = 41 runs without pruning).
+        // With DPOR, all 6 MEM_WRITE steps are skipped before forking, keeping explored <= 18.
+        assert!(
+            rep.explored < 25,
+            "expected significantly fewer runs with DPOR pruning, got explored={}",
+            rep.explored
+        );
+    }
+
+    #[test]
+    fn exhaustive_dpor_does_not_prune_shared_counter_or_unknown_step_and_catches_race() {
+        // 1. Shared resource `shared_counter`: race bug occurs only when preempting before MEM_WRITE.
+        struct SharedCounterAdapter;
+        impl WorkerAdapter for SharedCounterAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+mode=$(sed -n 's/.*"mode": *"\([^"]*\)".*/\1/p' "$cfg")
+fork_step=$(sed -n 's/.*"forkFromStep": *\([0-9]*\).*/\1/p' "$cfg")
+strategy=$(sed -n 's/.*"strategy": *"\([^"]*\)".*/\1/p' "$cfg")
+
+if [ "$mode" = "fork" ] && [ "$fork_step" = "2" ] && [ "$strategy" = "conflict" ]; then
+  cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":10,"tid":"T0","kind":"THREAD_CREATE","op":"spawn","loc":"Counter.java:10","res":"T1","detail":""}
+{"step":2,"t":20,"tid":"T0","kind":"MEM_READ","op":"read","loc":"Counter.java:11","res":"shared_counter","detail":""}
+{"step":3,"t":30,"tid":"T1","kind":"THREAD_START","op":"start","loc":"Counter.java:20","res":"","detail":""}
+{"step":4,"t":40,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"Counter.java:21","res":"shared_counter","detail":""}
+{"step":5,"t":50,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"Counter.java:12","res":"shared_counter","detail":""}
+{"step":6,"t":60,"tid":"T1","kind":"THREAD_END","op":"end","loc":"Counter.java:22","res":"","detail":""}
+{"step":7,"t":70,"tid":"T0","kind":"THREAD_END","op":"end","loc":"Counter.java:13","res":"","detail":""}
+{"step":8,"t":80,"tid":"T0","kind":"RUN_END","op":"end","loc":"","res":"","detail":""}
+EOF
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":8,"virtualTimeNs":80,"failure":{"kind":"assertion","message":"lost update on shared_counter","step":5,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+  exit 1
+fi
+
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":10,"tid":"T0","kind":"THREAD_CREATE","op":"spawn","loc":"Counter.java:10","res":"T1","detail":""}
+{"step":2,"t":20,"tid":"T0","kind":"MEM_READ","op":"read","loc":"Counter.java:11","res":"shared_counter","detail":""}
+{"step":3,"t":30,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"Counter.java:12","res":"shared_counter","detail":""}
+{"step":4,"t":40,"tid":"T0","kind":"THREAD_END","op":"end","loc":"Counter.java:13","res":"","detail":""}
+{"step":5,"t":50,"tid":"T1","kind":"THREAD_START","op":"start","loc":"Counter.java:20","res":"","detail":""}
+{"step":6,"t":60,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"Counter.java:21","res":"shared_counter","detail":""}
+{"step":7,"t":70,"tid":"T1","kind":"THREAD_END","op":"end","loc":"Counter.java:22","res":"","detail":""}
+{"step":8,"t":80,"tid":"T0","kind":"RUN_END","op":"end","loc":"","res":"","detail":""}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":8,"virtualTimeNs":80,"failure":null}
+EOF
+exit 0
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let rep = execute_exhaustive_check(
+            &store,
+            &SharedCounterAdapter,
+            &base_req(0),
+            &ExhaustiveConfig {
+                max_preemptions: 1,
+                max_runs: 64,
+                keep_passing: 0,
+                jobs: Some(1),
+                branch_probe_seeds: 4,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(rep.failed, 1);
+        assert_eq!(rep.failed_runs.len(), 1);
+        assert!(!rep.exhaustive_proven);
+        assert_eq!(rep.pruned_equivalent_schedules, 0);
+
+        // 2. Unknown-resource Step event prevents unsound pruning even on disjoint MemWrite.
+        let events_with_unknown_step = vec![
+            make_ev(0, "T0", EventKind::RunStart, "", ""),
+            make_ev(1, "T0", EventKind::ThreadCreate, "A.java:1", "T1"),
+            make_ev(2, "T0", EventKind::MemWrite, "A.java:2", "t0_buf"),
+            make_ev(3, "T1", EventKind::Step, "B.java:1", ""),
+            make_ev(4, "T0", EventKind::RunEnd, "", ""),
+        ];
+        assert!(
+            !is_step_provably_independent(&events_with_unknown_step, 2),
+            "Step on other thread has unknown resource identity and must disable pruning"
+        );
+        assert!(
+            !is_step_provably_independent(&events_with_unknown_step, 3),
+            "Step event itself must never be pruned"
+        );
     }
 }

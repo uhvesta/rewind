@@ -241,6 +241,7 @@ pub struct BuildPrefixSnapshotCache {
     owned_root: bool,
     next_seq: u64,
     entries: Vec<CachedPrefixEntry>,
+    shared_cache: Option<(PathBuf, PathBuf)>,
 }
 
 impl BuildPrefixSnapshotCache {
@@ -251,6 +252,7 @@ impl BuildPrefixSnapshotCache {
             owned_root: false,
             next_seq: 0,
             entries: Vec::new(),
+            shared_cache: None,
         }
     }
 
@@ -261,6 +263,7 @@ impl BuildPrefixSnapshotCache {
             owned_root: true,
             next_seq: 0,
             entries: Vec::new(),
+            shared_cache: None,
         }
     }
 
@@ -276,6 +279,28 @@ impl BuildPrefixSnapshotCache {
     /// Backing root directory where captured prefix snapshots are stored.
     pub fn root_dir(&self) -> &Path {
         &self.root_dir
+    }
+
+    /// Lazily initialize `<root_dir>/local-build-cache` and
+    /// `<root_dir>/rewind-local-cache.init.gradle`, returning the init-script path.
+    pub fn ensure_shared_build_cache(&mut self) -> Result<&Path> {
+        if self.shared_cache.is_none() {
+            let pair = prepare_turbo_build_cache(&self.root_dir)?;
+            self.shared_cache = Some(pair);
+        }
+        Ok(self
+            .shared_cache
+            .as_ref()
+            .expect("shared_cache initialized")
+            .1
+            .as_path())
+    }
+
+    /// Return `["--build-cache", "--init-script", "<init_script>"]` backed by
+    /// this cache's shared local build cache.
+    pub fn turbo_cache_gradle_args(&mut self) -> Result<Vec<String>> {
+        let init_script = self.ensure_shared_build_cache()?.to_path_buf();
+        Ok(build_turbo_cache_gradle_args(&init_script))
     }
 
     /// Find the longest cached prefix `P = order[0..k]` with
@@ -428,6 +453,55 @@ pub struct AcceleratedEvalRequest<'a> {
     pub output_files: &'a [String],
     pub order: &'a [String],
     pub snapshot: &'a SnapshotRunConfig,
+}
+
+/// Generate a Gradle init script configuring the local build cache directory
+/// with `enabled = true` and `push = true`.
+pub fn build_local_cache_init_script(cache_dir: &Path) -> String {
+    let escaped = cache_dir
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    format!(
+        "gradle.settingsEvaluated {{ settings ->\n\
+         \tsettings.buildCache {{\n\
+         \t\tlocal {{\n\
+         \t\t\tdirectory = new File(\"{escaped}\")\n\
+         \t\t\tenabled = true\n\
+         \t\t\tpush = true\n\
+         \t\t}}\n\
+         \t}}\n\
+         }}\n"
+    )
+}
+
+/// Create `<root_dir>/local-build-cache` and `<root_dir>/rewind-local-cache.init.gradle`
+/// for shared Turbo CoW `--build-cache` acceleration.
+pub fn prepare_turbo_build_cache(root_dir: &Path) -> Result<(PathBuf, PathBuf)> {
+    let cache_dir = root_dir.join("local-build-cache");
+    fs::create_dir_all(&cache_dir).with_context(|| {
+        format!(
+            "failed to create local build cache dir '{}'",
+            cache_dir.display()
+        )
+    })?;
+    let init_script = root_dir.join("rewind-local-cache.init.gradle");
+    fs::write(&init_script, build_local_cache_init_script(&cache_dir)).with_context(|| {
+        format!(
+            "failed to write local build cache init script '{}'",
+            init_script.display()
+        )
+    })?;
+    Ok((cache_dir, init_script))
+}
+
+/// Format Gradle CLI arguments enabling the prepared shared local build cache.
+pub fn build_turbo_cache_gradle_args(init_script: &Path) -> Vec<String> {
+    vec![
+        "--build-cache".to_string(),
+        "--init-script".to_string(),
+        init_script.display().to_string(),
+    ]
 }
 
 /// Build extra Gradle CLI arguments required by `snapshot.mode`.
@@ -3425,5 +3499,35 @@ mod tests {
         assert_eq!(log_report.tracer_mode, "syscall_log");
         assert_eq!(log_report.undeclared_reads.len(), 1);
         assert_eq!(log_report.undeclared_writes.len(), 3);
+    }
+
+    #[test]
+    fn turbo_shared_build_cache_initializes_directory_init_script_and_gradle_args() {
+        let dir = tempdir().unwrap();
+        let mut cache = BuildPrefixSnapshotCache::new(dir.path().to_path_buf());
+        let init_script = cache.ensure_shared_build_cache().unwrap().to_path_buf();
+
+        let cache_dir = dir.path().join("local-build-cache");
+        assert!(cache_dir.is_dir());
+        assert_eq!(init_script, dir.path().join("rewind-local-cache.init.gradle"));
+        assert!(init_script.is_file());
+
+        let script_text = fs::read_to_string(&init_script).unwrap();
+        assert!(script_text.contains("gradle.settingsEvaluated"));
+        assert!(script_text.contains("settings.buildCache"));
+        assert!(script_text.contains("enabled = true"));
+        assert!(script_text.contains("push = true"));
+        assert!(script_text.contains(&cache_dir.to_string_lossy().to_string()));
+
+        // Idempotent second call + argument formatting.
+        let args = cache.turbo_cache_gradle_args().unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "--build-cache".to_string(),
+                "--init-script".to_string(),
+                init_script.display().to_string(),
+            ]
+        );
     }
 }

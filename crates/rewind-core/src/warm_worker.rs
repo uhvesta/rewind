@@ -39,6 +39,7 @@ pub struct WarmWorkerPoolConfig {
     pub max_workers: usize,
     pub verify_sample_interval: Option<usize>,
     pub wall_timeout_ms: u64,
+    pub verify_non_pass: bool,
 }
 
 impl Default for WarmWorkerPoolConfig {
@@ -47,6 +48,7 @@ impl Default for WarmWorkerPoolConfig {
             max_workers: 4,
             verify_sample_interval: Some(20),
             wall_timeout_ms: DEFAULT_WALL_TIMEOUT_MS,
+            verify_non_pass: true,
         }
     }
 }
@@ -574,8 +576,8 @@ impl WarmWorkerPool {
         self.release_slot(Some(client));
         self.warm_runs.fetch_add(1, Ordering::Relaxed);
 
-        let is_non_pass =
-            worker_result.status != RunStatus::Pass || worker_result.failure.is_some();
+        let is_non_pass = self.config.verify_non_pass
+            && (worker_result.status != RunStatus::Pass || worker_result.failure.is_some());
         let interval_due = self
             .config
             .verify_sample_interval
@@ -718,6 +720,7 @@ mod tests {
             port_range_size: None,
             netns: false,
             snapshot: crate::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
         }
     }
 
@@ -1263,6 +1266,7 @@ for line in sys.stdin:
                 max_workers: 1,
                 verify_sample_interval: None,
                 wall_timeout_ms: 150,
+                verify_non_pass: true,
             },
         );
 

@@ -1,6 +1,9 @@
 use crate::events::find_schedule_divergence;
 use crate::prng::derive_seed;
-use crate::runner::{execute_single_run, RunMode, RunRequest, WorkerAdapter};
+use crate::runner::{
+    create_warm_pool_with_options, execute_run_with_optional_warm_pool, keep_probes_enabled,
+    RunMode, RunRequest, WorkerAdapter,
+};
 use crate::schema::{CanonicalEvent, RunRecord, RunStatus, StrategyKind};
 use crate::store::RunStore;
 use anyhow::Result;
@@ -8,6 +11,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const SEARCH_SAMPLES: usize = 24;
 const CONFIRM_LO_SAMPLES: usize = 24;
@@ -136,6 +140,49 @@ struct ProbeSummary {
     all_run_ids: Vec<String>,
 }
 
+struct ProbeCleanupGuard<'a> {
+    store: &'a RunStore,
+    run_ids: Vec<String>,
+    keep_run_id: Option<String>,
+    enabled: bool,
+}
+
+impl<'a> ProbeCleanupGuard<'a> {
+    fn new(store: &'a RunStore, enabled: bool) -> Self {
+        Self {
+            store,
+            run_ids: Vec::new(),
+            keep_run_id: None,
+            enabled,
+        }
+    }
+
+    fn push(&mut self, run_id: String) {
+        self.run_ids.push(run_id);
+    }
+
+    fn set_keep_run_id(&mut self, run_id: Option<String>) {
+        self.keep_run_id = run_id;
+    }
+
+    fn cleanup_now(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        for id in self.run_ids.drain(..) {
+            if self.keep_run_id.as_deref() != Some(id.as_str()) {
+                let _ = self.store.delete_run(&id);
+            }
+        }
+    }
+}
+
+impl Drop for ProbeCleanupGuard<'_> {
+    fn drop(&mut self) {
+        self.cleanup_now();
+    }
+}
+
 pub fn analyze_failure(
     store: &RunStore,
     adapter: &dyn WorkerAdapter,
@@ -181,10 +228,21 @@ pub fn analyze_failure(
         None
     };
 
+    let warm_pool = create_warm_pool_with_options(
+        adapter,
+        template_req,
+        SEARCH_SAMPLES,
+        Some(effective_jobs),
+        template_req.no_warm_pool,
+        false,
+    )?;
+    let warm_run_seq = AtomicUsize::new(0);
+
     let mut samples_executed = 0usize;
     let mut passing_candidates: Vec<RunRecord> = Vec::new();
     let mut probe_cache: HashMap<u64, ProbeSummary> = HashMap::new();
-    let mut ephemeral_run_ids: Vec<String> = Vec::new();
+    let mut probe_cleanup =
+        ProbeCleanupGuard::new(store, !template_req.debug && !keep_probes_enabled());
     let mut consecutive_divergences = 0usize;
     let divergence_aborted = std::cell::Cell::new(false);
 
@@ -254,6 +312,7 @@ pub fn analyze_failure(
                 port_range_size: None,
                 netns: false,
                 snapshot: template_req.snapshot.clone(),
+                no_warm_pool: template_req.no_warm_pool,
             }
         };
 
@@ -270,7 +329,14 @@ pub fn analyze_failure(
             let indices: Vec<usize> = (cursor..wave_end).collect();
             let run_idx = |i: usize| -> Result<(usize, RunRecord)> {
                 let req = build_req(i);
-                let rec = execute_single_run(store, adapter, &req)?;
+                let probe_idx = warm_run_seq.fetch_add(1, Ordering::Relaxed);
+                let rec = execute_run_with_optional_warm_pool(
+                    store,
+                    adapter,
+                    &req,
+                    probe_idx,
+                    warm_pool.as_ref(),
+                )?;
                 Ok((i, rec))
             };
 
@@ -296,7 +362,7 @@ pub fn analyze_failure(
                 samples_executed += 1;
                 total += 1;
                 all_run_ids.push(rec.run_id.clone());
-                ephemeral_run_ids.push(rec.run_id.clone());
+                probe_cleanup.push(rec.run_id.clone());
 
                 if rec.status == RunStatus::Divergence {
                     consecutive_divergences += 1;
@@ -444,13 +510,12 @@ pub fn analyze_failure(
             })
         });
 
+    drop(warm_pool);
+
     // Retain the verified passing fork run (if any), and clean up other ephemeral probe runs.
     let keep_fork_id = passing_fork.as_ref().map(|(_, r)| r.run_id.clone());
-    for id in ephemeral_run_ids {
-        if keep_fork_id.as_deref() != Some(id.as_str()) {
-            let _ = store.delete_run(&id);
-        }
-    }
+    probe_cleanup.set_keep_run_id(keep_fork_id.clone());
+    probe_cleanup.cleanup_now();
 
     // Collect all candidate passing runs for first-divergence analysis.
     let mut all_passing: Vec<RunRecord> = store.find_passing_runs_for(
@@ -535,7 +600,7 @@ mod tests {
     use super::*;
     use crate::schema::PerturbationConfig;
     use crate::events::serialize_events;
-    use crate::runner::WorkerCommand;
+    use crate::runner::{execute_single_run, WorkerCommand};
     use crate::schedule::{DecisionKind, Schedule, ScheduleStep};
     use crate::schema::{
         EventKind, FailureInfo, RunStatus, RuntimeKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE,
@@ -624,6 +689,7 @@ fi
 
     #[test]
     fn deciding_step_finder_and_first_divergence() {
+        let _env_lock = crate::runner::KEEP_PROBES_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempdir().unwrap();
         let store = RunStore::new(dir.path().join("runs"));
         let adapter = MockRaceAdapter;
@@ -666,6 +732,7 @@ fi
             port_range_size: None,
             netns: false,
             snapshot: crate::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
         };
 
         let mut pass_req = base_req.clone();
@@ -706,6 +773,7 @@ fi
 
     #[test]
     fn parallel_waves_produce_deterministic_analysis_results() {
+        let _env_lock = crate::runner::KEEP_PROBES_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let adapter = MockRaceAdapter;
         let base_req = RunRequest {
             runtime: RuntimeKind::Python,
@@ -745,6 +813,7 @@ fi
             port_range_size: None,
             netns: false,
             snapshot: crate::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
         };
 
         let run_with_jobs = |jobs: Option<usize>| -> AnalysisResult {
@@ -861,6 +930,7 @@ fi
 
     #[test]
     fn analyze_failure_handles_missing_events_jsonl_cleanly() {
+        let _env_lock = crate::runner::KEEP_PROBES_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempdir().unwrap();
         let store = RunStore::new(dir.path().join("runs"));
         let adapter = MockRaceAdapter;
@@ -953,6 +1023,7 @@ fi
             port_range_size: None,
             netns: false,
             snapshot: crate::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
         };
 
         let analysis = analyze_failure(
@@ -972,6 +1043,7 @@ fi
 
     #[test]
     fn first_divergence_ignores_passing_baselines_with_mismatched_granularity() {
+        let _env_lock = crate::runner::KEEP_PROBES_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempdir().unwrap();
         let store = RunStore::new(dir.path().to_path_buf());
         let adapter = MockRaceAdapter;
@@ -1151,6 +1223,7 @@ fi
             port_range_size: None,
             netns: false,
             snapshot: crate::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
         };
 
         // Even when passed via store AND extra_passing_runs, "sync" baseline must be ignored for "full" fail
@@ -1195,6 +1268,7 @@ fi
 
     #[test]
     fn adaptive_24_samples_detects_rare_passing_schedule_and_populates_confidence_warning() {
+        let _env_lock = crate::runner::KEEP_PROBES_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Rare passing schedule (~12.5% = 3 in 24 seeds, specifically only indices 18, 21, 23)
         // for fork_from_step < 5, and always fails for fork_from_step >= 5.
         let mut passing_seeds = std::collections::BTreeSet::new();
@@ -1303,6 +1377,7 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
             port_range_size: None,
             netns: false,
             snapshot: crate::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
         };
 
         let fail_rec = execute_single_run(&store, &adapter, &base_req).unwrap();
@@ -1366,6 +1441,7 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
 
     #[test]
     fn analyze_failure_aborts_early_after_three_consecutive_divergences() {
+        let _env_lock = crate::runner::KEEP_PROBES_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempdir().unwrap();
         let store = RunStore::new(dir.path().join("runs"));
 
@@ -1462,6 +1538,7 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
             port_range_size: None,
             netns: false,
             snapshot: crate::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
         };
 
         let fail_rec = execute_single_run(&store, &DivergingForkAdapter, &base_req).unwrap();
@@ -1484,6 +1561,292 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
         assert!(
             warn.contains("divergences"),
             "unexpected warning: {warn}"
+        );
+    }
+
+    #[test]
+    fn analyze_failure_reuses_warm_worker_pool_and_cleans_transient_probes() {
+        use std::collections::BTreeSet;
+        use std::fs;
+
+        struct KeepProbesGuard {
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for KeepProbesGuard {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(v) => std::env::set_var("REWIND_KEEP_PROBES", v),
+                    None => std::env::remove_var("REWIND_KEEP_PROBES"),
+                }
+            }
+        }
+
+        struct WarmRaceAdapter {
+            pid_log: std::path::PathBuf,
+        }
+
+        impl WorkerAdapter for WarmRaceAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = format!(
+                    r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+mode=$(sed -n 's/.*"mode": *"\([^"]*\)".*/\1/p' "$cfg")
+seed=$(sed -n 's/.*"seed": *\([0-9]*\).*/\1/p' "$cfg")
+fork_step=$(sed -n 's/.*"forkFromStep": *\([0-9]*\).*/\1/p' "$cfg")
+if [ -z "$fork_step" ]; then fork_step=0; fi
+echo "oneshot:$$" >> "{log}"
+will_fail=0
+if [ "$mode" = "run" ]; then
+  if [ "$seed" -eq 42 ]; then will_fail=1; fi
+elif [ "$mode" = "fork" ]; then
+  if [ "$fork_step" -ge 5 ]; then
+    will_fail=1
+  else
+    rem=$((seed % 2))
+    if [ "$rem" -eq 1 ]; then will_fail=1; fi
+  fi
+fi
+cat > "$run_dir/events.jsonl" <<EOF
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"seed=$seed"}}
+{{"step":1,"t":0,"tid":"T0","kind":"STEP","op":"line","loc":"app.py:10","res":"","detail":""}}
+{{"step":2,"t":0,"tid":"T1","kind":"STEP","op":"line","loc":"app.py:20","res":"","detail":""}}
+{{"step":3,"t":0,"tid":"T0","kind":"MEM_READ","op":"read","loc":"app.py:11","res":"count","detail":""}}
+{{"step":4,"t":0,"tid":"T1","kind":"MEM_READ","op":"read","loc":"app.py:21","res":"count","detail":""}}
+EOF
+if [ "$will_fail" -eq 1 ]; then
+  cat >> "$run_dir/events.jsonl" <<EOF
+{{"step":5,"t":0,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"app.py:22","res":"count","detail":"race"}}
+{{"step":6,"t":0,"tid":"T0","kind":"RUN_END","op":"end","loc":"app.py:15","res":"","detail":"assertion failed"}}
+EOF
+  cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"fail","exitCode":1,"steps":6,"virtualTimeNs":0,"failure":{{"kind":"assertion","message":"count mismatch","step":6,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}
+EOF
+  exit 1
+else
+  cat >> "$run_dir/events.jsonl" <<EOF
+{{"step":5,"t":0,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"app.py:12","res":"count","detail":"safe"}}
+{{"step":6,"t":0,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"app.py:22","res":"count","detail":"safe"}}
+{{"step":7,"t":0,"tid":"T0","kind":"RUN_END","op":"end","loc":"app.py:15","res":"","detail":"ok"}}
+EOF
+  cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"pass","exitCode":0,"steps":7,"virtualTimeNs":0,"failure":null}}
+EOF
+  exit 0
+fi
+"#,
+                    log = self.pid_log.display()
+                );
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+
+            fn build_server_command(&self, _req: &RunRequest) -> Result<Option<WorkerCommand>> {
+                let script = format!(
+                    r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"op":"ping"'*)
+      printf '{{"ok":true}}\n'
+      ;;
+    *'"op":"shutdown"'*)
+      exit 0
+      ;;
+    *'"op":"run"'*)
+      run_dir=$(printf '%s\n' "$line" | sed -n 's/.*"runDir":"\([^"]*\)".*/\1/p')
+      seed=$(printf '%s\n' "$line" | sed -n 's/.*"seed":\([0-9]*\).*/\1/p')
+      fork_step=$(printf '%s\n' "$line" | sed -n 's/.*"forkFromStep":\([0-9]*\).*/\1/p')
+      if [ -z "$fork_step" ]; then fork_step=0; fi
+      echo "warm:$$" >> "{log}"
+      will_fail=0
+      if [ "$fork_step" -ge 5 ]; then
+        will_fail=1
+      else
+        rem=$((seed % 2))
+        if [ "$rem" -eq 1 ]; then will_fail=1; fi
+      fi
+      cat > "$run_dir/events.jsonl" <<EOF
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"seed=$seed"}}
+{{"step":1,"t":0,"tid":"T0","kind":"STEP","op":"line","loc":"app.py:10","res":"","detail":""}}
+{{"step":2,"t":0,"tid":"T1","kind":"STEP","op":"line","loc":"app.py:20","res":"","detail":""}}
+{{"step":3,"t":0,"tid":"T0","kind":"MEM_READ","op":"read","loc":"app.py:11","res":"count","detail":""}}
+{{"step":4,"t":0,"tid":"T1","kind":"MEM_READ","op":"read","loc":"app.py:21","res":"count","detail":""}}
+EOF
+      if [ "$will_fail" -eq 1 ]; then
+        cat >> "$run_dir/events.jsonl" <<EOF
+{{"step":5,"t":0,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"app.py:22","res":"count","detail":"race"}}
+{{"step":6,"t":0,"tid":"T0","kind":"RUN_END","op":"end","loc":"app.py:15","res":"","detail":"assertion failed"}}
+EOF
+        printf '{{"status":"fail","exitCode":1,"steps":6,"virtualTimeNs":0,"failure":{{"kind":"assertion","message":"count mismatch","step":6,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}\n'
+      else
+        cat >> "$run_dir/events.jsonl" <<EOF
+{{"step":5,"t":0,"tid":"T0","kind":"MEM_WRITE","op":"write","loc":"app.py:12","res":"count","detail":"safe"}}
+{{"step":6,"t":0,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"app.py:22","res":"count","detail":"safe"}}
+{{"step":7,"t":0,"tid":"T0","kind":"RUN_END","op":"end","loc":"app.py:15","res":"","detail":"ok"}}
+EOF
+        printf '{{"status":"pass","exitCode":0,"steps":7,"virtualTimeNs":0,"failure":null}}\n'
+      fi
+      ;;
+  esac
+done
+"#,
+                    log = self.pid_log.display()
+                );
+                Ok(Some(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    env: Vec::new(),
+                    cwd: None,
+                }))
+            }
+        }
+
+        let _lock = crate::runner::KEEP_PROBES_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env_guard = KeepProbesGuard {
+            prev: std::env::var_os("REWIND_KEEP_PROBES"),
+        };
+        std::env::remove_var("REWIND_KEEP_PROBES");
+
+        let dir = tempdir().unwrap();
+        let store1 = RunStore::new(dir.path().join("runs1"));
+        let pid_log1 = dir.path().join("pids1.log");
+        let adapter1 = WarmRaceAdapter {
+            pid_log: pid_log1.clone(),
+        };
+
+        let base_req = RunRequest {
+            runtime: RuntimeKind::Python,
+            target: "app.py::test_race".to_string(),
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 42,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual_ns: 1_000_000_000,
+            debug: false,
+            inputs_hash: "sha256:warm".to_string(),
+            runtime_version: "3.12.0".to_string(),
+            unmanaged_block_ms: 2000,
+            target_kind: "pytest".to_string(),
+            preempt_on: "line".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: false,
+            wall_timeout_ms: crate::schema::DEFAULT_WALL_TIMEOUT_MS,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: crate::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
+        };
+
+        let fail_rec = execute_single_run(&store1, &adapter1, &base_req).unwrap();
+        let (_, fail_dir) = store1.resolve_run(&fail_rec.run_id).unwrap();
+        let _ = fs::remove_file(&pid_log1);
+
+        let res1 = analyze_failure(
+            &store1,
+            &adapter1,
+            &base_req,
+            &fail_rec,
+            &fail_dir,
+            &[],
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(res1.deciding_step, Some(5));
+        let pass_id = res1
+            .passing_fork_run_id
+            .clone()
+            .expect("expected passing_fork_run_id");
+
+        let log1 = fs::read_to_string(&pid_log1).unwrap();
+        let warm_pids: BTreeSet<&str> = log1
+            .lines()
+            .filter_map(|l| l.strip_prefix("warm:"))
+            .collect();
+        let warm_count = log1.lines().filter(|l| l.starts_with("warm:")).count();
+        assert_eq!(
+            warm_pids.len(),
+            1,
+            "expected single warm server PID reused: {log1}"
+        );
+        assert!(
+            warm_count > 10,
+            "expected warm server to handle probes: {log1}"
+        );
+
+        let remaining1 = store1.list_runs(None, None, 0).unwrap();
+        assert_eq!(
+            remaining1.len(),
+            2,
+            "expected only failing_run + passing_fork_run_id on disk, got {:?}",
+            remaining1.iter().map(|r| &r.run_id).collect::<Vec<_>>()
+        );
+        assert!(remaining1.iter().any(|r| r.run_id == fail_rec.run_id));
+        assert!(remaining1.iter().any(|r| r.run_id == pass_id));
+
+        // Verify `no_warm_pool: true` disables the warm server and `REWIND_KEEP_PROBES=1` keeps probes.
+        std::env::set_var("REWIND_KEEP_PROBES", "1");
+        let store2 = RunStore::new(dir.path().join("runs2"));
+        let pid_log2 = dir.path().join("pids2.log");
+        let adapter2 = WarmRaceAdapter {
+            pid_log: pid_log2.clone(),
+        };
+        let mut no_warm_req = base_req.clone();
+        no_warm_req.no_warm_pool = true;
+
+        let fail_rec2 = execute_single_run(&store2, &adapter2, &no_warm_req).unwrap();
+        let (_, fail_dir2) = store2.resolve_run(&fail_rec2.run_id).unwrap();
+        let _ = fs::remove_file(&pid_log2);
+
+        let res2 = analyze_failure(
+            &store2,
+            &adapter2,
+            &no_warm_req,
+            &fail_rec2,
+            &fail_dir2,
+            &[],
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(res2.deciding_step, Some(5));
+        let log2 = fs::read_to_string(&pid_log2).unwrap();
+        assert!(
+            !log2.lines().any(|l| l.starts_with("warm:")),
+            "no_warm_pool should skip warm server: {log2}"
+        );
+        assert!(log2.lines().any(|l| l.starts_with("oneshot:")));
+
+        let remaining2 = store2.list_runs(None, None, 0).unwrap();
+        assert!(
+            remaining2.len() > 2,
+            "REWIND_KEEP_PROBES=1 should keep transient probes on disk, got {}",
+            remaining2.len()
         );
     }
 }

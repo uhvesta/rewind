@@ -12,6 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_TOP_FRAMES: usize = 3;
 const MAX_SITES_PER_RUN: usize = 256;
+const TAIL_EVENTS_READ_BYTES: u64 = 256 * 1024;
+const BULKY_EVENTS_SIZE_BYTES: u64 = 1024 * 1024;
 
 /// Group of failing runs sharing an exception type, normalized top stack frames, and deciding location.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -317,6 +319,87 @@ fn load_run_events_if_present(store: &RunStore, run_id: &str) -> Option<Vec<Cano
     Some(events)
 }
 
+pub(crate) fn extract_top_frames_from_failure(failure: Option<&FailureInfo>) -> Vec<String> {
+    extract_top_frames(failure, None)
+}
+
+fn read_tail_events_for_frames(
+    events_path: &std::path::Path,
+    file_len: u64,
+) -> Option<Vec<CanonicalEvent>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(events_path).ok()?;
+    let start_offset = file_len.saturating_sub(TAIL_EVENTS_READ_BYTES);
+    file.seek(SeekFrom::Start(start_offset)).ok()?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines = text.lines();
+    if start_offset > 0 {
+        // Discard potentially partial first line when seeking mid-file.
+        lines.next();
+    }
+    let mut events = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(ev) = serde_json::from_str::<CanonicalEvent>(line) {
+            events.push(ev);
+        }
+    }
+    Some(events)
+}
+
+/// Compute the deterministic failure cluster key `(exception_type, top_frames, deciding_loc)`
+/// while avoiding full deserialization of bulky `events.jsonl` traces when possible.
+pub(crate) fn compute_failure_cluster_key(
+    store: &RunStore,
+    rec: &RunRecord,
+    deciding_loc: Option<&str>,
+) -> (String, Vec<String>, String) {
+    let exception_type = extract_exception_type(rec.failure.as_ref(), &rec.status.to_string());
+    let mut top_frames = extract_top_frames(rec.failure.as_ref(), None);
+    if top_frames.is_empty() {
+        if let Ok((_, run_dir)) = store.resolve_run(&rec.run_id) {
+            let events_path = run_dir.join("events.jsonl");
+            if events_path.is_file() {
+                let events = match std::fs::metadata(&events_path) {
+                    Ok(meta) if meta.len() > BULKY_EVENTS_SIZE_BYTES => {
+                        read_tail_events_for_frames(&events_path, meta.len())
+                    }
+                    _ => store.read_run_events(&run_dir).ok().map(|(evs, _)| evs),
+                };
+                top_frames = extract_top_frames(rec.failure.as_ref(), events.as_deref());
+            } else {
+                let fallback_path = run_dir.join(".cluster_frames.json");
+                if let Ok(bytes) = std::fs::read(&fallback_path) {
+                    if let Ok(frames) = serde_json::from_slice::<Vec<String>>(&bytes) {
+                        top_frames = frames;
+                    }
+                }
+            }
+        }
+    }
+
+    let deciding_loc_str = deciding_loc
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            rec.failure
+                .as_ref()
+                .and_then(|f| f.location.as_ref())
+                .map(|loc| match loc.line {
+                    Some(l) => format!("{}:{l}", loc.file),
+                    None => loc.file.clone(),
+                })
+        })
+        .unwrap_or_default();
+
+    (exception_type, top_frames, deciding_loc_str)
+}
+
 #[derive(Default)]
 struct PairCounts {
     ab_pass: usize,
@@ -459,32 +542,17 @@ pub fn cluster_runs(
             }
         }
 
-        let events = load_run_events_if_present(store, &rec.run_id);
-        let exception_type =
-            extract_exception_type(rec.failure.as_ref(), &rec.status.to_string());
-        let top_frames = extract_top_frames(rec.failure.as_ref(), events.as_deref());
-        let deciding_loc = deciding_locs
-            .get(&rec.run_id)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                rec.failure
-                    .as_ref()
-                    .and_then(|f| f.location.as_ref())
-                    .map(|loc| match loc.line {
-                        Some(l) => format!("{}:{l}", loc.file),
-                        None => loc.file.clone(),
-                    })
-            })
-            .unwrap_or_default();
-
         let sample_msg = rec
             .failure
             .as_ref()
             .map(|f| f.message.clone())
             .unwrap_or_default();
 
-        let key = (exception_type, top_frames, deciding_loc);
+        let key = compute_failure_cluster_key(
+            store,
+            rec,
+            deciding_locs.get(&rec.run_id).map(String::as_str),
+        );
         let entry = grouped.entry(key).or_insert_with(|| (Vec::new(), sample_msg));
         entry.0.push(rec.run_id.clone());
     }
@@ -1075,5 +1143,74 @@ mod tests {
         assert_eq!(ab.a_before_b_fail, 0);
         assert_eq!(ab.b_before_a_pass, 0);
         assert_eq!(ab.b_before_a_fail, 1);
+    }
+
+    #[test]
+    fn compute_failure_cluster_key_handles_bulky_tail_and_fallback_frames() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+
+        let mut bulky_events = Vec::new();
+        for step in 1..=12000u64 {
+            bulky_events.push(make_ev(
+                step,
+                "T1",
+                EventKind::MemRead,
+                "Noise.java:10",
+                "x",
+            ));
+        }
+        bulky_events.push(make_ev(12001, "T1", EventKind::Step, "Bug.java:42", "fail"));
+
+        let fail_without_frames = FailureInfo {
+            kind: "assertion_error".to_string(),
+            message: "expected 1 got 2".to_string(),
+            step: Some(12001),
+            thread: Some("T1".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        };
+
+        let r1 = seed_run(
+            &store,
+            "bulky_01",
+            1,
+            RunStatus::Fail,
+            Some(fail_without_frames.clone()),
+            bulky_events.clone(),
+        );
+        let r2 = seed_run(
+            &store,
+            "bulky_02",
+            2,
+            RunStatus::Fail,
+            Some(fail_without_frames),
+            bulky_events,
+        );
+
+        let r1_dir = store.resolve_run(&r1.run_id).unwrap().1;
+        let r1_len = fs::metadata(r1_dir.join("events.jsonl")).unwrap().len();
+        assert!(r1_len > BULKY_EVENTS_SIZE_BYTES);
+
+        let key1 = compute_failure_cluster_key(&store, &r1, None);
+        assert_eq!(key1.0, "assertion_error");
+        assert_eq!(key1.1, vec!["Bug.java".to_string(), "Noise.java".to_string()]);
+
+        // Simulate pruned duplicate with `.cluster_frames.json` fallback.
+        let r2_dir = store.resolve_run(&r2.run_id).unwrap().1;
+        fs::write(
+            r2_dir.join(".cluster_frames.json"),
+            serde_json::to_vec(&key1.1).unwrap(),
+        )
+        .unwrap();
+        fs::remove_file(r2_dir.join("events.jsonl")).unwrap();
+
+        let key2 = compute_failure_cluster_key(&store, &r2, None);
+        assert_eq!(key1, key2);
+
+        let report = cluster_runs(&store, &[r1, r2], &BTreeMap::new()).unwrap();
+        assert_eq!(report.distinct_bugs, 1);
+        assert_eq!(report.clusters[0].count, 2);
     }
 }

@@ -296,6 +296,7 @@ pub fn execute_check_with_backend(
         port_range_size: effective_args.port_range_size,
         netns: effective_args.netns,
         snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
+        no_warm_pool: effective_args.no_warm_pool,
     };
 
     let (batch, exhaustive, guided, replayed_prior_failures, replayed_prior_seeds) =
@@ -1017,6 +1018,7 @@ pub fn execute_replay_with_backend(
         port_range_size: None,
         netns: false,
         snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
+        no_warm_pool: false,
     };
 
     let rec = execute_single_run(store, adapter.as_ref(), &req)?;
@@ -1243,6 +1245,7 @@ pub fn execute_fork_with_backend(
         port_range_size: None,
         netns: false,
         snapshot: args.snapshot.to_run_config(),
+        no_warm_pool: false,
     };
 
     let rec = execute_single_run(store, adapter.as_ref(), &req)?;
@@ -1348,6 +1351,7 @@ pub fn execute_fork_sweep_with_backend(
         unmanaged_block_ms: unmanaged_block_ms_from_env(),
         wall_timeout_ms,
         snapshot: args.snapshot.to_run_config(),
+        no_warm_pool: args.no_warm_pool,
     };
 
     let result = execute_fork_sweep(store, adapter.as_ref(), parent, &parent_dir, &cfg)?;
@@ -1737,6 +1741,7 @@ EOF
             port_range_base: None,
             port_range_size: None,
             netns: false,
+            no_warm_pool: false,
             perturbations: PerturbationArgs {
                 clock_chaos: true,
                 clock_epoch: Some(CliClockEpoch::Midnight),
@@ -2311,6 +2316,7 @@ EOF
             port_range_base: None,
             port_range_size: None,
             netns: false,
+            no_warm_pool: false,
             perturbations: PerturbationArgs::default(),
             target: vec!["tests/test_det.py::test_fn".to_string()],
         };
@@ -2520,6 +2526,7 @@ EOF
             port_range_base: None,
             port_range_size: None,
             netns: false,
+            no_warm_pool: false,
             perturbations: PerturbationArgs::default(),
             target: vec!["tests/test_cache.py::test_fn".to_string()],
         };
@@ -2652,6 +2659,7 @@ fi
             port_range_base: None,
             port_range_size: None,
             netns: false,
+            no_warm_pool: false,
             perturbations: PerturbationArgs::default(),
             target: vec!["CounterTest".to_string()],
         };
@@ -3248,6 +3256,7 @@ EOF
             port_range_base: None,
             port_range_size: None,
             netns: false,
+            no_warm_pool: false,
             perturbations: PerturbationArgs::default(),
             target: vec!["tests/test_prior.py::test_fn".to_string()],
         };
@@ -3388,6 +3397,7 @@ EOF
             port_range_base: None,
             port_range_size: None,
             netns: false,
+            no_warm_pool: false,
             perturbations: PerturbationArgs::default(),
             target: vec!["SampleTest".to_string()],
         };

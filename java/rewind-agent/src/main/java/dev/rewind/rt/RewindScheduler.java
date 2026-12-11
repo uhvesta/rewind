@@ -41,6 +41,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Condition;
@@ -189,6 +190,8 @@ public final class RewindScheduler {
         public long netIdleTimeoutNs = RewindNetworkBoundary.DEFAULT_IDLE_TIMEOUT_NS;
         public final List<RewindNetworkBoundary.FaultRule> faultSpecs = new ArrayList<>();
         public long turboPrefixUntilStep = 0L;
+        public int forcedHoldSteps = 1;
+        public boolean sharedFieldsOnly = false;
     }
 
     private static String propOrEnv(String prop, String env) {
@@ -434,6 +437,12 @@ public final class RewindScheduler {
 
         String forcedTid = propOrEnv("rewind.forcedTid", "REWIND_FORCED_TID");
         if (forcedTid != null) cfg.forcedTid = parseTidInt(forcedTid);
+
+        String forcedHoldSteps = propOrEnv("rewind.forcedHoldSteps", "REWIND_FORCED_HOLD_STEPS");
+        if (forcedHoldSteps != null) cfg.forcedHoldSteps = Math.max(1, Integer.parseInt(forcedHoldSteps));
+
+        Boolean sharedFieldsOnly = propOrEnvBool("rewind.sharedFieldsOnly", "REWIND_SHARED_FIELDS_ONLY");
+        if (sharedFieldsOnly != null) cfg.sharedFieldsOnly = sharedFieldsOnly;
 
         Boolean recordBranchPoints = propOrEnvBool("rewind.recordBranchPoints", "REWIND_RECORD_BRANCH_POINTS");
         if (recordBranchPoints != null) cfg.recordBranchPoints = recordBranchPoints;
@@ -888,7 +897,7 @@ public final class RewindScheduler {
     private final WeakIdentityMap<Object, long[]> atomicHb = new WeakIdentityMap<>();
     private long[] lastReleaseFenceHb = null;
 
-    private int nextThreadId = 0;
+    private volatile int nextThreadId = 0;
     private int nextMonitorId = 1;
     private int nextShadowMonitorId = 1;
     private int nextLockId = 1;
@@ -910,8 +919,8 @@ public final class RewindScheduler {
     private final Condition externalIoCond = schedLock.newCondition();
     private final Set<Object> activeHttpServers = Collections.newSetFromMap(new IdentityHashMap<>());
     private volatile boolean hasActiveHttpServersFlag = false;
-    private int inFlightHttpExchanges = 0;
-    private int pendingExternalIoCount = 0;
+    private volatile int inFlightHttpExchanges = 0;
+    private volatile int pendingExternalIoCount = 0;
     private final List<ThreadState> httpBridgeWorkers = new ArrayList<>();
     private final List<Runnable> pendingExternalIoTasks = new ArrayList<>();
     private final List<ExternalIoWaiter> deferredHttpClientWaiters = new ArrayList<>();
@@ -928,7 +937,7 @@ public final class RewindScheduler {
 
     private int activeTid = 0;
     volatile int liveThreadCount = 1;
-    private int unjoinedExitedThreads = 0;
+    private volatile int unjoinedExitedThreads = 0;
     private final AtomicInteger pendingVirtualTimers = new AtomicInteger(0);
     private volatile long step = 0L;
     private volatile long syncStep = 0L;
@@ -977,6 +986,8 @@ public final class RewindScheduler {
 
     private boolean pctInitialized = false;
     private int forcedBoostTid = -1;
+    private int forcedHoldTid = -1;
+    private int forcedHoldRemaining = 0;
     private long[] changePoints = new long[0];
     private int cpCursor = 0;
     private long lowestBand = 0L;
@@ -2308,9 +2319,74 @@ public final class RewindScheduler {
         }
     }
 
+    private static final long SHARED_FIELD_MASK = -1L;
+    private final ConcurrentHashMap<String, ConcurrentHashMap<String, Long>> sharedFieldOwners =
+            new ConcurrentHashMap<>();
+
+    private boolean hasExternalIoWaitersFast() {
+        return pendingExternalIoCount > 0 || inFlightHttpExchanges > 0 || pendingExternalAsyncTasks > 0;
+    }
+
+    public boolean canFastSkipSingleThreadStep() {
+        return active
+                && !aborted
+                && !finished
+                && liveThreadCount <= 1
+                && pendingVirtualTimers.get() == 0
+                && !hasExternalIoWaitersFast()
+                && config.stepCostNs <= 0L
+                && Thread.currentThread() == activeJavaThread;
+    }
+
+    public boolean canFastSkipSingleThreadFieldAccess() {
+        return active
+                && !aborted
+                && !finished
+                && liveThreadCount <= 1
+                && pendingVirtualTimers.get() == 0
+                && !hasExternalIoWaitersFast()
+                && config.stepCostNs <= 0L
+                && (!(config.detectRaces || config.staleReads || config.detectCheckThenAct) || nextThreadId <= 1)
+                && Thread.currentThread() == activeJavaThread;
+    }
+
+    private boolean shouldYieldForFieldAccess(int tid, String owner, String name) {
+        if (!config.sharedFieldsOnly) {
+            return true;
+        }
+        String safeOwner = owner != null ? owner : "";
+        String safeName = name != null ? name : "";
+        ConcurrentHashMap<String, Long> byField = sharedFieldOwners.get(safeOwner);
+        if (byField == null) {
+            byField = new ConcurrentHashMap<>();
+            ConcurrentHashMap<String, Long> prevMap = sharedFieldOwners.putIfAbsent(safeOwner, byField);
+            if (prevMap != null) {
+                byField = prevMap;
+            }
+        }
+        long tidMask = (tid >= 0 && tid < 63) ? (1L << tid) : SHARED_FIELD_MASK;
+        Long cur = byField.get(safeName);
+        if (cur == null) {
+            Long prev = byField.putIfAbsent(safeName, Long.valueOf(tidMask));
+            if (prev == null) {
+                return tidMask == SHARED_FIELD_MASK;
+            }
+            cur = prev;
+        }
+        long prevMask = cur.longValue();
+        if (prevMask == SHARED_FIELD_MASK) {
+            return true;
+        }
+        if (prevMask == tidMask) {
+            return false;
+        }
+        byField.put(safeName, Long.valueOf(SHARED_FIELD_MASK));
+        return true;
+    }
+
     public void checkStep(String loc, String op) {
         if (!active) return;
-        if (liveThreadCount <= 1 && config.stepCostNs <= 0L && Thread.currentThread() == activeJavaThread) {
+        if (canFastSkipSingleThreadStep()) {
             if (config.gcChaos) {
                 maybeTriggerGcChaos(loc);
             }
@@ -2334,10 +2410,7 @@ public final class RewindScheduler {
         if (!active) {
             return;
         }
-        if (liveThreadCount <= 1
-                && config.stepCostNs <= 0L
-                && Thread.currentThread() == activeJavaThread
-                && !hasPendingAsyncWork()) {
+        if (canFastSkipSingleThreadStep()) {
             return;
         }
         schedLock.lock();
@@ -3000,13 +3073,26 @@ public final class RewindScheduler {
         if (!active) {
             return;
         }
-        if (liveThreadCount <= 1
-                && config.stepCostNs <= 0L
-                && pendingVirtualTimers.get() == 0
-                && unjoinedExitedThreads == 0
-                && !config.detectCheckThenAct
-                && Thread.currentThread() == activeJavaThread) {
+        if (canFastSkipSingleThreadFieldAccess()) {
             return;
+        }
+        if (config.sharedFieldsOnly
+                && !aborted
+                && !finished
+                && config.stepCostNs <= 0L
+                && !config.detectRaces
+                && !config.staleReads
+                && !config.detectCheckThenAct) {
+            Thread curr = Thread.currentThread();
+            ThreadState meFast = activeThreadState;
+            if (meFast != null
+                    && meFast.javaThread == curr
+                    && curr == activeJavaThread
+                    && !meFast.yieldedByWatchdog
+                    && meFast.clinitDepth == 0
+                    && !shouldYieldForFieldAccess(meFast.id, owner, name)) {
+                return;
+            }
         }
         schedLock.lock();
         try {
@@ -3023,7 +3109,7 @@ public final class RewindScheduler {
             if (!turbo && config.detectCheckThenAct && nextThreadId > 1 && target != null) {
                 recordFieldCheckThenActLocked(me, target, owner, name, isWrite, loc);
             }
-            if (liveThreadCount > 1 || config.stepCostNs > 0L) {
+            if ((liveThreadCount > 1 && shouldYieldForFieldAccess(me.id, owner, name)) || config.stepCostNs > 0L) {
                 yieldPointLocked(
                         me,
                         isWrite ? EventKind.MEM_WRITE : EventKind.MEM_READ,
@@ -3618,7 +3704,14 @@ public final class RewindScheduler {
     }
 
     public void onWeakMemOpAccess(String kindPrefix, String owner, String methodName, String loc) {
-        if (!active || (liveThreadCount <= 1 && pendingVirtualTimers.get() == 0 && !config.staleReads && !config.detectCheckThenAct)) {
+        if (!active || (!aborted
+                && !finished
+                && liveThreadCount <= 1
+                && pendingVirtualTimers.get() == 0
+                && !hasExternalIoWaitersFast()
+                && !config.staleReads
+                && !config.detectCheckThenAct
+                && Thread.currentThread() == activeJavaThread)) {
             return;
         }
         String prefix = (kindPrefix != null && !kindPrefix.isEmpty()) ? kindPrefix : "atomic.";
@@ -3723,7 +3816,13 @@ public final class RewindScheduler {
     }
 
     public void onVarHandleFence(String fenceName, String loc) {
-        if (!active || (liveThreadCount <= 1 && !config.staleReads)) {
+        if (!active || (!aborted
+                && !finished
+                && liveThreadCount <= 1
+                && pendingVirtualTimers.get() == 0
+                && !hasExternalIoWaitersFast()
+                && !config.staleReads
+                && Thread.currentThread() == activeJavaThread)) {
             return;
         }
         String safeFence = (fenceName != null && !fenceName.isEmpty()) ? fenceName : "fullFence";
@@ -6671,11 +6770,26 @@ public final class RewindScheduler {
         }
     }
 
+    boolean isThreadWaitingInScheduler(Thread t) {
+        if (t == null) return false;
+        schedLock.lock();
+        try {
+            ThreadState ts = threadMap.get(t);
+            return ts != null && ts.waitingInScheduler;
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
     void collectLiveNonDaemonManagedThreads(Map<Long, String> out) {
         schedLock.lock();
         try {
             for (ThreadState ts : threadsById.values()) {
-                if (!ts.exited && ts.javaThread != null && !ts.javaThread.isDaemon()) {
+                if (!ts.exited
+                        && ts.javaThread != null
+                        && ts.javaThread.isAlive()
+                        && !(ts.javaThread instanceof RewindThread && ((RewindThread) ts.javaThread).isExiting())
+                        && !ts.javaThread.isDaemon()) {
                     String name = ts.javaThread.getName();
                     if ((name == null || !name.startsWith("rewind-"))
                             && !isJvmInternalThread(name)
@@ -7247,7 +7361,7 @@ public final class RewindScheduler {
         if (mutations.size() > limit) {
             summary.append(" (+").append(mutations.size() - limit).append(" more)");
         }
-        String detail = summary.toString();
+        String detail = RewindStaticMutationTracker.normalizeMutationDetail(summary.toString());
         emitEventLocked(step, "T0", EventKind.STEP, "diag.static_mutation", "", res, detail);
         if (abortFailure == null && testFailure == null) {
             FailureInfo info = new FailureInfo();
@@ -8301,6 +8415,21 @@ public final class RewindScheduler {
         chosen.turnCond.signal();
     }
 
+    private void boostForcedThreadPctLocked(ThreadState forced) {
+        initPctIfNeededLocked(false);
+        while (cpCursor < changePoints.length && changePoints[cpCursor] <= step) {
+            cpCursor++;
+        }
+        long maxBand = forced.pctBand;
+        for (ThreadState ts : threadsById.values()) {
+            if (ts.pctBand > maxBand) {
+                maxBand = ts.pctBand;
+            }
+        }
+        forced.pctBand = maxBand + 1L;
+        forced.pctSubprio = Long.MAX_VALUE;
+    }
+
     private ThreadState selectAndRecordDecisionLocked(byte defaultDecisionKind, boolean isSyncYield, boolean isHandoff) {
         return selectAndRecordDecisionLocked(defaultDecisionKind, isSyncYield, isHandoff, "", "", "");
     }
@@ -8399,24 +8528,38 @@ public final class RewindScheduler {
                     ? collectRunnableLocked()
                     : null;
             ThreadState target = null;
-            if (isForcedStep && !pinActiveThread) {
-                ThreadState forced = threadsById.get(config.forcedTid);
-                if (forced != null && !forced.exited && forced.status == ThreadStatus.RUNNABLE) {
-                    target = forced;
-                    forcedBoostTid = forced.id;
-                    initPctIfNeededLocked(false);
-                    while (cpCursor < changePoints.length && changePoints[cpCursor] <= step) {
-                        cpCursor++;
-                    }
-                    long maxBand = forced.pctBand;
-                    for (ThreadState ts : threadsById.values()) {
-                        if (ts.pctBand > maxBand) {
-                            maxBand = ts.pctBand;
+            if (!pinActiveThread) {
+                if (isForcedStep) {
+                    ThreadState forced = threadsById.get(config.forcedTid);
+                    if (forced != null && !forced.exited && forced.status == ThreadStatus.RUNNABLE) {
+                        target = forced;
+                        forcedBoostTid = forced.id;
+                        boostForcedThreadPctLocked(forced);
+                        if (config.forcedHoldSteps > 1) {
+                            forcedHoldTid = forced.id;
+                            forcedHoldRemaining = config.forcedHoldSteps - 1;
+                        } else {
+                            forcedHoldTid = -1;
+                            forcedHoldRemaining = 0;
                         }
+                    } else {
+                        forcedHoldTid = -1;
+                        forcedHoldRemaining = 0;
                     }
-                    forced.pctBand = maxBand + 1L;
-                    forced.pctSubprio = Long.MAX_VALUE;
+                } else if (forcedHoldRemaining > 0 && forcedHoldTid >= 0) {
+                    ThreadState forced = threadsById.get(forcedHoldTid);
+                    if (forced != null && !forced.exited && forced.status == ThreadStatus.RUNNABLE) {
+                        target = forced;
+                        forcedHoldRemaining--;
+                        boostForcedThreadPctLocked(forced);
+                    } else {
+                        forcedHoldRemaining = 0;
+                        forcedHoldTid = -1;
+                    }
                 }
+            } else if (forcedHoldRemaining > 0 && activeState != null && activeState.id != forcedHoldTid) {
+                forcedHoldRemaining = 0;
+                forcedHoldTid = -1;
             }
             if (target == null) {
                 target = threadsById.get(rec.threadId);
@@ -8549,6 +8692,10 @@ public final class RewindScheduler {
         ThreadState chosen = null;
         if (pinActiveThread) {
             chosen = activeState;
+            if (forcedHoldRemaining > 0 && activeState != null && activeState.id != forcedHoldTid) {
+                forcedHoldRemaining = 0;
+                forcedHoldTid = -1;
+            }
         } else if (isForcedStep) {
             int targetId = config.forcedTid.intValue();
             for (int i = 0; i < runnable.size(); i++) {
@@ -8559,18 +8706,32 @@ public final class RewindScheduler {
                 }
             }
             if (chosen != null) {
-                initPctIfNeededLocked(false);
-                while (cpCursor < changePoints.length && changePoints[cpCursor] <= step) {
-                    cpCursor++;
+                boostForcedThreadPctLocked(chosen);
+                if (config.forcedHoldSteps > 1) {
+                    forcedHoldTid = chosen.id;
+                    forcedHoldRemaining = config.forcedHoldSteps - 1;
+                } else {
+                    forcedHoldTid = -1;
+                    forcedHoldRemaining = 0;
                 }
-                long maxBand = chosen.pctBand;
-                for (ThreadState ts : threadsById.values()) {
-                    if (ts.pctBand > maxBand) {
-                        maxBand = ts.pctBand;
-                    }
+            } else {
+                forcedHoldTid = -1;
+                forcedHoldRemaining = 0;
+            }
+        } else if (forcedHoldRemaining > 0 && forcedHoldTid >= 0) {
+            for (int i = 0; i < runnable.size(); i++) {
+                ThreadState ts = runnable.get(i);
+                if (ts.id == forcedHoldTid) {
+                    chosen = ts;
+                    break;
                 }
-                chosen.pctBand = maxBand + 1L;
-                chosen.pctSubprio = Long.MAX_VALUE;
+            }
+            if (chosen != null) {
+                forcedHoldRemaining--;
+                boostForcedThreadPctLocked(chosen);
+            } else {
+                forcedHoldRemaining = 0;
+                forcedHoldTid = -1;
             }
         }
         if (chosen == null) {
@@ -9416,6 +9577,9 @@ public final class RewindScheduler {
         List<BranchPointEntry> branchPointsToWrite = null;
         long branchPointsTotal = 0L;
 
+        if (config.checkStateLeak && sessionStartSnapshot != null) {
+            StateSnapshot.drainExitingPoolWorkers(this, sessionStartSnapshot, 50L);
+        }
         StateSnapshot endSnapshot = (config.checkStateLeak && sessionStartSnapshot != null)
                 ? StateSnapshot.capture(this)
                 : null;
@@ -9834,6 +9998,8 @@ public final class RewindScheduler {
             }
         } finally {
             RewindAsyncBoundary.clearIdleExternalWorkers();
+            RewindHooks.clearSession();
+            RewindCollectionHooks.clearSession();
             sessionEnded = true;
             sessionEndedLatch.countDown();
         }
