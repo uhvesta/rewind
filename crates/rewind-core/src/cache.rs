@@ -155,6 +155,10 @@ pub struct CachedPassResult {
     pub last_concurrent_step: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflict_sites: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_reached: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_name: Option<String>,
     pub cached_at_utc: String,
 }
 
@@ -582,6 +586,8 @@ mod tests {
             first_concurrent_step: Some(3),
             last_concurrent_step: Some(16),
             conflict_sites: vec!["Counter.java:42".to_string()],
+            target_reached: Some(true),
+            target_name: Some("CounterTest#inc".to_string()),
             cached_at_utc: "2026-12-10T00:00:00Z".to_string(),
         };
 

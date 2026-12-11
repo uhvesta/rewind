@@ -189,10 +189,15 @@ pub fn execute_bisect_order_with_backend(
             junit_xml: None,
             no_analyze: true,
             no_cache: false,
+            replay_failures_first: Some(false),
             detect_external_io: args.detect_external_io,
             fail_on_external_io: args.fail_on_external_io,
             fault_inject: fault_inject.clone(),
             all_deterministic: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
             // Keep test_order_seed=None for candidate runs so workers execute `seq` verbatim.
             perturbations: args.perturbations.to_perturbation_args(None),
             target: seq.to_vec(),
@@ -244,6 +249,11 @@ pub fn execute_bisect_order_with_backend(
             forced_step: None,
             forced_tid: None,
             record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
         };
 
         let rec = execute_single_run(&store, ctx.adapter.as_ref(), &req)?;
@@ -645,6 +655,10 @@ mod tests {
                 had_unmanaged: false,
                 had_external_io: false,
                 replayable: Some(true),
+                unmanaged_threads_observed: None,
+                unmanaged_thread_names: None,
+                target_reached: None,
+                target_name: None,
             };
             fs::write(
                 run_dir.join(".worker_result.json"),

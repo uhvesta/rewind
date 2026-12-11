@@ -1,9 +1,11 @@
 package dev.rewind.testng;
 
+import dev.rewind.rt.RewindProfileRecorder;
 import dev.rewind.rt.RewindScheduler;
 import dev.rewind.rt.RewindScheduler.Mode;
 import dev.rewind.rt.RewindScheduler.SessionConfig;
 import dev.rewind.rt.RewindScheduler.SessionResult;
+import dev.rewind.rt.RewindSyncSketchRecorder;
 import dev.rewind.rt.SplitMix64;
 import dev.rewind.rt.StateSnapshot;
 import org.testng.IHookCallBack;
@@ -254,7 +256,13 @@ public final class RewindTestNGListener implements IInvokedMethodListener, IMeth
 
     @Override
     public void afterInvocation(IInvokedMethod method, ITestResult testResult) {
-        if (!isRewindActive() || method == null || testResult == null) {
+        if (!isRewindActive()) {
+            if (method != null && testResult != null && isResultFailed(testResult)) {
+                forwardProfileFailureIfActive(method.getTestMethod(), testResult);
+            }
+            return;
+        }
+        if (method == null || testResult == null) {
             return;
         }
         ListenerState state = threadState.get();
@@ -673,6 +681,27 @@ public final class RewindTestNGListener implements IInvokedMethodListener, IMeth
             return testResult.getTestClass().getName();
         }
         return method.getRealClass().getName();
+    }
+
+    private static void forwardProfileFailureIfActive(ITestNGMethod testMethod, ITestResult testResult) {
+        boolean profileOn = RewindProfileRecorder.isEnabled();
+        boolean sketchOn = RewindSyncSketchRecorder.isEnabled();
+        if (!profileOn && !sketchOn) {
+            return;
+        }
+        try {
+            String target = testMethod != null
+                    ? (resolveClassName(testMethod, testResult) + "#" + testMethod.getMethodName())
+                    : testResult.getName();
+            Throwable cause = testResult.getThrowable();
+            if (profileOn) {
+                RewindProfileRecorder.markFailure(target, cause);
+            }
+            if (sketchOn) {
+                RewindSyncSketchRecorder.markFailure(target, cause);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private static boolean isResultFailed(ITestResult result) {

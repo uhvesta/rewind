@@ -10,6 +10,9 @@ include!(concat!(env!("OUT_DIR"), "/embedded_gradle_jars.rs"));
 pub const SKILL_REWIND_DEBUG: &str = include_str!("../../../skills/rewind-debug/SKILL.md");
 pub const SKILL_REWIND_GRADLE_BUILD: &str =
     include_str!("../../../skills/rewind-gradle-build/SKILL.md");
+pub const SKILL_REWIND_REPRO: &str = include_str!("../../../skills/rewind-repro/SKILL.md");
+pub const SKILL_REWIND_BOUNDARY: &str =
+    include_str!("../../../skills/rewind-boundary/SKILL.md");
 
 pub const ANTIGRAVITY_PLUGIN_JSON: &str =
     include_str!("../../../.agents/plugins/rewind/plugin.json");
@@ -29,6 +32,9 @@ pub const CLAUDE_MD: &str = include_str!("../../../CLAUDE.md");
 
 pub const GRADLE_INIT_KTS: &str =
     include_str!("../../../java/rewind-gradle-plugin/src/main/resources/rewind-init.gradle.kts");
+pub const GRADLE_PROFILE_INIT_KTS: &str = include_str!(
+    "../../../java/rewind-gradle-plugin/src/main/resources/rewind-profile-init.gradle.kts"
+);
 pub const GRADLE_DIAGNOSE_INIT_KTS: &str = include_str!(
     "../../../java/rewind-diagnose-plugin/src/main/resources/rewind-diagnose-init.gradle.kts"
 );
@@ -57,6 +63,8 @@ pub enum SkillTarget {
 pub enum SkillFilter {
     Debug,
     Gradle,
+    Repro,
+    Boundary,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -73,7 +81,7 @@ pub struct InstallSkillsArgs {
     #[arg(long)]
     pub with_gradle: bool,
 
-    /// Install only a single skill (`debug` or `gradle`).
+    /// Install only a single skill (`debug`, `gradle`, `repro`, or `boundary`).
     #[arg(long, value_enum)]
     pub only: Option<SkillFilter>,
 }
@@ -85,38 +93,72 @@ pub struct UninstallSkillsArgs {
     pub target: SkillTarget,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub enum ProfileTier {
+    #[default]
+    Tier0,
+    Tier1,
+    Tier2,
+}
+
+impl ProfileTier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ProfileTier::Tier0 => "tier0",
+            ProfileTier::Tier1 => "tier1",
+            ProfileTier::Tier2 => "tier2",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Args)]
 pub struct InstallGradleArgs {
     /// Target directory for `lib/` JARs and `gradle/` init scripts (defaults to `~/.rewind`).
     #[arg(long, value_name = "PATH")]
     pub dir: Option<PathBuf>,
+
+    /// Install the always-on Gradle profiler init script into `<GRADLE_USER_HOME>/init.d/`.
+    #[arg(long)]
+    pub always_on: bool,
+
+    /// Default profiling tier embedded into the always-on init script (`tier0`, `tier1`, or `tier2`).
+    #[arg(long, value_enum, default_value_t = ProfileTier::Tier0)]
+    pub profile_tier: ProfileTier,
+
+    /// Remove the always-on Gradle profiler init script from `<GRADLE_USER_HOME>/init.d/`.
+    #[arg(long)]
+    pub uninstall: bool,
+
+    /// Override Gradle user home directory (defaults to `$GRADLE_USER_HOME` or `~/.gradle`).
+    #[arg(long, value_name = "PATH")]
+    pub gradle_user_home: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SkillSelection {
     pub include_debug: bool,
     pub include_gradle_skill: bool,
+    pub include_repro: bool,
+    pub include_boundary: bool,
     pub include_gradle_bundle: bool,
 }
 
 impl SkillSelection {
     pub fn from_args(args: &InstallSkillsArgs) -> Self {
-        let include_debug = match args.only {
-            Some(SkillFilter::Gradle) => false,
-            Some(SkillFilter::Debug) | None => true,
-        };
+        let include_debug = matches!(args.only, Some(SkillFilter::Debug) | None);
         let include_gradle_skill = if args.without_gradle {
             false
         } else {
-            match args.only {
-                Some(SkillFilter::Debug) => false,
-                Some(SkillFilter::Gradle) | None => true,
-            }
+            matches!(args.only, Some(SkillFilter::Gradle) | None)
         };
+        let include_repro = matches!(args.only, Some(SkillFilter::Repro) | None);
+        let include_boundary = matches!(args.only, Some(SkillFilter::Boundary) | None);
         let include_gradle_bundle = args.with_gradle && !args.without_gradle;
         Self {
             include_debug,
             include_gradle_skill,
+            include_repro,
+            include_boundary,
             include_gradle_bundle,
         }
     }
@@ -171,6 +213,104 @@ pub fn resolve_default_gradle_dir(dir_override: Option<&Path>) -> Result<PathBuf
         }
     }
     Ok(resolve_home_dir()?.join(".rewind"))
+}
+
+pub fn resolve_gradle_user_home(override_dir: Option<&Path>) -> Result<PathBuf> {
+    if let Some(p) = override_dir {
+        return Ok(p.to_path_buf());
+    }
+    if let Ok(guh) = env::var("GRADLE_USER_HOME") {
+        let trimmed = guh.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    Ok(resolve_home_dir()?.join(".gradle"))
+}
+
+fn escape_kotlin_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '$' => out.push_str("\\$"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub fn render_always_on_init_script(plugin_dir: &Path, profile_tier: ProfileTier) -> String {
+    let plugin_jar = plugin_dir.join("lib").join("rewind-gradle-plugin.jar");
+    let escaped_jar = escape_kotlin_string(&plugin_jar.to_string_lossy());
+    let plugin_jar_anchor = "        val pluginJarProp = System.getProperty(\"rewind.pluginJar\")";
+    let plugin_jar_fallback = format!(
+        "        if (System.getProperty(\"rewind.pluginJar\").isNullOrBlank() &&\n\
+             \x20           runCatching {{ gradle.startParameter.systemPropertiesArgs[\"rewind.pluginJar\"] }}.getOrNull().isNullOrBlank() &&\n\
+             \x20           runCatching {{ gradle.startParameter.projectProperties[\"rewind.pluginJar\"] }}.getOrNull().isNullOrBlank() &&\n\
+             \x20           System.getenv(\"REWIND_PLUGIN_JAR\").isNullOrBlank()\n\
+             \x20       ) {{\n\
+             \x20           val defaultPluginJar = File(\"{escaped_jar}\")\n\
+             \x20           if (defaultPluginJar.isFile) {{\n\
+             \x20               System.setProperty(\"rewind.pluginJar\", defaultPluginJar.absolutePath)\n\
+             \x20           }}\n\
+             \x20       }}\n\
+             {plugin_jar_anchor}"
+    );
+
+    let mut script = GRADLE_PROFILE_INIT_KTS.replacen(plugin_jar_anchor, &plugin_jar_fallback, 1);
+
+    if profile_tier != ProfileTier::Tier0 {
+        let tier_str = profile_tier.as_str();
+        let apply_anchor =
+            "                    if (!isProfileOffValue(propVal) && !plugins.hasPlugin(profilePluginClass)) {";
+        let tier_fallback = format!(
+            "                    if (System.getProperty(\"rewind.profileTier\").isNullOrBlank() &&\n\
+             \x20                       providers.gradleProperty(\"rewind.profileTier\").orNull.isNullOrBlank() &&\n\
+             \x20                       runCatching {{ gradle.startParameter.projectProperties[\"rewind.profileTier\"] }}.getOrNull().isNullOrBlank() &&\n\
+             \x20                       runCatching {{ gradle.startParameter.systemPropertiesArgs[\"rewind.profileTier\"] }}.getOrNull().isNullOrBlank() &&\n\
+             \x20                       providers.environmentVariable(\"REWIND_PROFILE_TIER\").orNull.isNullOrBlank() &&\n\
+             \x20                       System.getenv(\"REWIND_PROFILE_TIER\").isNullOrBlank()\n\
+             \x20                   ) {{\n\
+             \x20                       System.setProperty(\"rewind.profileTier\", \"{tier_str}\")\n\
+             \x20                   }}\n\
+             {apply_anchor}"
+        );
+        script = script.replacen(apply_anchor, &tier_fallback, 1);
+    }
+
+    script
+}
+
+pub fn install_always_on_gradle_init(
+    plugin_dir: &Path,
+    gradle_user_home: &Path,
+    profile_tier: ProfileTier,
+) -> Result<PathBuf> {
+    let init_d = gradle_user_home.join("init.d");
+    fs::create_dir_all(&init_d)
+        .with_context(|| format!("failed to create {}", init_d.display()))?;
+    let dest = init_d.join("rewind-profile-init.gradle.kts");
+    let rendered = render_always_on_init_script(plugin_dir, profile_tier);
+    fs::write(&dest, rendered)
+        .with_context(|| format!("failed to write {}", dest.display()))?;
+    Ok(dest)
+}
+
+pub fn uninstall_always_on_gradle_init(gradle_user_home: &Path) -> Result<Option<PathBuf>> {
+    let dest = gradle_user_home
+        .join("init.d")
+        .join("rewind-profile-init.gradle.kts");
+    if dest.exists() {
+        fs::remove_file(&dest)
+            .with_context(|| format!("failed to remove {}", dest.display()))?;
+        Ok(Some(dest))
+    } else {
+        Ok(None)
+    }
 }
 
 pub fn target_plugin_roots(target: SkillTarget, home_dir: &Path) -> Vec<(&'static str, PathBuf)> {
@@ -243,6 +383,18 @@ pub fn planned_plugin_files(
             files.push((
                 root.join("skills/rewind-gradle-build/SKILL.md"),
                 SKILL_REWIND_GRADLE_BUILD,
+            ));
+        }
+        if selection.include_repro {
+            files.push((
+                root.join("skills/rewind-repro/SKILL.md"),
+                SKILL_REWIND_REPRO,
+            ));
+        }
+        if selection.include_boundary {
+            files.push((
+                root.join("skills/rewind-boundary/SKILL.md"),
+                SKILL_REWIND_BOUNDARY,
             ));
         }
     }
@@ -352,6 +504,11 @@ pub fn install_gradle_to_dir(target_dir: &Path) -> Result<Vec<PathBuf>> {
     fs::write(&diag_init_path, GRADLE_DIAGNOSE_INIT_KTS)
         .with_context(|| format!("failed to write {}", diag_init_path.display()))?;
     written.push(diag_init_path);
+
+    let profile_init_path = gradle_dir.join("rewind-profile-init.gradle.kts");
+    fs::write(&profile_init_path, GRADLE_PROFILE_INIT_KTS)
+        .with_context(|| format!("failed to write {}", profile_init_path.display()))?;
+    written.push(profile_init_path);
 
     let jar_specs: [(&[u8], &str, &str); 3] = [
         (
@@ -579,12 +736,53 @@ pub fn handle_uninstall_skills(args: &UninstallSkillsArgs) -> Result<i32> {
 }
 
 pub fn handle_install_gradle(args: &InstallGradleArgs) -> Result<i32> {
+    if args.uninstall {
+        let gradle_user_home = resolve_gradle_user_home(args.gradle_user_home.as_deref())?;
+        match uninstall_always_on_gradle_init(&gradle_user_home)? {
+            Some(removed) => {
+                println!(
+                    "Removed always-on Gradle profiler init script: {}",
+                    removed.display()
+                );
+            }
+            None => {
+                println!(
+                    "No always-on Gradle profiler init script found under {}",
+                    gradle_user_home.join("init.d").display()
+                );
+            }
+        }
+        if !args.always_on {
+            return Ok(0);
+        }
+    }
+
     let target_dir = resolve_default_gradle_dir(args.dir.as_deref())?;
     let written = install_gradle_to_dir(&target_dir)?;
 
     println!("Installed Rewind Gradle artifacts to {}:", target_dir.display());
     for p in &written {
         println!("  {}", p.display());
+    }
+
+    if args.always_on {
+        let gradle_user_home = resolve_gradle_user_home(args.gradle_user_home.as_deref())?;
+        let init_dest =
+            install_always_on_gradle_init(&target_dir, &gradle_user_home, args.profile_tier)?;
+        println!();
+        println!(
+            "Installed always-on Gradle profiler (tier={}) to:",
+            args.profile_tier.as_str()
+        );
+        println!("  {}", init_dest.display());
+        println!("Disable for any build with `-Prewind.profile=off` or `REWIND_PROFILE=off`.");
+        println!(
+            "Uninstall cleanly with: rewind install-gradle --uninstall{}",
+            args.gradle_user_home
+                .as_ref()
+                .map(|p| format!(" --gradle-user-home {}", p.display()))
+                .unwrap_or_default()
+        );
     }
 
     let init_kts = target_dir.join("gradle/rewind-init.gradle.kts");
@@ -604,6 +802,7 @@ pub fn handle_install_gradle(args: &InstallGradleArgs) -> Result<i32> {
         diag_kts.display()
     );
     println!("next: rewind diagnose --dir .");
+    println!("next: rewind repro --last");
     Ok(0)
 }
 
@@ -658,6 +857,8 @@ mod tests {
         let sel = SkillSelection {
             include_debug: true,
             include_gradle_skill: true,
+            include_repro: true,
+            include_boundary: true,
             include_gradle_bundle: false,
         };
         install_plugins_to_home(SkillTarget::All, home, sel).unwrap();
@@ -692,6 +893,20 @@ mod tests {
             .unwrap(),
             SKILL_REWIND_GRADLE_BUILD
         );
+        assert_eq!(
+            fs::read_to_string(
+                home.join(".gemini/config/plugins/rewind/skills/rewind-repro/SKILL.md")
+            )
+            .unwrap(),
+            SKILL_REWIND_REPRO
+        );
+        assert_eq!(
+            fs::read_to_string(
+                home.join(".gemini/config/plugins/rewind/skills/rewind-boundary/SKILL.md")
+            )
+            .unwrap(),
+            SKILL_REWIND_BOUNDARY
+        );
 
         // Copilot bundle
         assert_eq!(
@@ -723,6 +938,20 @@ mod tests {
             .unwrap(),
             SKILL_REWIND_GRADLE_BUILD
         );
+        assert_eq!(
+            fs::read_to_string(
+                home.join(".copilot/installed-plugins/rewind/skills/rewind-repro/SKILL.md")
+            )
+            .unwrap(),
+            SKILL_REWIND_REPRO
+        );
+        assert_eq!(
+            fs::read_to_string(
+                home.join(".copilot/installed-plugins/rewind/skills/rewind-boundary/SKILL.md")
+            )
+            .unwrap(),
+            SKILL_REWIND_BOUNDARY
+        );
 
         // Claude bundle
         assert_eq!(
@@ -750,8 +979,20 @@ mod tests {
             .unwrap(),
             SKILL_REWIND_GRADLE_BUILD
         );
+        assert_eq!(
+            fs::read_to_string(home.join(".claude/plugins/rewind/skills/rewind-repro/SKILL.md"))
+                .unwrap(),
+            SKILL_REWIND_REPRO
+        );
+        assert_eq!(
+            fs::read_to_string(
+                home.join(".claude/plugins/rewind/skills/rewind-boundary/SKILL.md")
+            )
+            .unwrap(),
+            SKILL_REWIND_BOUNDARY
+        );
 
-        // Test --without-gradle selection removes rewind-gradle-build
+        // Test --without-gradle selection removes rewind-gradle-build while retaining other skills
         let no_gradle = SkillSelection::from_args(&InstallSkillsArgs {
             target: SkillTarget::Claude,
             without_gradle: true,
@@ -762,8 +1003,51 @@ mod tests {
         assert!(home
             .join(".claude/plugins/rewind/skills/rewind-debug/SKILL.md")
             .is_file());
+        assert!(home
+            .join(".claude/plugins/rewind/skills/rewind-repro/SKILL.md")
+            .is_file());
+        assert!(home
+            .join(".claude/plugins/rewind/skills/rewind-boundary/SKILL.md")
+            .is_file());
         assert!(!home
             .join(".claude/plugins/rewind/skills/rewind-gradle-build/SKILL.md")
+            .exists());
+
+        // Test --only repro and --only boundary
+        let only_repro = SkillSelection::from_args(&InstallSkillsArgs {
+            target: SkillTarget::Claude,
+            without_gradle: false,
+            with_gradle: false,
+            only: Some(SkillFilter::Repro),
+        });
+        assert!(!only_repro.include_debug);
+        assert!(!only_repro.include_gradle_skill);
+        assert!(only_repro.include_repro);
+        assert!(!only_repro.include_boundary);
+        install_plugins_to_home(SkillTarget::Claude, home, only_repro).unwrap();
+        assert!(home
+            .join(".claude/plugins/rewind/skills/rewind-repro/SKILL.md")
+            .is_file());
+        assert!(!home
+            .join(".claude/plugins/rewind/skills/rewind-debug/SKILL.md")
+            .exists());
+
+        let only_boundary = SkillSelection::from_args(&InstallSkillsArgs {
+            target: SkillTarget::Claude,
+            without_gradle: false,
+            with_gradle: false,
+            only: Some(SkillFilter::Boundary),
+        });
+        assert!(!only_boundary.include_debug);
+        assert!(!only_boundary.include_gradle_skill);
+        assert!(!only_boundary.include_repro);
+        assert!(only_boundary.include_boundary);
+        install_plugins_to_home(SkillTarget::Claude, home, only_boundary).unwrap();
+        assert!(home
+            .join(".claude/plugins/rewind/skills/rewind-boundary/SKILL.md")
+            .is_file());
+        assert!(!home
+            .join(".claude/plugins/rewind/skills/rewind-repro/SKILL.md")
             .exists());
 
         // Uninstall removes ONLY rewind plugin directories and leaves sibling plugins intact.
@@ -797,9 +1081,69 @@ mod tests {
                     .unwrap(),
                 GRADLE_DIAGNOSE_INIT_KTS
             );
+            assert_eq!(
+                fs::read_to_string(target.join("gradle/rewind-profile-init.gradle.kts"))
+                    .unwrap(),
+                GRADLE_PROFILE_INIT_KTS
+            );
             assert!(target.join("lib/rewind-agent-all.jar").is_file());
             assert!(target.join("lib/rewind-gradle-plugin.jar").is_file());
             assert!(target.join("lib/rewind-diagnose-plugin.jar").is_file());
         }
+    }
+
+    #[test]
+    fn install_gradle_always_on_installs_and_uninstalls_cleanly() {
+        let dir = tempdir().unwrap();
+        let custom_plugin_dir = dir.path().join("custom-rewind");
+        let gradle_user_home = dir.path().join("gradle-home");
+        let init_d = gradle_user_home.join("init.d");
+        fs::create_dir_all(&init_d).unwrap();
+
+        // Sibling init.d script MUST remain untouched across install & uninstall.
+        let sibling_script = init_d.join("custom.gradle.kts");
+        fs::write(&sibling_script, "// user custom init\n").unwrap();
+
+        // Tier 0 with custom --dir embeds rewind.pluginJar fallback without profileTier override.
+        let tier0_dest =
+            install_always_on_gradle_init(&custom_plugin_dir, &gradle_user_home, ProfileTier::Tier0)
+                .unwrap();
+        assert_eq!(tier0_dest, init_d.join("rewind-profile-init.gradle.kts"));
+        let tier0_script = fs::read_to_string(&tier0_dest).unwrap();
+        assert!(tier0_script.contains("RewindProfilePlugin"));
+        assert!(tier0_script.contains("rewind-gradle-plugin.jar"));
+        assert!(tier0_script.contains("System.setProperty(\"rewind.pluginJar\""));
+        assert!(!tier0_script.contains("System.setProperty(\"rewind.profileTier\""));
+
+        // Tier 1 injects default rewind.profileTier = "tier1" fallback inside runCatching.
+        let tier1_dest =
+            install_always_on_gradle_init(&custom_plugin_dir, &gradle_user_home, ProfileTier::Tier1)
+                .unwrap();
+        let tier1_script = fs::read_to_string(&tier1_dest).unwrap();
+        assert!(tier1_script.contains("System.setProperty(\"rewind.profileTier\", \"tier1\")"));
+        assert!(tier1_script.contains("System.setProperty(\"rewind.pluginJar\""));
+
+        // Uninstall removes only rewind-profile-init.gradle.kts and leaves sibling intact.
+        let removed = uninstall_always_on_gradle_init(&gradle_user_home).unwrap();
+        assert_eq!(removed, Some(tier1_dest.clone()));
+        assert!(!tier1_dest.exists());
+        assert_eq!(fs::read_to_string(&sibling_script).unwrap(), "// user custom init\n");
+
+        // Second uninstall is a clean no-op returning Ok(None).
+        assert_eq!(uninstall_always_on_gradle_init(&gradle_user_home).unwrap(), None);
+
+        // Handler with --uninstall alone returns 0 without reinstalling plugin dir.
+        let non_reinstalled_dir = dir.path().join("should-not-exist");
+        let code = handle_install_gradle(&InstallGradleArgs {
+            dir: Some(non_reinstalled_dir.clone()),
+            always_on: false,
+            profile_tier: ProfileTier::Tier0,
+            uninstall: true,
+            gradle_user_home: Some(gradle_user_home.clone()),
+        })
+        .unwrap();
+        assert_eq!(code, 0);
+        assert!(!non_reinstalled_dir.exists());
+        assert_eq!(fs::read_to_string(&sibling_script).unwrap(), "// user custom init\n");
     }
 }

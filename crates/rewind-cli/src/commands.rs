@@ -2,7 +2,7 @@ use crate::pointers::{attach_next_json, print_next_pointers, shell_quote_arg, st
 use anyhow::{bail, Result};
 use clap::{Args, Subcommand, ValueEnum};
 use rewind_cli_common::cli::{
-    CheckArgs, EventsArgs, ForkArgs, ForkSweepArgs, LsArgs, ReplayArgs,
+    CheckArgs, EventsArgs, ForkArgs, ForkSweepArgs, LsArgs, ReplayArgs, SnapshotCliArgs,
 };
 use rewind_cli_common::commands::{
     execute_check_with_backend, execute_fork_sweep_with_backend, execute_fork_with_backend,
@@ -15,10 +15,14 @@ use rewind_core::gradle::{
     GradleDiagnoseParams,
 };
 use rewind_core::log_signatures::SignatureCategory;
-use rewind_core::schema::{CanonicalEvent, EventKind, RunRecord, RunStatus, RuntimeKind};
+use rewind_core::schema::{
+    classify_outcome, CanonicalEvent, EventKind, OutcomeBreakdown, OutcomeClass, RunRecord,
+    RunStatus, RuntimeKind,
+};
 use rewind_core::store::{list_runs_across_stores, resolve_store_for_run};
-use rewind_core::where_state::reconstruct_where_from_store;
-use rewindjvm_cli::{JvmBackend, JvmCliExtra};
+use rewind_core::where_state::{reconstruct_where_from_store, WhereSnapshot};
+use rewind_core::why_no_repro::inspect_why_no_repro;
+use rewindjvm_cli::{CliJdkVendor, JvmBackend, JvmCliExtra};
 use rewindpy_cli::{PythonBackend, PythonCliExtra};
 use serde_json::{json, Value};
 use std::io::Write;
@@ -89,6 +93,28 @@ pub struct WhereArgs {
     pub context_window: u64,
 
     /// Emit machine-readable JSON including `"next"` pointers.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct WhyNoReproArgs {
+    /// Optional run ID or unique prefix (>= 4 chars) to inspect.
+    pub run_id: Option<String>,
+
+    /// Optional capsule JSON file from an original failing or CI environment to compare against.
+    #[arg(long, value_name = "PATH")]
+    pub capsule: Option<PathBuf>,
+
+    /// Override run store directory.
+    #[arg(long, value_name = "PATH")]
+    pub store: Option<PathBuf>,
+
+    /// Filter recorded batch runs by target name when no `run_id` is supplied.
+    #[arg(long, value_name = "TARGET")]
+    pub target: Option<String>,
+
+    /// Emit machine-readable JSON (`WhyNoReproReport`) including `"next"` pointers.
     #[arg(long)]
     pub json: bool,
 }
@@ -178,6 +204,22 @@ pub struct CheckBuildArgs {
     /// Parallel worker job count when `--parallel-clones` is enabled.
     #[arg(long, value_name = "N")]
     pub jobs: Option<usize>,
+
+    /// Keypoint snapshot acceleration options.
+    #[command(flatten)]
+    pub snapshot: SnapshotCliArgs,
+
+    /// Drop non-loopback network in VM/netns after dependency warmup.
+    #[arg(long)]
+    pub vm_offline: bool,
+
+    /// Hermetic GPLv2+CE JDK vendor cached via `rewind jdk-fetch`.
+    #[arg(long, value_enum, value_name = "VENDOR")]
+    pub jdk_vendor: Option<CliJdkVendor>,
+
+    /// Hermetic JDK major version (`8`, `11`, `17`, `19`, `21`, `25`) cached via `rewind jdk-fetch`.
+    #[arg(long, value_name = "VER")]
+    pub jdk_version: Option<u16>,
 
     /// Emit machine-readable JSON including `"next"` pointers.
     #[arg(long)]
@@ -456,18 +498,79 @@ pub fn run_check_and_print(
     runtime: RuntimeKind,
 ) -> Result<i32> {
     let outcome = execute_check_with_backend(args, backend)?;
-    let failed_count = outcome.batch.failed_runs.len();
     let next = build_check_next_pointers(&outcome, args.store.as_deref());
 
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     write_unified_check_output(&outcome, runtime, &next, args.json, &mut out)?;
-    Ok(if failed_count == 0 { 0 } else { 1 })
+    Ok(if outcome.outcome_breakdown.target_failure == 0
+        && outcome.outcome_breakdown.invalid_runs() == 0
+    {
+        0
+    } else {
+        1
+    })
+}
+
+fn has_order_or_state_leak_signal(rec: &RunRecord) -> bool {
+    if rec.perturbations.check_state_leak
+        || rec.perturbations.check_static_mutation
+        || rec.perturbations.test_order_seed.is_some()
+    {
+        return true;
+    }
+    let Some(f) = &rec.failure else {
+        return false;
+    };
+    let kind_lc = f.kind.to_ascii_lowercase();
+    if matches!(
+        kind_lc.as_str(),
+        "state_leak" | "static_mutation" | "order_dependency"
+    ) {
+        return true;
+    }
+    let msg_lc = f.message.to_ascii_lowercase();
+    [
+        "state leak",
+        "state_leak",
+        "static mutation",
+        "static_mutation",
+        "order-dependent",
+        "order dependent",
+        "test-order",
+        "polluter",
+    ]
+    .iter()
+    .any(|pat| msg_lc.contains(pat))
+}
+
+fn resolve_outcome_target(outcome: &CheckOutcome) -> &str {
+    if !outcome.target.trim().is_empty() {
+        outcome.target.as_str()
+    } else if let Some(rec) = outcome
+        .batch
+        .failed_runs
+        .first()
+        .or_else(|| outcome.harness_error_runs.first())
+        .or_else(|| outcome.batch.records.first())
+    {
+        rec.target.as_str()
+    } else {
+        ""
+    }
 }
 
 fn build_check_next_pointers(outcome: &CheckOutcome, store: Option<&Path>) -> Vec<String> {
     let sflag = store_flag(store);
-    if let Some(fail_rec) = outcome.batch.failed_runs.first() {
+    let target_str = resolve_outcome_target(outcome);
+    let quoted_target = shell_quote_arg(target_str);
+
+    if let Some(fail_rec) = outcome
+        .batch
+        .failed_runs
+        .iter()
+        .find(|r| classify_outcome(r) == OutcomeClass::TargetFailure)
+    {
         let step = outcome
             .analysis
             .as_ref()
@@ -476,7 +579,7 @@ fn build_check_next_pointers(outcome: &CheckOutcome, store: Option<&Path>) -> Ve
             .unwrap_or(fail_rec.steps);
         let from = step.saturating_sub(10);
         let to = step.saturating_add(10);
-        vec![
+        let mut next = vec![
             format!("rewind where {} --step {step}{sflag}", fail_rec.run_id),
             format!(
                 "rewind events {} --from {from} --to {to}{sflag}",
@@ -486,7 +589,74 @@ fn build_check_next_pointers(outcome: &CheckOutcome, store: Option<&Path>) -> Ve
             format!("rewind fork {} {step}{sflag}", fail_rec.run_id),
             format!("rewind confirm {}{sflag}", fail_rec.run_id),
             format!("rewind cluster{sflag}"),
+        ];
+        if outcome
+            .batch
+            .failed_runs
+            .iter()
+            .any(has_order_or_state_leak_signal)
+            && !target_str.is_empty()
+        {
+            let mut extra = String::new();
+            if let Some(tos) = outcome
+                .batch
+                .failed_runs
+                .iter()
+                .find_map(|r| r.perturbations.test_order_seed)
+            {
+                extra.push_str(&format!(" --test-order-seed {tos}"));
+            }
+            if outcome
+                .batch
+                .failed_runs
+                .iter()
+                .any(|r| r.perturbations.check_state_leak)
+            {
+                extra.push_str(" --check-state-leak");
+            }
+            if outcome
+                .batch
+                .failed_runs
+                .iter()
+                .any(|r| r.perturbations.check_static_mutation)
+            {
+                extra.push_str(" --check-static-mutation");
+            }
+            next.push(format!("rewind bisect-order{extra}{sflag} -- {quoted_target}"));
+        }
+        next
+    } else if !outcome.harness_error_runs.is_empty() {
+        let triage_cmd = if target_str.is_empty() {
+            "rewind triage".to_string()
+        } else {
+            format!("rewind triage -- {quoted_target}")
+        };
+        vec![
+            format!("rewind ls --status harness_error{sflag}"),
+            triage_cmd,
         ]
+    } else if outcome.outcome_breakdown.target_not_reached > 0
+        || outcome.outcome_breakdown.environment_failure > 0
+        || outcome.outcome_breakdown.instrumentation_abort > 0
+    {
+        let triage_cmd = if target_str.is_empty() {
+            "rewind triage".to_string()
+        } else {
+            format!("rewind triage -- {quoted_target}")
+        };
+        let why_cmd = if target_str.is_empty() {
+            format!("rewind why-no-repro{sflag}")
+        } else {
+            format!("rewind why-no-repro --target {quoted_target}{sflag}")
+        };
+        vec![why_cmd, triage_cmd, format!("rewind ls{sflag}")]
+    } else if outcome.distinct_schedules == 0 && outcome.zero_step_runs > 0 {
+        let triage_cmd = if target_str.is_empty() {
+            "rewind triage".to_string()
+        } else {
+            format!("rewind triage -- {quoted_target}")
+        };
+        vec![triage_cmd, format!("rewind ls{sflag}")]
     } else {
         vec![format!("rewind ls{sflag}")]
     }
@@ -552,6 +722,88 @@ fn write_check_strategy_and_cluster_summaries(
     Ok(keep)
 }
 
+fn collect_unmanaged_thread_names(outcome: &CheckOutcome) -> Vec<String> {
+    let mut names = outcome.unmanaged_thread_names.clone();
+    for rec in outcome
+        .batch
+        .records
+        .iter()
+        .chain(outcome.harness_error_runs.iter())
+    {
+        if let Some(rec_names) = &rec.unmanaged_thread_names {
+            for name in rec_names {
+                if !name.is_empty() && !names.contains(name) {
+                    names.push(name.clone());
+                }
+            }
+        }
+    }
+    names
+}
+
+fn write_unmanaged_threads_warning(
+    outcome: &CheckOutcome,
+    out: &mut impl Write,
+) -> Result<bool> {
+    if outcome.unmanaged_threads_observed == 0 {
+        return Ok(true);
+    }
+    let names = collect_unmanaged_thread_names(outcome);
+    if names.is_empty() {
+        write_line_ignoring_broken_pipe(
+            out,
+            format_args!(
+                "warning: unmanaged threads observed outside scheduler boundary (count={})",
+                outcome.unmanaged_threads_observed
+            ),
+        )
+    } else {
+        write_line_ignoring_broken_pipe(
+            out,
+            format_args!(
+                "warning: unmanaged threads observed outside scheduler boundary (count={}, threads=[{}])",
+                outcome.unmanaged_threads_observed,
+                names.join(", ")
+            ),
+        )
+    }
+}
+
+fn write_outcome_breakdown_diagnostics(
+    breakdown: &OutcomeBreakdown,
+    out: &mut impl Write,
+) -> Result<bool> {
+    let mut keep = true;
+    if keep && breakdown.instrumentation_abort > 0 {
+        keep = write_line_ignoring_broken_pipe(
+            out,
+            format_args!(
+                "{} instrumentation aborts (worker instrumentation aborted; excluded from validRuns)",
+                breakdown.instrumentation_abort
+            ),
+        )?;
+    }
+    if keep && breakdown.environment_failure > 0 {
+        keep = write_line_ignoring_broken_pipe(
+            out,
+            format_args!(
+                "{} environment failures (infra/port/timeout collision; excluded from validRuns)",
+                breakdown.environment_failure
+            ),
+        )?;
+    }
+    if keep && breakdown.target_not_reached > 0 {
+        keep = write_line_ignoring_broken_pipe(
+            out,
+            format_args!(
+                "{} target-not-reached runs (target test never executed; excluded from validRuns)",
+                breakdown.target_not_reached
+            ),
+        )?;
+    }
+    Ok(keep)
+}
+
 fn write_unified_check_output(
     outcome: &CheckOutcome,
     runtime: RuntimeKind,
@@ -561,11 +813,19 @@ fn write_unified_check_output(
 ) -> Result<()> {
     let total = outcome.batch.records.len();
     let distinct = outcome.distinct_schedules;
-    let failed_count = outcome.batch.failed_runs.len();
-    let passed_count = total - failed_count;
-    let first_failure = outcome.batch.failed_runs.first();
+    let breakdown = outcome.outcome_breakdown;
+    let failed_count = breakdown.target_failure;
+    let harness_error_count = breakdown.harness_error;
+    let passed_count = breakdown.target_pass;
+    let valid_runs = breakdown.valid_runs();
+    let first_failure = outcome
+        .batch
+        .failed_runs
+        .iter()
+        .find(|r| classify_outcome(r) == OutcomeClass::TargetFailure);
     let has_non_replayable = outcome.batch.failed_runs.iter().any(|r| !r.is_replayable())
-        || outcome.batch.records.iter().any(|r| !r.is_replayable());
+        || outcome.batch.records.iter().any(|r| !r.is_replayable())
+        || outcome.harness_error_runs.iter().any(|r| !r.is_replayable());
     let non_replayable_note = if has_non_replayable {
         " (non-replayable: unmanaged block)"
     } else {
@@ -573,12 +833,16 @@ fn write_unified_check_output(
     };
 
     if json_mode {
-        let val = json!({
+        let mut val = json!({
             "runtime": runtime.to_string(),
             "totalSchedules": total,
             "distinctSchedules": distinct,
+            "zeroStepRuns": outcome.zero_step_runs,
+            "validRuns": valid_runs,
             "passed": passed_count,
             "failed": failed_count,
+            "harnessErrors": harness_error_count,
+            "outcomeBreakdown": &breakdown,
             "firstFailure": first_failure,
             "analysis": outcome.analysis.as_ref(),
             "exhaustive": outcome.exhaustive.as_ref(),
@@ -588,122 +852,517 @@ fn write_unified_check_output(
             "failedRuns": &outcome.batch.failed_runs,
             "next": next,
         });
+        if let Some(obj) = val.as_object_mut() {
+            if breakdown.target_failure == 0 {
+                if let Some(why) = &outcome.why_no_repro {
+                    obj.insert("whyNoRepro".to_string(), serde_json::to_value(why)?);
+                }
+            }
+            if !outcome.harness_error_runs.is_empty() {
+                obj.insert(
+                    "harnessErrorRuns".to_string(),
+                    serde_json::to_value(&outcome.harness_error_runs)?,
+                );
+            }
+            if let Some(bound) = outcome.confidence_bound_95 {
+                obj.insert("confidenceBound95".to_string(), json!(bound));
+            }
+            if let Some(rec_seeds) = outcome.recommended_verify_seeds {
+                obj.insert("recommendedVerifySeeds".to_string(), json!(rec_seeds));
+            }
+            if outcome.replayed_prior_failures > 0 {
+                obj.insert(
+                    "replayedPriorFailures".to_string(),
+                    json!(outcome.replayed_prior_failures),
+                );
+            }
+            if outcome.unmanaged_threads_observed > 0 {
+                obj.insert(
+                    "unmanagedThreadsObserved".to_string(),
+                    json!(outcome.unmanaged_threads_observed),
+                );
+            }
+        }
         write_line_ignoring_broken_pipe(
             out,
             format_args!("{}", serde_json::to_string_pretty(&val)?),
         )?;
-    } else if let Some(fail_rec) = first_failure {
-        let mut keep = write_line_ignoring_broken_pipe(
-            out,
-            format_args!(
-                "{total} schedules ({distinct} distinct, {runtime}): {passed_count} passed, {failed_count} failed (first failure: seed {}, run {}){non_replayable_note}",
-                fail_rec.seed, fail_rec.run_id
-            ),
-        )?;
-        if keep {
-            if let Some(failure) = &fail_rec.failure {
+    } else {
+        let mut keep = true;
+        if outcome.replayed_prior_failures > 0 {
+            let prior_seeds: Vec<String> = if !outcome.replayed_prior_seeds.is_empty() {
+                outcome
+                    .replayed_prior_seeds
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            } else {
+                outcome
+                    .batch
+                    .records
+                    .iter()
+                    .take(outcome.replayed_prior_failures)
+                    .map(|r| r.seed.to_string())
+                    .collect()
+            };
+            keep = write_line_ignoring_broken_pipe(
+                out,
+                format_args!(
+                    "replayed {} previously failing (seed, strategy) pair(s) first (seeds: {})",
+                    outcome.replayed_prior_failures,
+                    prior_seeds.join(", ")
+                ),
+            )?;
+        }
+
+        if let Some(fail_rec) = first_failure {
+            if keep {
+                let harness_note = if harness_error_count > 0 {
+                    format!(", {harness_error_count} harness errors")
+                } else {
+                    String::new()
+                };
                 keep = write_line_ignoring_broken_pipe(
                     out,
-                    format_args!("failure [{}]: {}", failure.kind, failure.message),
+                    format_args!(
+                        "{total} schedules ({distinct} distinct, {runtime}): {passed_count} passed, {failed_count} failed{harness_note} (first failure: seed {}, run {}){non_replayable_note}",
+                        fail_rec.seed, fail_rec.run_id
+                    ),
                 )?;
-                if keep {
-                    if let Some(dl) = &failure.deadlock {
-                        let chain: Vec<String> = dl
-                            .cycle
-                            .iter()
-                            .map(|e| {
-                                format!(
-                                    "{} (holds [{}], waits_for {})",
-                                    e.thread,
-                                    e.holds.join(","),
-                                    e.waits_for
-                                )
-                            })
-                            .collect();
-                        keep = write_line_ignoring_broken_pipe(
-                            out,
-                            format_args!("deadlock cycle: {}", chain.join(" -> ")),
-                        )?;
+            }
+            if keep {
+                if let Some(failure) = &fail_rec.failure {
+                    keep = write_line_ignoring_broken_pipe(
+                        out,
+                        format_args!("failure [{}]: {}", failure.kind, failure.message),
+                    )?;
+                    if keep {
+                        if let Some(dl) = &failure.deadlock {
+                            let chain: Vec<String> = dl
+                                .cycle
+                                .iter()
+                                .map(|e| {
+                                    format!(
+                                        "{} (holds [{}], waits_for {})",
+                                        e.thread,
+                                        e.holds.join(","),
+                                        e.waits_for
+                                    )
+                                })
+                                .collect();
+                            keep = write_line_ignoring_broken_pipe(
+                                out,
+                                format_args!("deadlock cycle: {}", chain.join(" -> ")),
+                            )?;
+                        }
                     }
                 }
             }
-        }
-        if keep {
-            if let Some(an) = &outcome.analysis {
-                if let Some(ds) = an.deciding_step {
-                    if let Some(ev) = &an.deciding_event {
-                        let loc = if ev.loc.is_empty() { "<unknown>" } else { &ev.loc };
-                        let detail = if ev.detail.is_empty() {
-                            String::new()
+            if keep {
+                if let Some(an) = &outcome.analysis {
+                    if let Some(ds) = an.deciding_step {
+                        if let Some(ev) = &an.deciding_event {
+                            let loc = if ev.loc.is_empty() { "<unknown>" } else { &ev.loc };
+                            let detail = if ev.detail.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" {}", ev.detail)
+                            };
+                            keep = write_line_ignoring_broken_pipe(
+                                out,
+                                format_args!(
+                                    "step {} decides it: {} at {} {}{}",
+                                    ds, ev.tid, loc, ev.op, detail
+                                ),
+                            )?;
                         } else {
-                            format!(" {}", ev.detail)
-                        };
+                            keep = write_line_ignoring_broken_pipe(
+                                out,
+                                format_args!("step {ds} decides it"),
+                            )?;
+                        }
+                    } else if let Some((lo, hi)) = an.deciding_range {
+                        keep = write_line_ignoring_broken_pipe(
+                            out,
+                            format_args!("steps {lo}..={hi} decide it"),
+                        )?;
+                    }
+                    if keep {
+                        if let Some(div) = &an.first_divergence {
+                            keep = write_line_ignoring_broken_pipe(
+                                out,
+                                format_args!(
+                                    "first divergence from passing run {} at step {}: expected [{}], actual [{}]",
+                                    div.passing_run_id, div.step, div.expected, div.actual
+                                ),
+                            )?;
+                        }
+                    }
+                    if keep {
+                        if let (Some(pid), Some(pstep)) =
+                            (&an.passing_fork_run_id, an.passing_fork_step)
+                        {
+                            keep = write_line_ignoring_broken_pipe(
+                                out,
+                                format_args!(
+                                    "passing fork at step {pstep}: run {pid} (rewind fork {} {pstep})",
+                                    fail_rec.run_id
+                                ),
+                            )?;
+                        }
+                    }
+                    if keep {
+                        if let Some(w) = &an.confidence_warning {
+                            keep = write_line_ignoring_broken_pipe(
+                                out,
+                                format_args!("warning: {w}"),
+                            )?;
+                        }
+                    }
+                }
+            }
+            if keep {
+                if let Some(n) = outcome.recommended_verify_seeds {
+                    keep = write_line_ignoring_broken_pipe(
+                        out,
+                        format_args!("recommended verify seeds (95% CI): {n}"),
+                    )?;
+                }
+            }
+        } else if harness_error_count > 0 {
+            if keep {
+                keep = write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!(
+                        "{total} schedules ({distinct} distinct, {runtime}): {passed_count} passed, 0 failed, {harness_error_count} harness errors (agent/worker failed before test ran; not a test bug)"
+                    ),
+                )?;
+            }
+            if keep {
+                if let Some(first_he) = outcome.harness_error_runs.first() {
+                    if let Some(failure) = &first_he.failure {
                         keep = write_line_ignoring_broken_pipe(
                             out,
                             format_args!(
-                                "step {} decides it: {} at {} {}{}",
-                                ds, ev.tid, loc, ev.op, detail
+                                "harness error [{}] (run {}): {}",
+                                failure.kind, first_he.run_id, failure.message
                             ),
                         )?;
                     } else {
                         keep = write_line_ignoring_broken_pipe(
                             out,
-                            format_args!("step {ds} decides it"),
-                        )?;
-                    }
-                } else if let Some((lo, hi)) = an.deciding_range {
-                    keep = write_line_ignoring_broken_pipe(
-                        out,
-                        format_args!("steps {lo}..={hi} decide it"),
-                    )?;
-                }
-                if keep {
-                    if let Some(div) = &an.first_divergence {
-                        keep = write_line_ignoring_broken_pipe(
-                            out,
                             format_args!(
-                                "first divergence from passing run {} at step {}: expected [{}], actual [{}]",
-                                div.passing_run_id, div.step, div.expected, div.actual
-                            ),
-                        )?;
-                    }
-                }
-                if keep {
-                    if let (Some(pid), Some(pstep)) =
-                        (&an.passing_fork_run_id, an.passing_fork_step)
-                    {
-                        keep = write_line_ignoring_broken_pipe(
-                            out,
-                            format_args!(
-                                "passing fork at step {pstep}: run {pid} (rewind fork {} {pstep})",
-                                fail_rec.run_id
+                                "harness error (run {}): status={} exit_code={}",
+                                first_he.run_id, first_he.status, first_he.exit_code
                             ),
                         )?;
                     }
                 }
             }
+        } else if distinct == 0 && outcome.zero_step_runs > 0 {
+            if keep {
+                keep = write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!(
+                        "{total} schedules (0 distinct, {runtime}): {passed_count} passed, 0 failed{non_replayable_note}"
+                    ),
+                )?;
+            }
+            if keep {
+                keep = write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!(
+                        "0 distinct schedules explored (0 scheduling steps recorded — threads may have run outside the managed boundary)"
+                    ),
+                )?;
+            }
+        } else {
+            let ci_note = if distinct > 0 {
+                if let Some(bound) = outcome.confidence_bound_95 {
+                    format!(" (95% CI: failure rate < {:.1}%)", bound * 100.0)
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            if keep {
+                keep = write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!(
+                        "{total} schedules ({distinct} distinct, {runtime}): {passed_count} passed, 0 failed{ci_note}{non_replayable_note}"
+                    ),
+                )?;
+            }
+        }
+
+        if keep {
+            keep = write_outcome_breakdown_diagnostics(&breakdown, out)?;
+        }
+        if keep {
+            keep = write_unmanaged_threads_warning(outcome, out)?;
         }
         if keep {
             keep = write_check_strategy_and_cluster_summaries(outcome, out)?;
         }
-        if keep {
-            print_next_pointers(out, next)?;
-        }
-    } else {
-        let mut keep = write_line_ignoring_broken_pipe(
-            out,
-            format_args!(
-                "{total} schedules ({distinct} distinct, {runtime}): {passed_count} passed, 0 failed{non_replayable_note}"
-            ),
-        )?;
-        if keep {
-            keep = write_check_strategy_and_cluster_summaries(outcome, out)?;
+        if keep && breakdown.target_failure == 0 {
+            if let Some(why) = &outcome.why_no_repro {
+                for line in why.render_control_footer() {
+                    if !write_line_ignoring_broken_pipe(out, format_args!("{line}"))? {
+                        keep = false;
+                        break;
+                    }
+                }
+            }
         }
         if keep {
             print_next_pointers(out, next)?;
         }
     }
 
+    flush_ignoring_broken_pipe(out)
+}
+
+/// Inspect recorded runs across 7 control-plane diagnostics explaining why a bug did not reproduce.
+pub fn handle_why_no_repro(args: &WhyNoReproArgs) -> Result<i32> {
+    let report = inspect_why_no_repro(
+        args.store.as_deref(),
+        None,
+        args.run_id.as_deref(),
+        args.target.as_deref(),
+        args.capsule.as_deref(),
+    )?;
+
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    if args.json {
+        let next = report.next_commands.clone();
+        let val = attach_next_json(serde_json::to_value(&report)?, next);
+        write_line_ignoring_broken_pipe(
+            &mut out,
+            format_args!("{}", serde_json::to_string_pretty(&val)?),
+        )?;
+    } else {
+        for line in report.render_human_lines() {
+            if !write_line_ignoring_broken_pipe(&mut out, format_args!("{line}"))? {
+                flush_ignoring_broken_pipe(&mut out)?;
+                return Ok(0);
+            }
+        }
+        print_next_pointers(&mut out, &report.next_commands)?;
+    }
+    flush_ignoring_broken_pipe(&mut out)?;
+    Ok(0)
+}
+
+fn format_async_stage(
+    loc: Option<&str>,
+    thread: Option<&str>,
+    step: Option<u64>,
+    end_step: Option<u64>,
+) -> String {
+    if loc.is_none() && thread.is_none() && step.is_none() && end_step.is_none() {
+        return "<none>".to_string();
+    }
+    let loc_s = loc.filter(|s| !s.is_empty()).unwrap_or("<unknown>");
+    let thread_s = thread.filter(|s| !s.is_empty()).unwrap_or("<unknown>");
+    let step_s = match (step, end_step) {
+        (Some(s), Some(e)) => format!("{s}..{e}"),
+        (Some(s), None) => format!("{s}"),
+        (None, Some(e)) => format!("..{e}"),
+        (None, None) => "<unknown>".to_string(),
+    };
+    format!("loc={loc_s} thread={thread_s} step={step_s}")
+}
+
+fn emit_where_output(
+    snap: &WhereSnapshot,
+    store_dir: &Path,
+    next: &[String],
+    json_mode: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    if json_mode {
+        let mut val = serde_json::to_value(snap)?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "storeDir".to_string(),
+                Value::String(store_dir.to_string_lossy().into_owned()),
+            );
+        }
+        let val = attach_next_json(val, next.to_vec());
+        write_line_ignoring_broken_pipe(
+            out,
+            format_args!("{}", serde_json::to_string_pretty(&val)?),
+        )?;
+        return flush_ignoring_broken_pipe(out);
+    }
+
+    write_line_ignoring_broken_pipe(
+        out,
+        format_args!(
+            "run {} ({}) status={} step={}/{} t={}ns active={}",
+            snap.run_id,
+            snap.target,
+            snap.run_status,
+            snap.step,
+            snap.max_step,
+            snap.virtual_time_ns,
+            snap.active_thread.as_deref().unwrap_or("<none>")
+        ),
+    )?;
+    if let Some(ev) = &snap.event_at_step {
+        write_line_ignoring_broken_pipe(
+            out,
+            format_args!("at step {}: {}", ev.step, format_event_summary(ev)),
+        )?;
+    }
+    if !snap.threads.is_empty() {
+        write_line_ignoring_broken_pipe(out, format_args!("threads ({}):", snap.threads.len()))?;
+        for (tid, st) in &snap.threads {
+            let held = if st.held_resources.is_empty() {
+                String::new()
+            } else {
+                format!(" holds=[{}]", st.held_resources.join(","))
+            };
+            let waiting = match &st.waiting_on {
+                Some(w) => format!(" waiting_on={w}"),
+                None => String::new(),
+            };
+            let loc = if st.last_loc.is_empty() {
+                "<unknown>"
+            } else {
+                &st.last_loc
+            };
+            write_line_ignoring_broken_pipe(
+                out,
+                format_args!(
+                    "  {tid}: {:?}{}{}, op={} loc={loc}",
+                    st.state, held, waiting, st.last_op
+                ),
+            )?;
+        }
+    }
+    if !snap.connections.is_empty() {
+        write_line_ignoring_broken_pipe(
+            out,
+            format_args!("connections ({}):", snap.connections.len()),
+        )?;
+        for (conn_id, c) in &snap.connections {
+            let state = if c.state.is_empty() {
+                "<unknown>"
+            } else {
+                &c.state
+            };
+            let origin = if c.reused {
+                format!("reused ({}x)", c.reuse_count)
+            } else {
+                "new".to_string()
+            };
+            let authority = if c.authority.is_empty() {
+                "<unknown>"
+            } else {
+                &c.authority
+            };
+            let logical_port = c
+                .logical_port
+                .map(|p| format!(" logical_port={p}"))
+                .unwrap_or_default();
+            let local_port = c
+                .local_port
+                .map(|p| format!(" local_port={p}"))
+                .unwrap_or_default();
+            let owner = c
+                .owner_thread
+                .as_deref()
+                .map(|t| format!(" owner={t}"))
+                .unwrap_or_default();
+            let idle_age = c
+                .idle_age_ms
+                .map(|ms| format!(" idle_age={ms}ms"))
+                .unwrap_or_default();
+            let op = if c.last_op.is_empty() {
+                "<unknown>"
+            } else {
+                &c.last_op
+            };
+            let loc = if c.last_loc.is_empty() {
+                "<unknown>"
+            } else {
+                &c.last_loc
+            };
+            write_line_ignoring_broken_pipe(
+                out,
+                format_args!(
+                    "  {conn_id}: state={state} origin={origin} authority={authority}{logical_port}{local_port}{owner}{idle_age} op={op} loc={loc}"
+                ),
+            )?;
+        }
+    }
+    if !snap.async_chains.is_empty() {
+        write_line_ignoring_broken_pipe(
+            out,
+            format_args!("async chains ({}):", snap.async_chains.len()),
+        )?;
+        for (chain_id, ch) in &snap.async_chains {
+            let state = if ch.state.is_empty() {
+                "<unknown>"
+            } else {
+                &ch.state
+            };
+            let stage_op = if ch.stage_op.is_empty() {
+                "<unknown>"
+            } else {
+                &ch.stage_op
+            };
+            let reg = format_async_stage(
+                ch.registered_at.as_deref(),
+                ch.registered_thread.as_deref(),
+                ch.registered_step,
+                None,
+            );
+            let comp = format_async_stage(
+                ch.completed_at.as_deref(),
+                ch.completed_thread.as_deref(),
+                ch.completed_step,
+                None,
+            );
+            let exec = format_async_stage(
+                ch.executed_at.as_deref(),
+                ch.executed_thread.as_deref(),
+                ch.callback_start_step,
+                ch.callback_end_step,
+            );
+            write_line_ignoring_broken_pipe(
+                out,
+                format_args!(
+                    "  {chain_id}: state={state} stage_op={stage_op} registered=({reg}) completed=({comp}) executed=({exec})"
+                ),
+            )?;
+        }
+    }
+    if !snap.surrounding_events.is_empty() {
+        write_line_ignoring_broken_pipe(out, format_args!("surrounding events:"))?;
+        for ev in &snap.surrounding_events {
+            let marker = if ev.step == snap.step { ">" } else { " " };
+            write_line_ignoring_broken_pipe(
+                out,
+                format_args!(
+                    "{marker} {:>6} t={:<10} {}",
+                    ev.step,
+                    ev.t,
+                    format_event_summary(ev)
+                ),
+            )?;
+        }
+    }
+    if let Some(failure) = &snap.failure {
+        write_line_ignoring_broken_pipe(
+            out,
+            format_args!("failure [{}]: {}", failure.kind, failure.message),
+        )?;
+    }
+    print_next_pointers(out, next)?;
     flush_ignoring_broken_pipe(out)
 }
 
@@ -730,91 +1389,8 @@ pub fn handle_where(args: &WhereArgs) -> Result<i32> {
 
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    if args.json {
-        let mut val = serde_json::to_value(&snap)?;
-        if let Some(obj) = val.as_object_mut() {
-            obj.insert(
-                "storeDir".to_string(),
-                Value::String(store_dir.to_string_lossy().into_owned()),
-            );
-        }
-        let val = attach_next_json(val, next);
-        write_line_ignoring_broken_pipe(
-            &mut out,
-            format_args!("{}", serde_json::to_string_pretty(&val)?),
-        )?;
-    } else {
-        write_line_ignoring_broken_pipe(
-            &mut out,
-            format_args!(
-                "run {} ({}) status={} step={}/{} t={}ns active={}",
-                snap.run_id,
-                snap.target,
-                snap.run_status,
-                snap.step,
-                snap.max_step,
-                snap.virtual_time_ns,
-                snap.active_thread.as_deref().unwrap_or("<none>")
-            ),
-        )?;
-        if let Some(ev) = &snap.event_at_step {
-            write_line_ignoring_broken_pipe(
-                &mut out,
-                format_args!("at step {}: {}", ev.step, format_event_summary(ev)),
-            )?;
-        }
-        if !snap.threads.is_empty() {
-            write_line_ignoring_broken_pipe(&mut out, format_args!("threads ({}):", snap.threads.len()))?;
-            for (tid, st) in &snap.threads {
-                let held = if st.held_resources.is_empty() {
-                    String::new()
-                } else {
-                    format!(" holds=[{}]", st.held_resources.join(","))
-                };
-                let waiting = match &st.waiting_on {
-                    Some(w) => format!(" waiting_on={w}"),
-                    None => String::new(),
-                };
-                let loc = if st.last_loc.is_empty() {
-                    "<unknown>"
-                } else {
-                    &st.last_loc
-                };
-                write_line_ignoring_broken_pipe(
-                    &mut out,
-                    format_args!(
-                        "  {tid}: {:?}{}{}, op={} loc={loc}",
-                        st.state, held, waiting, st.last_op
-                    ),
-                )?;
-            }
-        }
-        if !snap.surrounding_events.is_empty() {
-            write_line_ignoring_broken_pipe(&mut out, format_args!("surrounding events:"))?;
-            for ev in &snap.surrounding_events {
-                let marker = if ev.step == snap.step { ">" } else { " " };
-                write_line_ignoring_broken_pipe(
-                    &mut out,
-                    format_args!(
-                        "{marker} {:>6} t={:<10} {}",
-                        ev.step,
-                        ev.t,
-                        format_event_summary(ev)
-                    ),
-                )?;
-            }
-        }
-        if let Some(failure) = &snap.failure {
-            write_line_ignoring_broken_pipe(
-                &mut out,
-                format_args!("failure [{}]: {}", failure.kind, failure.message),
-            )?;
-        }
-        print_next_pointers(&mut out, &next)?;
-    }
-
-    flush_ignoring_broken_pipe(&mut out)
-        .map(|()| 0)
+    emit_where_output(&snap, &store_dir, &next, args.json, &mut out)?;
+    Ok(0)
 }
 
 pub fn handle_events_unified(args: &EventsArgs) -> Result<i32> {
@@ -1238,8 +1814,30 @@ fn finish_fork_sweep(
                 first_suffix
             ),
         )?;
-        if keep {
-            if let Some(first) = &res.first_failure {
+            if keep && res.outcome_breakdown.invalid_runs() > 0 {
+                let bd = &res.outcome_breakdown;
+                let mut notes = Vec::new();
+                if bd.harness_error > 0 {
+                    notes.push(format!("harness_errors={}", bd.harness_error));
+                }
+                if bd.instrumentation_abort > 0 {
+                    notes.push(format!("instrumentation_aborts={}", bd.instrumentation_abort));
+                }
+                if bd.environment_failure > 0 {
+                    notes.push(format!("environment_failures={}", bd.environment_failure));
+                }
+                if bd.target_not_reached > 0 {
+                    notes.push(format!("target_not_reached={}", bd.target_not_reached));
+                }
+                if !notes.is_empty() {
+                    keep = write_line_ignoring_broken_pipe(
+                        &mut out,
+                        format_args!("non-valid outcomes: {}", notes.join(", ")),
+                    )?;
+                }
+            }
+            if keep {
+                if let Some(first) = &res.first_failure {
                 if let Some(failure) = &first.failure {
                     keep = write_line_ignoring_broken_pipe(
                         &mut out,
@@ -1275,10 +1873,25 @@ fn finish_fork_sweep(
     }
     flush_ignoring_broken_pipe(&mut out)?;
 
-    Ok(if res.failed_runs.is_empty() { 0 } else { 1 })
+        Ok(
+            if res.failed_runs.is_empty() && res.outcome_breakdown.invalid_runs() == 0 {
+                0
+            } else {
+                1
+            },
+        )
 }
 
 pub fn handle_check_build(args: &CheckBuildArgs) -> Result<i32> {
+    if let Some(ver) = args.jdk_version {
+        rewind_core::jdk_toolchain::validate_jdk_version(ver)?;
+    }
+    let mut snapshot = args.snapshot.to_run_config();
+    snapshot.jdk_vendor = args
+        .jdk_vendor
+        .map(|v| rewind_core::jdk_toolchain::JdkVendor::from(v).as_str().to_string());
+    snapshot.jdk_version = args.jdk_version;
+
     let report = run_gradle_check_build(&GradleCheckBuildParams {
         project_dir: args.dir.to_string_lossy().into_owned(),
         tasks: args.tasks.clone(),
@@ -1290,6 +1903,8 @@ pub fn handle_check_build(args: &CheckBuildArgs) -> Result<i32> {
         pairwise: args.pairwise,
         parallel_clones: args.parallel_clones,
         jobs: args.jobs,
+        snapshot,
+        vm_offline: args.vm_offline,
     })?;
 
     let dir_arg = if args.dir == Path::new(".") {
@@ -1441,6 +2056,12 @@ pub fn handle_ls_unified(args: &LsArgs) -> Result<i32> {
 
 fn build_ls_next_pointers(runs: &[RunRecord], sflag: &str) -> Vec<String> {
     if let Some(target_run) = runs.iter().find(|r| !r.status.is_pass()).or_else(|| runs.first()) {
+        if target_run.status.is_harness_error() {
+            return vec![
+                format!("rewind triage --run-id {}{sflag}", target_run.run_id),
+                format!("rewind ls --status harness_error{sflag}"),
+            ];
+        }
         let step_flag = target_run
             .failure
             .as_ref()
@@ -1628,6 +2249,65 @@ mod tests {
     }
 
     #[test]
+    fn check_build_args_parses_snapshot_vm_offline_and_jdk_flags() {
+        use clap::Parser;
+        use rewind_cli_common::cli::CliSnapshotMode;
+        use rewind_core::jdk_toolchain::JdkVendor;
+        use rewind_core::snapshot::SnapshotMode;
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: CheckBuildArgs,
+        }
+
+        let parsed = Wrap::try_parse_from([
+            "check-build",
+            "--snapshot-mode",
+            "vm",
+            "--criu-vm",
+            "rewind-criu",
+            "--snapshot-threshold-steps",
+            "250",
+            "--vm-offline",
+            "--jdk-vendor",
+            "zulu-crac",
+            "--jdk-version",
+            "21",
+            "--",
+            "check",
+        ])
+        .unwrap();
+
+        assert_eq!(parsed.args.snapshot.snapshot_mode, CliSnapshotMode::Vm);
+        assert_eq!(parsed.args.snapshot.criu_vm.as_deref(), Some("rewind-criu"));
+        assert_eq!(parsed.args.snapshot.snapshot_threshold_steps, Some(250));
+        assert!(parsed.args.vm_offline);
+        assert_eq!(parsed.args.jdk_vendor, Some(CliJdkVendor::ZuluCrac));
+        assert_eq!(parsed.args.jdk_version, Some(21));
+
+        let mut cfg = parsed.args.snapshot.to_run_config();
+        cfg.jdk_vendor = parsed
+            .args
+            .jdk_vendor
+            .map(|v| JdkVendor::from(v).as_str().to_string());
+        cfg.jdk_version = parsed.args.jdk_version;
+        assert_eq!(cfg.mode, SnapshotMode::Vm);
+        assert_eq!(cfg.criu_vm.as_deref(), Some("rewind-criu"));
+        assert_eq!(cfg.threshold_steps, Some(250));
+        assert_eq!(cfg.jdk_vendor.as_deref(), Some("zulu-crac"));
+        assert_eq!(cfg.jdk_version, Some(21));
+
+        let defaults = Wrap::try_parse_from(["check-build"]).unwrap();
+        assert_eq!(defaults.args.snapshot.snapshot_mode, CliSnapshotMode::None);
+        assert_eq!(defaults.args.snapshot.criu_vm, None);
+        assert_eq!(defaults.args.snapshot.snapshot_threshold_steps, None);
+        assert!(!defaults.args.vm_offline);
+        assert_eq!(defaults.args.jdk_vendor, None);
+        assert_eq!(defaults.args.jdk_version, None);
+    }
+
+    #[test]
     fn unified_check_args_parses_wave4_flags_and_strategies() {
         use clap::Parser;
         use rewind_cli_common::cli::CliStrategy;
@@ -1751,6 +2431,10 @@ mod tests {
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
             replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
             perturbations: PerturbationConfig::default(),
         };
 
@@ -1760,7 +2444,19 @@ mod tests {
                 retained_passing: Vec::new(),
                 failed_runs: vec![fail_rec],
             },
+            harness_error_runs: Vec::new(),
+            outcome_breakdown: OutcomeBreakdown {
+                target_failure: 1,
+                ..OutcomeBreakdown::default()
+            },
             distinct_schedules: 1,
+            zero_step_runs: 0,
+            confidence_bound_95: None,
+            recommended_verify_seeds: None,
+            replayed_prior_failures: 0,
+            replayed_prior_seeds: Vec::new(),
+            unmanaged_threads_observed: 0,
+            unmanaged_thread_names: Vec::new(),
             analysis: None,
             exhaustive: Some(ExhaustiveReport {
                 max_preemptions: 1,
@@ -1771,6 +2467,7 @@ mod tests {
                 budget_exhausted: false,
                 passed: 0,
                 failed: 1,
+                outcome_breakdown: OutcomeBreakdown::default(),
                 records: Vec::new(),
                 retained_passing: Vec::new(),
                 failed_runs: Vec::new(),
@@ -1779,6 +2476,7 @@ mod tests {
                 total_schedules: 4,
                 passed: 3,
                 failed: 1,
+                outcome_breakdown: OutcomeBreakdown::default(),
                 unique_edges: 7,
                 read_from_edges: 3,
                 lock_order_edges: 2,
@@ -1793,6 +2491,8 @@ mod tests {
                 total_runs: 1,
                 passing_runs: 0,
                 failing_runs: 1,
+                harness_errors: 0,
+                outcome_breakdown: OutcomeBreakdown::default(),
                 distinct_bugs: 1,
                 clusters: vec![FailureCluster {
                     cluster_id: "cluster-1".to_string(),
@@ -1817,6 +2517,7 @@ mod tests {
                     support: 2,
                 }],
             }),
+            why_no_repro: None,
             target: "test.py::test_race".to_string(),
         };
 
@@ -1845,5 +2546,485 @@ mod tests {
         assert_eq!(val["guided"]["uniqueEdges"], 7);
         assert_eq!(val["clustering"]["distinctBugs"], 1);
         assert!(txt.contains("1 schedules (1 distinct, python): 0 passed, 1 failed"));
+    }
+
+    fn make_test_record(id: &str, seed: u64, status: RunStatus, steps: u64) -> RunRecord {
+        use rewind_core::schema::{
+            PerturbationConfig, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE,
+            DEFAULT_VIRTUAL_CPUS,
+        };
+        RunRecord {
+            format_version: 1,
+            run_id: id.to_string(),
+            runtime: RuntimeKind::Python,
+            runtime_version: "3.12".to_string(),
+            target: "tests/test_app.py::test_fn".to_string(),
+            command: vec!["python".to_string()],
+            inputs_hash: "sha256:00".to_string(),
+            strategy: StrategyKind::Pct,
+            seed,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 1_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status,
+            exit_code: if status.is_pass() { 0 } else { 1 },
+            steps,
+            virtual_time_ns: 0,
+            event_count: steps,
+            event_hash: if steps == 0 {
+                String::new()
+            } else {
+                format!("sha256:{id}")
+            },
+            failure: None,
+            started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+            duration_ms: 1,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
+            perturbations: PerturbationConfig::default(),
+        }
+    }
+
+    #[test]
+    fn check_output_and_next_pointers_handle_harness_errors_safely() {
+        use rewind_core::runner::CheckBatchResult;
+        use rewind_core::schema::FailureInfo;
+
+        let mut h_rec = make_test_record("harn0001", 0, RunStatus::HarnessError, 0);
+        h_rec.failure = Some(FailureInfo {
+            kind: "harness_error".to_string(),
+            message: "worker crashed on startup".to_string(),
+            step: None,
+            thread: None,
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+
+        let outcome = CheckOutcome {
+            batch: CheckBatchResult {
+                records: vec![h_rec.clone()],
+                retained_passing: Vec::new(),
+                failed_runs: Vec::new(),
+            },
+            harness_error_runs: vec![h_rec.clone()],
+            outcome_breakdown: OutcomeBreakdown {
+                harness_error: 1,
+                ..OutcomeBreakdown::default()
+            },
+            distinct_schedules: 0,
+            zero_step_runs: 1,
+            confidence_bound_95: None,
+            recommended_verify_seeds: None,
+            replayed_prior_failures: 0,
+            replayed_prior_seeds: Vec::new(),
+            unmanaged_threads_observed: 0,
+            unmanaged_thread_names: Vec::new(),
+            analysis: None,
+            exhaustive: None,
+            guided: None,
+            clustering: None,
+            why_no_repro: None,
+            target: "tests/test_app.py::test_fn".to_string(),
+        };
+
+        let next = build_check_next_pointers(&outcome, None);
+        assert_eq!(
+            next,
+            vec![
+                "rewind ls --status harness_error",
+                "rewind triage -- tests/test_app.py::test_fn",
+            ]
+        );
+        for forbidden in ["rewind prove", "rewind where", "rewind confirm", "rewind cluster"] {
+            assert!(!next.iter().any(|p| p.contains(forbidden)));
+        }
+
+        let mut txt_buf = Vec::new();
+        write_unified_check_output(&outcome, RuntimeKind::Python, &next, false, &mut txt_buf)
+            .unwrap();
+        let txt = String::from_utf8(txt_buf).unwrap();
+        assert!(txt.contains("0 passed, 0 failed, 1 harness errors (agent/worker failed before test ran; not a test bug)"));
+        assert!(txt.contains("harness error [harness_error] (run harn0001): worker crashed on startup"));
+
+        let mut json_buf = Vec::new();
+        write_unified_check_output(&outcome, RuntimeKind::Python, &next, true, &mut json_buf)
+            .unwrap();
+        let val: Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(val["harnessErrors"], 1);
+        assert_eq!(val["zeroStepRuns"], 1);
+        assert_eq!(val["harnessErrorRuns"].as_array().unwrap().len(), 1);
+
+        let ls_next = build_ls_next_pointers(&[h_rec], "");
+        assert_eq!(
+            ls_next,
+            vec![
+                "rewind triage --run-id harn0001",
+                "rewind ls --status harness_error",
+            ]
+        );
+    }
+
+    #[test]
+    fn check_output_handles_zero_steps_ci_bound_unmanaged_and_bisect_order_next() {
+        use rewind_core::analysis::AnalysisResult;
+        use rewind_core::runner::CheckBatchResult;
+        use rewind_core::schema::FailureInfo;
+
+        // 1) Zero-step passing runs (distinct == 0, zero_step_runs > 0)
+        let z_rec = make_test_record("zero0001", 0, RunStatus::Pass, 0);
+        let z_outcome = CheckOutcome {
+            batch: CheckBatchResult {
+                records: vec![z_rec],
+                retained_passing: Vec::new(),
+                failed_runs: Vec::new(),
+            },
+            harness_error_runs: Vec::new(),
+            outcome_breakdown: OutcomeBreakdown {
+                target_pass: 1,
+                ..OutcomeBreakdown::default()
+            },
+            distinct_schedules: 0,
+            zero_step_runs: 1,
+            confidence_bound_95: None,
+            recommended_verify_seeds: None,
+            replayed_prior_failures: 0,
+            replayed_prior_seeds: Vec::new(),
+            unmanaged_threads_observed: 0,
+            unmanaged_thread_names: Vec::new(),
+            analysis: None,
+            exhaustive: None,
+            guided: None,
+            clustering: None,
+            why_no_repro: None,
+            target: "tests/test_app.py::test_fn".to_string(),
+        };
+        let z_next = build_check_next_pointers(&z_outcome, None);
+        assert_eq!(
+            z_next,
+            vec!["rewind triage -- tests/test_app.py::test_fn", "rewind ls"]
+        );
+        let mut z_txt = Vec::new();
+        write_unified_check_output(&z_outcome, RuntimeKind::Python, &z_next, false, &mut z_txt)
+            .unwrap();
+        let z_str = String::from_utf8(z_txt).unwrap();
+        assert!(z_str.contains("0 distinct schedules explored (0 scheduling steps recorded"));
+
+        let mut z_json = Vec::new();
+        write_unified_check_output(&z_outcome, RuntimeKind::Python, &z_next, true, &mut z_json)
+            .unwrap();
+        let z_val: Value = serde_json::from_slice(&z_json).unwrap();
+        assert_eq!(z_val["distinctSchedules"], 0);
+        assert_eq!(z_val["zeroStepRuns"], 1);
+
+        // 2) Clean passing runs with distinct > 0 and 95% CI bound + unmanaged threads warning
+        let mut p_rec = make_test_record("pass0001", 0, RunStatus::Pass, 10);
+        p_rec.unmanaged_threads_observed = Some(2);
+        p_rec.unmanaged_thread_names = Some(vec!["native-pool-1".to_string()]);
+        let ci_outcome = CheckOutcome {
+            batch: CheckBatchResult {
+                records: vec![p_rec],
+                retained_passing: Vec::new(),
+                failed_runs: Vec::new(),
+            },
+            harness_error_runs: Vec::new(),
+            outcome_breakdown: OutcomeBreakdown {
+                target_pass: 1,
+                ..OutcomeBreakdown::default()
+            },
+            distinct_schedules: 5,
+            zero_step_runs: 0,
+            confidence_bound_95: Some(0.058),
+            recommended_verify_seeds: None,
+            replayed_prior_failures: 0,
+            replayed_prior_seeds: Vec::new(),
+            unmanaged_threads_observed: 2,
+            unmanaged_thread_names: vec!["native-pool-1".to_string()],
+            analysis: None,
+            exhaustive: None,
+            guided: None,
+            clustering: None,
+            why_no_repro: None,
+            target: "tests/test_app.py::test_fn".to_string(),
+        };
+        let ci_next = build_check_next_pointers(&ci_outcome, None);
+        let mut ci_txt = Vec::new();
+        write_unified_check_output(&ci_outcome, RuntimeKind::Python, &ci_next, false, &mut ci_txt)
+            .unwrap();
+        let ci_str = String::from_utf8(ci_txt).unwrap();
+        assert!(ci_str.contains("(95% CI: failure rate < 5.8%)"));
+        assert!(ci_str.contains("warning: unmanaged threads observed outside scheduler boundary (count=2, threads=[native-pool-1])"));
+
+        // 3) Failed run with state_leak / static_mutation -> next: rewind bisect-order,
+        //    plus replayed_prior_failures, confidence_warning, and recommended_verify_seeds
+        let mut leak_rec = make_test_record("leak0001", 7, RunStatus::Fail, 12);
+        leak_rec.perturbations.check_state_leak = true;
+        leak_rec.failure = Some(FailureInfo {
+            kind: "state_leak".to_string(),
+            message: "static mutation detected across tests".to_string(),
+            step: Some(8),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        let leak_outcome = CheckOutcome {
+            batch: CheckBatchResult {
+                records: vec![leak_rec.clone()],
+                retained_passing: Vec::new(),
+                failed_runs: vec![leak_rec],
+            },
+            harness_error_runs: Vec::new(),
+            outcome_breakdown: OutcomeBreakdown {
+                target_failure: 1,
+                ..OutcomeBreakdown::default()
+            },
+            distinct_schedules: 1,
+            zero_step_runs: 0,
+            confidence_bound_95: None,
+            recommended_verify_seeds: Some(299),
+            replayed_prior_failures: 1,
+            replayed_prior_seeds: vec![7],
+            unmanaged_threads_observed: 0,
+            unmanaged_thread_names: Vec::new(),
+            analysis: Some(AnalysisResult {
+                failing_run_id: "leak0001".to_string(),
+                deciding_step: Some(0),
+                deciding_range: None,
+                deciding_event: None,
+                passing_fork_run_id: None,
+                passing_fork_step: None,
+                first_divergence: None,
+                samples_executed: 24,
+                confidence_warning: Some("24/24 forks at step 0 failed".to_string()),
+            }),
+            exhaustive: None,
+            guided: None,
+            clustering: None,
+            why_no_repro: None,
+            target: "tests/test_app.py::test_fn".to_string(),
+        };
+        let leak_next = build_check_next_pointers(&leak_outcome, None);
+        assert!(leak_next
+            .iter()
+            .any(|p| p.starts_with("rewind bisect-order") && p.contains("-- tests/test_app.py::test_fn")));
+
+        let mut leak_txt = Vec::new();
+        write_unified_check_output(
+            &leak_outcome,
+            RuntimeKind::Python,
+            &leak_next,
+            false,
+            &mut leak_txt,
+        )
+        .unwrap();
+        let leak_str = String::from_utf8(leak_txt).unwrap();
+        assert!(leak_str.contains("replayed 1 previously failing (seed, strategy) pair(s) first (seeds: 7)"));
+        assert!(leak_str.contains("warning: 24/24 forks at step 0 failed"));
+        assert!(leak_str.contains("recommended verify seeds (95% CI): 299"));
+    }
+
+    #[test]
+    fn unified_check_output_surfaces_outcome_breakdown_why_no_repro_and_next_pointers() {
+        use rewind_core::runner::CheckBatchResult;
+        use rewind_core::schema::FailureInfo;
+        use rewind_core::store::RunStore;
+        use rewind_core::why_no_repro::build_why_no_repro_from_batch;
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        let mut p1 = make_test_record("pass_ok", 0, RunStatus::Pass, 5);
+        p1.target_reached = Some(true);
+        let mut tnr = make_test_record("tnr_0001", 1, RunStatus::Pass, 0);
+        tnr.target_reached = Some(false);
+        let mut env_f = make_test_record("env_0001", 2, RunStatus::Fail, 2);
+        env_f.failure = Some(FailureInfo {
+            kind: "bind_collision".to_string(),
+            message: "Address already in use".to_string(),
+            step: None,
+            thread: None,
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        let inst = make_test_record("inst_001", 3, RunStatus::UnmanagedError, 1);
+
+        let records = vec![p1, tnr, env_f, inst];
+        let breakdown = OutcomeBreakdown::from_records(&records);
+        assert_eq!(breakdown.target_pass, 1);
+        assert_eq!(breakdown.target_failure, 0);
+        assert_eq!(breakdown.target_not_reached, 1);
+        assert_eq!(breakdown.environment_failure, 1);
+        assert_eq!(breakdown.instrumentation_abort, 1);
+        assert_eq!(breakdown.valid_runs(), 1);
+
+        let why = build_why_no_repro_from_batch(
+            &store,
+            &records,
+            &breakdown,
+            "tests/test_app.py::test_fn",
+            None,
+        );
+        let outcome = CheckOutcome {
+            batch: CheckBatchResult {
+                records,
+                retained_passing: Vec::new(),
+                failed_runs: Vec::new(),
+            },
+            harness_error_runs: Vec::new(),
+            outcome_breakdown: breakdown,
+            distinct_schedules: 1,
+            zero_step_runs: 1,
+            confidence_bound_95: breakdown.confidence_bound_95(1),
+            recommended_verify_seeds: None,
+            replayed_prior_failures: 0,
+            replayed_prior_seeds: Vec::new(),
+            unmanaged_threads_observed: 0,
+            unmanaged_thread_names: Vec::new(),
+            analysis: None,
+            exhaustive: None,
+            guided: None,
+            clustering: None,
+            why_no_repro: Some(why),
+            target: "tests/test_app.py::test_fn".to_string(),
+        };
+
+        let next = build_check_next_pointers(&outcome, None);
+        assert!(next.iter().any(|c| c.starts_with("rewind why-no-repro")));
+        assert!(next.iter().any(|c| c.starts_with("rewind triage")));
+
+        let mut txt_buf = Vec::new();
+        write_unified_check_output(&outcome, RuntimeKind::Python, &next, false, &mut txt_buf)
+            .unwrap();
+        let txt = String::from_utf8(txt_buf).unwrap();
+        assert!(txt.contains("1 instrumentation aborts"), "txt={txt}");
+        assert!(txt.contains("1 environment failures"), "txt={txt}");
+        assert!(txt.contains("1 target-not-reached runs"), "txt={txt}");
+        assert!(txt.contains("control: target_executed="), "txt={txt}");
+        assert!(txt.contains("boundaries: external_io="), "txt={txt}");
+
+        let mut json_buf = Vec::new();
+        write_unified_check_output(&outcome, RuntimeKind::Python, &next, true, &mut json_buf)
+            .unwrap();
+        let val: Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(val["validRuns"], 1);
+        assert_eq!(val["outcomeBreakdown"]["targetPass"], 1);
+        assert_eq!(val["outcomeBreakdown"]["targetNotReached"], 1);
+        assert_eq!(val["outcomeBreakdown"]["environmentFailure"], 1);
+        assert_eq!(val["outcomeBreakdown"]["instrumentationAbort"], 1);
+        assert_eq!(val["whyNoRepro"]["diagnostics"].as_array().unwrap().len(), 7);
+    }
+
+    #[test]
+    fn where_output_renders_connections_and_async_chains_in_text_and_json() {
+        use rewind_core::where_state::{AsyncChainSnapshot, NetConnectionSnapshot, ThreadSnapshot};
+        use std::collections::BTreeMap;
+
+        let mut connections = BTreeMap::new();
+        connections.insert(
+            "conn-1".to_string(),
+            NetConnectionSnapshot {
+                conn_id: "conn-1".to_string(),
+                authority: "api.example.com:8443".to_string(),
+                logical_port: Some(8443),
+                local_port: Some(51234),
+                state: "checked_out".to_string(),
+                reused: true,
+                reuse_count: 2,
+                owner_thread: Some("T1".to_string()),
+                idle_age_ms: Some(42),
+                last_op: "NET_CHECKOUT".to_string(),
+                last_loc: "Pool.java:44".to_string(),
+                last_step: 5,
+            },
+        );
+        connections.insert(
+            "conn-2".to_string(),
+            NetConnectionSnapshot {
+                conn_id: "conn-2".to_string(),
+                authority: String::new(),
+                logical_port: None,
+                local_port: None,
+                state: "idle".to_string(),
+                reused: false,
+                reuse_count: 0,
+                owner_thread: None,
+                idle_age_ms: None,
+                last_op: "NET_RETURN".to_string(),
+                last_loc: String::new(),
+                last_step: 6,
+            },
+        );
+
+        let mut async_chains = BTreeMap::new();
+        async_chains.insert(
+            "cf#1".to_string(),
+            AsyncChainSnapshot {
+                chain_id: "cf#1".to_string(),
+                stage_op: "thenApplyAsync".to_string(),
+                registered_at: Some("Service.java:20".to_string()),
+                registered_thread: Some("T0".to_string()),
+                registered_step: Some(2),
+                completed_at: Some("Service.java:30".to_string()),
+                completed_thread: Some("T1".to_string()),
+                completed_step: Some(4),
+                executed_at: Some("Service.java:40".to_string()),
+                executed_thread: Some("T2".to_string()),
+                callback_start_step: Some(5),
+                callback_end_step: Some(6),
+                state: "finished".to_string(),
+            },
+        );
+
+        let mut threads = BTreeMap::new();
+        threads.insert("T1".to_string(), ThreadSnapshot::default());
+
+        let snap = WhereSnapshot {
+            run_id: "run0001".to_string(),
+            target: "com.example.NetTest#testReuse".to_string(),
+            run_status: RunStatus::Fail,
+            max_step: 6,
+            step: 6,
+            active_thread: Some("T1".to_string()),
+            virtual_time_ns: 42_000_000,
+            event_at_step: None,
+            surrounding_events: Vec::new(),
+            threads,
+            connections,
+            async_chains,
+            failure: None,
+        };
+        let next = vec!["rewind replay run0001".to_string()];
+
+        let mut txt_buf = Vec::new();
+        emit_where_output(&snap, Path::new("/tmp/store"), &next, false, &mut txt_buf).unwrap();
+        let txt = String::from_utf8(txt_buf).unwrap();
+        assert!(txt.contains("connections (2):"), "txt={txt}");
+        assert!(txt.contains("conn-1: state=checked_out origin=reused (2x) authority=api.example.com:8443 logical_port=8443 local_port=51234 owner=T1 idle_age=42ms op=NET_CHECKOUT loc=Pool.java:44"), "txt={txt}");
+        assert!(txt.contains("conn-2: state=idle origin=new authority=<unknown> op=NET_RETURN loc=<unknown>"), "txt={txt}");
+        assert!(txt.contains("async chains (1):"), "txt={txt}");
+        assert!(txt.contains("cf#1: state=finished stage_op=thenApplyAsync registered=(loc=Service.java:20 thread=T0 step=2) completed=(loc=Service.java:30 thread=T1 step=4) executed=(loc=Service.java:40 thread=T2 step=5..6)"), "txt={txt}");
+
+        let mut json_buf = Vec::new();
+        emit_where_output(&snap, Path::new("/tmp/store"), &next, true, &mut json_buf).unwrap();
+        let val: Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(val["connections"]["conn-1"]["reused"], true);
+        assert_eq!(val["connections"]["conn-1"]["reuseCount"], 2);
+        assert_eq!(val["connections"]["conn-1"]["idleAgeMs"], 42);
+        assert_eq!(val["async_chains"]["cf#1"]["stageOp"], "thenApplyAsync");
+        assert_eq!(val["async_chains"]["cf#1"]["callbackStartStep"], 5);
     }
 }

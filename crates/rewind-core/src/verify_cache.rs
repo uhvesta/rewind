@@ -122,6 +122,10 @@ pub struct AuditRelocatabilityConfig {
     pub gradle_args: Vec<String>,
     #[serde(default = "default_max_diff_entries")]
     pub max_diff_entries: usize,
+    #[serde(default)]
+    pub vm_matrix: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub criu_vm: Option<String>,
 }
 
 impl Default for AuditRelocatabilityConfig {
@@ -132,6 +136,8 @@ impl Default for AuditRelocatabilityConfig {
             output_paths: Vec::new(),
             gradle_args: Vec::new(),
             max_diff_entries: default_max_diff_entries(),
+            vm_matrix: false,
+            criu_vm: None,
         }
     }
 }
@@ -150,6 +156,8 @@ pub struct AuditRelocatabilityReport {
     pub categories: Vec<DiffCategory>,
     pub remediations: Vec<String>,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_matrix_report: Option<crate::build_snapshot::VmMatrixRelocatabilityReport>,
 }
 
 const fn default_max_diff_entries() -> usize {
@@ -745,12 +753,92 @@ where
     })
 }
 
-/// Audit build output relocatability across two distinct path lengths using the real `gradlew`.
+fn report_from_vm_matrix(
+    matrix: crate::build_snapshot::VmMatrixRelocatabilityReport,
+) -> AuditRelocatabilityReport {
+    let dir_a = matrix
+        .cells
+        .first()
+        .map(|c| c.workspace_dir.clone())
+        .unwrap_or_default();
+    let dir_b = matrix
+        .cells
+        .last()
+        .map(|c| c.workspace_dir.clone())
+        .unwrap_or_default();
+    let exit_code_a = matrix.cells.first().map_or(0, |c| c.exit_code);
+    let exit_code_b = matrix.cells.last().map_or(0, |c| c.exit_code);
+    let diffs: Vec<OutputArtifactDiff> = matrix
+        .diffs
+        .iter()
+        .map(|d| {
+            let categories = d
+                .diff_report
+                .as_ref()
+                .map(|r| r.categories.clone())
+                .unwrap_or_default();
+            let summary = match &d.diff_report {
+                Some(r) => format!("{} vs {}: {}", d.cell_a, d.cell_b, r.summary),
+                None => format!(
+                    "{} vs {}: artifact missing in one cell",
+                    d.cell_a, d.cell_b
+                ),
+            };
+            let status = if d.identical {
+                "identical".to_string()
+            } else if d.diff_report.is_some() {
+                "differs".to_string()
+            } else {
+                "missing_in_one".to_string()
+            };
+            OutputArtifactDiff {
+                relative_path: d.artifact_path.clone(),
+                identical: d.identical,
+                status,
+                report: d.diff_report.clone(),
+                categories,
+                summary,
+            }
+        })
+        .collect();
+
+    AuditRelocatabilityReport {
+        relocatable: matrix.relocatable,
+        embedded_absolute_path: matrix.embedded_absolute_path,
+        dir_a,
+        dir_b,
+        exit_code_a,
+        exit_code_b,
+        diffs,
+        categories: matrix.categories.clone(),
+        remediations: matrix.remediations.clone(),
+        summary: matrix.summary.clone(),
+        vm_matrix_report: Some(matrix),
+    }
+}
+
+/// Audit build output relocatability across two distinct path lengths (or across the
+/// cross-OS VM matrix when `cfg.vm_matrix == true`) using the real `gradlew`.
 pub fn audit_relocatability(cfg: &AuditRelocatabilityConfig) -> Result<AuditRelocatabilityReport> {
+    if cfg.vm_matrix {
+        validate_tasks(&cfg.tasks)?;
+        let matrix = crate::build_snapshot::audit_relocatability_vm_matrix(
+            &cfg.project_dir,
+            &cfg.tasks,
+            &cfg.output_paths,
+            &cfg.gradle_args,
+            &[],
+            cfg.criu_vm.as_deref(),
+            &crate::jdk_toolchain::default_toolchains_root(),
+            cfg.max_diff_entries,
+        )?;
+        return Ok(report_from_vm_matrix(matrix));
+    }
     audit_relocatability_with_runner(cfg, run_gradlew_command)
 }
 
-/// Audit build output relocatability across `a` vs `b-relocatability-longer-path` using a runner.
+/// Audit build output relocatability across `a` vs `b-relocatability-longer-path`
+/// (or across the VM matrix when `cfg.vm_matrix == true`) using a runner.
 pub fn audit_relocatability_with_runner<F>(
     cfg: &AuditRelocatabilityConfig,
     mut runner: F,
@@ -764,6 +852,19 @@ where
             "project_dir '{}' is not a directory",
             cfg.project_dir.display()
         );
+    }
+
+    if cfg.vm_matrix {
+        let matrix = crate::build_snapshot::audit_relocatability_vm_matrix_with_runner(
+            &cfg.project_dir,
+            &cfg.tasks,
+            &cfg.output_paths,
+            &cfg.gradle_args,
+            &[],
+            cfg.max_diff_entries,
+            |_cell, inv| runner(inv),
+        )?;
+        return Ok(report_from_vm_matrix(matrix));
     }
 
     let temp = TempDirGuard::new("audit-reloc")?;
@@ -834,6 +935,7 @@ where
         categories: cmp.categories,
         remediations: cmp.remediations,
         summary,
+        vm_matrix_report: None,
     })
 }
 
@@ -1047,6 +1149,7 @@ mod tests {
             output_paths: Vec::new(),
             gradle_args: Vec::new(),
             max_diff_entries: 32,
+            ..Default::default()
         };
 
         let bad_report = audit_relocatability_with_runner(&cfg, |inv| {
@@ -1085,5 +1188,137 @@ mod tests {
 
         assert!(good_report.relocatable);
         assert!(!good_report.embedded_absolute_path);
+        assert!(good_report.vm_matrix_report.is_none());
+    }
+
+    fn build_test_stored_zip(entries: &[(&str, &[u8], u32, u16, u16)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (name, data, ext_attr, dos_time, dos_date) in entries {
+            let lfh_offset = out.len() as u32;
+            let crc = crate::artifact_diff::crc32_ieee(data);
+            let len = data.len() as u32;
+            let name_bytes = name.as_bytes();
+            let name_len = name_bytes.len() as u16;
+
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&dos_time.to_le_bytes());
+            out.extend_from_slice(&dos_date.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&dos_time.to_le_bytes());
+            cd.extend_from_slice(&dos_date.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&len.to_le_bytes());
+            cd.extend_from_slice(&len.to_le_bytes());
+            cd.extend_from_slice(&name_len.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&ext_attr.to_le_bytes());
+            cd.extend_from_slice(&lfh_offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&cd);
+
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn audit_relocatability_vm_matrix_catches_permissions_timestamp_and_path_leaks() {
+        let proj = tempfile::tempdir().unwrap();
+        create_sample_project(proj.path());
+
+        let legacy_json = r#"{"projectDir": "/tmp/proj", "tasks": ["build"]}"#;
+        let legacy: AuditRelocatabilityConfig = serde_json::from_str(legacy_json).unwrap();
+        assert!(!legacy.vm_matrix);
+        assert_eq!(legacy.criu_vm, None);
+
+        let cfg = AuditRelocatabilityConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec!["build".to_string()],
+            output_paths: vec![
+                "build/libs/app.jar".to_string(),
+                "build/generated/info.properties".to_string(),
+            ],
+            gradle_args: Vec::new(),
+            max_diff_entries: 64,
+            vm_matrix: true,
+            criu_vm: Some("rewind-criu".to_string()),
+        };
+
+        let report = audit_relocatability_with_runner(&cfg, |inv| {
+            fs::create_dir_all(inv.work_dir.join("build/libs"))?;
+            fs::create_dir_all(inv.work_dir.join("build/generated"))?;
+            let ws = inv.work_dir.to_string_lossy();
+            let (ext_attr, dos_time) = if ws.contains("b-relocatability-longer-path") {
+                (0o100775 << 16, 0x0000)
+            } else if ws.contains("linux-ext4") {
+                (0o100755 << 16, 0x0800)
+            } else {
+                (0o100755 << 16, 0x0000)
+            };
+            let jar = build_test_stored_zip(&[(
+                "bin/run.sh",
+                b"echo ok\n",
+                ext_attr,
+                dos_time,
+                0x5821,
+            )]);
+            fs::write(inv.work_dir.join("build/libs/app.jar"), jar)?;
+            fs::write(
+                inv.work_dir.join("build/generated/info.properties"),
+                format!("root={}\n", inv.work_dir.display()),
+            )?;
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: "BUILD SUCCESSFUL\n".to_string(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+
+        assert!(!report.relocatable);
+        assert!(report.embedded_absolute_path);
+        assert!(report.categories.contains(&DiffCategory::Permissions));
+        assert!(report.categories.contains(&DiffCategory::Timestamp));
+        assert!(report
+            .categories
+            .contains(&DiffCategory::EmbeddedAbsolutePath));
+        assert!(!report.remediations.is_empty());
+
+        let matrix = report
+            .vm_matrix_report
+            .as_ref()
+            .expect("expected vm_matrix_report");
+        assert_eq!(matrix.cells.len(), 3);
+        assert_eq!(report.summary, matrix.summary);
     }
 }

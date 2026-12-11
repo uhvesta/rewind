@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import _thread
+import atexit
 import ctypes
 import fcntl
 import gc
@@ -182,6 +183,146 @@ def is_internal_os_thread(os_ident: int) -> bool:
     return os_ident in _INTERNAL_OS_IDENTS
 
 
+def is_multiprocessing_child() -> bool:
+    """Return True when running inside a spawned or forked multiprocessing child process."""
+    mp_proc = sys.modules.get("multiprocessing.process")
+    if mp_proc is None:
+        return False
+    try:
+        cur_fn = getattr(mp_proc, "current_process", None)
+        if callable(cur_fn):
+            cur = cur_fn()
+            if getattr(cur, "name", "MainProcess") != "MainProcess":
+                return True
+        parent_fn = getattr(mp_proc, "parent_process", None)
+        if callable(parent_fn) and parent_fn() is not None:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+_TRACKED_CHILDREN_LOCK = _orig.orig_Lock()
+_TRACKED_CHILD_PIDS: dict[int, int | None] = {}
+
+
+def register_tracked_child_pid(pid: int, pgid: int | None = None) -> None:
+    """Register a child PID (and optional process group ID) for teardown/hang cleanup."""
+    if not isinstance(pid, int) or pid <= 0:
+        return
+    norm_pgid = pgid if isinstance(pgid, int) and pgid > 0 else None
+    with _TRACKED_CHILDREN_LOCK:
+        existing = _TRACKED_CHILD_PIDS.get(pid)
+        _TRACKED_CHILD_PIDS[pid] = norm_pgid if norm_pgid is not None else existing
+
+
+def unregister_tracked_child_pid(pid: int) -> None:
+    """Unregister a child PID after it has exited and been reaped."""
+    if not isinstance(pid, int) or pid <= 0:
+        return
+    with _TRACKED_CHILDREN_LOCK:
+        _TRACKED_CHILD_PIDS.pop(pid, None)
+
+
+def _is_pid_alive_and_reap(pid: int) -> bool:
+    """Return True if pid is still alive; reap with WNOHANG if already exited."""
+    if os.name == "posix":
+        try:
+            wpid, _ = os.waitpid(pid, os.WNOHANG)
+            if wpid == pid:
+                return False
+        except ChildProcessError:
+            # Not a direct child or already reaped; fall back to signal 0 probe.
+            pass
+        except OSError:
+            pass
+    try:
+        _orig.orig_os_kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _send_signal_to_target(pid: int, pgid: int | None, sig: int, my_pgid: int | None) -> None:
+    if os.name == "posix" and pgid is not None and pgid > 0 and my_pgid is not None and pgid != my_pgid:
+        try:
+            _orig.orig_os_kill(-pgid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        _orig.orig_os_kill(pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def terminate_tracked_child_processes(pids: list[tuple[int, int | None]] | None = None) -> None:
+    """Terminate and reap tracked child PIDs / process groups (SIGTERM, 0.3s poll, SIGKILL)."""
+    with _TRACKED_CHILDREN_LOCK:
+        if pids is None:
+            targets = list(_TRACKED_CHILD_PIDS.items())
+            _TRACKED_CHILD_PIDS.clear()
+        else:
+            targets = list(pids)
+            for pid, _ in targets:
+                _TRACKED_CHILD_PIDS.pop(pid, None)
+
+    if not targets:
+        return
+
+    my_pid = os.getpid()
+    my_pgid = os.getpgrp() if os.name == "posix" else None
+    alive: list[tuple[int, int | None]] = []
+    for pid, pgid in targets:
+        if not isinstance(pid, int) or pid <= 0 or pid == my_pid:
+            continue
+        if _is_pid_alive_and_reap(pid):
+            _send_signal_to_target(pid, pgid, signal.SIGTERM, my_pgid)
+            alive.append((pid, pgid))
+
+    if not alive:
+        return
+
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    deadline = _orig.orig_monotonic() + 0.3
+    while alive and _orig.orig_monotonic() < deadline:
+        _orig.orig_sleep(0.01)
+        alive = [(pid, pgid) for pid, pgid in alive if _is_pid_alive_and_reap(pid)]
+
+    for pid, pgid in alive:
+        _send_signal_to_target(pid, pgid, sigkill, my_pgid)
+    if alive and os.name == "posix":
+        _orig.orig_sleep(0.01)
+        for pid, _ in alive:
+            try:
+                os.waitpid(pid, os.WNOHANG)
+            except (ChildProcessError, OSError):
+                pass
+
+
+def _get_active_resource_tracker() -> tuple[Any, int | None]:
+    rt_mod = sys.modules.get("multiprocessing.resource_tracker")
+    rt = getattr(rt_mod, "_resource_tracker", None) if rt_mod is not None else None
+    rt_pid = getattr(rt, "_pid", None) if rt is not None else None
+    if isinstance(rt_pid, int) and rt_pid > 0:
+        return rt, rt_pid
+    return rt, None
+
+
+def _atexit_cleanup_tracked_children() -> None:
+    if not is_multiprocessing_child():
+        _, rt_pid = _get_active_resource_tracker()
+        if rt_pid is not None:
+            unregister_tracked_child_pid(rt_pid)
+        terminate_tracked_child_processes()
+
+
+atexit.register(_atexit_cleanup_tracked_children)
+
+
 def resolve_wall_timeout_ms(*, default_ms: int = 0) -> int:
     """Resolve wall-clock timeout in milliseconds from REWIND_WALL_TIMEOUT_MS."""
     raw = _orig.orig_environ_get(os.environ, "REWIND_WALL_TIMEOUT_MS")
@@ -215,22 +356,32 @@ def resolve_parent_pid(*, fallback_ppid: int | None = None) -> int | None:
     return None
 
 
+def _is_stdin_fifo() -> bool:
+    """Return True if sys.stdin is an open non-tty FIFO pipe (never /dev/null or regular files)."""
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return False
+        fd = sys.stdin.fileno()
+        if fd < 0:
+            return False
+        if os.name == "posix":
+            return stat.S_ISFIFO(_orig.orig_os_fstat(fd).st_mode)
+        return True
+    except Exception:
+        return False
+
+
 def should_watch_stdin_eof(*, default_piped: bool = False) -> bool:
     """Determine whether stdin EOF should be monitored via REWIND_STDIN_SENTINEL or piped FIFO detection."""
     raw = _orig.orig_environ_get(os.environ, "REWIND_STDIN_SENTINEL")
     if raw is not None and raw.strip():
         s = raw.strip().lower()
         if s in ("1", "true", "yes"):
-            return True
+            return _is_stdin_fifo()
         if s in ("0", "false", "no"):
             return False
     if default_piped:
-        try:
-            if sys.stdin is not None and not sys.stdin.isatty():
-                st = _orig.orig_os_fstat(sys.stdin.fileno())
-                return stat.S_ISFIFO(st.st_mode)
-        except Exception:
-            return False
+        return _is_stdin_fifo()
     return False
 
 
@@ -252,7 +403,7 @@ class ProcessWatchdog:
         if watch_stdin:
             try:
                 fd = sys.stdin.fileno()
-                if fd >= 0:
+                if fd >= 0 and (os.name != "posix" or stat.S_ISFIFO(_orig.orig_os_fstat(fd).st_mode)):
                     stdin_fd = fd
             except (OSError, ValueError, AttributeError):
                 stdin_fd = None
@@ -298,6 +449,10 @@ class ProcessWatchdog:
 
     def _trigger_exit_if_active(self) -> None:
         if not self._stop.is_set():
+            try:
+                terminate_tracked_child_processes()
+            except Exception:
+                pass
             os._exit(137)
 
     def _run(self) -> None:
@@ -370,6 +525,7 @@ class ManagedThread:
     lock_release_epoch: int = 0
     join_epoch: int = 0
     joined_epochs: dict[int, int] = field(default_factory=dict)
+    external_wait_depth: int = 0
 
 
 class _TrackedLock:
@@ -622,6 +778,10 @@ class RewindScheduler:
             or "tcp_partial_read" in self.fault_inject
         )
         self._spawned_procs: list[tuple[Any, str, str]] = []
+        self._session_child_pids: dict[int, int | None] = {}
+        self._global_external_wait_depth: int = 0
+        self._unmanaged_os_threads: dict[int, str] = {}
+        self._baseline_os_idents: set[int] = set()
 
         self.clock_chaos: bool = bool(clock_chaos)
         self.clock_epoch_preset: str | None = (
@@ -916,6 +1076,12 @@ class RewindScheduler:
         )
 
     def start(self) -> None:
+        self._baseline_os_idents = {
+            t.ident for t in _orig.orig_enumerate() if t.ident is not None
+        }
+        cur_ident = _orig.orig_get_ident()
+        if cur_ident is not None:
+            self._baseline_os_idents.add(cur_ident)
         if self.check_resource_leaks:
             self._baseline_fds = self._snapshot_open_fds()
         _set_active_scheduler(self)
@@ -1009,6 +1175,10 @@ class RewindScheduler:
 
                     if frame_sig is not None and frame_sig != last_frame_sig:
                         last_frame_sig = frame_sig
+                        self._last_step_wall_ns = now_ns
+                        continue
+
+                    if (mt is not None and mt.external_wait_depth > 0) or self._global_external_wait_depth > 0:
                         self._last_step_wall_ns = now_ns
                         continue
 
@@ -1128,8 +1298,14 @@ class RewindScheduler:
                 last_concurrent_step=self.last_concurrent_step,
                 had_unmanaged=True,
                 replayable=False,
+                unmanaged_threads_observed=self.unmanaged_threads_observed,
+                unmanaged_thread_names=self.unmanaged_thread_names,
             )
             write_worker_result(self.schedule_writer.path.parent / ".worker_result.json", res)
+        except Exception:
+            pass
+        try:
+            terminate_tracked_child_processes()
         except Exception:
             pass
         import os
@@ -1172,10 +1348,24 @@ class RewindScheduler:
         for t in self._threads.values():
             t.cond.notify_all()
 
+    @property
+    def unmanaged_threads_observed(self) -> int | None:
+        return len(self._unmanaged_os_threads) if self._unmanaged_os_threads else None
+
+    @property
+    def unmanaged_thread_names(self) -> list[str] | None:
+        return list(self._unmanaged_os_threads.values()) if self._unmanaged_os_threads else None
+
     def report_unmanaged_thread(self, os_ident: int, filename: str, lineno: int, funcname: str) -> None:
         loc_file = normalize_loc(filename, None, self.project_root)
         loc_info = LocationInfo(file=loc_file, line=lineno, function=funcname)
+        tname = f"unmanaged:{os_ident}"
+        for t in _orig.orig_enumerate():
+            if t.ident == os_ident:
+                tname = t.name or tname
+                break
         with self._sched_lock:
+            self._unmanaged_os_threads.setdefault(os_ident, tname)
             self._trigger_unmanaged_locked(
                 kind="unmanaged_thread",
                 tid_name=f"unmanaged:{os_ident}",
@@ -1227,6 +1417,21 @@ class RewindScheduler:
             # Wait briefly for worker OS threads to exit cleanly
             for done_ev in list(self._worker_done_events):
                 done_ev.wait(timeout=0.25)
+
+            for t in _orig.orig_enumerate():
+                t_ident = t.ident
+                if t_ident is None:
+                    continue
+                if (
+                    t_ident in self._baseline_os_idents
+                    or t_ident in self._os_to_managed
+                    or t_ident in _INTERNAL_OS_IDENTS
+                    or getattr(t, "_is_rewind_internal", False)
+                ):
+                    continue
+                if hasattr(t, "_rewind_started") and not t.is_alive():
+                    continue
+                self._unmanaged_os_threads.setdefault(t_ident, t.name or f"unmanaged:{t_ident}")
 
             _set_active_scheduler(None)
             self._cleanup_and_check_spawned_procs()
@@ -1837,6 +2042,41 @@ class RewindScheduler:
                     loc=caller.loc,
                 )
         self.maybe_run_gc_chaos(loc=loc)
+
+    def enter_external_wait(self) -> None:
+        """Mark the current thread as waiting on an external OS process/pool (watchdog exemption)."""
+        with self._sched_lock:
+            mt = self.get_managed_thread()
+            if mt is not None:
+                mt.external_wait_depth += 1
+            else:
+                self._global_external_wait_depth += 1
+            self._last_step_wall_ns = _orig.orig_monotonic_ns()
+
+    def exit_external_wait(self) -> None:
+        """Clear one level of external wait exemption for the current thread."""
+        with self._sched_lock:
+            mt = self.get_managed_thread()
+            if mt is not None:
+                mt.external_wait_depth = max(0, mt.external_wait_depth - 1)
+            else:
+                self._global_external_wait_depth = max(0, self._global_external_wait_depth - 1)
+            self._last_step_wall_ns = _orig.orig_monotonic_ns()
+
+    def touch_external_wait(self) -> None:
+        """Refresh the watchdog step timestamp while polling an external wait."""
+        with self._sched_lock:
+            self._last_step_wall_ns = _orig.orig_monotonic_ns()
+
+    def has_other_runnable_threads(self) -> bool:
+        """Return True if another managed thread is currently runnable."""
+        with self._sched_lock:
+            caller = self.get_managed_thread()
+            caller_tid = caller.tid if caller is not None else self._active_tid
+            return any(
+                t.state == "runnable" and t.tid != caller_tid
+                for t in self._threads.values()
+            )
 
     def pick_asyncio_ready_index(self, ready_len: int, loc: str = "") -> int:
         """Deterministically choose and record the next asyncio ready-queue index."""
@@ -2608,33 +2848,59 @@ class RewindScheduler:
         with self._sched_lock:
             self._spawned_procs.append((proc, cmd, loc))
 
+    def register_spawned_pid(self, pid: int, pgid: int | None = None) -> None:
+        """Track a child PID (and optional pgid) in both session and global registries."""
+        if not isinstance(pid, int) or pid <= 0:
+            return
+        norm_pgid = pgid if isinstance(pgid, int) and pgid > 0 else None
+        with self._sched_lock:
+            existing = self._session_child_pids.get(pid)
+            self._session_child_pids[pid] = norm_pgid if norm_pgid is not None else existing
+        register_tracked_child_pid(pid, norm_pgid)
+
+    def unregister_spawned_pid(self, pid: int) -> None:
+        """Unregister a child PID from session and global registries."""
+        if not isinstance(pid, int) or pid <= 0:
+            return
+        with self._sched_lock:
+            self._session_child_pids.pop(pid, None)
+        unregister_tracked_child_pid(pid)
+
     def _cleanup_and_check_spawned_procs(self) -> None:
         """Check for unawaited/running child or orphan processes at teardown, terminate cleanly, and record failure."""
-        if (not self.detect_external_io and not self.detect_subprocess) or not self._spawned_procs:
-            return
-        tracked = list(self._spawned_procs)
-        self._spawned_procs.clear()
+        with self._sched_lock:
+            tracked = list(self._spawned_procs)
+            self._spawned_procs.clear()
+            session_pids = list(self._session_child_pids.items())
+            self._session_child_pids.clear()
 
+        audit_enabled = bool(self.detect_external_io or self.detect_subprocess)
         leaked: list[tuple[Any, str, str]] = []
+        handled_pids: set[int] = set()
         for proc, cmd, spawn_loc in tracked:
             try:
                 is_running = proc.poll() is None
             except Exception:
                 is_running = False
             if is_running:
-                leaked.append((proc, cmd, spawn_loc))
+                if audit_enabled:
+                    leaked.append((proc, cmd, spawn_loc))
                 try:
                     proc.terminate()
-                    proc.wait(timeout=2.0)
+                    proc.wait(timeout=0.5 if not audit_enabled else 2.0)
                 except Exception:
                     try:
                         proc.kill()
-                        proc.wait(timeout=2.0)
+                        proc.wait(timeout=0.5 if not audit_enabled else 2.0)
                     except Exception:
                         pass
+            pid = getattr(proc, "pid", None)
+            if isinstance(pid, int) and pid > 0:
+                handled_pids.add(pid)
+                unregister_tracked_child_pid(pid)
 
         orphans: list[tuple[int, int, str, str, str]] = []
-        if self.detect_subprocess and os.name == "posix":
+        if self.detect_subprocess and os.name == "posix" and tracked:
             tracked_by_pid: dict[int, tuple[str, str]] = {}
             for proc, cmd, spawn_loc in tracked:
                 pid = getattr(proc, "pid", None)
@@ -2643,53 +2909,69 @@ class RewindScheduler:
             if tracked_by_pid:
                 orphans = self._find_and_kill_orphan_procs(tracked_by_pid)
 
-        for _proc, cmd, spawn_loc in leaked:
-            self.event_writer.emit(
-                step=self.current_step,
-                t=self.virtual_time_ns,
-                tid="T0",
-                kind="EXTERNAL_IO",
-                op="subprocess.leaked",
-                loc=spawn_loc,
-                res="proc",
-                detail=f"cmd={cmd}",
-            )
-        for orphan_pid, parent_pid, orphan_cmd, parent_cmd, spawn_loc in orphans:
-            self.event_writer.emit(
-                step=self.current_step,
-                t=self.virtual_time_ns,
-                tid="T0",
-                kind="EXTERNAL_IO",
-                op="subprocess.orphan",
-                loc=spawn_loc,
-                res="proc",
-                detail=f"pid={orphan_pid} parent_pid={parent_pid} cmd={orphan_cmd or parent_cmd}",
-            )
+        if audit_enabled:
+            for _proc, cmd, spawn_loc in leaked:
+                self.event_writer.emit(
+                    step=self.current_step,
+                    t=self.virtual_time_ns,
+                    tid="T0",
+                    kind="EXTERNAL_IO",
+                    op="subprocess.leaked",
+                    loc=spawn_loc,
+                    res="proc",
+                    detail=f"cmd={cmd}",
+                )
+            for orphan_pid, parent_pid, orphan_cmd, parent_cmd, spawn_loc in orphans:
+                self.event_writer.emit(
+                    step=self.current_step,
+                    t=self.virtual_time_ns,
+                    tid="T0",
+                    kind="EXTERNAL_IO",
+                    op="subprocess.orphan",
+                    loc=spawn_loc,
+                    res="proc",
+                    detail=f"pid={orphan_pid} parent_pid={parent_pid} cmd={orphan_cmd or parent_cmd}",
+                )
 
-        if self.result_status == "pass":
-            if leaked:
-                _, first_cmd, first_loc = leaked[0]
-                self.result_status = "fail"
-                self.failure_info = FailureInfo(
-                    kind="external_io",
-                    message=f"Leaked subprocess detected ({len(leaked)} unawaited): {first_cmd}",
-                    step=self.current_step,
-                    thread="T0",
-                    location=self._parse_loc_info(first_loc),
-                )
-            elif orphans:
-                orphan_pid, parent_pid, orphan_cmd, parent_cmd, first_loc = orphans[0]
-                self.result_status = "fail"
-                self.failure_info = FailureInfo(
-                    kind="external_io",
-                    message=(
-                        f"Orphan subprocess detected ({len(orphans)} surviving): "
-                        f"pid={orphan_pid} parent_pid={parent_pid} cmd={orphan_cmd or parent_cmd}"
-                    ),
-                    step=self.current_step,
-                    thread="T0",
-                    location=self._parse_loc_info(first_loc),
-                )
+            if self.result_status == "pass":
+                if leaked:
+                    _, first_cmd, first_loc = leaked[0]
+                    self.result_status = "fail"
+                    self.failure_info = FailureInfo(
+                        kind="external_io",
+                        message=f"Leaked subprocess detected ({len(leaked)} unawaited): {first_cmd}",
+                        step=self.current_step,
+                        thread="T0",
+                        location=self._parse_loc_info(first_loc),
+                    )
+                elif orphans:
+                    orphan_pid, parent_pid, orphan_cmd, parent_cmd, first_loc = orphans[0]
+                    self.result_status = "fail"
+                    self.failure_info = FailureInfo(
+                        kind="external_io",
+                        message=(
+                            f"Orphan subprocess detected ({len(orphans)} surviving): "
+                            f"pid={orphan_pid} parent_pid={parent_pid} cmd={orphan_cmd or parent_cmd}"
+                        ),
+                        step=self.current_step,
+                        thread="T0",
+                        location=self._parse_loc_info(first_loc),
+                    )
+
+        rt, rt_pid = _get_active_resource_tracker()
+        if self.exit_on_hang and rt is not None and rt_pid is not None:
+            handled_pids.add(rt_pid)
+            unregister_tracked_child_pid(rt_pid)
+            try:
+                rt._stop(use_blocking_lock=False, wait_timeout=0.3)
+            except Exception:
+                pass
+        elif rt_pid is not None:
+            handled_pids.add(rt_pid)
+
+        remaining_pids = [(pid, pgid) for pid, pgid in session_pids if pid not in handled_pids]
+        if remaining_pids:
+            terminate_tracked_child_processes(remaining_pids)
 
     def _parse_loc_info(self, loc: str) -> LocationInfo | None:
         if loc and ":" in loc:
@@ -4638,7 +4920,15 @@ class RewindScheduler:
     # Cooperative Condition / Event / Semaphore / Barrier
     # ------------------------------------------------------------------
 
-    def cond_wait(self, cond_obj: Any, lock_obj: Any, timeout: float | None = None, loc: str = "") -> bool:
+    def cond_wait(
+        self,
+        cond_obj: Any,
+        lock_obj: Any,
+        timeout: float | None = None,
+        loc: str = "",
+        *,
+        allow_spurious: bool = True,
+    ) -> bool:
         if self._should_bypass_sync():
             return False
         with self._sched_lock:
@@ -4719,7 +5009,7 @@ class RewindScheduler:
                         res=cst.res_id,
                     )
                     return False
-                if self._should_spurious_wakeup_locked(caller.tid, cst.res_id):
+                if allow_spurious and self._should_spurious_wakeup_locked(caller.tid, cst.res_id):
                     self.event_writer.emit(
                         step=self.current_step,
                         t=self.virtual_time_ns,

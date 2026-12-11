@@ -1,6 +1,8 @@
 use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use rewind_core::schema::{ClockEpoch, PerturbationConfig, StrategyKind};
+use rewind_core::fault_spec::{parse_fault_spec_args, FaultRule};
+use rewind_core::schema::{ClockEpoch, PerturbationConfig, StrategyKind, UnmanagedPolicy};
+use rewind_core::snapshot::{SnapshotMode, SnapshotRunConfig};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -69,6 +71,82 @@ impl From<CliClockEpoch> for ClockEpoch {
             CliClockEpoch::LeapDay => ClockEpoch::LeapDay,
             CliClockEpoch::Y2038 => ClockEpoch::Y2038,
             CliClockEpoch::Dst => ClockEpoch::Dst,
+        }
+    }
+}
+
+/// CLI value enum for unmanaged-thread handling policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum CliUnmanagedPolicy {
+    Adopt,
+    Ignore,
+    Fail,
+}
+
+impl From<CliUnmanagedPolicy> for UnmanagedPolicy {
+    fn from(v: CliUnmanagedPolicy) -> Self {
+        match v {
+            CliUnmanagedPolicy::Adopt => UnmanagedPolicy::Adopt,
+            CliUnmanagedPolicy::Ignore => UnmanagedPolicy::Ignore,
+            CliUnmanagedPolicy::Fail => UnmanagedPolicy::Fail,
+        }
+    }
+}
+
+/// CLI keypoint snapshot acceleration mode.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub enum CliSnapshotMode {
+    #[default]
+    None,
+    Turbo,
+    Criu,
+    Vm,
+}
+
+impl From<CliSnapshotMode> for SnapshotMode {
+    fn from(v: CliSnapshotMode) -> Self {
+        match v {
+            CliSnapshotMode::None => Self::None,
+            CliSnapshotMode::Turbo => Self::Turbo,
+            CliSnapshotMode::Criu => Self::Criu,
+            CliSnapshotMode::Vm => Self::Vm,
+        }
+    }
+}
+
+/// Shared keypoint snapshot acceleration flags for `fork` and `fork-sweep`.
+#[derive(Clone, Debug, Default, Args)]
+pub struct SnapshotCliArgs {
+    /// Keypoint snapshot acceleration mode (`none`, `turbo`, `criu`, `vm`).
+    #[arg(long, value_enum, default_value_t = CliSnapshotMode::None)]
+    pub snapshot_mode: CliSnapshotMode,
+
+    /// Lima/vfkit/Colima VM instance name when using `--snapshot-mode criu|vm` on macOS.
+    #[arg(long, value_name = "NAME")]
+    pub criu_vm: Option<String>,
+
+    /// Minimum prefix step count before engaging keypoint snapshotting.
+    #[arg(long, value_name = "N")]
+    pub snapshot_threshold_steps: Option<u64>,
+}
+
+impl SnapshotCliArgs {
+    /// Convert CLI snapshot arguments into [`SnapshotRunConfig`].
+    pub fn to_run_config(&self) -> SnapshotRunConfig {
+        let criu_vm = self
+            .criu_vm
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        SnapshotRunConfig {
+            mode: self.snapshot_mode.into(),
+            criu_vm,
+            threshold_steps: self.snapshot_threshold_steps,
+            turbo_prefix_until_step: None,
+            jdk_vendor: None,
+            jdk_version: None,
         }
     }
 }
@@ -187,11 +265,36 @@ pub struct PerturbationArgs {
     /// Fail runs that encounter unmanaged blocking operations.
     #[arg(long)]
     pub fail_on_unmanaged: bool,
+
+    /// Policy for handling unmanaged threads (`adopt`, `ignore`, `fail`).
+    #[arg(long, value_enum, value_name = "POLICY")]
+    pub unmanaged: Option<CliUnmanagedPolicy>,
+
+    /// Path to JSON executor descriptor definitions for virtualizing thread pools.
+    #[arg(long, value_name = "PATH")]
+    pub executor_descriptors: Option<PathBuf>,
+
+    /// Maximum artificial queue dispatch delay in milliseconds for executor/queue tasks.
+    #[arg(long, value_name = "MS")]
+    pub queue_delay_max_ms: Option<u64>,
+
+    /// Deterministic fault-injection specification (JSON file path, inline JSON, or inline rule).
+    #[arg(long = "fault-spec", value_name = "PATH_OR_INLINE")]
+    pub fault_spec: Vec<String>,
 }
 
 impl PerturbationArgs {
-    /// Convert parsed CLI flags into a serializable `PerturbationConfig`.
-    pub fn to_config(&self) -> PerturbationConfig {
+    fn build_config(&self, fault_specs: Vec<FaultRule>) -> PerturbationConfig {
+        let executor_descriptors = self.executor_descriptors.as_ref().map(|path| {
+            if path.exists() {
+                std::fs::canonicalize(path)
+                    .unwrap_or_else(|_| path.clone())
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                path.to_string_lossy().into_owned()
+            }
+        });
         PerturbationConfig {
             clock_chaos: self.clock_chaos,
             clock_epoch: self.clock_epoch.map(Into::into),
@@ -221,7 +324,25 @@ impl PerturbationArgs {
             step_cost_ns: self.step_cost_ns,
             sleep_jitter_pct: self.sleep_jitter_pct,
             fail_on_unmanaged: self.fail_on_unmanaged,
+            unmanaged_policy: self.unmanaged.map(Into::into),
+            executor_descriptors,
+            queue_delay_max_ms: self.queue_delay_max_ms,
+            fault_specs,
         }
+    }
+
+    /// Convert parsed CLI flags into a serializable `PerturbationConfig`, validating `--fault-spec`.
+    pub fn try_to_config(&self) -> Result<PerturbationConfig> {
+        let fault_specs = parse_fault_spec_args(&self.fault_spec)?;
+        Ok(self.build_config(fault_specs))
+    }
+
+    /// Convert parsed CLI flags into a serializable `PerturbationConfig`.
+    pub fn to_config(&self) -> PerturbationConfig {
+        self.try_to_config().unwrap_or_else(|err| {
+            eprintln!("warning: invalid perturbation configuration: {err:#}");
+            self.build_config(Vec::new())
+        })
     }
 }
 
@@ -336,6 +457,22 @@ pub struct CommonPerturbationArgs {
     /// Fail runs that encounter unmanaged blocking operations.
     #[arg(long)]
     pub fail_on_unmanaged: bool,
+
+    /// Policy for handling unmanaged threads (`adopt`, `ignore`, `fail`).
+    #[arg(long, value_enum, value_name = "POLICY")]
+    pub unmanaged: Option<CliUnmanagedPolicy>,
+
+    /// Path to JSON executor descriptor definitions for virtualizing thread pools.
+    #[arg(long, value_name = "PATH")]
+    pub executor_descriptors: Option<PathBuf>,
+
+    /// Maximum artificial queue dispatch delay in milliseconds for executor/queue tasks.
+    #[arg(long, value_name = "MS")]
+    pub queue_delay_max_ms: Option<u64>,
+
+    /// Deterministic fault-injection specification (JSON file path, inline JSON, or inline rule).
+    #[arg(long = "fault-spec", value_name = "PATH_OR_INLINE")]
+    pub fault_spec: Vec<String>,
 }
 
 impl CommonPerturbationArgs {
@@ -370,7 +507,16 @@ impl CommonPerturbationArgs {
             step_cost_ns: self.step_cost_ns,
             sleep_jitter_pct: self.sleep_jitter_pct,
             fail_on_unmanaged: self.fail_on_unmanaged,
+            unmanaged: self.unmanaged,
+            executor_descriptors: self.executor_descriptors.clone(),
+            queue_delay_max_ms: self.queue_delay_max_ms,
+            fault_spec: self.fault_spec.clone(),
         }
+    }
+
+    /// Convert parsed CLI flags into a serializable `PerturbationConfig`, validating `--fault-spec`.
+    pub fn try_to_config(&self) -> Result<PerturbationConfig> {
+        self.to_perturbation_args(None).try_to_config()
     }
 }
 
@@ -456,6 +602,10 @@ pub struct CheckArgs {
     #[arg(long)]
     pub no_cache: bool,
 
+    /// Re-run previously failing `(seed, strategy)` pairs for the same target before fresh seeds (`--replay-failures-first=false` to disable).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
+    pub replay_failures_first: Option<bool>,
+
     #[arg(long)]
     pub detect_external_io: bool,
 
@@ -468,6 +618,22 @@ pub struct CheckArgs {
     /// Enable all zero-false-positive deterministic strategies (`pct`, `wakeup`, `pct-sync`, `conflict`, `starve`) and spec-legal detectors (`--spurious-wakeups`, `--stale-reads`, `--listdir-shuffle`, `--detect-lock-cycles`, `--detect-races`, `--check-state-leak`, `--collection-shuffle`, `--check-static-mutation`, `--detect-port-leaks`, `--detect-check-then-act`), excluding opt-in/adversarial modes (`--detect-fragile-asserts`, `--shuffle-classpath`, fault injection).
     #[arg(long, alias = "deterministic-all")]
     pub all_deterministic: bool,
+
+    /// Isolate per-run/per-worker ephemeral port ranges to avoid bind collisions across parallel workers.
+    #[arg(long)]
+    pub port_isolation: bool,
+
+    /// Base TCP port for `--port-isolation` (defaults to 20000).
+    #[arg(long, value_name = "PORT")]
+    pub port_range_base: Option<u16>,
+
+    /// Number of ports allocated per `--port-isolation` worker block (defaults to 64).
+    #[arg(long, value_name = "N")]
+    pub port_range_size: Option<u16>,
+
+    /// Run each worker inside an isolated Linux network namespace (`unshare -rn`).
+    #[arg(long)]
+    pub netns: bool,
 
     #[command(flatten)]
     pub perturbations: PerturbationArgs,
@@ -483,10 +649,7 @@ impl CheckArgs {
             || (self.all_deterministic && self.strategy == CliStrategy::Pct)
     }
 
-    /// Resolve effective `PerturbationConfig`, applying `--all-deterministic`
-    /// zero-false-positive defaults on top of any explicit perturbation flags.
-    pub fn resolved_perturbations(&self) -> PerturbationConfig {
-        let mut cfg = self.perturbations.to_config();
+    fn apply_all_deterministic_defaults(&self, cfg: &mut PerturbationConfig) {
         if self.all_deterministic {
             cfg.spurious_wakeups = true;
             cfg.stale_reads = true;
@@ -499,6 +662,21 @@ impl CheckArgs {
             cfg.detect_port_leaks = true;
             cfg.detect_check_then_act = true;
         }
+    }
+
+    /// Resolve effective `PerturbationConfig`, validating `--fault-spec` and applying
+    /// `--all-deterministic` zero-false-positive defaults on top of any explicit perturbation flags.
+    pub fn try_resolved_perturbations(&self) -> Result<PerturbationConfig> {
+        let mut cfg = self.perturbations.try_to_config()?;
+        self.apply_all_deterministic_defaults(&mut cfg);
+        Ok(cfg)
+    }
+
+    /// Resolve effective `PerturbationConfig`, applying `--all-deterministic`
+    /// zero-false-positive defaults on top of any explicit perturbation flags.
+    pub fn resolved_perturbations(&self) -> PerturbationConfig {
+        let mut cfg = self.perturbations.to_config();
+        self.apply_all_deterministic_defaults(&mut cfg);
         cfg
     }
 
@@ -586,6 +764,9 @@ pub struct ForkArgs {
     #[arg(long)]
     pub debug: bool,
 
+    #[command(flatten)]
+    pub snapshot: SnapshotCliArgs,
+
     #[arg(long, value_name = "PATH")]
     pub store: Option<PathBuf>,
 
@@ -670,6 +851,10 @@ pub struct ForkSweepArgs {
     /// Write debug schedule.txt artifacts.
     #[arg(long)]
     pub debug: bool,
+
+    /// Keypoint snapshot acceleration options.
+    #[command(flatten)]
+    pub snapshot: SnapshotCliArgs,
 
     /// Override run store directory.
     #[arg(long, value_name = "PATH")]
@@ -1019,6 +1204,10 @@ mod tests {
                         step_cost_ns: None,
                         sleep_jitter_pct: None,
                         fail_on_unmanaged: false,
+                        unmanaged_policy: None,
+                        executor_descriptors: None,
+                        queue_delay_max_ms: None,
+                        fault_specs: Vec::new(),
                     }
                 );
 
@@ -1050,6 +1239,10 @@ mod tests {
                     step_cost_ns: None,
                     sleep_jitter_pct: None,
                     fail_on_unmanaged: false,
+                    unmanaged: None,
+                    executor_descriptors: None,
+                    queue_delay_max_ms: None,
+                    fault_spec: Vec::new(),
                 };
                 assert_eq!(common.to_perturbation_args(Some(12345)).to_config(), cfg);
             }
@@ -1530,5 +1723,264 @@ mod tests {
 
         assert!(parse_wall_timeout_ms("0").is_err());
         assert!(parse_wall_timeout_ms("bogus").is_err());
+    }
+
+    #[test]
+    fn check_parses_replay_failures_first_flag() {
+        let omitted = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--",
+            "SampleTest",
+        ])
+        .unwrap();
+        match omitted.command {
+            CliCommand::Check(c) => assert_eq!(c.replay_failures_first, None),
+            _ => panic!("expected check"),
+        }
+
+        let bare = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--replay-failures-first",
+            "--",
+            "SampleTest",
+        ])
+        .unwrap();
+        match bare.command {
+            CliCommand::Check(c) => assert_eq!(c.replay_failures_first, Some(true)),
+            _ => panic!("expected check"),
+        }
+
+        let explicit_false = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--replay-failures-first=false",
+            "--",
+            "SampleTest",
+        ])
+        .unwrap();
+        match explicit_false.command {
+            CliCommand::Check(c) => assert_eq!(c.replay_failures_first, Some(false)),
+            _ => panic!("expected check"),
+        }
+    }
+
+    #[test]
+    fn check_parses_unmanaged_executor_queue_fault_spec_and_network_flags() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rewind_cli_flags_test_{}_{}",
+            std::process::id(),
+            uniq
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let exec_file = tmp_dir.join("executors.json");
+        std::fs::write(&exec_file, "[]").unwrap();
+
+        let cli = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--unmanaged",
+            "adopt",
+            "--executor-descriptors",
+            exec_file.to_str().unwrap(),
+            "--queue-delay-max-ms",
+            "25",
+            "--fault-spec",
+            "http:api.example.com:/v1/orders:1=stream_reset",
+            "--fault-spec",
+            "grpc:orders.svc=status_code:UNAVAILABLE",
+            "--port-isolation",
+            "--port-range-base",
+            "22000",
+            "--port-range-size",
+            "32",
+            "--netns",
+            "--",
+            "SampleTest",
+        ])
+        .unwrap();
+
+        match cli.command {
+            CliCommand::Check(c) => {
+                assert_eq!(c.perturbations.unmanaged, Some(CliUnmanagedPolicy::Adopt));
+                assert_eq!(c.perturbations.executor_descriptors.as_ref(), Some(&exec_file));
+                assert_eq!(c.perturbations.queue_delay_max_ms, Some(25));
+                assert_eq!(
+                    c.perturbations.fault_spec,
+                    vec![
+                        "http:api.example.com:/v1/orders:1=stream_reset".to_string(),
+                        "grpc:orders.svc=status_code:UNAVAILABLE".to_string(),
+                    ]
+                );
+                assert!(c.port_isolation);
+                assert_eq!(c.port_range_base, Some(22_000));
+                assert_eq!(c.port_range_size, Some(32));
+                assert!(c.netns);
+
+                let cfg = c.try_resolved_perturbations().unwrap();
+                assert_eq!(cfg.unmanaged_policy, Some(UnmanagedPolicy::Adopt));
+                assert_eq!(
+                    cfg.executor_descriptors.as_deref(),
+                    Some(
+                        std::fs::canonicalize(&exec_file)
+                            .unwrap()
+                            .to_string_lossy()
+                            .as_ref()
+                    )
+                );
+                assert_eq!(cfg.queue_delay_max_ms, Some(25));
+                assert_eq!(cfg.fault_specs.len(), 2);
+
+                let common = CommonPerturbationArgs {
+                    unmanaged: Some(CliUnmanagedPolicy::Ignore),
+                    executor_descriptors: Some(PathBuf::from("nonexistent-exec.json")),
+                    queue_delay_max_ms: Some(10),
+                    fault_spec: vec!["http:api.example.com=status_code:503".to_string()],
+                    ..CommonPerturbationArgs::default()
+                };
+                let common_cfg = common.try_to_config().unwrap();
+                assert_eq!(common_cfg.unmanaged_policy, Some(UnmanagedPolicy::Ignore));
+                assert_eq!(
+                    common_cfg.executor_descriptors.as_deref(),
+                    Some("nonexistent-exec.json")
+                );
+                assert_eq!(common_cfg.queue_delay_max_ms, Some(10));
+                assert_eq!(common_cfg.fault_specs.len(), 1);
+                assert_eq!(common.to_perturbation_args(None).to_config(), common_cfg);
+            }
+            _ => panic!("expected check"),
+        }
+
+        // Invalid fault-spec must error loudly in try_to_config / try_resolved_perturbations.
+        let bad_cli = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindpy",
+            "check",
+            "--fault-spec",
+            "missing_spec.json",
+            "--",
+            "tests/test_a.py",
+        ])
+        .unwrap();
+        match bad_cli.command {
+            CliCommand::Check(c) => {
+                assert!(c.perturbations.try_to_config().is_err());
+                assert!(c.try_resolved_perturbations().is_err());
+            }
+            _ => panic!("expected check"),
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn fork_and_fork_sweep_parse_snapshot_flags_and_preserve_defaults() {
+        // Default values when snapshot flags are omitted.
+        let default_fork = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "fork",
+            "run1234",
+            "10",
+        ])
+        .unwrap();
+        match default_fork.command {
+            CliCommand::Fork(f) => {
+                assert_eq!(f.snapshot.snapshot_mode, CliSnapshotMode::None);
+                assert_eq!(f.snapshot.criu_vm, None);
+                assert_eq!(f.snapshot.snapshot_threshold_steps, None);
+                assert_eq!(f.snapshot.to_run_config(), SnapshotRunConfig::default());
+            }
+            _ => panic!("expected fork"),
+        }
+
+        let default_sweep = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindpy",
+            "fork-sweep",
+            "run1234",
+            "--from",
+            "1",
+            "--to",
+            "5",
+        ])
+        .unwrap();
+        match default_sweep.command {
+            CliCommand::ForkSweep(s) => {
+                assert_eq!(s.snapshot.snapshot_mode, CliSnapshotMode::None);
+                assert_eq!(s.snapshot.criu_vm, None);
+                assert_eq!(s.snapshot.snapshot_threshold_steps, None);
+                assert_eq!(s.snapshot.to_run_config(), SnapshotRunConfig::default());
+            }
+            _ => panic!("expected fork-sweep"),
+        }
+
+        // Explicit modes and options on both ForkArgs and ForkSweepArgs.
+        for (mode_flag, cli_mode, core_mode) in [
+            ("none", CliSnapshotMode::None, SnapshotMode::None),
+            ("turbo", CliSnapshotMode::Turbo, SnapshotMode::Turbo),
+            ("criu", CliSnapshotMode::Criu, SnapshotMode::Criu),
+            ("vm", CliSnapshotMode::Vm, SnapshotMode::Vm),
+        ] {
+            let fork_cli = RewindCli::<EmptyExtra>::try_parse_from([
+                "rewindjvm",
+                "fork",
+                "run1234",
+                "--from",
+                "42",
+                "--snapshot-mode",
+                mode_flag,
+                "--criu-vm",
+                "rewind-criu-custom",
+                "--snapshot-threshold-steps",
+                "25",
+            ])
+            .unwrap();
+            match fork_cli.command {
+                CliCommand::Fork(f) => {
+                    assert_eq!(f.snapshot.snapshot_mode, cli_mode);
+                    assert_eq!(f.snapshot.criu_vm.as_deref(), Some("rewind-criu-custom"));
+                    assert_eq!(f.snapshot.snapshot_threshold_steps, Some(25));
+                    let cfg = f.snapshot.to_run_config();
+                    assert_eq!(cfg.mode, core_mode);
+                    assert_eq!(cfg.criu_vm.as_deref(), Some("rewind-criu-custom"));
+                    assert_eq!(cfg.threshold_steps, Some(25));
+                    assert_eq!(cfg.turbo_prefix_until_step, None);
+                }
+                _ => panic!("expected fork"),
+            }
+
+            let sweep_cli = RewindCli::<EmptyExtra>::try_parse_from([
+                "rewindpy",
+                "fork-sweep",
+                "run1234",
+                "--from",
+                "5",
+                "--to",
+                "15",
+                "--snapshot-mode",
+                mode_flag,
+                "--criu-vm",
+                "lima-vm",
+                "--snapshot-threshold-steps",
+                "100",
+            ])
+            .unwrap();
+            match sweep_cli.command {
+                CliCommand::ForkSweep(s) => {
+                    assert_eq!(s.snapshot.snapshot_mode, cli_mode);
+                    assert_eq!(s.snapshot.criu_vm.as_deref(), Some("lima-vm"));
+                    assert_eq!(s.snapshot.snapshot_threshold_steps, Some(100));
+                    let cfg = s.snapshot.to_run_config();
+                    assert_eq!(cfg.mode, core_mode);
+                    assert_eq!(cfg.criu_vm.as_deref(), Some("lima-vm"));
+                    assert_eq!(cfg.threshold_steps, Some(100));
+                    assert_eq!(cfg.turbo_prefix_until_step, None);
+                }
+                _ => panic!("expected fork-sweep"),
+            }
+        }
     }
 }

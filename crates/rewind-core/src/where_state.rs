@@ -36,6 +36,41 @@ impl Default for ThreadSnapshot {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetConnectionSnapshot {
+    pub conn_id: String,
+    pub authority: String,
+    pub logical_port: Option<u16>,
+    pub local_port: Option<u16>,
+    pub state: String,
+    pub reused: bool,
+    pub reuse_count: u64,
+    pub owner_thread: Option<String>,
+    pub idle_age_ms: Option<u64>,
+    pub last_op: String,
+    pub last_loc: String,
+    pub last_step: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncChainSnapshot {
+    pub chain_id: String,
+    pub stage_op: String,
+    pub registered_at: Option<String>,
+    pub registered_thread: Option<String>,
+    pub registered_step: Option<u64>,
+    pub completed_at: Option<String>,
+    pub completed_thread: Option<String>,
+    pub completed_step: Option<u64>,
+    pub executed_at: Option<String>,
+    pub executed_thread: Option<String>,
+    pub callback_start_step: Option<u64>,
+    pub callback_end_step: Option<u64>,
+    pub state: String,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct WhereSnapshot {
     pub run_id: String,
@@ -48,6 +83,10 @@ pub struct WhereSnapshot {
     pub event_at_step: Option<CanonicalEvent>,
     pub surrounding_events: Vec<CanonicalEvent>,
     pub threads: BTreeMap<String, ThreadSnapshot>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub connections: BTreeMap<String, NetConnectionSnapshot>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub async_chains: BTreeMap<String, AsyncChainSnapshot>,
     pub failure: Option<FailureInfo>,
 }
 
@@ -95,6 +134,9 @@ where
     I: IntoIterator<Item = Result<CanonicalEvent>>,
 {
     let mut threads: BTreeMap<String, ThreadSnapshot> = BTreeMap::new();
+    let mut connections: BTreeMap<String, NetConnectionSnapshot> = BTreeMap::new();
+    let mut conn_return_ts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut async_chains: BTreeMap<String, AsyncChainSnapshot> = BTreeMap::new();
     let mut active_thread: Option<String> = None;
     let mut virtual_time_ns: u64 = 0;
     let mut event_at_step: Option<CanonicalEvent> = None;
@@ -115,8 +157,18 @@ where
 
         if ev.step <= step {
             apply_event(&ev, &mut threads, &mut active_thread, &mut virtual_time_ns);
+            apply_connection_event(&ev, &mut connections, &mut conn_return_ts);
+            apply_async_chain_event(&ev, &mut async_chains);
             if ev.step == step {
                 event_at_step = Some(ev);
+            }
+        }
+    }
+
+    for (conn_id, returned_t) in &conn_return_ts {
+        if let Some(entry) = connections.get_mut(conn_id) {
+            if entry.state == "idle" && entry.idle_age_ms == Some(0) {
+                entry.idle_age_ms = Some(virtual_time_ns.saturating_sub(*returned_t) / 1_000_000);
             }
         }
     }
@@ -141,6 +193,8 @@ where
         event_at_step,
         surrounding_events,
         threads,
+        connections,
+        async_chains,
         failure: record.failure.clone(),
     })
 }
@@ -317,6 +371,296 @@ fn wake_waiters_from_release(ev: &CanonicalEvent, threads: &mut BTreeMap<String,
     }
 }
 
+fn non_empty_str(s: &str) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+fn collect_kv_pairs(ev: &CanonicalEvent) -> Vec<(&str, &str)> {
+    let mut pairs = Vec::new();
+    for src in [ev.res.as_str(), ev.detail.as_str()] {
+        for tok in src.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+            let trimmed = tok.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let key = k.trim();
+                let val = v.trim();
+                if !key.is_empty() && !val.is_empty() {
+                    pairs.push((key, val));
+                }
+            }
+        }
+    }
+    pairs
+}
+
+fn find_kv<'a>(pairs: &[(&'a str, &'a str)], keys: &[&str]) -> Option<&'a str> {
+    pairs
+        .iter()
+        .rev()
+        .find(|(k, _)| keys.iter().any(|want| k.eq_ignore_ascii_case(want)))
+        .map(|(_, v)| *v)
+}
+
+fn parse_bool_flag(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Some(true),
+        "false" | "0" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_idle_age_ms(pairs: &[(&str, &str)]) -> Option<u64> {
+    if let Some(v) = find_kv(pairs, &["idle_age_ms"]) {
+        if let Ok(ms) = v.trim_end_matches("ms").parse::<u64>() {
+            return Some(ms);
+        }
+    }
+    if let Some(v) = find_kv(pairs, &["idle_age_ns"]) {
+        if let Ok(ns) = v.trim_end_matches("ns").parse::<u64>() {
+            return Some(ns / 1_000_000);
+        }
+    }
+    if let Some(v) = find_kv(pairs, &["idle_age"]) {
+        let lower = v.trim().to_ascii_lowercase();
+        if let Some(ns_str) = lower.strip_suffix("ns") {
+            if let Ok(ns) = ns_str.trim().parse::<u64>() {
+                return Some(ns / 1_000_000);
+            }
+        } else if let Some(ms_str) = lower.strip_suffix("ms") {
+            if let Ok(ms) = ms_str.trim().parse::<u64>() {
+                return Some(ms);
+            }
+        } else if let Some(s_str) = lower.strip_suffix('s') {
+            if let Ok(secs) = s_str.trim().parse::<u64>() {
+                return Some(secs.saturating_mul(1_000));
+            }
+        } else if let Ok(ms) = lower.parse::<u64>() {
+            return Some(ms);
+        }
+    }
+    None
+}
+
+fn apply_connection_event(
+    ev: &CanonicalEvent,
+    connections: &mut BTreeMap<String, NetConnectionSnapshot>,
+    conn_return_ts: &mut BTreeMap<String, u64>,
+) {
+    if !matches!(
+        ev.op.as_str(),
+        "NET_CHECKOUT" | "NET_RETURN" | "NET_EVICT" | "NET_IDLE_TIMEOUT" | "NET_CLEANER"
+    ) {
+        return;
+    }
+
+    let pairs = collect_kv_pairs(ev);
+    let conn_id = find_kv(&pairs, &["conn_id", "conn", "connection", "id"])
+        .map(str::to_string)
+        .or_else(|| {
+            let trimmed = ev.res.trim();
+            if !trimmed.is_empty() && !trimmed.contains('=') {
+                Some(trimmed.to_string())
+            } else {
+                None
+            }
+        });
+    let Some(conn_id) = conn_id else {
+        return;
+    };
+
+    let existed = connections.contains_key(&conn_id);
+    let entry = connections
+        .entry(conn_id.clone())
+        .or_insert_with(|| NetConnectionSnapshot {
+            conn_id: conn_id.clone(),
+            authority: String::new(),
+            logical_port: None,
+            local_port: None,
+            state: String::new(),
+            reused: false,
+            reuse_count: 0,
+            owner_thread: None,
+            idle_age_ms: None,
+            last_op: String::new(),
+            last_loc: String::new(),
+            last_step: ev.step,
+        });
+
+    if let Some(auth) = find_kv(&pairs, &["authority", "host", "endpoint"]) {
+        entry.authority = auth.to_string();
+    }
+    if let Some(lp) = find_kv(&pairs, &["logical_port", "remote_port", "port"])
+        .and_then(|s| s.parse::<u16>().ok())
+    {
+        entry.logical_port = Some(lp);
+    }
+    if let Some(lp) = find_kv(&pairs, &["local_port", "src_port"])
+        .and_then(|s| s.parse::<u16>().ok())
+    {
+        entry.local_port = Some(lp);
+    }
+
+    let explicit_idle_age = parse_idle_age_ms(&pairs);
+    let explicit_owner = find_kv(&pairs, &["owner", "owner_thread", "tid"]).map(str::to_string);
+    let explicit_reused = find_kv(&pairs, &["reused"]).and_then(parse_bool_flag);
+    let explicit_new = find_kv(&pairs, &["new", "is_new"]).and_then(parse_bool_flag);
+    let explicit_reuse_count =
+        find_kv(&pairs, &["reuse_count"]).and_then(|s| s.parse::<u64>().ok());
+
+    match ev.op.as_str() {
+        "NET_CHECKOUT" => {
+            let returned_t = conn_return_ts.remove(&conn_id);
+            let is_reused = explicit_reused
+                .or_else(|| explicit_new.map(|is_new| !is_new))
+                .or_else(|| explicit_reuse_count.map(|c| c > 0))
+                .unwrap_or_else(|| returned_t.is_some() || existed);
+
+            entry.reused = is_reused;
+            if let Some(cnt) = explicit_reuse_count {
+                entry.reuse_count = cnt;
+            } else if is_reused {
+                entry.reuse_count = entry.reuse_count.saturating_add(1);
+            }
+            entry.state = "checked_out".to_string();
+            entry.owner_thread = explicit_owner.or_else(|| non_empty_str(&ev.tid));
+            entry.idle_age_ms =
+                explicit_idle_age.or_else(|| returned_t.map(|t0| ev.t.saturating_sub(t0) / 1_000_000));
+        }
+        "NET_RETURN" => {
+            conn_return_ts.insert(conn_id, ev.t);
+            entry.state = "idle".to_string();
+            entry.owner_thread = None;
+            entry.idle_age_ms = explicit_idle_age.or(Some(0));
+        }
+        "NET_EVICT" | "NET_IDLE_TIMEOUT" | "NET_CLEANER" => {
+            let returned_t = conn_return_ts.remove(&conn_id);
+            entry.state = match ev.op.as_str() {
+                "NET_EVICT" => "evicted".to_string(),
+                "NET_IDLE_TIMEOUT" => "idle_timeout".to_string(),
+                _ => "cleaned".to_string(),
+            };
+            entry.owner_thread = None;
+            if let Some(ms) =
+                explicit_idle_age.or_else(|| returned_t.map(|t0| ev.t.saturating_sub(t0) / 1_000_000))
+            {
+                entry.idle_age_ms = Some(ms);
+            }
+        }
+        _ => {}
+    }
+
+    entry.last_op = ev.op.clone();
+    if !ev.loc.is_empty() {
+        entry.last_loc = ev.loc.clone();
+    }
+    entry.last_step = ev.step;
+}
+
+fn apply_async_chain_event(
+    ev: &CanonicalEvent,
+    async_chains: &mut BTreeMap<String, AsyncChainSnapshot>,
+) {
+    if !matches!(
+        ev.op.as_str(),
+        "CF_REGISTER" | "CF_COMPLETE" | "CF_CALLBACK_START" | "CF_CALLBACK_END"
+    ) {
+        return;
+    }
+
+    let pairs = collect_kv_pairs(ev);
+    let chain_id = find_kv(&pairs, &["chain"])
+        .map(str::to_string)
+        .or_else(|| {
+            let trimmed = ev.res.trim();
+            if !trimmed.is_empty() && !trimmed.contains('=') {
+                Some(trimmed.to_string())
+            } else {
+                None
+            }
+        });
+    let Some(chain_id) = chain_id else {
+        return;
+    };
+
+    let entry = async_chains
+        .entry(chain_id.clone())
+        .or_insert_with(|| AsyncChainSnapshot {
+            chain_id,
+            stage_op: String::new(),
+            registered_at: None,
+            registered_thread: None,
+            registered_step: None,
+            completed_at: None,
+            completed_thread: None,
+            completed_step: None,
+            executed_at: None,
+            executed_thread: None,
+            callback_start_step: None,
+            callback_end_step: None,
+            state: String::new(),
+        });
+
+    if let Some(op_val) = find_kv(&pairs, &["op"]) {
+        entry.stage_op = op_val.to_string();
+    }
+    let reg_tid = find_kv(&pairs, &["reg_tid"]).map(str::to_string);
+    let complete_tid = find_kv(&pairs, &["complete_tid"]).map(str::to_string);
+    let exec_tid = find_kv(&pairs, &["exec_tid"]).map(str::to_string);
+
+    match ev.op.as_str() {
+        "CF_REGISTER" => {
+            if let Some(loc) = non_empty_str(&ev.loc) {
+                entry.registered_at = Some(loc);
+            }
+            entry.registered_thread = reg_tid.or_else(|| non_empty_str(&ev.tid)).or(entry.registered_thread.take());
+            entry.registered_step = Some(ev.step);
+            if entry.stage_op.is_empty() {
+                entry.stage_op = "CF_REGISTER".to_string();
+            }
+            if entry.state.is_empty() {
+                entry.state = "registered".to_string();
+            }
+        }
+        "CF_COMPLETE" => {
+            if let Some(loc) = non_empty_str(&ev.loc) {
+                entry.completed_at = Some(loc);
+            }
+            entry.completed_thread = complete_tid.or_else(|| non_empty_str(&ev.tid)).or(entry.completed_thread.take());
+            entry.completed_step = Some(ev.step);
+            if entry.state != "running" && entry.state != "finished" {
+                entry.state = "completed".to_string();
+            }
+        }
+        "CF_CALLBACK_START" => {
+            if entry.registered_thread.is_none() {
+                entry.registered_thread = reg_tid;
+            }
+            if entry.completed_thread.is_none() {
+                entry.completed_thread = complete_tid;
+            }
+            if let Some(loc) = non_empty_str(&ev.loc) {
+                entry.executed_at = Some(loc);
+            }
+            entry.executed_thread = exec_tid.or_else(|| non_empty_str(&ev.tid)).or(entry.executed_thread.take());
+            entry.callback_start_step = Some(ev.step);
+            entry.state = "running".to_string();
+        }
+        "CF_CALLBACK_END" => {
+            if entry.executed_at.is_none() {
+                entry.executed_at = non_empty_str(&ev.loc);
+            }
+            entry.executed_thread = exec_tid.or_else(|| non_empty_str(&ev.tid)).or(entry.executed_thread.take());
+            entry.callback_end_step = Some(ev.step);
+            entry.state = "finished".to_string();
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,6 +705,10 @@ mod tests {
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
             replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
             perturbations: PerturbationConfig::default(),
         }
     }
@@ -484,5 +832,274 @@ mod tests {
 
         let snap4 = reconstruct_where_from_store(&store, &run_id, 4, 5).unwrap();
         assert_eq!(snap4.threads["T1"].held_resources, vec!["L1"]);
+        assert!(snap4.connections.is_empty());
+        assert!(snap4.async_chains.is_empty());
+    }
+
+    #[test]
+    fn where_tracks_connection_reuse_and_idle_age() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let (run_id, run_dir) = store.allocate_run_dir("netpool").unwrap();
+
+        let events = vec![
+            ev(0, 0, "T0", EventKind::RunStart, "start", "", "", ""),
+            ev(
+                1,
+                10_000_000,
+                "T0",
+                EventKind::ExternalIo,
+                "NET_CHECKOUT",
+                "Client.java:20",
+                "conn_id=c1",
+                "authority=api.example.com:443 logical_port=443 local_port=51001 reused=false",
+            ),
+            ev(
+                2,
+                25_000_000,
+                "T0",
+                EventKind::ExternalIo,
+                "NET_RETURN",
+                "Client.java:28",
+                "conn_id=c1",
+                "authority=api.example.com:443",
+            ),
+            ev(
+                3,
+                175_000_000,
+                "T1",
+                EventKind::ExternalIo,
+                "NET_CHECKOUT",
+                "Client.java:40",
+                "conn_id=c1",
+                "authority=api.example.com:443 logical_port=443 local_port=51001",
+            ),
+            ev(
+                4,
+                200_000_000,
+                "T1",
+                EventKind::ExternalIo,
+                "NET_RETURN",
+                "Client.java:48",
+                "conn_id=c1",
+                "",
+            ),
+            ev(
+                5,
+                5_200_000_000,
+                "T2",
+                EventKind::ExternalIo,
+                "NET_IDLE_TIMEOUT",
+                "PoolCleaner.java:90",
+                "conn_id=c1",
+                "",
+            ),
+            ev(
+                6,
+                5_300_000_000,
+                "T2",
+                EventKind::ExternalIo,
+                "NET_CLEANER",
+                "PoolCleaner.java:95",
+                "conn_id=c2",
+                "authority=db.internal:5432 logical_port=5432 local_port=51002 idle_age_ns=450000000",
+            ),
+            ev(
+                7,
+                5_400_000_000,
+                "T2",
+                EventKind::ExternalIo,
+                "NET_EVICT",
+                "PoolCleaner.java:99",
+                "conn_id=c3",
+                "authority=cache.internal:6379 idle_age_ms=900",
+            ),
+        ];
+
+        let mut rec = make_record(&run_id, 7, RunStatus::Pass);
+        rec.event_count = events.len() as u64;
+        store.write_run_record(&run_dir, &rec).unwrap();
+        fs::write(run_dir.join("events.jsonl"), serialize_events(&events).unwrap()).unwrap();
+
+        // At step 1: newly checked out connection
+        let snap1 = reconstruct_where_from_store(&store, &run_id, 1, 2).unwrap();
+        let c1_s1 = &snap1.connections["c1"];
+        assert_eq!(c1_s1.authority, "api.example.com:443");
+        assert_eq!(c1_s1.logical_port, Some(443));
+        assert_eq!(c1_s1.local_port, Some(51001));
+        assert_eq!(c1_s1.state, "checked_out");
+        assert!(!c1_s1.reused);
+        assert_eq!(c1_s1.reuse_count, 0);
+        assert_eq!(c1_s1.owner_thread.as_deref(), Some("T0"));
+        assert_eq!(c1_s1.idle_age_ms, None);
+
+        // At step 3: reused by T1 after 150ms idle (175ms - 25ms)
+        let snap3 = reconstruct_where_from_store(&store, &run_id, 3, 2).unwrap();
+        let c1_s3 = &snap3.connections["c1"];
+        assert_eq!(c1_s3.state, "checked_out");
+        assert!(c1_s3.reused);
+        assert_eq!(c1_s3.reuse_count, 1);
+        assert_eq!(c1_s3.owner_thread.as_deref(), Some("T1"));
+        assert_eq!(c1_s3.idle_age_ms, Some(150));
+        assert_eq!(c1_s3.last_op, "NET_CHECKOUT");
+        assert_eq!(c1_s3.last_loc, "Client.java:40");
+        assert_eq!(c1_s3.last_step, 3);
+
+        // At step 7: c1 idle_timeout (5000ms), c2 cleaned (450ms from ns), c3 evicted (900ms)
+        let snap7 = reconstruct_where_from_store(&store, &run_id, 7, 2).unwrap();
+        assert_eq!(snap7.connections["c1"].state, "idle_timeout");
+        assert_eq!(snap7.connections["c1"].idle_age_ms, Some(5_000));
+        assert_eq!(snap7.connections["c1"].owner_thread, None);
+        assert_eq!(snap7.connections["c2"].state, "cleaned");
+        assert_eq!(snap7.connections["c2"].idle_age_ms, Some(450));
+        assert_eq!(snap7.connections["c3"].state, "evicted");
+        assert_eq!(snap7.connections["c3"].idle_age_ms, Some(900));
+
+        // Verify camelCase JSON serialization
+        let json_val = serde_json::to_value(&snap7).unwrap();
+        assert_eq!(json_val["connections"]["c1"]["connId"], "c1");
+        assert_eq!(json_val["connections"]["c1"]["logicalPort"], 443);
+        assert_eq!(json_val["connections"]["c1"]["localPort"], 51001);
+        assert_eq!(json_val["connections"]["c1"]["reuseCount"], 1);
+        assert_eq!(json_val["connections"]["c1"]["idleAgeMs"], 5_000);
+    }
+
+    #[test]
+    fn where_updates_idle_age_as_virtual_time_advances() {
+        let rec = make_record("run-idle-age", 3, RunStatus::Pass);
+        let events = vec![
+            ev(0, 0, "T0", EventKind::RunStart, "start", "", "", ""),
+            ev(
+                1,
+                10_000_000,
+                "T0",
+                EventKind::ExternalIo,
+                "NET_CHECKOUT",
+                "Client.java:20",
+                "conn_id=c1",
+                "authority=api.example.com:443",
+            ),
+            ev(
+                2,
+                25_000_000,
+                "T0",
+                EventKind::ExternalIo,
+                "NET_RETURN",
+                "Client.java:28",
+                "conn_id=c1",
+                "authority=api.example.com:443",
+            ),
+            ev(
+                3,
+                175_000_000,
+                "T1",
+                EventKind::Step,
+                "line",
+                "Worker.java:10",
+                "",
+                "",
+            ),
+        ];
+
+        let snap2 = reconstruct_where_from_iter(&rec, 2, 0, 2, events.iter().cloned().map(Ok)).unwrap();
+        assert_eq!(snap2.connections["c1"].state, "idle");
+        assert_eq!(snap2.connections["c1"].idle_age_ms, Some(0));
+
+        let snap3 = reconstruct_where_from_iter(&rec, 3, 0, 3, events.into_iter().map(Ok)).unwrap();
+        assert_eq!(snap3.connections["c1"].state, "idle");
+        assert_eq!(snap3.connections["c1"].idle_age_ms, Some(150));
+    }
+
+    #[test]
+    fn where_tracks_completable_future_async_chains() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let (run_id, run_dir) = store.allocate_run_dir("cfchain").unwrap();
+
+        let events = vec![
+            ev(0, 0, "T0", EventKind::RunStart, "start", "", "", ""),
+            ev(
+                1,
+                100,
+                "T0",
+                EventKind::Step,
+                "CF_REGISTER",
+                "Service.java:42",
+                "chain=C1",
+                "reg_tid=T0 op=thenApplyAsync",
+            ),
+            ev(
+                2,
+                200,
+                "T1",
+                EventKind::Step,
+                "CF_COMPLETE",
+                "FutureProducer.java:18",
+                "chain=C1",
+                "complete_tid=T1",
+            ),
+            ev(
+                3,
+                300,
+                "T2",
+                EventKind::Step,
+                "CF_CALLBACK_START",
+                "Service.java:42",
+                "chain=C1",
+                "reg_tid=T0 complete_tid=T1 exec_tid=T2",
+            ),
+            ev(
+                4,
+                400,
+                "T2",
+                EventKind::Step,
+                "CF_CALLBACK_END",
+                "Service.java:42",
+                "chain=C1",
+                "exec_tid=T2",
+            ),
+        ];
+
+        let mut rec = make_record(&run_id, 4, RunStatus::Pass);
+        rec.event_count = events.len() as u64;
+        store.write_run_record(&run_dir, &rec).unwrap();
+        fs::write(run_dir.join("events.jsonl"), serialize_events(&events).unwrap()).unwrap();
+
+        let snap1 = reconstruct_where_from_store(&store, &run_id, 1, 2).unwrap();
+        let c1_s1 = &snap1.async_chains["C1"];
+        assert_eq!(c1_s1.chain_id, "C1");
+        assert_eq!(c1_s1.stage_op, "thenApplyAsync");
+        assert_eq!(c1_s1.registered_at.as_deref(), Some("Service.java:42"));
+        assert_eq!(c1_s1.registered_thread.as_deref(), Some("T0"));
+        assert_eq!(c1_s1.registered_step, Some(1));
+        assert_eq!(c1_s1.state, "registered");
+
+        let snap2 = reconstruct_where_from_store(&store, &run_id, 2, 2).unwrap();
+        let c1_s2 = &snap2.async_chains["C1"];
+        assert_eq!(c1_s2.completed_at.as_deref(), Some("FutureProducer.java:18"));
+        assert_eq!(c1_s2.completed_thread.as_deref(), Some("T1"));
+        assert_eq!(c1_s2.completed_step, Some(2));
+        assert_eq!(c1_s2.state, "completed");
+
+        let snap3 = reconstruct_where_from_store(&store, &run_id, 3, 2).unwrap();
+        let c1_s3 = &snap3.async_chains["C1"];
+        assert_eq!(c1_s3.executed_at.as_deref(), Some("Service.java:42"));
+        assert_eq!(c1_s3.executed_thread.as_deref(), Some("T2"));
+        assert_eq!(c1_s3.callback_start_step, Some(3));
+        assert_eq!(c1_s3.state, "running");
+
+        let snap4 = reconstruct_where_from_store(&store, &run_id, 4, 2).unwrap();
+        let c1_s4 = &snap4.async_chains["C1"];
+        assert_eq!(c1_s4.callback_end_step, Some(4));
+        assert_eq!(c1_s4.state, "finished");
+
+        let json_val = serde_json::to_value(&snap4).unwrap();
+        assert_eq!(json_val["async_chains"]["C1"]["chainId"], "C1");
+        assert_eq!(json_val["async_chains"]["C1"]["stageOp"], "thenApplyAsync");
+        assert_eq!(json_val["async_chains"]["C1"]["registeredThread"], "T0");
+        assert_eq!(json_val["async_chains"]["C1"]["completedThread"], "T1");
+        assert_eq!(json_val["async_chains"]["C1"]["executedThread"], "T2");
+        assert_eq!(json_val["async_chains"]["C1"]["callbackStartStep"], 3);
+        assert_eq!(json_val["async_chains"]["C1"]["callbackEndStep"], 4);
     }
 }

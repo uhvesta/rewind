@@ -28,6 +28,14 @@ internal object RewindCacheExplainAnalyzer {
     private val REWIND_SYSPROP_ARG_REGEX = Regex("-Drewind\\.[A-Za-z0-9_.-]+=[^\\s,\\]}\"']+")
     private val REWIND_MAP_PROP_REGEX =
         Regex("(?:^|(?<=[\\s,{\\[(\"']))rewind\\.[A-Za-z0-9_.-]+=[^\\s,\\]}\"']+")
+    private val REWIND_FS_PROVIDER_SYSPROP_REGEX =
+        Regex("-Djava\\.nio\\.file\\.spi\\.DefaultFileSystemProvider=dev\\.rewind\\.[^\\s,\\]}\"']+")
+    private val REWIND_FS_PROVIDER_MAP_PROP_REGEX =
+        Regex("(?:^|(?<=[\\s,{\\[(\"']))java\\.nio\\.file\\.spi\\.DefaultFileSystemProvider=dev\\.rewind\\.[^\\s,\\]}\"']+")
+    private val WORKER_TMPDIR_SYSPROP_REGEX =
+        Regex("-Dorg\\.gradle\\.internal\\.worker\\.tmpdir=[^\\s,\\]}\"']+")
+    private val WORKER_TMPDIR_MAP_PROP_REGEX =
+        Regex("(?:^|(?<=[\\s,{\\[(\"']))org\\.gradle\\.internal\\.worker\\.tmpdir=[^\\s,\\]}\"']+")
     private val STANDALONE_TMP_PATH_REGEX = Regex("(?:^|[\\s=,:;\"'\\[{(])/tmp(?:/|$|[\\s,:;\"'\\]})])")
 
     data class InputFileFingerprint(
@@ -246,7 +254,7 @@ internal object RewindCacheExplainAnalyzer {
         val leaks = ArrayList<AbsolutePathLeak>()
 
         for ((key, rawValue) in properties) {
-            if (isRewindInternalPropertyKey(key) || isJavaToolchainProperty(key)) continue
+            if (isRewindInternalMapEntry(key, rawValue) || isJavaToolchainProperty(key)) continue
             val sanitized = sanitizeForLeakCheck(rawValue, isTestTask)
             if (sanitized.isBlank()) continue
 
@@ -289,7 +297,7 @@ internal object RewindCacheExplainAnalyzer {
         val resolved = unwrapProvider(value, depth)
         val rawText = when (resolved) {
             null -> "null"
-            is String -> resolved
+            is String -> if (isRewindInternalInjectedArg(resolved)) "" else resolved
             is Boolean, is Number, is Char, is Enum<*> -> resolved.toString()
             is File -> resolved.path.replace('\\', '/')
             is Path -> resolved.toString().replace('\\', '/')
@@ -298,6 +306,10 @@ internal object RewindCacheExplainAnalyzer {
                     "{...}"
                 } else {
                     resolved.entries
+                        .asSequence()
+                        .filterNot { (k, v) ->
+                            isRewindInternalMapEntry(k, v) || (v is String && isRewindInternalInjectedArg(v))
+                        }
                         .map { (k, v) ->
                             val keyText = stringifyPropertyValue(k, depth + 1)
                             val valText = stringifyPropertyValue(v, depth + 1)
@@ -311,18 +323,22 @@ internal object RewindCacheExplainAnalyzer {
                 if (depth >= MAX_PROVIDER_UNWRAP_DEPTH) {
                     "[...]"
                 } else {
-                    resolved.joinToString(prefix = "[", postfix = "]", separator = ", ") {
-                        stringifyPropertyValue(it, depth + 1)
-                    }
+                    resolved.asSequence()
+                        .filterNot { it is String && isRewindInternalInjectedArg(it) }
+                        .joinToString(prefix = "[", postfix = "]", separator = ", ") {
+                            stringifyPropertyValue(it, depth + 1)
+                        }
                 }
             }
             is Array<*> -> {
                 if (depth >= MAX_PROVIDER_UNWRAP_DEPTH) {
                     "[...]"
                 } else {
-                    resolved.joinToString(prefix = "[", postfix = "]", separator = ", ") {
-                        stringifyPropertyValue(it, depth + 1)
-                    }
+                    resolved.asSequence()
+                        .filterNot { it is String && isRewindInternalInjectedArg(it) }
+                        .joinToString(prefix = "[", postfix = "]", separator = ", ") {
+                            stringifyPropertyValue(it, depth + 1)
+                        }
                 }
             }
             is ByteArray -> resolved.contentToString()
@@ -426,14 +442,39 @@ internal object RewindCacheExplainAnalyzer {
         return out.toList()
     }
 
+    internal fun isRewindInternalInjectedArg(value: String): Boolean {
+        val trimmed = value.trim().replace('\\', '/')
+        return (trimmed.startsWith("-javaagent:") && trimmed.contains("rewind")) ||
+            (trimmed.startsWith("-Xbootclasspath/a:") && trimmed.endsWith("rewind-io-tracer.jar")) ||
+            trimmed.startsWith("-Drewind.") ||
+            trimmed.startsWith("-Djava.nio.file.spi.DefaultFileSystemProvider=dev.rewind.") ||
+            trimmed.startsWith("java.nio.file.spi.DefaultFileSystemProvider=dev.rewind.") ||
+            trimmed.startsWith("-Dorg.gradle.internal.worker.tmpdir=") ||
+            trimmed.startsWith("org.gradle.internal.worker.tmpdir=")
+    }
+
     internal fun isRewindInternalPropertyKey(propertyKey: String): Boolean =
         propertyKey == "rewind.declaredTestInputs" ||
             propertyKey == "rewind.taskIoOutput" ||
             propertyKey == "rewind.taskIoManifest" ||
             propertyKey == "rewind.storeDir" ||
+            propertyKey == "org.gradle.internal.worker.tmpdir" ||
+            propertyKey == "systemProperties.org.gradle.internal.worker.tmpdir" ||
             propertyKey.startsWith("rewind.") ||
             propertyKey.startsWith("systemProperties.rewind.") ||
             propertyKey == "environment.REWIND_DECLARED_TEST_INPUTS"
+
+    internal fun isRewindInternalMapEntry(key: Any?, value: Any?): Boolean {
+        val keyStr = key?.toString() ?: return false
+        if (isRewindInternalPropertyKey(keyStr)) return true
+        if (keyStr == "java.nio.file.spi.DefaultFileSystemProvider" ||
+            keyStr == "systemProperties.java.nio.file.spi.DefaultFileSystemProvider"
+        ) {
+            val resolved = unwrapProvider(value)
+            return resolved?.toString()?.startsWith("dev.rewind.") == true
+        }
+        return false
+    }
 
     internal fun isJavaToolchainProperty(propertyKey: String): Boolean =
         propertyKey == "javaLauncher" ||
@@ -461,6 +502,10 @@ internal object RewindCacheExplainAnalyzer {
         text = REWIND_BOOTCLASSPATH_ARG_REGEX.replace(text, "")
         text = REWIND_SYSPROP_ARG_REGEX.replace(text, "")
         text = REWIND_MAP_PROP_REGEX.replace(text, "")
+        text = REWIND_FS_PROVIDER_SYSPROP_REGEX.replace(text, "")
+        text = REWIND_FS_PROVIDER_MAP_PROP_REGEX.replace(text, "")
+        text = WORKER_TMPDIR_SYSPROP_REGEX.replace(text, "")
+        text = WORKER_TMPDIR_MAP_PROP_REGEX.replace(text, "")
         return text
     }
 

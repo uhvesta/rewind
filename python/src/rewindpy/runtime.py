@@ -152,6 +152,23 @@ def ensure_supported_python() -> None:
         )
 
 
+_ACTIVE_SESSION_LOCK = _orig.orig_Lock()
+_ACTIVE_SESSION_STACK: list[RewindSession] = []
+
+
+def get_active_session() -> RewindSession | None:
+    """Return the currently active RewindSession, if any."""
+    with _ACTIVE_SESSION_LOCK:
+        return _ACTIVE_SESSION_STACK[-1] if _ACTIVE_SESSION_STACK else None
+
+
+def mark_active_target_reached(name: str | None = None) -> None:
+    """Mark the active RewindSession's target as reached, if one is active."""
+    session = get_active_session()
+    if session is not None:
+        session.mark_target_reached(name)
+
+
 class RewindSession:
     """Context manager executing Python code under deterministic single-token scheduling."""
 
@@ -211,6 +228,8 @@ class RewindSession:
         record_manifest: bool = True,
         temp_tracker: TempPathTracker | None = None,
         test_id: str | None = None,
+        target_name: str | None = None,
+        track_target_reached: bool = False,
         step_cost_ns: int | None = None,
         sleep_jitter_pct: int | None = None,
         fail_on_unmanaged: bool = False,
@@ -301,6 +320,8 @@ class RewindSession:
         self.record_manifest = bool(record_manifest)
         self.temp_tracker = temp_tracker
         self.test_id = str(test_id) if test_id is not None else None
+        self.target_name: str | None = target_name if target_name is not None else self.test_id
+        self.target_reached: bool | None = False if track_target_reached else None
         if step_cost_ns is not None:
             step_cost_val = int(step_cost_ns)
             if step_cost_val < 0:
@@ -439,7 +460,16 @@ class RewindSession:
                 self._tz_state = None
                 restore_session_timezone(had_tz, prev_tz)
             raise
+        with _ACTIVE_SESSION_LOCK:
+            _ACTIVE_SESSION_STACK.append(self)
         return self
+
+    def mark_target_reached(self, name: str | None = None) -> None:
+        """Record that execution reached the requested target."""
+        with _ACTIVE_SESSION_LOCK:
+            self.target_reached = True
+            if not self.target_name and name:
+                self.target_name = name
 
     def __exit__(self, exc_type: Any, exc_val: BaseException | None, exc_tb: Any) -> bool:
         leak_exc: AssertionError | None = None
@@ -523,8 +553,21 @@ class RewindSession:
                         last_concurrent_step=self.scheduler.last_concurrent_step,
                         had_unmanaged=self.scheduler.had_unmanaged,
                         replayable=self.scheduler.replayable,
+                        unmanaged_threads_observed=getattr(
+                            self.scheduler, "unmanaged_threads_observed", None
+                        ),
+                        unmanaged_thread_names=getattr(
+                            self.scheduler, "unmanaged_thread_names", None
+                        ),
+                        target_reached=self.target_reached,
+                        target_name=self.target_name,
                     )
         finally:
+            with _ACTIVE_SESSION_LOCK:
+                if _ACTIVE_SESSION_STACK and _ACTIVE_SESSION_STACK[-1] is self:
+                    _ACTIVE_SESSION_STACK.pop()
+                elif self in _ACTIVE_SESSION_STACK:
+                    _ACTIVE_SESSION_STACK.remove(self)
             if self._tz_state is not None:
                 had_tz, prev_tz = self._tz_state
                 self._tz_state = None
@@ -541,9 +584,12 @@ class RewindSession:
     def _record_target_module(self, fn: Callable[[], Any]) -> None:
         if self.scheduler is None or self.scheduler.manifest is None:
             return
-        code = getattr(fn, "__code__", None) or getattr(getattr(fn, "__func__", None), "__code__", None)
+        target_fn = getattr(fn, "__wrapped__", fn)
+        code = getattr(target_fn, "__code__", None) or getattr(
+            getattr(target_fn, "__func__", None), "__code__", None
+        )
         co_filename = getattr(code, "co_filename", None) if code is not None else None
-        mod_name = getattr(fn, "__module__", None)
+        mod_name = getattr(target_fn, "__module__", None)
         if mod_name:
             mod_obj = sys.modules.get(mod_name)
             mod_file = getattr(mod_obj, "__file__", None) if mod_obj is not None else None

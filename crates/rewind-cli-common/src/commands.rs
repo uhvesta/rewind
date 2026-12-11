@@ -4,23 +4,26 @@ use crate::cli::{
 };
 use anyhow::Result;
 use clap::Args;
-use rewind_core::analysis::{analyze_failure, AnalysisResult};
+use rewind_core::analysis::{analyze_failure, recommended_verify_seeds, AnalysisResult};
 use rewind_core::cluster::{cluster_runs, ClusterReport};
 use rewind_core::events::format_event_summary;
 use rewind_core::exhaustive::{execute_exhaustive_check, ExhaustiveConfig, ExhaustiveReport};
 use rewind_core::fork_sweep::{execute_fork_sweep, ForkSweepConfig, ForkSweepResult};
 use rewind_core::guided::{execute_guided_check, GuidedReport};
 use rewind_core::runner::{
-    execute_check_batch_portfolio, execute_single_run, write_junit_xml, CheckBatchResult, RunMode,
-    RunRequest, WorkerAdapter, DETERMINISTIC_PORTFOLIO,
+    execute_check_batch_portfolio, execute_check_batch_with_prior, execute_single_run,
+    find_prior_failing_seed_strategies, write_junit_xml, CheckBatchResult, RunMode, RunRequest,
+    WorkerAdapter, DETERMINISTIC_PORTFOLIO,
 };
 use rewind_core::schema::{
-    CanonicalEvent, EventKind, PerturbationConfig, RunRecord, RunStatus, RuntimeKind,
-    StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+    classify_outcome, CanonicalEvent, EventKind, OutcomeBreakdown, OutcomeClass,
+    PerturbationConfig, RunRecord, RunStatus, RuntimeKind, StrategyKind, DEFAULT_LOCALE,
+    DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
 };
 use rewind_core::store::{resolve_store_dir, RunStore};
+use rewind_core::why_no_repro::{build_why_no_repro_from_batch, WhyNoReproReport};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
@@ -78,13 +81,27 @@ fn dispatch(cmd: CliCommand, backend: &dyn CliBackend) -> Result<i32> {
     }
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CheckJsonOutput<'a> {
     total_schedules: usize,
     distinct_schedules: usize,
+    zero_step_runs: usize,
+    valid_runs: usize,
     passed: usize,
     failed: usize,
+    harness_errors: usize,
+    outcome_breakdown: OutcomeBreakdown,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confidence_bound_95: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recommended_verify_seeds: Option<u64>,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    unmanaged_threads_observed: u64,
     first_failure: Option<&'a RunRecord>,
     analysis: Option<&'a AnalysisResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -93,17 +110,58 @@ struct CheckJsonOutput<'a> {
     guided: Option<&'a GuidedReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     clustering: Option<&'a ClusterReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    why_no_repro: Option<WhyNoReproReport>,
     retained_passing: &'a [RunRecord],
     failed_runs: &'a [RunRecord],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    harness_error_runs: Vec<&'a RunRecord>,
 }
 
+/// Count distinct non-empty `event_hash` values among valid target runs that recorded `steps > 0`.
 pub fn count_distinct_schedules(records: &[RunRecord]) -> usize {
     records
         .iter()
+        .filter(|r| classify_outcome(r).is_valid_run() && r.steps > 0)
         .map(|r| r.event_hash.as_str())
         .filter(|h| !h.is_empty())
         .collect::<HashSet<&str>>()
         .len()
+}
+
+/// Count non-harness-error runs that recorded zero scheduling steps.
+pub fn count_zero_step_runs(records: &[RunRecord]) -> usize {
+    records
+        .iter()
+        .filter(|r| classify_outcome(r) != OutcomeClass::HarnessError && r.steps == 0)
+        .count()
+}
+
+/// Count runs that failed at the agent/worker harness boundary.
+pub fn count_harness_errors(records: &[RunRecord]) -> usize {
+    records
+        .iter()
+        .filter(|r| classify_outcome(r) == OutcomeClass::HarnessError)
+        .count()
+}
+
+/// Summarize unmanaged thread observations across runs as `(max_count, sorted_unique_names)`.
+pub fn summarize_unmanaged_threads(records: &[RunRecord]) -> (u64, Vec<String>) {
+    let mut max_count = 0u64;
+    let mut names = BTreeSet::new();
+    for rec in records {
+        if let Some(count) = rec.unmanaged_threads_observed {
+            max_count = max_count.max(count);
+        }
+        if let Some(thread_names) = &rec.unmanaged_thread_names {
+            for name in thread_names {
+                if !name.is_empty() {
+                    names.insert(name.clone());
+                }
+            }
+        }
+    }
+    (max_count, names.into_iter().collect())
 }
 
 fn resolve_jobs(jobs: Option<usize>) -> usize {
@@ -117,10 +175,20 @@ fn resolve_jobs(jobs: Option<usize>) -> usize {
 pub struct CheckOutcome {
     pub batch: CheckBatchResult,
     pub distinct_schedules: usize,
+    pub zero_step_runs: usize,
+    pub harness_error_runs: Vec<RunRecord>,
+    pub outcome_breakdown: OutcomeBreakdown,
+    pub replayed_prior_failures: usize,
+    pub replayed_prior_seeds: Vec<u64>,
+    pub confidence_bound_95: Option<f64>,
+    pub recommended_verify_seeds: Option<u64>,
+    pub unmanaged_threads_observed: u64,
+    pub unmanaged_thread_names: Vec<String>,
     pub analysis: Option<AnalysisResult>,
     pub exhaustive: Option<ExhaustiveReport>,
     pub guided: Option<GuidedReport>,
     pub clustering: Option<ClusterReport>,
+    pub why_no_repro: Option<WhyNoReproReport>,
     pub target: String,
 }
 
@@ -152,19 +220,22 @@ pub fn execute_check_with_backend(
     let timeout_virtual_ns = parse_duration_ns(&args.timeout_virtual)?;
     let wall_timeout_ms = resolve_wall_timeout_ms(args.wall_timeout.as_deref())?;
     let effective_args = args.with_resolved_perturbations();
-    let mut ctx = backend.resolve_for_check(&effective_args, timeout_virtual_ns)?;
-    if effective_args.all_deterministic {
-        ctx.perturbations.spurious_wakeups = true;
-        ctx.perturbations.stale_reads = true;
-        ctx.perturbations.listdir_shuffle = true;
-        ctx.perturbations.detect_lock_cycles = true;
-        ctx.perturbations.detect_races = true;
-        ctx.perturbations.check_state_leak = true;
-        ctx.perturbations.collection_shuffle = true;
-        ctx.perturbations.check_static_mutation = true;
-        ctx.perturbations.detect_port_leaks = true;
-        ctx.perturbations.detect_check_then_act = true;
+    if effective_args.netns {
+        rewind_core::runner::validate_netns_support()?;
     }
+    if effective_args.port_isolation
+        || effective_args.port_range_base.is_some()
+        || effective_args.port_range_size.is_some()
+    {
+        rewind_core::runner::compute_port_range_for_attempt(
+            effective_args.port_range_base,
+            effective_args.port_range_size,
+            0,
+        )?;
+    }
+    let resolved_perturbations = effective_args.try_resolved_perturbations()?;
+    let mut ctx = backend.resolve_for_check(&effective_args, timeout_virtual_ns)?;
+    ctx.perturbations = resolved_perturbations;
     let store = RunStore::new(resolve_store_dir(effective_args.store.as_deref()));
     let jobs = resolve_jobs(effective_args.jobs);
 
@@ -220,59 +291,91 @@ pub fn execute_check_with_backend(
         forced_step: None,
         forced_tid: None,
         record_branch_points: false,
+        port_isolation: effective_args.port_isolation,
+        port_range_base: effective_args.port_range_base,
+        port_range_size: effective_args.port_range_size,
+        netns: effective_args.netns,
+        snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
     };
 
-    let (batch, exhaustive, guided) = if effective_args.strategy == CliStrategy::Exhaustive {
-        let cfg = ExhaustiveConfig {
-            max_preemptions: effective_args.max_preemptions,
-            max_runs: if effective_args.seeds == 50 {
-                256
-            } else {
-                effective_args.seeds as usize
-            },
-            keep_passing: effective_args.keep_passing,
-            jobs: Some(jobs),
-            branch_probe_seeds: 4,
-        };
-        let rep = execute_exhaustive_check(&store, ctx.adapter.as_ref(), &template_req, &cfg)?;
-        let batch = CheckBatchResult {
-            records: rep.records.clone(),
-            retained_passing: rep.retained_passing.clone(),
-            failed_runs: rep.failed_runs.clone(),
-        };
-        (batch, Some(rep), None)
-    } else if effective_args.strategy == CliStrategy::Guided {
-        let rep = execute_guided_check(
-            &store,
-            ctx.adapter.as_ref(),
-            &template_req,
-            effective_args.seeds,
-            effective_args.keep_passing,
-        )?;
-        let batch = CheckBatchResult {
-            records: rep.records.clone(),
-            retained_passing: rep.retained_passing.clone(),
-            failed_runs: rep.failed_runs.clone(),
-        };
-        (batch, None, Some(rep))
-    } else {
-        let portfolio = if effective_args.uses_deterministic_portfolio() {
-            Some(DETERMINISTIC_PORTFOLIO)
+    let (batch, exhaustive, guided, replayed_prior_failures, replayed_prior_seeds) =
+        if effective_args.strategy == CliStrategy::Exhaustive {
+            let cfg = ExhaustiveConfig {
+                max_preemptions: effective_args.max_preemptions,
+                max_runs: if effective_args.seeds == 50 {
+                    256
+                } else {
+                    effective_args.seeds as usize
+                },
+                keep_passing: effective_args.keep_passing,
+                jobs: Some(jobs),
+                branch_probe_seeds: 4,
+            };
+            let rep = execute_exhaustive_check(&store, ctx.adapter.as_ref(), &template_req, &cfg)?;
+            let batch = CheckBatchResult {
+                records: rep.records.clone(),
+                retained_passing: rep.retained_passing.clone(),
+                failed_runs: rep.failed_runs.clone(),
+            };
+            (batch, Some(rep), None, 0, Vec::new())
+        } else if effective_args.strategy == CliStrategy::Guided {
+            let rep = execute_guided_check(
+                &store,
+                ctx.adapter.as_ref(),
+                &template_req,
+                effective_args.seeds,
+                effective_args.keep_passing,
+            )?;
+            let batch = CheckBatchResult {
+                records: rep.records.clone(),
+                retained_passing: rep.retained_passing.clone(),
+                failed_runs: rep.failed_runs.clone(),
+            };
+            (batch, None, Some(rep), 0, Vec::new())
         } else {
-            None
-        };
+            let portfolio = if effective_args.uses_deterministic_portfolio() {
+                Some(DETERMINISTIC_PORTFOLIO)
+            } else {
+                None
+            };
 
-        let batch = execute_check_batch_portfolio(
-            &store,
-            ctx.adapter.as_ref(),
-            &template_req,
-            effective_args.seeds,
-            Some(jobs),
-            effective_args.keep_passing,
-            portfolio,
-        )?;
-        (batch, None, None)
-    };
+            let should_replay_prior = effective_args.replay_failures_first.unwrap_or(true)
+                && (effective_args.seeds > 1
+                    || effective_args.replay_failures_first == Some(true));
+
+            if should_replay_prior {
+                let prior_pairs = find_prior_failing_seed_strategies(
+                    &store,
+                    ctx.runtime,
+                    &ctx.target,
+                    effective_args.seeds as usize,
+                )?;
+                let replayed_count = prior_pairs.len();
+                let replayed_seeds: Vec<u64> = prior_pairs.iter().map(|(s, _)| *s).collect();
+                let batch = execute_check_batch_with_prior(
+                    &store,
+                    ctx.adapter.as_ref(),
+                    &template_req,
+                    effective_args.seeds,
+                    Some(jobs),
+                    effective_args.keep_passing,
+                    portfolio,
+                    &prior_pairs,
+                )?;
+                (batch, None, None, replayed_count, replayed_seeds)
+            } else {
+                let batch = execute_check_batch_portfolio(
+                    &store,
+                    ctx.adapter.as_ref(),
+                    &template_req,
+                    effective_args.seeds,
+                    Some(jobs),
+                    effective_args.keep_passing,
+                    portfolio,
+                )?;
+                (batch, None, None, 0, Vec::new())
+            }
+        };
 
     if let Some(junit_path) = &args.junit_xml {
         write_junit_xml(junit_path, &ctx.target, &batch.records)?;
@@ -319,39 +422,93 @@ pub fn execute_check_with_backend(
         None
     };
 
+    let outcome_breakdown = OutcomeBreakdown::from_records(&batch.records);
     let distinct_schedules = count_distinct_schedules(&batch.records);
+    let zero_step_runs = count_zero_step_runs(&batch.records);
+    let harness_error_runs: Vec<RunRecord> = batch
+        .records
+        .iter()
+        .filter(|r| classify_outcome(r) == OutcomeClass::HarnessError)
+        .cloned()
+        .collect();
+    let (unmanaged_threads_observed, unmanaged_thread_names) =
+        summarize_unmanaged_threads(&batch.records);
+
+    let confidence_bound_95 = outcome_breakdown.confidence_bound_95(distinct_schedules);
+
+    let recommended_verify_seeds = if outcome_breakdown.target_failure > 0 {
+        Some(recommended_verify_seeds(
+            outcome_breakdown.target_failure,
+            outcome_breakdown
+                .valid_runs()
+                .max(outcome_breakdown.target_failure),
+            0.95,
+        ))
+    } else {
+        None
+    };
+
+    let why_no_repro = if outcome_breakdown.target_failure == 0 {
+        Some(build_why_no_repro_from_batch(
+            &store,
+            &batch.records,
+            &outcome_breakdown,
+            &ctx.target,
+            None,
+        ))
+    } else {
+        None
+    };
 
     Ok(CheckOutcome {
         batch,
         distinct_schedules,
+        zero_step_runs,
+        harness_error_runs,
+        outcome_breakdown,
+        replayed_prior_failures,
+        replayed_prior_seeds,
+        confidence_bound_95,
+        recommended_verify_seeds,
+        unmanaged_threads_observed,
+        unmanaged_thread_names,
         analysis,
         exhaustive,
         guided,
         clustering,
+        why_no_repro,
         target: ctx.target,
     })
 }
 
 fn handle_check(args: &CheckArgs, backend: &dyn CliBackend) -> Result<i32> {
     let outcome = execute_check_with_backend(args, backend)?;
-    let failed_count = outcome.batch.failed_runs.len();
+    let store = RunStore::new(resolve_store_dir(args.store.as_deref()));
 
     {
         let stdout = std::io::stdout();
         let mut out = stdout.lock();
-        write_check_output(
+        write_check_output_with_store(
+            &store,
             &outcome.batch,
             outcome.analysis.as_ref(),
             outcome.exhaustive.as_ref(),
             outcome.guided.as_ref(),
             outcome.clustering.as_ref(),
+            outcome.why_no_repro.as_ref(),
             backend.tool_name(),
             args.json,
             &mut out,
         )?;
     }
 
-    Ok(if failed_count == 0 { 0 } else { 1 })
+    Ok(if outcome.outcome_breakdown.target_failure == 0
+        && outcome.outcome_breakdown.invalid_runs() == 0
+    {
+        0
+    } else {
+        1
+    })
 }
 
 fn write_strategy_summaries(
@@ -424,6 +581,77 @@ fn write_clustering_summary(
     Ok(keep_writing)
 }
 
+fn write_check_diagnostics(
+    harness_error_runs: &[&RunRecord],
+    breakdown: &OutcomeBreakdown,
+    unmanaged_threads_observed: u64,
+    unmanaged_thread_names: &[String],
+    out: &mut impl Write,
+    mut keep_writing: bool,
+) -> Result<bool> {
+    let harness_error_count = breakdown.harness_error;
+    if keep_writing && harness_error_count > 0 {
+        keep_writing = write_line_ignoring_broken_pipe(
+            out,
+            format_args!(
+                "{harness_error_count} harness errors (agent/worker failed before test ran; not a test bug)"
+            ),
+        )?;
+        if keep_writing {
+            if let Some(first_he) = harness_error_runs.first() {
+                if let Some(failure) = &first_he.failure {
+                    keep_writing = write_line_ignoring_broken_pipe(
+                        out,
+                        format_args!(
+                            "harness error (seed {}, run {}) [{}]: {}",
+                            first_he.seed, first_he.run_id, failure.kind, failure.message
+                        ),
+                    )?;
+                }
+            }
+        }
+    }
+    if keep_writing && breakdown.instrumentation_abort > 0 {
+        keep_writing = write_line_ignoring_broken_pipe(
+            out,
+            format_args!(
+                "{} instrumentation aborts (worker instrumentation aborted; excluded from validRuns)",
+                breakdown.instrumentation_abort
+            ),
+        )?;
+    }
+    if keep_writing && breakdown.environment_failure > 0 {
+        keep_writing = write_line_ignoring_broken_pipe(
+            out,
+            format_args!(
+                "{} environment failures (infra/port/timeout collision; excluded from validRuns)",
+                breakdown.environment_failure
+            ),
+        )?;
+    }
+    if keep_writing && breakdown.target_not_reached > 0 {
+        keep_writing = write_line_ignoring_broken_pipe(
+            out,
+            format_args!(
+                "{} target-not-reached runs (target test never executed; excluded from validRuns)",
+                breakdown.target_not_reached
+            ),
+        )?;
+    }
+    if keep_writing && unmanaged_threads_observed > 0 {
+        keep_writing = write_line_ignoring_broken_pipe(
+            out,
+            format_args!(
+                "warning: unmanaged threads observed outside scheduler boundary (count={}, threads=[{}])",
+                unmanaged_threads_observed,
+                unmanaged_thread_names.join(", ")
+            ),
+        )?;
+    }
+    Ok(keep_writing)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn write_check_output(
     batch: &CheckBatchResult,
@@ -435,11 +663,80 @@ fn write_check_output(
     json: bool,
     out: &mut impl Write,
 ) -> Result<()> {
+    let store = RunStore::new(resolve_store_dir(None));
+    write_check_output_with_store(
+        &store,
+        batch,
+        analysis,
+        exhaustive,
+        guided,
+        clustering,
+        None,
+        tool_name,
+        json,
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn write_check_output_with_store(
+    store: &RunStore,
+    batch: &CheckBatchResult,
+    analysis: Option<&AnalysisResult>,
+    exhaustive: Option<&ExhaustiveReport>,
+    guided: Option<&GuidedReport>,
+    clustering: Option<&ClusterReport>,
+    precomputed_why_no_repro: Option<&WhyNoReproReport>,
+    tool_name: &str,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<()> {
     let total = batch.records.len();
+    let breakdown = OutcomeBreakdown::from_records(&batch.records);
     let distinct = count_distinct_schedules(&batch.records);
-    let failed_count = batch.failed_runs.len();
-    let passed_count = total - failed_count;
-    let first_failure = batch.failed_runs.first();
+    let zero_step_runs = count_zero_step_runs(&batch.records);
+    let harness_error_runs: Vec<&RunRecord> = batch
+        .records
+        .iter()
+        .filter(|r| classify_outcome(r) == OutcomeClass::HarnessError)
+        .collect();
+    let harness_error_count = breakdown.harness_error;
+    let failed_count = breakdown.target_failure;
+    let passed_count = breakdown.target_pass;
+    let valid_runs = breakdown.valid_runs();
+    let (unmanaged_threads_observed, unmanaged_thread_names) =
+        summarize_unmanaged_threads(&batch.records);
+    let confidence_bound_95 = breakdown.confidence_bound_95(distinct);
+    let recommended_verify_seeds_val = if failed_count > 0 {
+        Some(recommended_verify_seeds(
+            failed_count,
+            valid_runs.max(failed_count),
+            0.95,
+        ))
+    } else {
+        None
+    };
+
+    let first_failure = batch
+        .failed_runs
+        .iter()
+        .find(|r| classify_outcome(r) == OutcomeClass::TargetFailure);
+    let why_no_repro = if breakdown.target_failure == 0 {
+        Some(match precomputed_why_no_repro {
+            Some(why) => why.clone(),
+            None => {
+                let target = batch
+                    .records
+                    .first()
+                    .map(|r| r.target.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("unknown");
+                build_why_no_repro_from_batch(store, &batch.records, &breakdown, target, None)
+            }
+        })
+    } else {
+        None
+    };
     let has_non_replayable = batch.failed_runs.iter().any(|r| !r.is_replayable())
         || batch.records.iter().any(|r| !r.is_replayable());
     let non_replayable_note = if has_non_replayable {
@@ -452,15 +749,24 @@ fn write_check_output(
         let payload = CheckJsonOutput {
             total_schedules: total,
             distinct_schedules: distinct,
+            zero_step_runs,
+            valid_runs,
             passed: passed_count,
             failed: failed_count,
+            harness_errors: harness_error_count,
+            outcome_breakdown: breakdown,
+            confidence_bound_95,
+            recommended_verify_seeds: recommended_verify_seeds_val,
+            unmanaged_threads_observed,
             first_failure,
             analysis,
             exhaustive,
             guided,
             clustering,
+            why_no_repro,
             retained_passing: &batch.retained_passing,
             failed_runs: &batch.failed_runs,
+            harness_error_runs,
         };
         write_line_ignoring_broken_pipe(
             out,
@@ -555,8 +861,24 @@ fn write_check_output(
                         )?;
                     }
                 }
+                if keep_writing {
+                    if let Some(w) = &an.confidence_warning {
+                        keep_writing = write_line_ignoring_broken_pipe(
+                            out,
+                            format_args!("warning: {w}"),
+                        )?;
+                    }
+                }
             }
         }
+        keep_writing = write_check_diagnostics(
+            &harness_error_runs,
+            &breakdown,
+            unmanaged_threads_observed,
+            &unmanaged_thread_names,
+            out,
+            keep_writing,
+        )?;
         keep_writing = write_clustering_summary(clustering, out, keep_writing)?;
         keep_writing = write_strategy_summaries(exhaustive, guided, out, keep_writing)?;
         if keep_writing {
@@ -566,13 +888,45 @@ fn write_check_output(
             )?;
         }
     } else {
-        let keep_writing = write_line_ignoring_broken_pipe(
+        let ci_note = if failed_count == 0 && harness_error_count == 0 && distinct > 0 {
+            confidence_bound_95
+                .map(|ub| format!(" (95% CI: failure rate < {:.1}%)", ub * 100.0))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let mut keep_writing = write_line_ignoring_broken_pipe(
             out,
             format_args!(
-                "{total} schedules ({distinct} distinct): {passed_count} passed, 0 failed{non_replayable_note}"
+                "{total} schedules ({distinct} distinct): {passed_count} passed, 0 failed{ci_note}{non_replayable_note}"
             ),
         )?;
-        let _ = write_strategy_summaries(exhaustive, guided, out, keep_writing)?;
+        if keep_writing && harness_error_count == 0 && distinct == 0 && zero_step_runs > 0 {
+            keep_writing = write_line_ignoring_broken_pipe(
+                out,
+                format_args!(
+                    "0 distinct schedules explored (0 scheduling steps recorded — threads may have run outside the managed boundary)"
+                ),
+            )?;
+        }
+        keep_writing = write_check_diagnostics(
+            &harness_error_runs,
+            &breakdown,
+            unmanaged_threads_observed,
+            &unmanaged_thread_names,
+            out,
+            keep_writing,
+        )?;
+        keep_writing = write_strategy_summaries(exhaustive, guided, out, keep_writing)?;
+        if keep_writing {
+            if let Some(why) = &why_no_repro {
+                for line in why.render_control_footer() {
+                    if !write_line_ignoring_broken_pipe(out, format_args!("{line}"))? {
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     flush_ignoring_broken_pipe(out)
@@ -658,12 +1012,18 @@ pub fn execute_replay_with_backend(
         forced_step: None,
         forced_tid: None,
         record_branch_points: false,
+        port_isolation: false,
+        port_range_base: None,
+        port_range_size: None,
+        netns: false,
+        snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
     };
 
     let rec = execute_single_run(store, adapter.as_ref(), &req)?;
 
     let identical = rec.status != RunStatus::Divergence
         && rec.status != RunStatus::Error
+        && rec.status != RunStatus::HarnessError
         && rec.event_hash == parent.event_hash;
 
     let parent_failure_step = parent
@@ -878,6 +1238,11 @@ pub fn execute_fork_with_backend(
         forced_step: None,
         forced_tid: None,
         record_branch_points: false,
+        port_isolation: false,
+        port_range_base: None,
+        port_range_size: None,
+        netns: false,
+        snapshot: args.snapshot.to_run_config(),
     };
 
     let rec = execute_single_run(store, adapter.as_ref(), &req)?;
@@ -982,6 +1347,7 @@ pub fn execute_fork_sweep_with_backend(
         debug: args.debug,
         unmanaged_block_ms: unmanaged_block_ms_from_env(),
         wall_timeout_ms,
+        snapshot: args.snapshot.to_run_config(),
     };
 
     let result = execute_fork_sweep(store, adapter.as_ref(), parent, &parent_dir, &cfg)?;
@@ -1004,39 +1370,70 @@ fn handle_fork_sweep(args: &ForkSweepArgs, backend: &dyn CliBackend) -> Result<i
             &mut out,
             format_args!("{}", serde_json::to_string_pretty(res)?),
         )?;
-    } else if write_line_ignoring_broken_pipe(
-        &mut out,
-        format_args!(
-            "fork-sweep {} [{}..={} stride={}]: {} executed, {} passed, {} failed",
-            res.parent_run_id,
-            res.from_step,
-            res.to_step,
-            res.stride,
-            res.total_executed,
-            res.passed,
-            res.failed_runs.len()
-        ),
-    )? {
-        if let Some(fail) = &res.first_failure {
-            let msg = fail
-                .failure
-                .as_ref()
-                .map(|f| format!("{} [{}]: {}", fail.run_id, f.kind, f.message))
-                .unwrap_or_else(|| fail.run_id.clone());
-            let _ = write_line_ignoring_broken_pipe(
-                &mut out,
-                format_args!(
-                    "first failure at step {} seed={}: {}",
-                    fail.fork_from_step.unwrap_or(0),
-                    fail.seed,
-                    msg
-                ),
-            )?;
+    } else {
+        let mut keep = write_line_ignoring_broken_pipe(
+            &mut out,
+            format_args!(
+                "fork-sweep {} [{}..={} stride={}]: {} executed, {} passed, {} failed",
+                res.parent_run_id,
+                res.from_step,
+                res.to_step,
+                res.stride,
+                res.total_executed,
+                res.passed,
+                res.failed_runs.len()
+            ),
+        )?;
+        if keep && res.outcome_breakdown.invalid_runs() > 0 {
+            let bd = &res.outcome_breakdown;
+            let mut notes = Vec::new();
+            if bd.harness_error > 0 {
+                notes.push(format!("harness_errors={}", bd.harness_error));
+            }
+            if bd.instrumentation_abort > 0 {
+                notes.push(format!("instrumentation_aborts={}", bd.instrumentation_abort));
+            }
+            if bd.environment_failure > 0 {
+                notes.push(format!("environment_failures={}", bd.environment_failure));
+            }
+            if bd.target_not_reached > 0 {
+                notes.push(format!("target_not_reached={}", bd.target_not_reached));
+            }
+            if !notes.is_empty() {
+                keep = write_line_ignoring_broken_pipe(
+                    &mut out,
+                    format_args!("non-valid outcomes: {}", notes.join(", ")),
+                )?;
+            }
+        }
+        if keep {
+            if let Some(fail) = &res.first_failure {
+                let msg = fail
+                    .failure
+                    .as_ref()
+                    .map(|f| format!("{} [{}]: {}", fail.run_id, f.kind, f.message))
+                    .unwrap_or_else(|| fail.run_id.clone());
+                let _ = write_line_ignoring_broken_pipe(
+                    &mut out,
+                    format_args!(
+                        "first failure at step {} seed={}: {}",
+                        fail.fork_from_step.unwrap_or(0),
+                        fail.seed,
+                        msg
+                    ),
+                )?;
+            }
         }
     }
     flush_ignoring_broken_pipe(&mut out)?;
 
-    Ok(if res.failed_runs.is_empty() { 0 } else { 1 })
+    Ok(
+        if res.failed_runs.is_empty() && res.outcome_breakdown.invalid_runs() == 0 {
+            0
+        } else {
+            1
+        },
+    )
 }
 
 pub fn write_line_ignoring_broken_pipe(
@@ -1198,6 +1595,7 @@ fn handle_ls(args: &LsArgs) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::SnapshotCliArgs;
 
     struct TempDir(PathBuf);
     impl TempDir {
@@ -1330,10 +1728,15 @@ EOF
             junit_xml: None,
             no_analyze: true,
             no_cache: false,
+            replay_failures_first: None,
             detect_external_io: true,
             fail_on_external_io: true,
             fault_inject: vec!["net-error".to_string(), "proc-latency".to_string()],
             all_deterministic: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
             perturbations: PerturbationArgs {
                 clock_chaos: true,
                 clock_epoch: Some(CliClockEpoch::Midnight),
@@ -1363,6 +1766,10 @@ EOF
                 step_cost_ns: None,
                 sleep_jitter_pct: None,
                 fail_on_unmanaged: false,
+                unmanaged: None,
+                executor_descriptors: None,
+                queue_delay_max_ms: None,
+                fault_spec: Vec::new(),
             },
             target: vec!["tests/test_net.py::test_fetch".to_string()],
         };
@@ -1407,6 +1814,10 @@ EOF
             step_cost_ns: None,
             sleep_jitter_pct: None,
             fail_on_unmanaged: false,
+            unmanaged_policy: None,
+            executor_descriptors: None,
+            queue_delay_max_ms: None,
+            fault_specs: Vec::new(),
         };
         assert_eq!(parent.perturbations, expected_perturbations);
 
@@ -1472,6 +1883,7 @@ EOF
             wall_timeout: None,
             granularity: None,
             debug: false,
+            snapshot: SnapshotCliArgs::default(),
             store: Some(store_path.clone()),
             json: false,
         };
@@ -1591,6 +2003,10 @@ EOF
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
             replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
             perturbations: PerturbationConfig::default(),
         };
         let mut ls_writer = BrokenPipeAfter {
@@ -1778,6 +2194,10 @@ EOF
                 timezone: DEFAULT_TIMEZONE.to_string(),
                 locale: DEFAULT_LOCALE.to_string(),
                 replayable: Some(true),
+                unmanaged_threads_observed: None,
+                unmanaged_thread_names: None,
+                target_reached: None,
+                target_name: None,
                 perturbations: PerturbationConfig::default(),
             };
             store.write_run_record(&parent_dir, &parent).unwrap();
@@ -1799,6 +2219,7 @@ EOF
                 wall_timeout: None,
                 granularity: Some(CliGranularity::Full),
                 debug: false,
+                snapshot: SnapshotCliArgs::default(),
                 store: Some(PathBuf::from(store.root())),
                 json: false,
             };
@@ -1881,10 +2302,15 @@ EOF
             junit_xml: None,
             no_analyze: true,
             no_cache: false,
+            replay_failures_first: None,
             detect_external_io: false,
             fail_on_external_io: false,
             fault_inject: Vec::new(),
             all_deterministic,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
             perturbations: PerturbationArgs::default(),
             target: vec!["tests/test_det.py::test_fn".to_string()],
         };
@@ -2085,10 +2511,15 @@ EOF
             junit_xml: None,
             no_analyze: true,
             no_cache,
+            replay_failures_first: None,
             detect_external_io: false,
             fail_on_external_io: false,
             fault_inject: Vec::new(),
             all_deterministic: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
             perturbations: PerturbationArgs::default(),
             target: vec!["tests/test_cache.py::test_fn".to_string()],
         };
@@ -2212,10 +2643,15 @@ fi
             junit_xml: None,
             no_analyze: true,
             no_cache: true,
+            replay_failures_first: None,
             detect_external_io: false,
             fail_on_external_io: false,
             fault_inject: Vec::new(),
             all_deterministic: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
             perturbations: PerturbationArgs::default(),
             target: vec!["CounterTest".to_string()],
         };
@@ -2406,6 +2842,10 @@ fi
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
             replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
             perturbations: PerturbationConfig::default(),
         };
         let mut rec2 = rec1.clone();
@@ -2445,5 +2885,1099 @@ fi
         write_replay_output("r1", Some(false), &rec1, true, false, &mut replay_buf).unwrap();
         let replay_txt = String::from_utf8(replay_buf).unwrap();
         assert!(replay_txt.contains("(non-replayable: unmanaged block)"), "replay: {replay_txt}");
+    }
+
+    fn make_test_run_record(run_id: &str, seed: u64, status: RunStatus, steps: u64, event_hash: &str) -> RunRecord {
+        RunRecord {
+            format_version: 1,
+            run_id: run_id.to_string(),
+            runtime: RuntimeKind::Jvm,
+            runtime_version: "21".to_string(),
+            target: "SampleTest".to_string(),
+            command: vec![],
+            inputs_hash: "sha256:in".to_string(),
+            strategy: StrategyKind::Pct,
+            seed,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual_ns: 1_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status,
+            exit_code: if status.is_pass() { 0 } else { 1 },
+            steps,
+            virtual_time_ns: 0,
+            event_count: if steps > 0 { steps } else { 1 },
+            event_hash: event_hash.to_string(),
+            failure: None,
+            started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+            duration_ms: 1,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: vec![],
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
+            perturbations: PerturbationConfig::default(),
+        }
+    }
+
+    #[test]
+    fn zero_step_runs_yield_zero_distinct_schedules_and_warning_without_ci_bound() {
+        let r1 = make_test_run_record("z1", 0, RunStatus::Pass, 0, "sha256:empty");
+        let r2 = make_test_run_record("z2", 1, RunStatus::Pass, 0, "sha256:empty2");
+        let batch = CheckBatchResult {
+            records: vec![r1.clone(), r2],
+            retained_passing: vec![r1],
+            failed_runs: vec![],
+        };
+
+        assert_eq!(count_distinct_schedules(&batch.records), 0);
+        assert_eq!(count_zero_step_runs(&batch.records), 2);
+        assert_eq!(count_harness_errors(&batch.records), 0);
+
+        let mut text_buf = Vec::new();
+        write_check_output(&batch, None, None, None, None, "rewindjvm", false, &mut text_buf)
+            .unwrap();
+        let text = String::from_utf8(text_buf).unwrap();
+        assert!(
+            text.contains("0 distinct schedules explored (0 scheduling steps recorded — threads may have run outside the managed boundary)"),
+            "text: {text}"
+        );
+        assert!(!text.contains("95% CI:"), "zero-step must not emit CI bound: {text}");
+
+        let mut json_buf = Vec::new();
+        write_check_output(&batch, None, None, None, None, "rewindjvm", true, &mut json_buf)
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(val["distinctSchedules"], 0);
+        assert_eq!(val["zeroStepRuns"], 2);
+        assert_eq!(val["harnessErrors"], 0);
+        assert!(val.get("confidenceBound95").is_none());
+    }
+
+    #[test]
+    fn harness_errors_excluded_from_failed_counted_in_harness_errors_and_printed_clearly() {
+        let pass_rec = make_test_run_record("p1", 0, RunStatus::Pass, 4, "sha256:h1");
+        let mut he_rec = make_test_run_record("h1", 1, RunStatus::HarnessError, 0, "sha256:he");
+        he_rec.failure = Some(rewind_core::schema::FailureInfo {
+            kind: "agent_bootstrap_error".to_string(),
+            message: "failed to attach javaagent".to_string(),
+            step: None,
+            thread: None,
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+
+        let batch = CheckBatchResult {
+            records: vec![pass_rec.clone(), he_rec.clone()],
+            retained_passing: vec![pass_rec],
+            failed_runs: vec![],
+        };
+
+        assert_eq!(count_distinct_schedules(&batch.records), 1);
+        assert_eq!(count_zero_step_runs(&batch.records), 0);
+        assert_eq!(count_harness_errors(&batch.records), 1);
+
+        let mut text_buf = Vec::new();
+        write_check_output(&batch, None, None, None, None, "rewindjvm", false, &mut text_buf)
+            .unwrap();
+        let text = String::from_utf8(text_buf).unwrap();
+        assert!(text.contains("1 passed, 0 failed"), "text: {text}");
+        assert!(
+            text.contains("1 harness errors (agent/worker failed before test ran; not a test bug)"),
+            "text: {text}"
+        );
+        assert!(text.contains("failed to attach javaagent"), "text: {text}");
+        assert!(!text.contains("95% CI:"), "harness error must suppress CI bound: {text}");
+
+        let mut json_buf = Vec::new();
+        write_check_output(&batch, None, None, None, None, "rewindjvm", true, &mut json_buf)
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(val["passed"], 1);
+        assert_eq!(val["failed"], 0);
+        assert_eq!(val["harnessErrors"], 1);
+        assert_eq!(val["harnessErrorRuns"].as_array().unwrap().len(), 1);
+        assert!(val.get("confidenceBound95").is_none());
+    }
+
+    #[test]
+    fn clean_non_zero_step_check_reports_95_ci_bound() {
+        let records: Vec<RunRecord> = (0..50)
+            .map(|i| {
+                make_test_run_record(
+                    &format!("p{i:02}"),
+                    i,
+                    RunStatus::Pass,
+                    5,
+                    &format!("sha256:h{}", i % 5),
+                )
+            })
+            .collect();
+        let batch = CheckBatchResult {
+            retained_passing: vec![records[0].clone()],
+            failed_runs: vec![],
+            records,
+        };
+
+        let mut text_buf = Vec::new();
+        write_check_output(&batch, None, None, None, None, "rewindpy", false, &mut text_buf)
+            .unwrap();
+        let text = String::from_utf8(text_buf).unwrap();
+        assert!(
+            text.contains("50 schedules (5 distinct): 50 passed, 0 failed (95% CI: failure rate < 5.8%)"),
+            "text: {text}"
+        );
+
+        let mut json_buf = Vec::new();
+        write_check_output(&batch, None, None, None, None, "rewindpy", true, &mut json_buf)
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(val["passed"], 50);
+        assert_eq!(val["failed"], 0);
+        let ci = val["confidenceBound95"].as_f64().expect("confidenceBound95");
+        assert!((ci - 0.058_155).abs() < 0.001, "unexpected ci={ci}");
+    }
+
+    #[test]
+    fn unmanaged_threads_observed_emits_warning_and_json_field_and_confidence_warning_prints() {
+        let mut r1 = make_test_run_record("p1", 0, RunStatus::Pass, 5, "sha256:h1");
+        r1.unmanaged_threads_observed = Some(1);
+        r1.unmanaged_thread_names = Some(vec!["ForkJoinPool-1".to_string()]);
+
+        let mut r2 = make_test_run_record("f1", 1, RunStatus::Fail, 6, "sha256:h2");
+        r2.unmanaged_threads_observed = Some(3);
+        r2.unmanaged_thread_names = Some(vec![
+            "AsyncWorker".to_string(),
+            "ForkJoinPool-1".to_string(),
+        ]);
+        r2.failure = Some(rewind_core::schema::FailureInfo {
+            kind: "assertion".to_string(),
+            message: "race".to_string(),
+            step: Some(4),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+
+        let (max_unmanaged, names) = summarize_unmanaged_threads(&[r1.clone(), r2.clone()]);
+        assert_eq!(max_unmanaged, 3);
+        assert_eq!(names, vec!["AsyncWorker".to_string(), "ForkJoinPool-1".to_string()]);
+
+        let batch = CheckBatchResult {
+            records: vec![r1.clone(), r2.clone()],
+            retained_passing: vec![r1],
+            failed_runs: vec![r2],
+        };
+        let analysis = AnalysisResult {
+            failing_run_id: "f1".to_string(),
+            deciding_step: Some(0),
+            deciding_range: None,
+            deciding_event: None,
+            passing_fork_run_id: None,
+            passing_fork_step: None,
+            first_divergence: None,
+            samples_executed: 24,
+            confidence_warning: Some(
+                "Run 'f1' observed 3 unmanaged thread(s); schedule attribution may be incomplete."
+                    .to_string(),
+            ),
+        };
+
+        let mut text_buf = Vec::new();
+        write_check_output(
+            &batch,
+            Some(&analysis),
+            None,
+            None,
+            None,
+            "rewindjvm",
+            false,
+            &mut text_buf,
+        )
+        .unwrap();
+        let text = String::from_utf8(text_buf).unwrap();
+        assert!(
+            text.contains("warning: Run 'f1' observed 3 unmanaged thread(s); schedule attribution may be incomplete."),
+            "text: {text}"
+        );
+        assert!(
+            text.contains("warning: unmanaged threads observed outside scheduler boundary (count=3, threads=[AsyncWorker, ForkJoinPool-1])"),
+            "text: {text}"
+        );
+
+        let mut json_buf = Vec::new();
+        write_check_output(
+            &batch,
+            Some(&analysis),
+            None,
+            None,
+            None,
+            "rewindjvm",
+            true,
+            &mut json_buf,
+        )
+        .unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(val["unmanagedThreadsObserved"], 3);
+        assert!(val["recommendedVerifySeeds"].as_u64().unwrap() >= 200);
+    }
+
+    #[test]
+    fn replay_failures_first_prepends_prior_failing_seed_strategy_pairs() {
+        use crate::cli::{CliGranularity, CliStrategy, PerturbationArgs};
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingAdapter {
+            seen: Arc<Mutex<Vec<(u64, StrategyKind)>>>,
+        }
+
+        impl WorkerAdapter for RecordingAdapter {
+            fn build_command(
+                &self,
+                req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<rewind_core::runner::WorkerCommand> {
+                self.seen.lock().unwrap().push((req.seed, req.strategy));
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+{"step":1,"t":1,"tid":"T0","kind":"RUN_END","op":"end","loc":"","res":"","detail":"ok"}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":1,"failure":null}
+EOF
+"#;
+                Ok(rewind_core::runner::WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        struct RecordingBackend {
+            seen: Arc<Mutex<Vec<(u64, StrategyKind)>>>,
+        }
+
+        impl CliBackend for RecordingBackend {
+            fn tool_name(&self) -> &'static str {
+                "rewindpy"
+            }
+
+            fn resolve_for_check(
+                &self,
+                args: &CheckArgs,
+                _timeout_virtual_ns: u64,
+            ) -> Result<ResolvedRunContext> {
+                Ok(ResolvedRunContext {
+                    runtime: RuntimeKind::Python,
+                    runtime_version: "3.12.0".to_string(),
+                    target: "tests/test_prior.py::test_fn".to_string(),
+                    target_kind: "pytest".to_string(),
+                    preempt_on: "line".to_string(),
+                    inputs_hash: "sha256:prior".to_string(),
+                    virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                    timezone: DEFAULT_TIMEZONE.to_string(),
+                    locale: DEFAULT_LOCALE.to_string(),
+                    perturbations: args.resolved_perturbations(),
+                    adapter: Box::new(RecordingAdapter {
+                        seen: Arc::clone(&self.seen),
+                    }),
+                })
+            }
+
+            fn resolve_for_existing(
+                &self,
+                _record: &RunRecord,
+            ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+                unreachable!()
+            }
+        }
+
+        let dir = TempDir::new();
+        let store_path = dir.path().join("runs");
+        let store = RunStore::new(store_path.clone());
+
+        // Seed a prior failing run for the exact same (runtime, target) at seed=42, strategy=Starve.
+        let (_id, prior_dir) = store.allocate_run_dir("priorfail").unwrap();
+        let mut prior_rec =
+            make_test_run_record("priorfail", 42, RunStatus::Fail, 3, "sha256:pf");
+        prior_rec.runtime = RuntimeKind::Python;
+        prior_rec.target = "tests/test_prior.py::test_fn".to_string();
+        prior_rec.strategy = StrategyKind::Starve;
+        store.write_run_record(&prior_dir, &prior_rec).unwrap();
+
+        let make_args = |replay_failures_first: Option<bool>| CheckArgs {
+            seeds: 3,
+            seed: 0,
+            strategy: CliStrategy::Pct,
+            depth: 3,
+            max_preemptions: 2,
+            max_steps: 100,
+            timeout_virtual: "10s".to_string(),
+            wall_timeout: None,
+            granularity: CliGranularity::Full,
+            keep_passing: 3,
+            jobs: Some(1),
+            debug: false,
+            store: Some(store_path.clone()),
+            json: false,
+            junit_xml: None,
+            no_analyze: true,
+            no_cache: true,
+            replay_failures_first,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            all_deterministic: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            perturbations: PerturbationArgs::default(),
+            target: vec!["tests/test_prior.py::test_fn".to_string()],
+        };
+
+        // 1. Default (`None`) prepends prior failing (42, Starve) before fresh seeds (0, Pct), (1, Pct).
+        let seen_default = Arc::new(Mutex::new(Vec::new()));
+        let backend_default = RecordingBackend {
+            seen: Arc::clone(&seen_default),
+        };
+        let outcome = execute_check_with_backend(&make_args(None), &backend_default).unwrap();
+        assert_eq!(outcome.replayed_prior_failures, 1);
+        assert_eq!(outcome.replayed_prior_seeds, vec![42]);
+        let executed = seen_default.lock().unwrap().clone();
+        assert_eq!(
+            executed,
+            vec![
+                (42, StrategyKind::Starve),
+                (0, StrategyKind::Pct),
+                (1, StrategyKind::Pct),
+            ]
+        );
+
+        // 2. Explicit `Some(false)` disables prior failure replay.
+        let seen_disabled = Arc::new(Mutex::new(Vec::new()));
+        let backend_disabled = RecordingBackend {
+            seen: Arc::clone(&seen_disabled),
+        };
+        let outcome_disabled =
+            execute_check_with_backend(&make_args(Some(false)), &backend_disabled).unwrap();
+        assert_eq!(outcome_disabled.replayed_prior_failures, 0);
+        assert!(outcome_disabled.replayed_prior_seeds.is_empty());
+        let executed_disabled = seen_disabled.lock().unwrap().clone();
+        assert_eq!(
+            executed_disabled,
+            vec![
+                (0, StrategyKind::Pct),
+                (1, StrategyKind::Pct),
+                (2, StrategyKind::Pct),
+            ]
+        );
+    }
+
+    #[test]
+    fn handle_check_returns_exit_code_1_on_harness_error_and_replay_marks_not_identical() {
+        use crate::cli::{CliGranularity, CliStrategy, PerturbationArgs};
+
+        struct HarnessErrAdapter;
+        impl WorkerAdapter for HarnessErrAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<rewind_core::runner::WorkerCommand> {
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"err"}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"harness_error","exitCode":1,"steps":0,"virtualTimeNs":0,"failure":{"kind":"agent_error","message":"agent attach failed"}}
+EOF
+"#;
+                Ok(rewind_core::runner::WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        struct HarnessErrBackend;
+        impl CliBackend for HarnessErrBackend {
+            fn tool_name(&self) -> &'static str {
+                "rewindjvm"
+            }
+
+            fn resolve_for_check(
+                &self,
+                args: &CheckArgs,
+                _timeout_virtual_ns: u64,
+            ) -> Result<ResolvedRunContext> {
+                Ok(ResolvedRunContext {
+                    runtime: RuntimeKind::Jvm,
+                    runtime_version: "21".to_string(),
+                    target: "SampleTest".to_string(),
+                    target_kind: "junit".to_string(),
+                    preempt_on: "sync".to_string(),
+                    inputs_hash: "sha256:he".to_string(),
+                    virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                    timezone: DEFAULT_TIMEZONE.to_string(),
+                    locale: DEFAULT_LOCALE.to_string(),
+                    perturbations: args.resolved_perturbations(),
+                    adapter: Box::new(HarnessErrAdapter),
+                })
+            }
+
+            fn resolve_for_existing(
+                &self,
+                _record: &RunRecord,
+            ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+                Ok((
+                    Box::new(HarnessErrAdapter),
+                    "junit".to_string(),
+                    "sync".to_string(),
+                ))
+            }
+        }
+
+        let dir = TempDir::new();
+        let store_path = dir.path().join("runs");
+        let args = CheckArgs {
+            seeds: 1,
+            seed: 0,
+            strategy: CliStrategy::Pct,
+            depth: 3,
+            max_preemptions: 2,
+            max_steps: 100,
+            timeout_virtual: "10s".to_string(),
+            wall_timeout: None,
+            granularity: CliGranularity::Full,
+            keep_passing: 1,
+            jobs: Some(1),
+            debug: false,
+            store: Some(store_path.clone()),
+            json: true,
+            junit_xml: None,
+            no_analyze: true,
+            no_cache: true,
+            replay_failures_first: Some(false),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            all_deterministic: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            perturbations: PerturbationArgs::default(),
+            target: vec!["SampleTest".to_string()],
+        };
+
+        let code = handle_check(&args, &HarnessErrBackend).unwrap();
+        assert_eq!(code, 1);
+
+        let store = RunStore::new(store_path.clone());
+        let runs = store.list_runs(None, None, 10).unwrap();
+        assert_eq!(runs.len(), 1);
+        let parent = &runs[0];
+        assert_eq!(parent.status, RunStatus::HarnessError);
+        let (_, parent_dir) = store.resolve_run(&parent.run_id).unwrap();
+
+        let replay_args = ReplayArgs {
+            run_id: parent.run_id.clone(),
+            store: Some(store_path),
+            debug: false,
+            max_steps: None,
+            timeout_virtual: None,
+            wall_timeout: None,
+            granularity: None,
+            json: false,
+        };
+        let replay_outcome =
+            execute_replay_with_backend(&replay_args, &HarnessErrBackend, &store, parent, parent_dir)
+                .unwrap();
+        assert!(!replay_outcome.identical);
+    }
+
+    #[test]
+    fn golden_write_check_output_covers_all_six_outcome_classes_and_why_no_repro() {
+        use rewind_core::schema::FailureInfo;
+
+        // 1) Mixed batch containing all 6 OutcomeClass variants.
+        let p = make_test_run_record("tp1", 0, RunStatus::Pass, 6, "sha256:tp1");
+        let mut f = make_test_run_record("tf1", 1, RunStatus::Fail, 8, "sha256:tf1");
+        f.failure = Some(FailureInfo {
+            kind: "assertion".to_string(),
+            message: "expected 2 got 1".to_string(),
+            step: Some(7),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        let mut inst = make_test_run_record("ia1", 2, RunStatus::UnmanagedError, 4, "sha256:ia1");
+        inst.failure = Some(FailureInfo {
+            kind: "unmanaged_error".to_string(),
+            message: "unmanaged thread blocked".to_string(),
+            step: None,
+            thread: None,
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        let mut env_f = make_test_run_record("ef1", 3, RunStatus::Fail, 3, "sha256:ef1");
+        env_f.failure = Some(FailureInfo {
+            kind: "bind_collision".to_string(),
+            message: "Address already in use".to_string(),
+            step: Some(2),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        let h_err = make_test_run_record("he1", 4, RunStatus::HarnessError, 0, "sha256:he1");
+        let mut tnr = make_test_run_record("tnr1", 5, RunStatus::Pass, 2, "sha256:tnr1");
+        tnr.target_reached = Some(false);
+
+        let mixed_records = vec![p.clone(), f.clone(), inst, env_f, h_err, tnr];
+        // Only valid runs (tp1, tf1) contribute to distinct_schedules.
+        assert_eq!(count_distinct_schedules(&mixed_records), 2);
+        assert_eq!(count_harness_errors(&mixed_records), 1);
+
+        let mixed_batch = CheckBatchResult {
+            records: mixed_records,
+            retained_passing: vec![p],
+            failed_runs: vec![f],
+        };
+
+        let mut mixed_txt = Vec::new();
+        write_check_output(
+            &mixed_batch,
+            None,
+            None,
+            None,
+            None,
+            "rewindpy",
+            false,
+            &mut mixed_txt,
+        )
+        .unwrap();
+        let mixed_str = String::from_utf8(mixed_txt).unwrap();
+        assert!(mixed_str.contains("1 passed, 1 failed"), "text: {mixed_str}");
+        assert!(mixed_str.contains("1 harness errors"), "text: {mixed_str}");
+        assert!(mixed_str.contains("1 instrumentation aborts"), "text: {mixed_str}");
+        assert!(mixed_str.contains("1 environment failures"), "text: {mixed_str}");
+        assert!(mixed_str.contains("1 target-not-reached runs"), "text: {mixed_str}");
+
+        let mut mixed_json = Vec::new();
+        write_check_output(
+            &mixed_batch,
+            None,
+            None,
+            None,
+            None,
+            "rewindpy",
+            true,
+            &mut mixed_json,
+        )
+        .unwrap();
+        let mixed_val: serde_json::Value = serde_json::from_slice(&mixed_json).unwrap();
+        assert_eq!(mixed_val["distinctSchedules"], 2);
+        assert_eq!(mixed_val["passed"], 1);
+        assert_eq!(mixed_val["failed"], 1);
+        assert_eq!(mixed_val["harnessErrors"], 1);
+        assert_eq!(mixed_val["validRuns"], 2);
+        assert_eq!(mixed_val["outcomeBreakdown"]["targetPass"], 1);
+        assert_eq!(mixed_val["outcomeBreakdown"]["targetFailure"], 1);
+        assert_eq!(mixed_val["outcomeBreakdown"]["instrumentationAbort"], 1);
+        assert_eq!(mixed_val["outcomeBreakdown"]["environmentFailure"], 1);
+        assert_eq!(mixed_val["outcomeBreakdown"]["harnessError"], 1);
+        assert_eq!(mixed_val["outcomeBreakdown"]["targetNotReached"], 1);
+        assert!(mixed_val.get("confidenceBound95").is_none());
+        assert!(mixed_val.get("whyNoRepro").is_none());
+
+        // 2) Zero-failure batch: 50 TargetPass + non-valid outcomes (excluding HarnessError).
+        // confidenceBound95 MUST be computed strictly over validRuns == 50 (not 53),
+        // and whyNoRepro + render_control_footer MUST be emitted.
+        let mut zero_fail_records: Vec<RunRecord> = (0..50)
+            .map(|i| {
+                make_test_run_record(
+                    &format!("zp{i:02}"),
+                    i,
+                    RunStatus::Pass,
+                    5,
+                    &format!("sha256:z{}", i % 5),
+                )
+            })
+            .collect();
+        let ia_zero = make_test_run_record("zia", 50, RunStatus::UnmanagedError, 2, "sha256:zia");
+        let mut ef_zero = make_test_run_record("zef", 51, RunStatus::Fail, 2, "sha256:zef");
+        ef_zero.failure = Some(FailureInfo {
+            kind: "bind_collision".to_string(),
+            message: "Address already in use".to_string(),
+            step: None,
+            thread: None,
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        let mut tnr_zero = make_test_run_record("ztnr", 52, RunStatus::Pass, 1, "sha256:ztnr");
+        tnr_zero.target_reached = Some(false);
+        zero_fail_records.push(ia_zero);
+        zero_fail_records.push(ef_zero);
+        zero_fail_records.push(tnr_zero);
+
+        let zero_fail_batch = CheckBatchResult {
+            retained_passing: vec![zero_fail_records[0].clone()],
+            failed_runs: vec![],
+            records: zero_fail_records,
+        };
+
+        let mut zf_txt = Vec::new();
+        write_check_output(
+            &zero_fail_batch,
+            None,
+            None,
+            None,
+            None,
+            "rewindpy",
+            false,
+            &mut zf_txt,
+        )
+        .unwrap();
+        let zf_str = String::from_utf8(zf_txt).unwrap();
+        assert!(
+            zf_str.contains("53 schedules (5 distinct): 50 passed, 0 failed (95% CI: failure rate < 5.8%)"),
+            "text: {zf_str}"
+        );
+        assert!(zf_str.contains("1 instrumentation aborts"), "text: {zf_str}");
+        assert!(zf_str.contains("1 environment failures"), "text: {zf_str}");
+        assert!(zf_str.contains("1 target-not-reached runs"), "text: {zf_str}");
+        assert!(zf_str.contains("control: target_executed="), "missing control footer: {zf_str}");
+        assert!(zf_str.contains("boundaries: external_io="), "missing boundaries footer: {zf_str}");
+        assert!(zf_str.contains("next: "), "missing next footer: {zf_str}");
+
+        let mut zf_json = Vec::new();
+        write_check_output(
+            &zero_fail_batch,
+            None,
+            None,
+            None,
+            None,
+            "rewindpy",
+            true,
+            &mut zf_json,
+        )
+        .unwrap();
+        let zf_val: serde_json::Value = serde_json::from_slice(&zf_json).unwrap();
+        assert_eq!(zf_val["passed"], 50);
+        assert_eq!(zf_val["failed"], 0);
+        assert_eq!(zf_val["validRuns"], 50);
+        assert_eq!(zf_val["distinctSchedules"], 5);
+        let ci = zf_val["confidenceBound95"].as_f64().expect("confidenceBound95");
+        let expected_ci_50 = 1.0 - 0.05_f64.powf(1.0 / 50.0);
+        assert!(
+            (ci - expected_ci_50).abs() < 1e-9,
+            "expected ci over 50 valid runs ({expected_ci_50}), got {ci}"
+        );
+        assert_eq!(zf_val["whyNoRepro"]["scheduleDiversity"]["validRuns"], 50);
+        assert_eq!(zf_val["whyNoRepro"]["diagnostics"].as_array().unwrap().len(), 7);
+    }
+
+    #[test]
+    fn check_propagates_fault_spec_unmanaged_executor_queue_delay_and_port_isolation_retry() {
+        use crate::cli::{CliCommand, CliUnmanagedPolicy, RewindCli};
+        use clap::Parser;
+        use rewind_core::fault_spec::{FaultAction, FaultBoundary};
+        use rewind_core::schema::UnmanagedPolicy;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        #[derive(Clone, Debug, Args)]
+        struct EmptyExtra {}
+
+        struct IntegrationAdapter {
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl WorkerAdapter for IntegrationAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<rewind_core::runner::WorkerCommand> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cp "$cfg" "$run_dir/captured_config.json"
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}' > "$run_dir/events.jsonl"
+if [ "$REWIND_PORT_ISOLATION" != "1" ]; then
+  echo "expected REWIND_PORT_ISOLATION=1" >&2
+  exit 2
+fi
+if [ "$REWIND_PORT_RANGE_START" = "23000" ] && [ "$REWIND_PORT_RANGE_END" = "23031" ]; then
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{"kind":"bind_collision","message":"Address already in use on port 23000","step":1,"thread":"T0"}}
+EOF
+  exit 1
+else
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}
+EOF
+  exit 0
+fi
+"#;
+                Ok(rewind_core::runner::WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        struct IntegrationBackend {
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl CliBackend for IntegrationBackend {
+            fn tool_name(&self) -> &'static str {
+                "rewindjvm"
+            }
+
+            fn resolve_for_check(
+                &self,
+                args: &CheckArgs,
+                _timeout_virtual_ns: u64,
+            ) -> Result<ResolvedRunContext> {
+                Ok(ResolvedRunContext {
+                    runtime: RuntimeKind::Jvm,
+                    runtime_version: "21".to_string(),
+                    target: "PortBindTest".to_string(),
+                    target_kind: "junit".to_string(),
+                    preempt_on: "line".to_string(),
+                    inputs_hash: "sha256:portiso".to_string(),
+                    virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                    timezone: DEFAULT_TIMEZONE.to_string(),
+                    locale: DEFAULT_LOCALE.to_string(),
+                    perturbations: args.try_resolved_perturbations()?,
+                    adapter: Box::new(IntegrationAdapter {
+                        calls: Arc::clone(&self.calls),
+                    }),
+                })
+            }
+
+            fn resolve_for_existing(
+                &self,
+                _record: &RunRecord,
+            ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+                Ok((
+                    Box::new(IntegrationAdapter {
+                        calls: Arc::clone(&self.calls),
+                    }),
+                    "junit".to_string(),
+                    "line".to_string(),
+                ))
+            }
+        }
+
+        let dir = TempDir::new();
+        let store_path = dir.path().join("runs");
+        let exec_file = dir.path().join("executors.json");
+        std::fs::write(&exec_file, r#"[{"className":"com.example.Pool"}]"#).unwrap();
+
+        let cli = RewindCli::<EmptyExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--seeds",
+            "1",
+            "--jobs",
+            "1",
+            "--no-cache",
+            "--no-analyze",
+            "--store",
+            store_path.to_str().unwrap(),
+            "--unmanaged",
+            "adopt",
+            "--executor-descriptors",
+            exec_file.to_str().unwrap(),
+            "--queue-delay-max-ms",
+            "40",
+            "--fault-spec",
+            "http:api.example.com:/v1/pay:1=status_code:503",
+            "--port-isolation",
+            "--port-range-base",
+            "23000",
+            "--port-range-size",
+            "32",
+            "--",
+            "PortBindTest",
+        ])
+        .unwrap();
+
+        let mut check_args = match cli.command {
+            CliCommand::Check(c) => c,
+            _ => panic!("expected check"),
+        };
+        assert_eq!(check_args.perturbations.unmanaged, Some(CliUnmanagedPolicy::Adopt));
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let backend = IntegrationBackend {
+            calls: Arc::clone(&calls),
+        };
+        let outcome = execute_check_with_backend(&check_args, &backend).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(outcome.batch.records.len(), 1);
+        assert_eq!(outcome.outcome_breakdown.target_pass, 1);
+        assert_eq!(outcome.outcome_breakdown.environment_failure, 0);
+
+        let rec = &outcome.batch.records[0];
+        assert_eq!(rec.perturbations.unmanaged_policy, Some(UnmanagedPolicy::Adopt));
+        assert_eq!(
+            rec.perturbations.executor_descriptors.as_deref(),
+            Some(
+                std::fs::canonicalize(&exec_file)
+                    .unwrap()
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        assert_eq!(rec.perturbations.queue_delay_max_ms, Some(40));
+        assert_eq!(rec.perturbations.fault_specs.len(), 1);
+        assert_eq!(rec.perturbations.fault_specs[0].boundary, FaultBoundary::Http);
+        assert_eq!(
+            rec.perturbations.fault_specs[0].action,
+            FaultAction::StatusCode {
+                code: "503".to_string()
+            }
+        );
+
+        let store = RunStore::new(store_path);
+        let (_, run_dir) = store.resolve_run(&rec.run_id).unwrap();
+        let captured_cfg: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(run_dir.join("captured_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(captured_cfg["unmanagedPolicy"], "adopt");
+        assert_eq!(captured_cfg["queueDelayMaxMs"], 40);
+        assert_eq!(captured_cfg["faultSpecs"].as_array().unwrap().len(), 1);
+
+        // Invalid --port-range-size 0 fails early before running worker.
+        let calls_before = calls.load(Ordering::SeqCst);
+        check_args.port_range_size = Some(0);
+        let port_err = execute_check_with_backend(&check_args, &backend)
+            .err()
+            .expect("port-range-size 0 must error");
+        assert!(port_err.to_string().contains("--port-range-size"), "{port_err}");
+        assert_eq!(calls.load(Ordering::SeqCst), calls_before);
+
+        // Invalid --fault-spec fails early before running worker.
+        check_args.port_range_size = Some(32);
+        check_args.perturbations.fault_spec = vec!["nonexistent.json".to_string()];
+        let fault_err = execute_check_with_backend(&check_args, &backend)
+            .err()
+            .expect("missing fault spec file must error");
+        assert!(fault_err.to_string().contains("fault spec"), "{fault_err}");
+        assert_eq!(calls.load(Ordering::SeqCst), calls_before);
+    }
+
+    #[test]
+    fn execute_fork_forwards_turbo_prefix_until_step_when_snapshot_mode_turbo() {
+        use crate::cli::CliSnapshotMode;
+        use rewind_core::runner::WorkerCommand;
+
+        struct CaptureAdapter;
+        impl WorkerAdapter for CaptureAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cp "$cfg" "$run_dir/captured_config.json"
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":45,"virtualTimeNs":0,"failure":null}
+EOF
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        struct CaptureBackend;
+        impl CliBackend for CaptureBackend {
+            fn tool_name(&self) -> &'static str {
+                "rewindjvm"
+            }
+
+            fn resolve_for_check(
+                &self,
+                _args: &CheckArgs,
+                _timeout_virtual_ns: u64,
+            ) -> Result<ResolvedRunContext> {
+                unreachable!()
+            }
+
+            fn resolve_for_existing(
+                &self,
+                _record: &RunRecord,
+            ) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
+                Ok((
+                    Box::new(CaptureAdapter),
+                    "junit".to_string(),
+                    "line".to_string(),
+                ))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "rewind_fork_turbo_snapshot_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = RunStore::new(dir.join("runs"));
+        let (parent_id, parent_dir) = store.allocate_run_dir("parent01").unwrap();
+        let parent = RunRecord {
+            format_version: 1,
+            run_id: parent_id.clone(),
+            runtime: RuntimeKind::Jvm,
+            runtime_version: "21".to_string(),
+            target: "com.example.RaceTest".to_string(),
+            command: vec![],
+            inputs_hash: "sha256:00".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 200,
+            timeout_virtual_ns: 1_000_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Pass,
+            exit_code: 0,
+            steps: 50,
+            virtual_time_ns: 0,
+            event_count: 1,
+            event_hash: "sha256:11".to_string(),
+            failure: None,
+            started_at_utc: "2026-12-11T00:00:00Z".to_string(),
+            duration_ms: 1,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: vec![],
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
+            perturbations: PerturbationConfig::default(),
+        };
+        store.write_run_record(&parent_dir, &parent).unwrap();
+        std::fs::write(
+            parent_dir.join("events.jsonl"),
+            "{\"step\":0,\"t\":0,\"tid\":\"T0\",\"kind\":\"RUN_START\",\"op\":\"start\",\"loc\":\"\",\"res\":\"\",\"detail\":\"ok\"}\n",
+        )
+        .unwrap();
+
+        let make_fork_args = |snapshot: SnapshotCliArgs| ForkArgs {
+            run_id: parent_id.clone(),
+            step_pos: Some(42),
+            from_flag: None,
+            seed: Some(7),
+            strategy: None,
+            depth: None,
+            max_steps: None,
+            timeout_virtual: None,
+            wall_timeout: None,
+            granularity: None,
+            debug: false,
+            snapshot,
+            store: Some(store.root().to_path_buf()),
+            json: false,
+        };
+
+        // Turbo mode above threshold forwards turboPrefixUntilStep = 42.
+        let turbo_args = make_fork_args(SnapshotCliArgs {
+            snapshot_mode: CliSnapshotMode::Turbo,
+            criu_vm: None,
+            snapshot_threshold_steps: Some(10),
+        });
+        let turbo_outcome = execute_fork_with_backend(
+            &turbo_args,
+            &CaptureBackend,
+            &store,
+            &parent,
+            parent_dir.clone(),
+            42,
+        )
+        .unwrap();
+        let (_, turbo_run_dir) = store.resolve_run(&turbo_outcome.run.run_id).unwrap();
+        let turbo_cfg: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(turbo_run_dir.join("captured_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(turbo_cfg["turboPrefixUntilStep"], 42);
+
+        // Below threshold leaves turboPrefixUntilStep unset.
+        let below_args = make_fork_args(SnapshotCliArgs {
+            snapshot_mode: CliSnapshotMode::Turbo,
+            criu_vm: None,
+            snapshot_threshold_steps: Some(100),
+        });
+        let below_outcome = execute_fork_with_backend(
+            &below_args,
+            &CaptureBackend,
+            &store,
+            &parent,
+            parent_dir,
+            42,
+        )
+        .unwrap();
+        let (_, below_run_dir) = store.resolve_run(&below_outcome.run.run_id).unwrap();
+        let below_cfg: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(below_run_dir.join("captured_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(below_cfg.get("turboPrefixUntilStep").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

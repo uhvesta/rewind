@@ -1,0 +1,304 @@
+{
+  "version": 1,
+  "executors": [
+    {
+      "id": "jdk-executor",
+      "owner": "java/util/concurrent/Executor",
+      "matchSubclasses": true,
+      "asyncDispatch": false,
+      "submit": [
+        "execute(Ljava/lang/Runnable;)V"
+      ]
+    },
+    {
+      "id": "jdk-executor-service",
+      "owner": "java/util/concurrent/ExecutorService",
+      "matchSubclasses": true,
+      "asyncDispatch": false,
+      "submit": [
+        "submit(Ljava/lang/Runnable;)Ljava/util/concurrent/Future;",
+        "submit(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/Future;",
+        "submit(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;",
+        "invokeAll",
+        "invokeAny"
+      ]
+    },
+    {
+      "id": "jdk-scheduled-executor",
+      "owner": "java/util/concurrent/ScheduledExecutorService",
+      "matchSubclasses": true,
+      "asyncDispatch": false,
+      "submit": [
+        "schedule(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;",
+        "schedule(Ljava/util/concurrent/Callable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;",
+        "scheduleAtFixedRate",
+        "scheduleWithFixedDelay"
+      ]
+    },
+    {
+      "id": "jdk-tpe",
+      "owner": "java/util/concurrent/ThreadPoolExecutor",
+      "matchSubclasses": true,
+      "asyncDispatch": true,
+      "submit": [
+        "execute",
+        "submit"
+      ]
+    },
+    {
+      "id": "jdk-fjp",
+      "owner": "java/util/concurrent/ForkJoinPool",
+      "matchSubclasses": true,
+      "asyncDispatch": true,
+      "submit": [
+        "execute",
+        "submit"
+      ]
+    },
+    {
+      "id": "jdk-completion-stage",
+      "owner": "java/util/concurrent/CompletionStage",
+      "matchSubclasses": true,
+      "asyncDispatch": false,
+      "callback": [
+        "thenApply",
+        "thenApplyAsync",
+        "thenAccept",
+        "thenAcceptAsync",
+        "thenRun",
+        "thenRunAsync",
+        "whenComplete",
+        "whenCompleteAsync",
+        "handle",
+        "handleAsync",
+        "thenCompose",
+        "thenComposeAsync",
+        "thenCombine",
+        "thenCombineAsync",
+        "thenAcceptBoth",
+        "thenAcceptBothAsync",
+        "runAfterBoth",
+        "runAfterBothAsync",
+        "applyToEither",
+        "applyToEitherAsync",
+        "acceptEither",
+        "acceptEitherAsync",
+        "runAfterEither",
+        "runAfterEitherAsync",
+        "exceptionally"
+      ]
+    },
+    {
+      "id": "guava-listening-executor",
+      "owner": "com/google/common/util/concurrent/ListeningExecutorService",
+      "matchSubclasses": true,
+      "asyncDispatch": false,
+      "submit": [
+        "submit"
+      ]
+    },
+    {
+      "id": "guava-listening-scheduled-executor",
+      "owner": "com/google/common/util/concurrent/ListeningScheduledExecutorService",
+      "matchSubclasses": true,
+      "asyncDispatch": false,
+      "submit": [
+        "schedule",
+        "scheduleAtFixedRate",
+        "scheduleWithFixedDelay"
+      ]
+    },
+    {
+      "id": "guava-listenable-future",
+      "owner": "com/google/common/util/concurrent/ListenableFuture",
+      "matchSubclasses": true,
+      "asyncDispatch": false,
+      "callback": [
+        "addListener"
+      ]
+    },
+    {
+      "id": "guava-futures",
+      "owner": "com/google/common/util/concurrent/Futures",
+      "matchSubclasses": true,
+      "asyncDispatch": false,
+      "callback": [
+        "addCallback"
+      ]
+    },
+    {
+      "id": "netty-event-executor",
+      "owner": "io/netty/util/concurrent/EventExecutorGroup",
+      "matchSubclasses": true,
+      "asyncDispatch": true,
+      "submit": [
+        "execute",
+        "submit",
+        "schedule",
+        "scheduleAtFixedRate",
+        "scheduleWithFixedDelay"
+      ]
+    },
+    {
+      "id": "netty-future",
+      "owner": "io/netty/util/concurrent/Future",
+      "matchSubclasses": true,
+      "asyncDispatch": false,
+      "callback": [
+        "addListener",
+        "addListeners"
+      ]
+    },
+    {
+      "id": "reactor-scheduler",
+      "owner": "reactor/core/scheduler/Scheduler",
+      "matchSubclasses": true,
+      "asyncDispatch": true,
+      "submit": [
+        "schedule",
+        "schedulePeriodically"
+      ]
+    },
+    {
+      "id": "reactor-scheduler-worker",
+      "owner": "reactor/core/scheduler/Scheduler$Worker",
+      "matchSubclasses": true,
+      "asyncDispatch": true,
+      "submit": [
+        "schedule",
+        "schedulePeriodically"
+      ]
+    },
+    {
+      "id": "reactor-mono",
+      "owner": "reactor/core/publisher/Mono",
+      "matchSubclasses": true,
+      "asyncDispatch": false,
+      "callback": [
+        "subscribe",
+        "doOnSuccess",
+        "doOnError",
+        "doOnNext",
+        "doOnComplete"
+      ]
+    },
+    {
+      "id": "reactor-flux",
+      "owner": "reactor/core/publisher/Flux",
+      "matchSubclasses": true,
+      "asyncDispatch": false,
+      "callback": [
+        "subscribe",
+        "doOnSuccess",
+        "doOnError",
+        "doOnNext",
+        "doOnComplete"
+      ]
+    },
+    {
+      "id": "rxjava3-scheduler",
+      "owner": "io/reactivex/rxjava3/core/Scheduler",
+      "matchSubclasses": true,
+      "asyncDispatch": true,
+      "submit": [
+        "scheduleDirect",
+        "schedulePeriodicallyDirect"
+      ]
+    },
+    {
+      "id": "rxjava3-scheduler-worker",
+      "owner": "io/reactivex/rxjava3/core/Scheduler$Worker",
+      "matchSubclasses": true,
+      "asyncDispatch": true,
+      "submit": [
+        "schedule",
+        "schedulePeriodically"
+      ]
+    },
+    {
+      "id": "rxjava2-scheduler",
+      "owner": "io/reactivex/Scheduler",
+      "matchSubclasses": true,
+      "asyncDispatch": true,
+      "submit": [
+        "scheduleDirect",
+        "schedulePeriodicallyDirect"
+      ]
+    },
+    {
+      "id": "rxjava2-scheduler-worker",
+      "owner": "io/reactivex/Scheduler$Worker",
+      "matchSubclasses": true,
+      "asyncDispatch": true,
+      "submit": [
+        "schedule",
+        "schedulePeriodically"
+      ]
+    },
+    {
+      "id": "spring-task-executor",
+      "owner": "org/springframework/core/task/TaskExecutor",
+      "matchSubclasses": true,
+      "asyncDispatch": true,
+      "submit": [
+        "execute",
+        "submit",
+        "submitListenable"
+      ]
+    },
+    {
+      "id": "spring-task-scheduler",
+      "owner": "org/springframework/scheduling/TaskScheduler",
+      "matchSubclasses": true,
+      "asyncDispatch": true,
+      "submit": [
+        "schedule",
+        "scheduleAtFixedRate",
+        "scheduleWithFixedDelay"
+      ]
+    },
+    {
+      "id": "spring-listenable-future",
+      "owner": "org/springframework/util/concurrent/ListenableFuture",
+      "matchSubclasses": true,
+      "asyncDispatch": false,
+      "callback": [
+        "addCallback"
+      ]
+    },
+    {
+      "id": "vertx-context",
+      "owner": "io/vertx/core/Context",
+      "matchSubclasses": true,
+      "asyncDispatch": true,
+      "submit": [
+        "runOnContext",
+        "executeBlocking"
+      ]
+    },
+    {
+      "id": "vertx-vertx",
+      "owner": "io/vertx/core/Vertx",
+      "matchSubclasses": true,
+      "asyncDispatch": true,
+      "submit": [
+        "executeBlocking",
+        "setTimer",
+        "setPeriodic"
+      ]
+    },
+    {
+      "id": "vertx-future",
+      "owner": "io/vertx/core/Future",
+      "matchSubclasses": true,
+      "asyncDispatch": false,
+      "callback": [
+        "onComplete",
+        "onSuccess",
+        "onFailure",
+        "compose",
+        "map"
+      ]
+    }
+  ]
+}

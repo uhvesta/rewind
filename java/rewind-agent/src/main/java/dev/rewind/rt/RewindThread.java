@@ -67,6 +67,10 @@ public class RewindThread extends Thread {
 
     @Override
     public void start() {
+        if (internalJvmBypass) {
+            super.start();
+            return;
+        }
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null && RewindScheduler.isActive()) {
             sched.startThread(this, super::start);
@@ -78,6 +82,9 @@ public class RewindThread extends Thread {
     @Override
     public void interrupt() {
         super.interrupt();
+        if (internalJvmBypass) {
+            return;
+        }
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null && RewindScheduler.isActive()) {
             sched.onThreadInterrupted(this);
@@ -86,7 +93,7 @@ public class RewindThread extends Thread {
 
     @Override
     public void run() {
-        boolean active = RewindScheduler.isActive();
+        boolean active = RewindScheduler.isActive() && !internalJvmBypass;
         if (active) {
             RewindHooks.onThreadBodyEnter();
         }
@@ -95,7 +102,7 @@ public class RewindThread extends Thread {
         } catch (RewindAbortError ignored) {
             // Unwound cleanly on abort/deadlock/timeout
         } finally {
-            if (active || RewindScheduler.isActive()) {
+            if (!internalJvmBypass && (active || RewindScheduler.isActive())) {
                 RewindHooks.onThreadBodyExit();
             }
         }

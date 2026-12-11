@@ -8,7 +8,7 @@ and **Bazel 9**.
 ## Repository Map
 
 - `crates/rewind-core`: `run.json` v1, LEB128 `schedule.bin`, canonical `events.jsonl` + SHA-256 `eventHash`, SplitMix64, PCT(`depth=3`)/Random schedulers, deciding-step binary search (`analysis.rs`), run store (`.rewind-rt/runs`).
-- `crates/rewind-cli-common`, `crates/rewindjvm-cli`, `crates/rewindpy-cli`: `rewindjvm` & `rewindpy` CLIs (`check`, `replay`, `fork`, `events`, `ls`).
+- `crates/rewind-cli`, `crates/rewind-cli-common`, `crates/rewindjvm-cli`, `crates/rewindpy-cli`: unified `rewind` CLI plus `rewindjvm` & `rewindpy` CLIs (`triage`, `diagnose`, `check`, `replay`, `fork`, `events`, `ls`).
 - `crates/rewind-mcp`: Shared MCP stdio server (`rewind-mcp`) backing Claude Code, Antigravity, and GitHub Copilot CLI.
 - `java/rewind-agent` & `java/rewind-gradle-plugin`: ASM `-javaagent` (`rewind-agent-all.jar`) + Gradle `dev.rewind.jvm` plugin (Level 1 `rewindCheck`/`rewindReplay`/`rewindFork`, Level 2 `rewindTaskOrder`/`rewindCheckBuild`).
 - `python/src/rewindpy`: PEP 669 (`sys.monitoring`) preemption, patched `threading`/`queue`/`time`/`random`, `pytest11` plugin (`--rewind`).
@@ -27,10 +27,10 @@ and **Bazel 9**.
 
 ## Mandatory Rewind MCP Debugging Rules
 
-1. **Reproduce via MCP**: Call `rewind_check(target=..., seeds=50)` (or `rewind_gradle_check_build` for Gradle build-order flakes, or `rewind_ls` for existing runs).
+1. **Triage & reproduce via MCP**: Run `rewind triage` first to classify order dependencies, infra/OOM failures, `harness_error` (agent/worker failed before the test ran, not a test bug), or zero-step boundary escapes before spending 200 seeds; call `rewind_check(target=..., seeds=50)` (or `rewind_gradle_check_build` for Gradle build-order flakes, or `rewind_ls` for existing runs).
 2. **Call `rewind_where` before editing**: Pass `run_id` + `decidingStep` to `rewind_where` before modifying any file. Never dump raw `events.jsonl` via `Read`/`cat`.
 3. **Keep `rewind_events` tight**: Only call `rewind_events` when `rewind_where` lacks earlier/later lock or clock context, bounded to `<= 30` steps or filtered by `thread`/`kind`/`resource`.
 4. **Verify fixes quantitatively**:
-   - Concurrency fix -> `rewind_check(..., seeds=200)` (`failed == 0`) + uninstrumented suite.
+   - Concurrency fix -> `rewind_check(..., seeds=200)` (`failed == 0`, guided by confidence bounds and adaptive seed scaling when pre-fix failure rates are low) + uninstrumented suite.
    - Gradle build fix -> `rewind_gradle_check_build(..., seeds=10)` (`failed == 0`, `output_variants <= 1`).
 5. **Maintain canonical skills**: Edit only `skills/*/SKILL.md` (and `plugins/copilot/com.github.copilot/agents/rewind.agent.md`), then run `./scripts/sync_plugin_assets.sh`.

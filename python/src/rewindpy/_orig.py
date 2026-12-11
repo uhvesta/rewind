@@ -14,6 +14,12 @@ import concurrent.futures._base
 import concurrent.futures.thread
 import datetime as _datetime
 import io as _io
+import multiprocessing.connection as _mp_connection
+import multiprocessing.pool as _mp_pool
+import multiprocessing.process as _mp_process
+import multiprocessing.queues as _mp_queues
+import multiprocessing.resource_tracker as _mp_resource_tracker
+import multiprocessing.util as _mp_util
 import os as _os
 import queue as _queue
 import random as _random
@@ -38,6 +44,7 @@ orig_Semaphore = _threading.Semaphore
 orig_BoundedSemaphore = _threading.BoundedSemaphore
 orig_Barrier = _threading.Barrier
 orig_stdlib_Event = _threading.Event
+orig_Event_type = type(_threading.Event())
 orig_current_thread = _threading.current_thread
 orig_get_ident = _raw_thread.get_ident
 orig_start_new_thread = _raw_thread.start_new_thread
@@ -211,6 +218,12 @@ orig_socket_recv_into = _socket.socket.recv_into
 orig_create_connection = _socket.create_connection
 orig_socket_global_default_timeout = _socket._GLOBAL_DEFAULT_TIMEOUT  # type: ignore[attr-defined]
 orig_Popen = _subprocess.Popen
+orig_TimeoutExpired = _subprocess.TimeoutExpired
+orig_Popen_wait = _subprocess.Popen.wait
+orig_Popen_wait_internal = getattr(_subprocess.Popen, "_wait", None)
+orig_Popen_communicate = _subprocess.Popen.communicate
+orig_Popen_remaining_time = getattr(_subprocess.Popen, "_remaining_time", None)
+orig_Popen_check_timeout = getattr(_subprocess.Popen, "_check_timeout", None)
 orig_DEVNULL = _subprocess.DEVNULL
 orig_os_kill = _os.kill
 orig_os_getppid = _os.getppid
@@ -265,3 +278,23 @@ orig_timedelta = _datetime.timedelta
 orig_weakref_finalize = _weakref.finalize
 orig_socket_listen = _socket.socket.listen
 orig_BaseEventLoop_shutdown_asyncgens = _asyncio.BaseEventLoop.shutdown_asyncgens
+
+# Original multiprocessing primitives
+orig_mp_spawnv_passfds = getattr(_mp_util, "spawnv_passfds", None)
+orig_mp_BaseProcess_start = _mp_process.BaseProcess.start
+orig_mp_BaseProcess_join = _mp_process.BaseProcess.join
+orig_mp_Pool_init = _mp_pool.Pool.__init__
+orig_mp_Pool_terminate_pool = _mp_pool.Pool._terminate_pool
+orig_mp_ThreadPool = _mp_pool.ThreadPool
+orig_mp_ApplyResult_init = _mp_pool.ApplyResult.__init__
+orig_mp_ApplyResult_wait = _mp_pool.ApplyResult.wait
+orig_mp_IMapIterator_init = _mp_pool.IMapIterator.__init__
+orig_mp_IMapIterator_next = _mp_pool.IMapIterator.next
+orig_mp_Queue_init = _mp_queues.Queue.__init__
+orig_mp_Queue_start_thread = _mp_queues.Queue._start_thread
+orig_mp_Queue_get = _mp_queues.Queue.get
+orig_mp_SimpleQueue_get = _mp_queues.SimpleQueue.get
+orig_mp_conn_wait = _mp_connection.wait
+orig_mp_Conn_poll = _mp_connection._ConnectionBase.poll
+orig_mp_Conn_recv = _mp_connection._ConnectionBase.recv
+orig_mp_Conn_recv_bytes = _mp_connection._ConnectionBase.recv_bytes

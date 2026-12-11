@@ -376,6 +376,11 @@ exit 0
             forced_step: None,
             forced_tid: None,
             record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: crate::snapshot::SnapshotRunConfig::default(),
         }
     }
 

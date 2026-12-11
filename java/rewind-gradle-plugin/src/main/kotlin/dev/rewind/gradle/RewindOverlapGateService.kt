@@ -372,7 +372,8 @@ abstract class RewindOverlapGateService :
         internal fun computeOverlapPlan(
             tasks: List<Task>,
             seed: Long,
-            maxWorkers: Int
+            maxWorkers: Int,
+            allGraphTasks: List<Task> = tasks
         ): OverlapGatePlan {
             val actionable = tasks
                 .filter { t -> t.actions.isNotEmpty() && !t.name.startsWith("rewind") && t.name != "clean" }
@@ -381,40 +382,33 @@ abstract class RewindOverlapGateService :
                 return OverlapGatePlan(emptyMap(), emptyMap(), emptyMap(), emptyMap())
             }
 
-            val allByPath = tasks.associateBy { it.path }
-            val predecessors = HashMap<String, MutableSet<String>>(tasks.size)
+            val allByPath = LinkedHashMap<String, Task>(allGraphTasks.size + tasks.size)
+            for (t in allGraphTasks) {
+                allByPath[t.path] = t
+            }
             for (t in tasks) {
+                allByPath.putIfAbsent(t.path, t)
+            }
+            val graphTasks = allByPath.values.toList()
+            val predecessors = HashMap<String, MutableSet<String>>(graphTasks.size)
+            for (t in graphTasks) {
                 predecessors[t.path] = linkedSetOf()
             }
-            for (t in tasks) {
-                val deps = runCatching { t.taskDependencies.getDependencies(t) }.getOrDefault(emptySet())
-                val inputDeps = runCatching { t.inputs.files.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
-                val classpathDeps = when (t) {
-                    is AbstractCompile ->
-                        runCatching { t.classpath.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
-                    is Test ->
-                        runCatching { t.classpath.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
-                    else -> emptySet()
-                }
-                val mra = runCatching { t.mustRunAfter.getDependencies(t) }.getOrDefault(emptySet())
-                val preds = predecessors.getValue(t.path)
-                for (d in deps + inputDeps + classpathDeps + mra) {
-                    if (d.path != t.path && d.path in allByPath) {
-                        preds.add(d.path)
-                    }
-                }
-            }
-            for (t in tasks) {
+            val finalizedByByTask = LinkedHashMap<String, List<String>>()
+            for (t in graphTasks) {
+                predecessors.getValue(t.path).addAll(RewindTaskOrderService.collectTaskPredecessorPaths(t, allByPath))
                 val finals = runCatching { t.finalizedBy.getDependencies(t) }.getOrDefault(emptySet())
-                for (f in finals) {
-                    if (f.path != t.path && f.path in allByPath && !reaches(predecessors, t.path, f.path)) {
-                        predecessors.getValue(f.path).add(t.path)
-                    }
+                val finalPaths = finals.mapNotNull { f ->
+                    if (f.path != t.path && f.path in allByPath) f.path else null
+                }
+                if (finalPaths.isNotEmpty()) {
+                    finalizedByByTask[t.path] = finalPaths
                 }
             }
+            RewindTaskOrderService.addFinalizedByPredecessors(predecessors, finalizedByByTask)
 
-            val ancestors = HashMap<String, Set<String>>(tasks.size)
-            for (t in tasks) {
+            val ancestors = HashMap<String, Set<String>>(actionable.size)
+            for (t in actionable) {
                 ancestors[t.path] = collectAncestors(predecessors, t.path)
             }
 
@@ -502,21 +496,6 @@ abstract class RewindOverlapGateService :
         private fun projectPathOf(taskPath: String): String {
             val idx = taskPath.lastIndexOf(':')
             return if (idx <= 0) ":" else taskPath.substring(0, idx)
-        }
-
-        private fun reaches(predecessors: Map<String, Set<String>>, start: String, target: String): Boolean {
-            val visited = HashSet<String>()
-            val stack = ArrayDeque<String>()
-            stack.addLast(start)
-            while (stack.isNotEmpty()) {
-                val cur = stack.removeLast()
-                if (!visited.add(cur)) continue
-                for (pred in predecessors[cur].orEmpty()) {
-                    if (pred == target) return true
-                    stack.addLast(pred)
-                }
-            }
-            return false
         }
 
         private fun collectAncestors(predecessors: Map<String, Set<String>>, start: String): Set<String> {

@@ -12,18 +12,25 @@ import org.objectweb.asm.commons.AdviceAdapter;
 
 import java.lang.instrument.ClassFileTransformer;
 import java.security.ProtectionDomain;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * ASM 9.8 bytecode transformer implementing section 4.3 instrumentation rules.
  */
 public final class RewindClassTransformer implements ClassFileTransformer {
     private static final String HOOKS = "dev/rewind/rt/RewindHooks";
+    private static final String ASYNC_BOUNDARY = "dev/rewind/rt/RewindAsyncBoundary";
+    private static final String COLLECTION_HOOKS = "dev/rewind/rt/RewindCollectionHooks";
+    private static final String HTTP_SUPPORT = "dev/rewind/rt/RewindHttpServerSupport";
+    private static final String NET_BOUNDARY = "dev/rewind/rt/RewindNetworkBoundary";
     private static final String JAVA9_HOOKS = "dev/rewind/rt/RewindJava9Hooks";
     private static final String REWIND_LOC = "dev/rewind/rt/RewindLoc";
     private static final String REWIND_THREAD = "dev/rewind/rt/RewindThread";
@@ -51,6 +58,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
     private static final String REWIND_FW = "dev/rewind/rt/RewindFileWriter";
     private static final String REWIND_RAF = "dev/rewind/rt/RewindRandomAccessFile";
     private static final String REWIND_SERVER_SOCKET = "dev/rewind/rt/RewindServerSocket";
+    private static final String REWIND_SOCKET = "dev/rewind/rt/RewindSocket";
     private static final String REWIND_STAMPED_LOCK = "dev/rewind/rt/RewindStampedLock";
     private static final String REWIND_EXCHANGER = "dev/rewind/rt/RewindExchanger";
     private static final String REWIND_PIPED_IS = "dev/rewind/rt/RewindPipedInputStream";
@@ -85,6 +93,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         m.put("java/io/FileWriter", REWIND_FW);
         m.put("java/io/RandomAccessFile", REWIND_RAF);
         m.put("java/net/ServerSocket", REWIND_SERVER_SOCKET);
+        m.put("java/net/Socket", REWIND_SOCKET);
         m.put("java/util/concurrent/locks/StampedLock", REWIND_STAMPED_LOCK);
         m.put("java/util/concurrent/Exchanger", REWIND_EXCHANGER);
         m.put("java/io/PipedInputStream", REWIND_PIPED_IS);
@@ -119,6 +128,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         m.put(REWIND_FW, "java/io/FileWriter");
         m.put(REWIND_RAF, "java/io/RandomAccessFile");
         m.put(REWIND_SERVER_SOCKET, "java/net/ServerSocket");
+        m.put(REWIND_SOCKET, "java/net/Socket");
         m.put(REWIND_STAMPED_LOCK, "java/util/concurrent/locks/StampedLock");
         m.put(REWIND_EXCHANGER, "java/util/concurrent/Exchanger");
         m.put(REWIND_PIPED_IS, "java/io/PipedInputStream");
@@ -129,35 +139,6 @@ public final class RewindClassTransformer implements ClassFileTransformer {
     private static Set<String> unmodifiableSet(String... values) {
         return Collections.unmodifiableSet(new HashSet<>(Arrays.asList(values)));
     }
-
-    private static final String[] EXCLUDED_PREFIXES = {
-            "dev/rewind/rt/",
-            "dev/rewind/agent/",
-            "dev/rewind/junit/",
-            "dev/rewind/junit4/",
-            "dev/rewind/testng/",
-            "dev/rewind/shaded/",
-            "dev/rewind/gradle/",
-            "java/",
-            "javax/",
-            "jdk/",
-            "sun/",
-            "com/sun/",
-            "org/junit/",
-            "junit/",
-            "org/testng/",
-            "com/beust/",
-            "org/hamcrest/",
-            "org/opentest4j/",
-            "org/mockito/",
-            "net/bytebuddy/",
-            "org/objenesis/",
-            "worker/org/gradle/",
-            "com/gradle/",
-            "org/gradle/",
-            "kotlin/",
-            "com/intellij/rt/coverage/"
-    };
 
     private static final Set<String> FUTURE_INTERFACE_OWNERS = unmodifiableSet(
             "java/util/concurrent/Future",
@@ -226,8 +207,452 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             "getAndBitwiseXor", "getAndBitwiseXorAcquire", "getAndBitwiseXorRelease"
     );
 
-    private static final Set<String> MAP_SHUFFLE_OWNERS = unmodifiableSet(
+    private static final Set<String> VARHANDLE_FENCE_METHODS = unmodifiableSet(
+            "acquireFence", "releaseFence", "fullFence", "loadLoadFence", "storeStoreFence"
+    );
+
+    private static final class HookSpec {
+        final String owner;
+        final String method;
+        final String descriptor;
+        final String checkcast;
+
+        HookSpec(String owner, String method, String descriptor) {
+            this(owner, method, descriptor, null);
+        }
+
+        HookSpec(String owner, String method, String descriptor, String checkcast) {
+            this.owner = owner;
+            this.method = method;
+            this.descriptor = descriptor;
+            this.checkcast = checkcast;
+        }
+    }
+
+    private static final Set<String> COLLECTION_SHADOW_OWNERS = unmodifiableSet(
+            "java/lang/Iterable",
+            "java/util/Collection",
+            "java/util/List",
+            "java/util/Set",
+            "java/util/SortedSet",
+            "java/util/NavigableSet",
+            "java/util/Queue",
+            "java/util/Deque",
+            "java/util/Vector",
+            "java/util/Stack",
             "java/util/Map",
+            "java/util/SortedMap",
+            "java/util/NavigableMap",
+            "java/util/concurrent/ConcurrentMap",
+            "java/util/concurrent/ConcurrentNavigableMap",
+            "java/util/concurrent/ConcurrentHashMap",
+            "java/util/Hashtable",
+            "java/util/Properties",
+            "java/util/Dictionary",
+            "java/util/concurrent/CopyOnWriteArrayList",
+            "java/util/concurrent/CopyOnWriteArraySet",
+            "java/util/AbstractCollection",
+            "java/util/AbstractList",
+            "java/util/AbstractSet",
+            "java/util/AbstractMap",
+            "java/lang/StringBuffer"
+    );
+
+    private static final Set<String> COLLECTION_ITERABLE_OWNERS = unmodifiableSet(
+            "java/lang/Iterable",
+            "java/util/Collection",
+            "java/util/List",
+            "java/util/Set",
+            "java/util/SortedSet",
+            "java/util/NavigableSet",
+            "java/util/Queue",
+            "java/util/Deque",
+            "java/util/Vector",
+            "java/util/Stack",
+            "java/util/concurrent/CopyOnWriteArrayList",
+            "java/util/concurrent/CopyOnWriteArraySet",
+            "java/util/AbstractCollection",
+            "java/util/AbstractList",
+            "java/util/AbstractSet"
+    );
+
+    private static final Set<String> MAP_SHADOW_OWNERS = unmodifiableSet(
+            "java/util/Map",
+            "java/util/SortedMap",
+            "java/util/NavigableMap",
+            "java/util/concurrent/ConcurrentMap",
+            "java/util/concurrent/ConcurrentNavigableMap",
+            "java/util/concurrent/ConcurrentHashMap",
+            "java/util/Hashtable",
+            "java/util/Properties",
+            "java/util/AbstractMap"
+    );
+
+    private static final Map<String, HookSpec> COLLECTION_METHOD_HOOKS = buildCollectionMethodHooks();
+    private static final Map<String, HookSpec> MAP_METHOD_HOOKS = buildMapMethodHooks();
+    private static final Map<String, HookSpec> STRING_BUFFER_HOOKS = buildStringBufferHooks();
+
+    private static void putHook(Map<String, HookSpec> m, String name, String origDesc, String hookMethod, String receiverInternal) {
+        putHook(m, name, origDesc, hookMethod, receiverInternal, null);
+    }
+
+    private static void putHook(
+            Map<String, HookSpec> m, String name, String origDesc,
+            String hookMethod, String receiverInternal, String checkcast) {
+        int rp = origDesc.indexOf(')');
+        String hookDesc = "(L" + receiverInternal + ";" + origDesc.substring(1, rp)
+                + "Ljava/lang/String;I)" + origDesc.substring(rp + 1);
+        if (checkcast != null) {
+            // Adjust return type in hookDesc if checkcast is used on covariant return
+            // Caller passes explicit hookReturnDesc overload when needed
+        }
+        m.put(name + origDesc, new HookSpec(COLLECTION_HOOKS, hookMethod, hookDesc, checkcast));
+    }
+
+    private static void putHookCustom(
+            Map<String, HookSpec> m, String name, String origDesc,
+            String hookMethod, String hookDesc, String checkcast) {
+        m.put(name + origDesc, new HookSpec(COLLECTION_HOOKS, hookMethod, hookDesc, checkcast));
+    }
+
+    private static Map<String, HookSpec> buildCollectionMethodHooks() {
+        Map<String, HookSpec> m = new HashMap<>();
+        String IT = "java/lang/Iterable";
+        String COL = "java/util/Collection";
+        String LIST = "java/util/List";
+        String SSET = "java/util/SortedSet";
+        String NSET = "java/util/NavigableSet";
+        String Q = "java/util/Queue";
+        String DQ = "java/util/Deque";
+
+        putHook(m, "iterator", "()Ljava/util/Iterator;", "iterableIterator", IT);
+        putHook(m, "forEach", "(Ljava/util/function/Consumer;)V", "iterableForEach", IT);
+        putHook(m, "spliterator", "()Ljava/util/Spliterator;", "iterableSpliterator", IT);
+
+        putHook(m, "size", "()I", "collectionSize", COL);
+        putHook(m, "isEmpty", "()Z", "collectionIsEmpty", COL);
+        putHook(m, "contains", "(Ljava/lang/Object;)Z", "collectionContains", COL);
+        putHook(m, "toArray", "()[Ljava/lang/Object;", "collectionToArray", COL);
+        putHook(m, "toArray", "([Ljava/lang/Object;)[Ljava/lang/Object;", "collectionToArray", COL);
+        putHook(m, "toArray", "(Ljava/util/function/IntFunction;)[Ljava/lang/Object;", "collectionToArray", COL);
+        putHook(m, "add", "(Ljava/lang/Object;)Z", "collectionAdd", COL);
+        putHook(m, "remove", "(Ljava/lang/Object;)Z", "collectionRemove", COL);
+        putHook(m, "containsAll", "(Ljava/util/Collection;)Z", "collectionContainsAll", COL);
+        putHook(m, "addAll", "(Ljava/util/Collection;)Z", "collectionAddAll", COL);
+        putHook(m, "removeAll", "(Ljava/util/Collection;)Z", "collectionRemoveAll", COL);
+        putHook(m, "retainAll", "(Ljava/util/Collection;)Z", "collectionRetainAll", COL);
+        putHook(m, "removeIf", "(Ljava/util/function/Predicate;)Z", "collectionRemoveIf", COL);
+        putHook(m, "clear", "()V", "collectionClear", COL);
+        putHook(m, "equals", "(Ljava/lang/Object;)Z", "collectionEquals", COL);
+        putHook(m, "hashCode", "()I", "collectionHashCode", COL);
+        putHook(m, "stream", "()Ljava/util/stream/Stream;", "collectionStream", COL);
+        putHook(m, "parallelStream", "()Ljava/util/stream/Stream;", "collectionParallelStream", COL);
+        putHook(m, "toString", "()Ljava/lang/String;", "objectToString", "java/lang/Object");
+
+        putHook(m, "addAll", "(ILjava/util/Collection;)Z", "listAddAll", LIST);
+        putHook(m, "replaceAll", "(Ljava/util/function/UnaryOperator;)V", "listReplaceAll", LIST);
+        putHook(m, "sort", "(Ljava/util/Comparator;)V", "listSort", LIST);
+        putHook(m, "get", "(I)Ljava/lang/Object;", "listGet", LIST);
+        putHook(m, "set", "(ILjava/lang/Object;)Ljava/lang/Object;", "listSet", LIST);
+        putHook(m, "add", "(ILjava/lang/Object;)V", "listAdd", LIST);
+        putHook(m, "remove", "(I)Ljava/lang/Object;", "listRemove", LIST);
+        putHook(m, "indexOf", "(Ljava/lang/Object;)I", "listIndexOf", LIST);
+        putHook(m, "lastIndexOf", "(Ljava/lang/Object;)I", "listLastIndexOf", LIST);
+        putHook(m, "listIterator", "()Ljava/util/ListIterator;", "listListIterator", LIST);
+        putHook(m, "listIterator", "(I)Ljava/util/ListIterator;", "listListIterator", LIST);
+        putHook(m, "subList", "(II)Ljava/util/List;", "listSubList", LIST);
+
+        putHook(m, "comparator", "()Ljava/util/Comparator;", "sortedSetComparator", SSET);
+        putHook(m, "subSet", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/SortedSet;", "sortedSetSubSet", SSET);
+        putHook(m, "headSet", "(Ljava/lang/Object;)Ljava/util/SortedSet;", "sortedSetHeadSet", SSET);
+        putHook(m, "tailSet", "(Ljava/lang/Object;)Ljava/util/SortedSet;", "sortedSetTailSet", SSET);
+        putHook(m, "first", "()Ljava/lang/Object;", "sortedSetFirst", SSET);
+        putHook(m, "last", "()Ljava/lang/Object;", "sortedSetLast", SSET);
+
+        putHook(m, "lower", "(Ljava/lang/Object;)Ljava/lang/Object;", "navigableSetLower", NSET);
+        putHook(m, "floor", "(Ljava/lang/Object;)Ljava/lang/Object;", "navigableSetFloor", NSET);
+        putHook(m, "ceiling", "(Ljava/lang/Object;)Ljava/lang/Object;", "navigableSetCeiling", NSET);
+        putHook(m, "higher", "(Ljava/lang/Object;)Ljava/lang/Object;", "navigableSetHigher", NSET);
+        putHook(m, "pollFirst", "()Ljava/lang/Object;", "navigableSetPollFirst", NSET);
+        putHook(m, "pollLast", "()Ljava/lang/Object;", "navigableSetPollLast", NSET);
+        putHook(m, "descendingSet", "()Ljava/util/NavigableSet;", "navigableSetDescendingSet", NSET);
+        putHook(m, "descendingIterator", "()Ljava/util/Iterator;", "navigableSetDescendingIterator", NSET);
+        putHook(m, "subSet", "(Ljava/lang/Object;ZLjava/lang/Object;Z)Ljava/util/NavigableSet;", "navigableSetSubSet", NSET);
+        putHook(m, "headSet", "(Ljava/lang/Object;Z)Ljava/util/NavigableSet;", "navigableSetHeadSet", NSET);
+        putHook(m, "tailSet", "(Ljava/lang/Object;Z)Ljava/util/NavigableSet;", "navigableSetTailSet", NSET);
+
+        putHook(m, "offer", "(Ljava/lang/Object;)Z", "queueOffer", Q);
+        putHook(m, "remove", "()Ljava/lang/Object;", "queueRemove", Q);
+        putHook(m, "poll", "()Ljava/lang/Object;", "queuePoll", Q);
+        putHook(m, "element", "()Ljava/lang/Object;", "queueElement", Q);
+        putHook(m, "peek", "()Ljava/lang/Object;", "queuePeek", Q);
+
+        putHook(m, "addFirst", "(Ljava/lang/Object;)V", "dequeAddFirst", DQ);
+        putHook(m, "addLast", "(Ljava/lang/Object;)V", "dequeAddLast", DQ);
+        putHook(m, "offerFirst", "(Ljava/lang/Object;)Z", "dequeOfferFirst", DQ);
+        putHook(m, "offerLast", "(Ljava/lang/Object;)Z", "dequeOfferLast", DQ);
+        putHook(m, "removeFirst", "()Ljava/lang/Object;", "dequeRemoveFirst", DQ);
+        putHook(m, "removeLast", "()Ljava/lang/Object;", "dequeRemoveLast", DQ);
+        putHook(m, "pollFirst", "()Ljava/lang/Object;", "dequePollFirst", DQ);
+        putHook(m, "pollLast", "()Ljava/lang/Object;", "dequePollLast", DQ);
+        putHook(m, "getFirst", "()Ljava/lang/Object;", "dequeGetFirst", DQ);
+        putHook(m, "getLast", "()Ljava/lang/Object;", "dequeGetLast", DQ);
+        putHook(m, "peekFirst", "()Ljava/lang/Object;", "dequePeekFirst", DQ);
+        putHook(m, "peekLast", "()Ljava/lang/Object;", "dequePeekLast", DQ);
+        putHook(m, "removeFirstOccurrence", "(Ljava/lang/Object;)Z", "dequeRemoveFirstOccurrence", DQ);
+        putHook(m, "removeLastOccurrence", "(Ljava/lang/Object;)Z", "dequeRemoveLastOccurrence", DQ);
+        putHook(m, "push", "(Ljava/lang/Object;)V", "dequePush", DQ);
+        putHook(m, "pop", "()Ljava/lang/Object;", "dequePop", DQ);
+        return Collections.unmodifiableMap(m);
+    }
+
+    private static Map<String, HookSpec> buildMapMethodHooks() {
+        Map<String, HookSpec> m = new HashMap<>();
+        String MAP = "java/util/Map";
+        String SMAP = "java/util/SortedMap";
+        String NMAP = "java/util/NavigableMap";
+        String CNMAP = "java/util/concurrent/ConcurrentNavigableMap";
+
+        putHook(m, "size", "()I", "mapSize", MAP);
+        putHook(m, "isEmpty", "()Z", "mapIsEmpty", MAP);
+        putHook(m, "containsKey", "(Ljava/lang/Object;)Z", "mapContainsKey", MAP);
+        putHook(m, "containsValue", "(Ljava/lang/Object;)Z", "mapContainsValue", MAP);
+        putHook(m, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", "mapGet", MAP);
+        putHook(m, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", "mapPut", MAP);
+        putHook(m, "remove", "(Ljava/lang/Object;)Ljava/lang/Object;", "mapRemove", MAP);
+        putHook(m, "putAll", "(Ljava/util/Map;)V", "mapPutAll", MAP);
+        putHook(m, "clear", "()V", "mapClear", MAP);
+        putHook(m, "keySet", "()Ljava/util/Set;", "mapKeySet", MAP);
+        putHookCustom(m, "keySet", "()Ljava/util/NavigableSet;", "mapKeySet",
+                "(Ljava/util/Map;Ljava/lang/String;I)Ljava/util/Set;", "java/util/NavigableSet");
+        putHook(m, "values", "()Ljava/util/Collection;", "mapValues", MAP);
+        putHook(m, "entrySet", "()Ljava/util/Set;", "mapEntrySet", MAP);
+        putHook(m, "equals", "(Ljava/lang/Object;)Z", "mapEquals", MAP);
+        putHook(m, "hashCode", "()I", "mapHashCode", MAP);
+        putHook(m, "toString", "()Ljava/lang/String;", "objectToString", "java/lang/Object");
+        putHook(m, "getOrDefault", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", "mapGetOrDefault", MAP);
+        putHook(m, "forEach", "(Ljava/util/function/BiConsumer;)V", "mapForEach", MAP);
+        putHook(m, "replaceAll", "(Ljava/util/function/BiFunction;)V", "mapReplaceAll", MAP);
+        putHook(m, "putIfAbsent", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", "mapPutIfAbsent", MAP);
+        putHook(m, "remove", "(Ljava/lang/Object;Ljava/lang/Object;)Z", "mapRemove", MAP);
+        putHook(m, "replace", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z", "mapReplace", MAP);
+        putHook(m, "replace", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", "mapReplace", MAP);
+        putHook(m, "computeIfAbsent", "(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;", "mapComputeIfAbsent", MAP);
+        putHook(m, "computeIfPresent", "(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;", "mapComputeIfPresent", MAP);
+        putHook(m, "compute", "(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;", "mapCompute", MAP);
+        putHook(m, "merge", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;", "mapMerge", MAP);
+
+        putHook(m, "comparator", "()Ljava/util/Comparator;", "sortedMapComparator", SMAP);
+        putHook(m, "subMap", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/SortedMap;", "sortedMapSubMap", SMAP);
+        putHook(m, "headMap", "(Ljava/lang/Object;)Ljava/util/SortedMap;", "sortedMapHeadMap", SMAP);
+        putHook(m, "tailMap", "(Ljava/lang/Object;)Ljava/util/SortedMap;", "sortedMapTailMap", SMAP);
+        putHookCustom(m, "subMap", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/concurrent/ConcurrentNavigableMap;",
+                "sortedMapSubMap", "(Ljava/util/SortedMap;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;I)Ljava/util/SortedMap;", CNMAP);
+        putHookCustom(m, "headMap", "(Ljava/lang/Object;)Ljava/util/concurrent/ConcurrentNavigableMap;",
+                "sortedMapHeadMap", "(Ljava/util/SortedMap;Ljava/lang/Object;Ljava/lang/String;I)Ljava/util/SortedMap;", CNMAP);
+        putHookCustom(m, "tailMap", "(Ljava/lang/Object;)Ljava/util/concurrent/ConcurrentNavigableMap;",
+                "sortedMapTailMap", "(Ljava/util/SortedMap;Ljava/lang/Object;Ljava/lang/String;I)Ljava/util/SortedMap;", CNMAP);
+        putHook(m, "firstKey", "()Ljava/lang/Object;", "sortedMapFirstKey", SMAP);
+        putHook(m, "lastKey", "()Ljava/lang/Object;", "sortedMapLastKey", SMAP);
+
+        putHook(m, "lowerEntry", "(Ljava/lang/Object;)Ljava/util/Map$Entry;", "navigableMapLowerEntry", NMAP);
+        putHook(m, "lowerKey", "(Ljava/lang/Object;)Ljava/lang/Object;", "navigableMapLowerKey", NMAP);
+        putHook(m, "floorEntry", "(Ljava/lang/Object;)Ljava/util/Map$Entry;", "navigableMapFloorEntry", NMAP);
+        putHook(m, "floorKey", "(Ljava/lang/Object;)Ljava/lang/Object;", "navigableMapFloorKey", NMAP);
+        putHook(m, "ceilingEntry", "(Ljava/lang/Object;)Ljava/util/Map$Entry;", "navigableMapCeilingEntry", NMAP);
+        putHook(m, "ceilingKey", "(Ljava/lang/Object;)Ljava/lang/Object;", "navigableMapCeilingKey", NMAP);
+        putHook(m, "higherEntry", "(Ljava/lang/Object;)Ljava/util/Map$Entry;", "navigableMapHigherEntry", NMAP);
+        putHook(m, "higherKey", "(Ljava/lang/Object;)Ljava/lang/Object;", "navigableMapHigherKey", NMAP);
+        putHook(m, "firstEntry", "()Ljava/util/Map$Entry;", "navigableMapFirstEntry", NMAP);
+        putHook(m, "lastEntry", "()Ljava/util/Map$Entry;", "navigableMapLastEntry", NMAP);
+        putHook(m, "pollFirstEntry", "()Ljava/util/Map$Entry;", "navigableMapPollFirstEntry", NMAP);
+        putHook(m, "pollLastEntry", "()Ljava/util/Map$Entry;", "navigableMapPollLastEntry", NMAP);
+        putHook(m, "descendingMap", "()Ljava/util/NavigableMap;", "navigableMapDescendingMap", NMAP);
+        putHookCustom(m, "descendingMap", "()Ljava/util/concurrent/ConcurrentNavigableMap;",
+                "navigableMapDescendingMap", "(Ljava/util/NavigableMap;Ljava/lang/String;I)Ljava/util/NavigableMap;", CNMAP);
+        putHook(m, "navigableKeySet", "()Ljava/util/NavigableSet;", "navigableMapNavigableKeySet", NMAP);
+        putHook(m, "descendingKeySet", "()Ljava/util/NavigableSet;", "navigableMapDescendingKeySet", NMAP);
+        putHook(m, "subMap", "(Ljava/lang/Object;ZLjava/lang/Object;Z)Ljava/util/NavigableMap;", "navigableMapSubMap", NMAP);
+        putHook(m, "headMap", "(Ljava/lang/Object;Z)Ljava/util/NavigableMap;", "navigableMapHeadMap", NMAP);
+        putHook(m, "tailMap", "(Ljava/lang/Object;Z)Ljava/util/NavigableMap;", "navigableMapTailMap", NMAP);
+        putHookCustom(m, "subMap", "(Ljava/lang/Object;ZLjava/lang/Object;Z)Ljava/util/concurrent/ConcurrentNavigableMap;",
+                "navigableMapSubMap", "(Ljava/util/NavigableMap;Ljava/lang/Object;ZLjava/lang/Object;ZLjava/lang/String;I)Ljava/util/NavigableMap;", CNMAP);
+        putHookCustom(m, "headMap", "(Ljava/lang/Object;Z)Ljava/util/concurrent/ConcurrentNavigableMap;",
+                "navigableMapHeadMap", "(Ljava/util/NavigableMap;Ljava/lang/Object;ZLjava/lang/String;I)Ljava/util/NavigableMap;", CNMAP);
+        putHookCustom(m, "tailMap", "(Ljava/lang/Object;Z)Ljava/util/concurrent/ConcurrentNavigableMap;",
+                "navigableMapTailMap", "(Ljava/util/NavigableMap;Ljava/lang/Object;ZLjava/lang/String;I)Ljava/util/NavigableMap;", CNMAP);
+        return Collections.unmodifiableMap(m);
+    }
+
+    private static Map<String, HookSpec> buildStringBufferHooks() {
+        Map<String, HookSpec> m = new HashMap<>();
+        String SB = "java/lang/StringBuffer";
+        putHook(m, "length", "()I", "sbLength", SB);
+        putHook(m, "charAt", "(I)C", "sbCharAt", SB);
+        putHook(m, "setLength", "(I)V", "sbSetLength", SB);
+        putHook(m, "setCharAt", "(IC)V", "sbSetCharAt", SB);
+        putHook(m, "append", "(Ljava/lang/Object;)Ljava/lang/StringBuffer;", "sbAppend", SB);
+        putHook(m, "append", "(Ljava/lang/String;)Ljava/lang/StringBuffer;", "sbAppend", SB);
+        putHook(m, "append", "(Ljava/lang/StringBuffer;)Ljava/lang/StringBuffer;", "sbAppend", SB);
+        putHook(m, "append", "(Ljava/lang/CharSequence;)Ljava/lang/StringBuffer;", "sbAppend", SB);
+        putHook(m, "append", "(Ljava/lang/CharSequence;II)Ljava/lang/StringBuffer;", "sbAppend", SB);
+        putHook(m, "append", "([C)Ljava/lang/StringBuffer;", "sbAppend", SB);
+        putHook(m, "append", "([CII)Ljava/lang/StringBuffer;", "sbAppend", SB);
+        putHook(m, "append", "(Z)Ljava/lang/StringBuffer;", "sbAppend", SB);
+        putHook(m, "append", "(C)Ljava/lang/StringBuffer;", "sbAppend", SB);
+        putHook(m, "append", "(I)Ljava/lang/StringBuffer;", "sbAppend", SB);
+        putHook(m, "append", "(J)Ljava/lang/StringBuffer;", "sbAppend", SB);
+        putHook(m, "append", "(F)Ljava/lang/StringBuffer;", "sbAppend", SB);
+        putHook(m, "append", "(D)Ljava/lang/StringBuffer;", "sbAppend", SB);
+        putHook(m, "delete", "(II)Ljava/lang/StringBuffer;", "sbDelete", SB);
+        putHook(m, "deleteCharAt", "(I)Ljava/lang/StringBuffer;", "sbDeleteCharAt", SB);
+        putHook(m, "replace", "(IILjava/lang/String;)Ljava/lang/StringBuffer;", "sbReplace", SB);
+        putHook(m, "reverse", "()Ljava/lang/StringBuffer;", "sbReverse", SB);
+        putHook(m, "substring", "(I)Ljava/lang/String;", "sbSubstring", SB);
+        putHook(m, "substring", "(II)Ljava/lang/String;", "sbSubstring", SB);
+        putHook(m, "toString", "()Ljava/lang/String;", "objectToString", "java/lang/Object");
+        return Collections.unmodifiableMap(m);
+    }
+
+    private static final Map<String, HookSpec> DICTIONARY_HOOKS = buildDictionaryHooks();
+    private static final Map<String, HookSpec> VECTOR_HOOKS = buildVectorHooks();
+    private static final Map<String, HookSpec> STACK_HOOKS = buildStackHooks();
+    private static final Map<String, HookSpec> COW_HOOKS = buildCowHooks();
+    private static final Map<String, HookSpec> HASHTABLE_HOOKS = buildHashtableHooks();
+    private static final Map<String, HookSpec> PROPERTIES_HOOKS = buildPropertiesHooks();
+    private static final Map<String, HookSpec> CHM_HOOKS = buildChmHooks();
+
+    private static Map<String, HookSpec> buildDictionaryHooks() {
+        Map<String, HookSpec> m = new HashMap<>();
+        String D = "java/util/Dictionary";
+        putHook(m, "size", "()I", "dictionarySize", D);
+        putHook(m, "isEmpty", "()Z", "dictionaryIsEmpty", D);
+        putHook(m, "keys", "()Ljava/util/Enumeration;", "dictionaryKeys", D);
+        putHook(m, "elements", "()Ljava/util/Enumeration;", "dictionaryElements", D);
+        putHook(m, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", "dictionaryGet", D);
+        putHook(m, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", "dictionaryPut", D);
+        putHook(m, "remove", "(Ljava/lang/Object;)Ljava/lang/Object;", "dictionaryRemove", D);
+        putHook(m, "toString", "()Ljava/lang/String;", "objectToString", "java/lang/Object");
+        return Collections.unmodifiableMap(m);
+    }
+
+    private static Map<String, HookSpec> buildVectorHooks() {
+        Map<String, HookSpec> m = new HashMap<>();
+        String V = "java/util/Vector";
+        putHook(m, "copyInto", "([Ljava/lang/Object;)V", "vectorCopyInto", V);
+        putHook(m, "trimToSize", "()V", "vectorTrimToSize", V);
+        putHook(m, "ensureCapacity", "(I)V", "vectorEnsureCapacity", V);
+        putHook(m, "setSize", "(I)V", "vectorSetSize", V);
+        putHook(m, "capacity", "()I", "vectorCapacity", V);
+        putHook(m, "elements", "()Ljava/util/Enumeration;", "vectorElements", V);
+        putHook(m, "indexOf", "(Ljava/lang/Object;I)I", "vectorIndexOf", V);
+        putHook(m, "lastIndexOf", "(Ljava/lang/Object;I)I", "vectorLastIndexOf", V);
+        putHook(m, "elementAt", "(I)Ljava/lang/Object;", "vectorElementAt", V);
+        putHook(m, "firstElement", "()Ljava/lang/Object;", "vectorFirstElement", V);
+        putHook(m, "lastElement", "()Ljava/lang/Object;", "vectorLastElement", V);
+        putHook(m, "setElementAt", "(Ljava/lang/Object;I)V", "vectorSetElementAt", V);
+        putHook(m, "removeElementAt", "(I)V", "vectorRemoveElementAt", V);
+        putHook(m, "insertElementAt", "(Ljava/lang/Object;I)V", "vectorInsertElementAt", V);
+        putHook(m, "addElement", "(Ljava/lang/Object;)V", "vectorAddElement", V);
+        putHook(m, "removeElement", "(Ljava/lang/Object;)Z", "vectorRemoveElement", V);
+        putHook(m, "removeAllElements", "()V", "vectorRemoveAllElements", V);
+        putHook(m, "clone", "()Ljava/lang/Object;", "vectorClone", V);
+        return Collections.unmodifiableMap(m);
+    }
+
+    private static Map<String, HookSpec> buildStackHooks() {
+        Map<String, HookSpec> m = new HashMap<>();
+        String S = "java/util/Stack";
+        putHook(m, "push", "(Ljava/lang/Object;)Ljava/lang/Object;", "stackPush", S);
+        putHook(m, "pop", "()Ljava/lang/Object;", "stackPop", S);
+        putHook(m, "peek", "()Ljava/lang/Object;", "stackPeek", S);
+        putHook(m, "empty", "()Z", "stackEmpty", S);
+        putHook(m, "search", "(Ljava/lang/Object;)I", "stackSearch", S);
+        return Collections.unmodifiableMap(m);
+    }
+
+    private static Map<String, HookSpec> buildCowHooks() {
+        Map<String, HookSpec> m = new HashMap<>();
+        String C = "java/util/concurrent/CopyOnWriteArrayList";
+        putHook(m, "addIfAbsent", "(Ljava/lang/Object;)Z", "cowAddIfAbsent", C);
+        putHook(m, "addAllAbsent", "(Ljava/util/Collection;)I", "cowAddAllAbsent", C);
+        putHook(m, "indexOf", "(Ljava/lang/Object;I)I", "cowIndexOf", C);
+        putHook(m, "lastIndexOf", "(Ljava/lang/Object;I)I", "cowLastIndexOf", C);
+        putHook(m, "clone", "()Ljava/lang/Object;", "cowClone", C);
+        return Collections.unmodifiableMap(m);
+    }
+
+    private static Map<String, HookSpec> buildHashtableHooks() {
+        Map<String, HookSpec> m = new HashMap<>();
+        String H = "java/util/Hashtable";
+        putHook(m, "contains", "(Ljava/lang/Object;)Z", "hashtableContains", H);
+        putHook(m, "keys", "()Ljava/util/Enumeration;", "hashtableKeys", H);
+        putHook(m, "elements", "()Ljava/util/Enumeration;", "hashtableElements", H);
+        putHook(m, "clone", "()Ljava/lang/Object;", "hashtableClone", H);
+        return Collections.unmodifiableMap(m);
+    }
+
+    private static Map<String, HookSpec> buildPropertiesHooks() {
+        Map<String, HookSpec> m = new HashMap<>();
+        String P = "java/util/Properties";
+        putHook(m, "setProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;", "propertiesSetProperty", P);
+        putHook(m, "getProperty", "(Ljava/lang/String;)Ljava/lang/String;", "propertiesGetProperty", P);
+        putHook(m, "getProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", "propertiesGetProperty", P);
+        putHook(m, "propertyNames", "()Ljava/util/Enumeration;", "propertiesPropertyNames", P);
+        putHook(m, "stringPropertyNames", "()Ljava/util/Set;", "propertiesStringPropertyNames", P);
+        putHook(m, "list", "(Ljava/io/PrintStream;)V", "propertiesList", P);
+        putHook(m, "list", "(Ljava/io/PrintWriter;)V", "propertiesList", P);
+        putHook(m, "load", "(Ljava/io/Reader;)V", "propertiesLoad", P);
+        putHook(m, "load", "(Ljava/io/InputStream;)V", "propertiesLoad", P);
+        putHook(m, "store", "(Ljava/io/Writer;Ljava/lang/String;)V", "propertiesStore", P);
+        putHook(m, "store", "(Ljava/io/OutputStream;Ljava/lang/String;)V", "propertiesStore", P);
+        return Collections.unmodifiableMap(m);
+    }
+
+    private static Map<String, HookSpec> buildChmHooks() {
+        Map<String, HookSpec> m = new HashMap<>();
+        String C = "java/util/concurrent/ConcurrentHashMap";
+        putHook(m, "contains", "(Ljava/lang/Object;)Z", "chmContains", C);
+        putHook(m, "mappingCount", "()J", "chmMappingCount", C);
+        putHook(m, "keys", "()Ljava/util/Enumeration;", "chmKeys", C);
+        putHook(m, "elements", "()Ljava/util/Enumeration;", "chmElements", C);
+        putHook(m, "keySet", "()Ljava/util/concurrent/ConcurrentHashMap$KeySetView;", "chmKeySetView", C);
+        putHook(m, "keySet", "(Ljava/lang/Object;)Ljava/util/concurrent/ConcurrentHashMap$KeySetView;", "chmKeySetView", C);
+        putHook(m, "forEach", "(JLjava/util/function/BiConsumer;)V", "chmForEach", C);
+        putHook(m, "forEach", "(JLjava/util/function/BiFunction;Ljava/util/function/Consumer;)V", "chmForEach", C);
+        putHook(m, "search", "(JLjava/util/function/BiFunction;)Ljava/lang/Object;", "chmSearch", C);
+        putHook(m, "reduce", "(JLjava/util/function/BiFunction;Ljava/util/function/BiFunction;)Ljava/lang/Object;", "chmReduce", C);
+        putHook(m, "reduceToDouble", "(JLjava/util/function/ToDoubleBiFunction;DLjava/util/function/DoubleBinaryOperator;)D", "chmReduceToDouble", C);
+        putHook(m, "reduceToLong", "(JLjava/util/function/ToLongBiFunction;JLjava/util/function/LongBinaryOperator;)J", "chmReduceToLong", C);
+        putHook(m, "reduceToInt", "(JLjava/util/function/ToIntBiFunction;ILjava/util/function/IntBinaryOperator;)I", "chmReduceToInt", C);
+        putHook(m, "forEachKey", "(JLjava/util/function/Consumer;)V", "chmForEachKey", C);
+        putHook(m, "forEachKey", "(JLjava/util/function/Function;Ljava/util/function/Consumer;)V", "chmForEachKey", C);
+        putHook(m, "searchKeys", "(JLjava/util/function/Function;)Ljava/lang/Object;", "chmSearchKeys", C);
+        putHook(m, "reduceKeys", "(JLjava/util/function/BiFunction;)Ljava/lang/Object;", "chmReduceKeys", C);
+        putHook(m, "reduceKeys", "(JLjava/util/function/Function;Ljava/util/function/BiFunction;)Ljava/lang/Object;", "chmReduceKeys", C);
+        putHook(m, "reduceKeysToDouble", "(JLjava/util/function/ToDoubleFunction;DLjava/util/function/DoubleBinaryOperator;)D", "chmReduceKeysToDouble", C);
+        putHook(m, "reduceKeysToLong", "(JLjava/util/function/ToLongFunction;JLjava/util/function/LongBinaryOperator;)J", "chmReduceKeysToLong", C);
+        putHook(m, "reduceKeysToInt", "(JLjava/util/function/ToIntFunction;ILjava/util/function/IntBinaryOperator;)I", "chmReduceKeysToInt", C);
+        putHook(m, "forEachValue", "(JLjava/util/function/Consumer;)V", "chmForEachValue", C);
+        putHook(m, "forEachValue", "(JLjava/util/function/Function;Ljava/util/function/Consumer;)V", "chmForEachValue", C);
+        putHook(m, "searchValues", "(JLjava/util/function/Function;)Ljava/lang/Object;", "chmSearchValues", C);
+        putHook(m, "reduceValues", "(JLjava/util/function/BiFunction;)Ljava/lang/Object;", "chmReduceValues", C);
+        putHook(m, "reduceValues", "(JLjava/util/function/Function;Ljava/util/function/BiFunction;)Ljava/lang/Object;", "chmReduceValues", C);
+        putHook(m, "reduceValuesToDouble", "(JLjava/util/function/ToDoubleFunction;DLjava/util/function/DoubleBinaryOperator;)D", "chmReduceValuesToDouble", C);
+        putHook(m, "reduceValuesToLong", "(JLjava/util/function/ToLongFunction;JLjava/util/function/LongBinaryOperator;)J", "chmReduceValuesToLong", C);
+        putHook(m, "reduceValuesToInt", "(JLjava/util/function/ToIntFunction;ILjava/util/function/IntBinaryOperator;)I", "chmReduceValuesToInt", C);
+        putHook(m, "forEachEntry", "(JLjava/util/function/Consumer;)V", "chmForEachEntry", C);
+        putHook(m, "forEachEntry", "(JLjava/util/function/Function;Ljava/util/function/Consumer;)V", "chmForEachEntry", C);
+        putHook(m, "searchEntries", "(JLjava/util/function/Function;)Ljava/lang/Object;", "chmSearchEntries", C);
+        putHook(m, "reduceEntries", "(JLjava/util/function/BiFunction;)Ljava/util/Map$Entry;", "chmReduceEntries", C);
+        putHook(m, "reduceEntries", "(JLjava/util/function/Function;Ljava/util/function/BiFunction;)Ljava/lang/Object;", "chmReduceEntries", C);
+        putHook(m, "reduceEntriesToDouble", "(JLjava/util/function/ToDoubleFunction;DLjava/util/function/DoubleBinaryOperator;)D", "chmReduceEntriesToDouble", C);
+        putHook(m, "reduceEntriesToLong", "(JLjava/util/function/ToLongFunction;JLjava/util/function/LongBinaryOperator;)J", "chmReduceEntriesToLong", C);
+        putHook(m, "reduceEntriesToInt", "(JLjava/util/function/ToIntFunction;ILjava/util/function/IntBinaryOperator;)I", "chmReduceEntriesToInt", C);
+        return Collections.unmodifiableMap(m);
+    }
+
+    private static final Set<String> MAP_SHUFFLE_OWNERS = unmodifiableSet(
             "java/util/HashMap",
             "java/util/concurrent/ConcurrentHashMap",
             "java/util/concurrent/ConcurrentMap",
@@ -313,7 +738,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     || "java/util/concurrent/ScheduledThreadPoolExecutor".equals(owner)
                     || REWIND_STPE.equals(owner)
                     || "java/net/ServerSocket".equals(owner)
-                    || REWIND_SERVER_SOCKET.equals(owner);
+                    || REWIND_SERVER_SOCKET.equals(owner)
+                    || "java/net/Socket".equals(owner)
+                    || REWIND_SOCKET.equals(owner);
         }
         if (opcode == Opcodes.INVOKESTATIC) {
             if ("java/util/concurrent/Executors".equals(owner)) {
@@ -365,7 +792,53 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         return fp;
     }
 
+    private static final ThreadLocal<Boolean> IN_TRANSFORM = new ThreadLocal<Boolean>() {
+        @Override
+        protected Boolean initialValue() {
+            return Boolean.FALSE;
+        }
+    };
+
     private final FieldMetaCache fieldMetaCache = new FieldMetaCache();
+    private final Set<String> foreignAgentLocations;
+    private final String agentExcludeArg;
+    private final String agentIncludeArg;
+    private final List<String> agentExcludePrefixes;
+    private final List<String> agentIncludePrefixes;
+    private final ConcurrentHashMap<String, Boolean> foreignLocationCache = new ConcurrentHashMap<>();
+
+    public RewindClassTransformer() {
+        this(
+                RewindAgent.getForeignAgentLocations(),
+                RewindAgent.getAgentExcludeArg(),
+                RewindAgent.getAgentIncludeArg()
+        );
+    }
+
+    public RewindClassTransformer(
+            Set<String> foreignAgentLocations,
+            String agentExcludeArg,
+            String agentIncludeArg
+    ) {
+        this.foreignAgentLocations = (foreignAgentLocations == null || foreignAgentLocations.isEmpty())
+                ? Collections.<String>emptySet()
+                : Collections.unmodifiableSet(new HashSet<>(foreignAgentLocations));
+        this.agentExcludeArg = agentExcludeArg != null ? agentExcludeArg : "";
+        this.agentIncludeArg = agentIncludeArg != null ? agentIncludeArg : "";
+        this.agentExcludePrefixes = RewindTypeFilter.parsePrefixList(this.agentExcludeArg);
+        this.agentIncludePrefixes = RewindTypeFilter.parsePrefixList(this.agentIncludeArg);
+    }
+
+    void warmUp() {
+        IN_TRANSFORM.get();
+        effectiveAgentFingerprint();
+        BytecodeCache.isEnabled();
+        ExecutorDescriptorRegistry.getCurrent();
+        Class<?> preloadAsyncBoundary = dev.rewind.rt.RewindAsyncBoundary.class;
+        if (preloadAsyncBoundary == null) {
+            throw new AssertionError("RewindAsyncBoundary missing");
+        }
+    }
 
     @Override
     public byte[] transform(
@@ -375,22 +848,28 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             ProtectionDomain protectionDomain,
             byte[] classfileBuffer
     ) {
-        if (className == null || isExcluded(className)) {
+        if (Boolean.TRUE.equals(IN_TRANSFORM.get())) {
             return null;
         }
-        dev.rewind.rt.RewindScheduler.touchHeartbeat();
+        if (className == null || isExcluded(className, protectionDomain)) {
+            return null;
+        }
+        IN_TRANSFORM.set(Boolean.TRUE);
         try {
+            dev.rewind.rt.RewindScheduler.touchHeartbeat();
             FieldMetaCache.ClassFieldInfo metaInfo =
                     fieldMetaCache.registerClassFromBytes(loader, className, classfileBuffer);
             boolean syncGranularity = "sync".equalsIgnoreCase(System.getProperty("rewind.granularity", "full"));
             boolean staleReadsProp = Boolean.getBoolean("rewind.staleReads");
+            ExecutorDescriptorRegistry descriptorRegistry = ExecutorDescriptorRegistry.getCurrent();
             boolean cacheEnabled = BytecodeCache.isEnabled();
             String cacheKey = null;
             if (cacheEnabled) {
                 String hierarchyFp = fieldMetaCache.computeHierarchyFingerprint(loader, className);
-                String transformFlags = "v3|gran=" + (syncGranularity ? "sync" : "full")
+                String transformFlags = "v4|gran=" + (syncGranularity ? "sync" : "full")
                         + "|sr=" + staleReadsProp
-                        + "|hier=" + hierarchyFp;
+                        + "|hier=" + hierarchyFp
+                        + "|edr=" + descriptorRegistry.getFingerprint();
                 cacheKey = BytecodeCache.computeKey(classfileBuffer, effectiveAgentFingerprint(), transformFlags);
                 byte[] cached = BytecodeCache.get(cacheKey);
                 if (cached != null) {
@@ -402,14 +881,15 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             ClassReader cr = new ClassReader(classfileBuffer);
             byte[] transformed;
             try {
-                transformed = transformWithFlags(cr, loader, ClassWriter.COMPUTE_FRAMES, syncGranularity, metaInfo);
+                transformed = transformWithFlags(
+                        cr, loader, ClassWriter.COMPUTE_FRAMES, syncGranularity, metaInfo, descriptorRegistry);
             } catch (IllegalArgumentException iae) {
                 if (iae.getMessage() != null && iae.getMessage().contains("JSR/RET")) {
                     int majorVersion = cr.readUnsignedShort(6);
                     if (majorVersion < Opcodes.V1_6) {
                         try {
                             transformed = transformWithFlags(
-                                    cr, loader, ClassWriter.COMPUTE_MAXS, syncGranularity, metaInfo);
+                                    cr, loader, ClassWriter.COMPUTE_MAXS, syncGranularity, metaInfo, descriptorRegistry);
                         } catch (Throwable ignored) {
                             return null;
                         }
@@ -432,6 +912,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             return null;
         } finally {
             dev.rewind.rt.RewindScheduler.touchHeartbeat();
+            IN_TRANSFORM.set(Boolean.FALSE);
         }
     }
 
@@ -440,13 +921,14 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             ClassLoader loader,
             int writerFlags,
             boolean syncGranularity,
-            FieldMetaCache.ClassFieldInfo metaInfo
+            FieldMetaCache.ClassFieldInfo metaInfo,
+            ExecutorDescriptorRegistry descriptorRegistry
     ) {
         ClassWriter cw = new LoaderAwareClassWriter(cr, writerFlags, loader);
         boolean hasMutableStaticFields = metaInfo != null && metaInfo.hasMutableStaticFields();
         boolean hasClinit = metaInfo != null && metaInfo.hasClinit();
         RewindClassVisitor cv = new RewindClassVisitor(
-                cw, loader, fieldMetaCache, syncGranularity, hasMutableStaticFields, hasClinit);
+                cw, loader, fieldMetaCache, syncGranularity, hasMutableStaticFields, hasClinit, descriptorRegistry);
         cr.accept(cv, ClassReader.EXPAND_FRAMES);
         return cw.toByteArray();
     }
@@ -462,65 +944,53 @@ public final class RewindClassTransformer implements ClassFileTransformer {
     }
 
     private static boolean isRewindInternal(String internalName) {
-        return internalName.startsWith("dev/rewind/rt/")
-                || internalName.startsWith("dev/rewind/agent/")
-                || internalName.startsWith("dev/rewind/junit/")
-                || internalName.startsWith("dev/rewind/junit4/")
-                || internalName.startsWith("dev/rewind/shaded/")
-                || internalName.startsWith("dev/rewind/gradle/");
+        return RewindTypeFilter.isRewindInternal(internalName);
+    }
+
+    static boolean isExcludedInternalName(String internalName) {
+        return RewindTypeFilter.isExcluded(internalName);
     }
 
     static boolean isExcluded(String internalName) {
-        if ("org/junit/internal/runners/statements/FailOnTimeout".equals(internalName)
-                || internalName.startsWith("org/junit/internal/runners/statements/FailOnTimeout$")) {
-            return false;
-        }
-        if ("org/junit/jupiter/api/AssertTimeoutPreemptively".equals(internalName)
-                || internalName.startsWith("org/junit/jupiter/api/AssertTimeoutPreemptively$")) {
-            return false;
-        }
-        if ("org/codehaus/groovy/util/ReferenceManager".equals(internalName)
-                || internalName.startsWith("org/codehaus/groovy/util/ReferenceManager$")) {
-            return true;
-        }
-        if ("org/mockito/internal/verification/VerificationOverTimeImpl".equals(internalName)
-                || internalName.startsWith("org/mockito/internal/verification/VerificationOverTimeImpl$")
-                || "org/mockito/internal/util/Timer".equals(internalName)
-                || internalName.startsWith("org/mockito/internal/util/Timer$")) {
-            return false;
-        }
-        if (internalName.startsWith("kotlin/concurrent/")
-                || internalName.startsWith("kotlin/time/")) {
-            return false;
-        }
-        if (internalName.contains("$MockitoMock$")
-                || internalName.contains("$ByteBuddy$")
-                || internalName.contains("$$EnhancerBy")
-                || internalName.contains("$$FastClassBy")) {
-            return true;
-        }
-        for (String prefix : EXCLUDED_PREFIXES) {
-            if (internalName.startsWith(prefix)) {
-                return true;
-            }
-        }
-        return false;
+        return RewindTypeFilter.isExcluded(internalName);
     }
 
-    static final class TypeInfo {
-        final String superName;
-        final String[] interfaces;
-        final boolean isInterface;
+    boolean isExcluded(String internalName, ProtectionDomain pd) {
+        return RewindTypeFilter.isExcludedWithRules(
+                internalName,
+                pd,
+                foreignAgentLocations,
+                foreignLocationCache,
+                agentIncludePrefixes,
+                agentExcludePrefixes
+        );
+    }
 
+    static boolean isExcludedWithRules(
+            String internalName,
+            ProtectionDomain pd,
+            Set<String> foreignLocations,
+            ConcurrentHashMap<String, Boolean> foreignCache,
+            List<String> agentIncludes,
+            List<String> agentExcludes
+    ) {
+        return RewindTypeFilter.isExcludedWithRules(
+                internalName, pd, foreignLocations, foreignCache, agentIncludes, agentExcludes);
+    }
+
+    static List<String> parsePrefixList(String raw) {
+        return RewindTypeFilter.parsePrefixList(raw);
+    }
+
+    static final class TypeInfo extends RewindTypeFilter.TypeInfo {
         TypeInfo(String superName, String[] interfaces, boolean isInterface) {
-            this.superName = superName;
-            this.interfaces = interfaces != null ? interfaces : new String[0];
-            this.isInterface = isInterface;
+            super(superName, interfaces, isInterface);
         }
     }
 
-    private static final java.util.concurrent.ConcurrentHashMap<String, TypeInfo> TYPE_INFO_CACHE =
-            new java.util.concurrent.ConcurrentHashMap<>();
+    static void cacheTypeInfo(String name, String superName, String[] interfaces, boolean isInterface) {
+        RewindTypeFilter.cacheTypeInfo(name, superName, interfaces, isInterface);
+    }
 
     static final class LoaderAwareClassWriter extends ClassWriter {
         private final ClassLoader loader;
@@ -578,37 +1048,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         }
 
         private boolean isAssignable(String target, String candidate) {
-            if (target.equals(candidate) || "java/lang/Object".equals(target)) {
-                return true;
-            }
-            java.util.ArrayDeque<String> queue = new java.util.ArrayDeque<>();
-            java.util.HashSet<String> visited = new java.util.HashSet<>();
-            queue.add(candidate);
-            visited.add(candidate);
-            while (!queue.isEmpty()) {
-                String cur = queue.poll();
-                TypeInfo info = readTypeInfo(cur);
-                if (info == null) {
-                    continue;
-                }
-                if (info.superName != null) {
-                    if (target.equals(info.superName)) {
-                        return true;
-                    }
-                    if (visited.add(info.superName)) {
-                        queue.add(info.superName);
-                    }
-                }
-                for (String iface : info.interfaces) {
-                    if (target.equals(iface)) {
-                        return true;
-                    }
-                    if (visited.add(iface)) {
-                        queue.add(iface);
-                    }
-                }
-            }
-            return false;
+            return RewindTypeFilter.isAssignableType(loader, candidate, target, REVERSE_TYPE_REWRITES);
         }
 
         private TypeInfo readTypeInfo(String internalName) {
@@ -626,88 +1066,21 @@ public final class RewindClassTransformer implements ClassFileTransformer {
     }
 
     static TypeInfo readTypeInfo(ClassLoader loader, String internalName) {
-        if (internalName == null) {
-            return null;
-        }
-        TypeInfo cached = TYPE_INFO_CACHE.get(internalName);
-        if (cached != null) {
-            return cached;
-        }
-        String resource = internalName + ".class";
-        java.io.InputStream in = null;
-        if (loader != null) {
-            try {
-                in = loader.getResourceAsStream(resource);
-            } catch (Throwable ignored) {
-                in = null;
-            }
-        }
-        if (in == null) {
-            try {
-                in = ClassLoader.getSystemResourceAsStream(resource);
-            } catch (Throwable ignored) {
-                in = null;
-            }
-        }
-        if (in != null) {
-            try (java.io.InputStream stream = in) {
-                ClassReader reader = new ClassReader(stream);
-                TypeInfo info = new TypeInfo(
-                        reader.getSuperName(),
-                        reader.getInterfaces(),
-                        (reader.getAccess() & Opcodes.ACC_INTERFACE) != 0
-                );
-                TYPE_INFO_CACHE.put(internalName, info);
-                return info;
-            } catch (Throwable ignored) {
-                // Fall through to bootstrap fallback if eligible
-            }
-        }
-        if (internalName.startsWith("java/")
-                || internalName.startsWith("javax/")
-                || internalName.startsWith("jdk/")) {
-            TypeInfo info = readBootstrapTypeInfo(internalName);
-            if (info != null) {
-                TYPE_INFO_CACHE.put(internalName, info);
-                return info;
-            }
-        }
-        return null;
+        RewindTypeFilter.TypeInfo info = RewindTypeFilter.readTypeInfo(loader, internalName);
+        return info != null ? new TypeInfo(info.superName, info.interfaces, info.isInterface) : null;
     }
 
     static TypeInfo readBootstrapTypeInfo(String internalName) {
-        try {
-            Class<?> cls = Class.forName(internalName.replace('/', '.'), false, null);
-            Class<?> superCls = cls.getSuperclass();
-            String superName = cls.isInterface()
-                    ? "java/lang/Object"
-                    : (superCls != null ? superCls.getName().replace('.', '/') : null);
-            Class<?>[] ifaces = cls.getInterfaces();
-            String[] ifaceNames = new String[ifaces.length];
-            for (int i = 0; i < ifaces.length; i++) {
-                ifaceNames[i] = ifaces[i].getName().replace('.', '/');
-            }
-            return new TypeInfo(superName, ifaceNames, cls.isInterface());
-        } catch (Throwable ignored) {
-            return null;
-        }
+        RewindTypeFilter.TypeInfo info = RewindTypeFilter.readBootstrapTypeInfo(internalName);
+        return info != null ? new TypeInfo(info.superName, info.interfaces, info.isInterface) : null;
     }
 
     static boolean isThreadSubclass(ClassLoader loader, String superName) {
-        String cur = superName;
-        int depth = 0;
-        while (cur != null && !"java/lang/Object".equals(cur) && depth < 64) {
-            if ("java/lang/Thread".equals(cur) || REWIND_THREAD.equals(cur)) {
-                return true;
-            }
-            TypeInfo info = readTypeInfo(loader, cur);
-            if (info == null) {
-                return false;
-            }
-            cur = info.superName;
-            depth++;
-        }
-        return false;
+        return RewindTypeFilter.isThreadSubclass(loader, superName);
+    }
+
+    static boolean isAssignableType(ClassLoader loader, String candidateInternalName, String targetInternalName) {
+        return RewindTypeFilter.isAssignableType(loader, candidateInternalName, targetInternalName, REVERSE_TYPE_REWRITES);
     }
 
     private static final class RewindClassVisitor extends ClassVisitor {
@@ -716,6 +1089,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         private final boolean syncGranularity;
         private boolean hasMutableStaticFields;
         private final boolean hasClinit;
+        private final ExecutorDescriptorRegistry descriptorRegistry;
+        private final ExecutorDescriptorRegistry.HierarchyLookup hierarchyLookup;
         private int classVersion = Opcodes.V1_5;
         private String className = "";
         private String superName = "";
@@ -733,7 +1108,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 FieldMetaCache fieldMetaCache,
                 boolean syncGranularity,
                 boolean hasMutableStaticFields,
-                boolean hasClinit
+                boolean hasClinit,
+                ExecutorDescriptorRegistry descriptorRegistry
         ) {
             super(Opcodes.ASM9, cv);
             this.loader = loader;
@@ -741,6 +1117,15 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             this.syncGranularity = syncGranularity;
             this.hasMutableStaticFields = hasMutableStaticFields;
             this.hasClinit = hasClinit;
+            this.descriptorRegistry = descriptorRegistry != null
+                    ? descriptorRegistry
+                    : ExecutorDescriptorRegistry.getCurrent();
+            this.hierarchyLookup = new ExecutorDescriptorRegistry.HierarchyLookup() {
+                @Override
+                public boolean isAssignable(String candidateInternalName, String targetInternalName) {
+                    return isAssignableType(RewindClassVisitor.this.loader, candidateInternalName, targetInternalName);
+                }
+            };
         }
 
         @Override
@@ -749,6 +1134,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             this.className = name;
             this.superName = superName;
             this.isInterface = (access & Opcodes.ACC_INTERFACE) != 0;
+            if (name != null) {
+                cacheTypeInfo(name, superName, interfaces, this.isInterface);
+            }
             String rewrittenSuper = TYPE_REWRITES.get(superName);
             if (rewrittenSuper == null && "java/util/Random".equals(superName)) {
                 rewrittenSuper = REWIND_RANDOM;
@@ -790,6 +1178,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 fieldMetaCache.registerClassMeta(
                         loader, className, superName, skipFields, volatileFields, hasMutableStaticFields, hasClinit);
             }
+            if ("$jacocoInit".equals(name) || name.startsWith("$jacoco")) {
+                return super.visitMethod(access, name, descriptor, signature, exceptions);
+            }
             boolean hasBody = (access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) == 0;
             boolean wrapSynchronized = hasBody && (access & Opcodes.ACC_SYNCHRONIZED) != 0;
             int outAccess = wrapSynchronized ? (access & ~Opcodes.ACC_SYNCHRONIZED) : access;
@@ -802,12 +1193,17 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             boolean isInit = "<init>".equals(name);
             boolean isStatic = (outAccess & Opcodes.ACC_STATIC) != 0;
             boolean isThreadRun = isThreadSubclass && "run".equals(name) && "()V".equals(descriptor) && !isStatic;
+            ExecutorDescriptorRegistry.MatchedCall descriptorRunCall = null;
+            if (!isInit && !isClinit && !isThreadRun) {
+                descriptorRunCall = descriptorRegistry.matchMethodEntry(className, name, descriptor, hierarchyLookup);
+            }
 
             return new RewindMethodVisitor(
                     mv, outAccess, name, descriptor,
                     classVersion, className, sourceFile, isStatic, isClinit, isInit, isInterface,
                     isThreadSubclass, isLockSubclass, wrapSynchronized, isThreadRun,
-                    syncGranularity, hasMutableStaticFields, loader, fieldMetaCache
+                    syncGranularity, hasMutableStaticFields, loader, fieldMetaCache,
+                    descriptorRegistry, hierarchyLookup, descriptorRunCall
             );
         }
     }
@@ -828,6 +1224,10 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         private final boolean hasMutableStaticFields;
         private final ClassLoader loader;
         private final FieldMetaCache fieldMetaCache;
+        private final ExecutorDescriptorRegistry descriptorRegistry;
+        private final ExecutorDescriptorRegistry.HierarchyLookup hierarchyLookup;
+        private final ExecutorDescriptorRegistry.MatchedCall descriptorRunCall;
+        private final int descriptorRunPayloadSlot;
 
         private int currentLine = 0;
         private boolean methodEntered = false;
@@ -854,7 +1254,10 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 boolean syncGranularity,
                 boolean hasMutableStaticFields,
                 ClassLoader loader,
-                FieldMetaCache fieldMetaCache
+                FieldMetaCache fieldMetaCache,
+                ExecutorDescriptorRegistry descriptorRegistry,
+                ExecutorDescriptorRegistry.HierarchyLookup hierarchyLookup,
+                ExecutorDescriptorRegistry.MatchedCall descriptorRunCall
         ) {
             super(Opcodes.ASM9, mv, access, name, descriptor);
             this.classVersion = classVersion;
@@ -872,6 +1275,26 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             this.hasMutableStaticFields = hasMutableStaticFields;
             this.loader = loader;
             this.fieldMetaCache = fieldMetaCache;
+            this.descriptorRegistry = descriptorRegistry;
+            this.hierarchyLookup = hierarchyLookup;
+            this.descriptorRunCall = descriptorRunCall;
+            int resolvedPayloadSlot = -1;
+            if (descriptorRunCall != null) {
+                Type[] argTypes = Type.getArgumentTypes(descriptor);
+                if (argTypes.length > 0) {
+                    int ruleParam = descriptorRunCall.rule.taskParam;
+                    int idx = (ruleParam >= 0 && ruleParam < argTypes.length) ? ruleParam : 0;
+                    int sort = argTypes[idx].getSort();
+                    if (sort == Type.OBJECT || sort == Type.ARRAY) {
+                        int slot = isStatic ? 0 : 1;
+                        for (int i = 0; i < idx; i++) {
+                            slot += argTypes[i].getSize();
+                        }
+                        resolvedPayloadSlot = slot;
+                    }
+                }
+            }
+            this.descriptorRunPayloadSlot = resolvedPayloadSlot;
         }
 
         @Override
@@ -883,13 +1306,16 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             if (isThreadRun) {
                 mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onThreadBodyEnter", "()V", false);
             }
+            if (descriptorRunCall != null) {
+                emitDescriptorRunHook("onTaskRunEnter");
+            }
             if (wrapSynchronized) {
                 pushSynchronizedTarget();
                 mv.visitLdcInsn(sourceFile);
                 emitInt(mv, currentLine);
                 mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "monitorEnter", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
             }
-            if (wrapSynchronized || isThreadRun || isClinit) {
+            if (wrapSynchronized || isThreadRun || isClinit || descriptorRunCall != null) {
                 tryStart = new Label();
                 tryEnd = new Label();
                 catchHandler = new Label();
@@ -908,6 +1334,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 emitInt(mv, currentLine);
                 mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "monitorExit", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
             }
+            if (descriptorRunCall != null) {
+                emitDescriptorRunHook("onTaskRunExit");
+            }
             if (isThreadRun) {
                 mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onThreadBodyExit", "()V", false);
             }
@@ -922,7 +1351,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
 
         @Override
         public void visitMaxs(int maxStack, int maxLocals) {
-            if ((wrapSynchronized || isThreadRun || isClinit) && tryStart != null) {
+            if ((wrapSynchronized || isThreadRun || isClinit || descriptorRunCall != null) && tryStart != null) {
                 mv.visitLabel(tryEnd);
                 mv.visitLabel(catchHandler);
                 if (wrapSynchronized) {
@@ -930,6 +1359,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     mv.visitLdcInsn(sourceFile);
                     emitInt(mv, currentLine);
                     mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "monitorExit", "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
+                }
+                if (descriptorRunCall != null) {
+                    emitDescriptorRunHook("onTaskRunExit");
                 }
                 if (isThreadRun) {
                     mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onThreadBodyExit", "()V", false);
@@ -941,6 +1373,29 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 mv.visitTryCatchBlock(tryStart, tryEnd, catchHandler, null);
             }
             super.visitMaxs(maxStack, maxLocals);
+        }
+
+        private void emitDescriptorRunHook(String hookMethodName) {
+            if (isStatic) {
+                mv.visitInsn(Opcodes.ACONST_NULL);
+            } else {
+                mv.visitVarInsn(Opcodes.ALOAD, 0);
+            }
+            if (descriptorRunPayloadSlot >= 0) {
+                mv.visitVarInsn(Opcodes.ALOAD, descriptorRunPayloadSlot);
+            } else {
+                mv.visitInsn(Opcodes.ACONST_NULL);
+            }
+            mv.visitLdcInsn("run:" + descriptorRunCall.descriptor.id);
+            mv.visitLdcInsn(sourceFile);
+            emitInt(mv, currentLine);
+            mv.visitMethodInsn(
+                    Opcodes.INVOKESTATIC,
+                    ASYNC_BOUNDARY,
+                    hookMethodName,
+                    "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;I)V",
+                    false
+            );
         }
 
         @Override
@@ -960,6 +1415,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         public void visitFieldInsn(int opcode, String owner, String name, String descriptor) {
             if (!isClinit && !isInit && !isInterface
                     && !owner.startsWith("java/") && !owner.startsWith("javax/")
+                    && !owner.startsWith("org/jacoco/")
                     && !isRewindInternal(owner)) {
                 boolean instrumentField = (syncGranularity && !Boolean.getBoolean("rewind.staleReads"))
                         ? fieldMetaCache.isVolatileField(loader, owner, name)
@@ -1612,6 +2068,10 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             || "(JLjava/util/concurrent/TimeUnit;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/Executor;".equals(desc))) {
                         return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "delayedExecutor", desc, false);
                     }
+                    if ("completedFuture".equals(name)
+                            && "(Ljava/lang/Object;)Ljava/util/concurrent/CompletableFuture;".equals(desc)) {
+                        return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "cfCompletedFuture", desc, false);
+                    }
                 }
                 if ("java/lang/ref/Cleaner".equals(owner)
                         && "create".equals(name)
@@ -1649,12 +2109,6 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
                 if ("hashCode".equals(name) && "()I".equals(desc)) {
                     return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "objectHashCode", "(Ljava/lang/Object;)I", false);
-                }
-                if ("java/lang/reflect/Method".equals(owner)
-                        && "invoke".equals(name)
-                        && "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;".equals(desc)) {
-                    return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "methodInvoke",
-                            "(Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;", false);
                 }
                 if (fieldMetaCache.isSecureRandomClass(loader, owner)) {
                     String srHook = secureRandomHook(name, desc);
@@ -1713,7 +2167,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                         return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, fileHook, hookDesc, false);
                     }
                 }
-                if ("java/net/Socket".equals(owner)) {
+                if ("java/net/Socket".equals(owner) || REWIND_SOCKET.equals(owner)) {
                     if ("bind".equals(name) && "(Ljava/net/SocketAddress;)V".equals(desc)) {
                         return new Handle(Opcodes.H_INVOKESTATIC, HOOKS, "socketBind",
                                 "(Ljava/net/Socket;Ljava/net/SocketAddress;)V", false);
@@ -1802,6 +2256,15 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         public void visitMethodInsn(int opcode, String owner, String name, String descriptor, boolean isInterface) {
             if (!isClinit && shouldEmitRewindLocSet(opcode, owner, name, descriptor)) {
                 emitRewindLocSet();
+            }
+
+            if (!isClinit && !"<init>".equals(name) && !"<clinit>".equals(name)
+                    && isMockitoObservationCall(owner, name)) {
+                String detail = "mockito:" + simpleOwnerName(owner) + "." + name;
+                emitObservationPoint(detail);
+                super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                emitObservationPoint(detail);
+                return;
             }
 
             // Constructor rewrites (also active in <clinit> and <init>)
@@ -1982,6 +2445,11 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "delayedExecutor", descriptor, false);
                     return;
                 }
+                if ("completedFuture".equals(name)
+                        && "(Ljava/lang/Object;)Ljava/util/concurrent/CompletableFuture;".equals(descriptor)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "cfCompletedFuture", descriptor, false);
+                    return;
+                }
             }
 
             // Thread.getId / Thread.threadId & consistent Object.hashCode (also active in <clinit>)
@@ -2003,13 +2471,31 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
             }
 
-            // Reflective Method.invoke (also active in <clinit>)
+            // Reflective Method.invoke (also active in <clinit>, @CallerSensitive-safe)
             if (opcode == Opcodes.INVOKEVIRTUAL
                     && "java/lang/reflect/Method".equals(owner)
                     && "invoke".equals(name)
                     && "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;".equals(descriptor)) {
+                int argsLocal = newLocal(Type.getType("[Ljava/lang/Object;"));
+                int targetLocal = newLocal(Type.getType(Object.class));
+                storeLocal(argsLocal);
+                storeLocal(targetLocal);
+                super.visitInsn(Opcodes.DUP);
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "shouldInterceptMethodInvoke",
+                        "(Ljava/lang/reflect/Method;)Z", false);
+                Label directLabel = new Label();
+                Label doneLabel = new Label();
+                super.visitJumpInsn(Opcodes.IFEQ, directLabel);
+                loadLocal(targetLocal);
+                loadLocal(argsLocal);
                 super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "methodInvoke",
                         "(Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;", false);
+                super.visitJumpInsn(Opcodes.GOTO, doneLabel);
+                super.visitLabel(directLabel);
+                loadLocal(targetLocal);
+                loadLocal(argsLocal);
+                super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                super.visitLabel(doneLabel);
                 return;
             }
 
@@ -2047,8 +2533,11 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 }
             }
 
+            if (!isClinit && tryRewriteCollectionShadowLock(opcode, owner, name, descriptor)) {
+                return;
+            }
             if (tryRewriteParallelStreams(opcode, owner, name, descriptor)
-                    || tryRewriteCollectionShuffle(opcode, owner, name, descriptor)) {
+                    || tryRewriteCollectionShuffle(opcode, owner, name, descriptor, isInterface)) {
                 return;
             }
 
@@ -2058,6 +2547,10 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     return;
                 }
                 super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                return;
+            }
+
+            if (tryRewriteUnshadowedJdkCallbacks(opcode, owner, name, descriptor)) {
                 return;
             }
 
@@ -2520,7 +3013,296 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 return;
             }
 
+            if (tryRewriteDescriptorAsyncCall(opcode, owner, name, descriptor, isInterface)) {
+                return;
+            }
+
             super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+        }
+
+        private static boolean isMockitoObservationCall(String owner, String name) {
+            if ("org/mockito/Mockito".equals(owner)) {
+                return "verify".equals(name)
+                        || "verifyNoInteractions".equals(name)
+                        || "verifyNoMoreInteractions".equals(name)
+                        || "verifyZeroInteractions".equals(name)
+                        || "inOrder".equals(name)
+                        || "mockingDetails".equals(name);
+            }
+            if ("org/mockito/InOrder".equals(owner)) {
+                return "verify".equals(name) || "verifyNoMoreInteractions".equals(name);
+            }
+            if ("org/mockito/BDDMockito".equals(owner)) {
+                return "then".equals(name)
+                        || "verify".equals(name)
+                        || "verifyNoInteractions".equals(name)
+                        || "verifyNoMoreInteractions".equals(name)
+                        || "verifyZeroInteractions".equals(name)
+                        || "inOrder".equals(name)
+                        || "mockingDetails".equals(name);
+            }
+            if ("org/mockito/ArgumentCaptor".equals(owner)) {
+                return "capture".equals(name)
+                        || "getValue".equals(name)
+                        || "getAllValues".equals(name);
+            }
+            return false;
+        }
+
+        private static String simpleOwnerName(String owner) {
+            if (owner == null) {
+                return "";
+            }
+            int slash = owner.lastIndexOf('/');
+            return slash >= 0 ? owner.substring(slash + 1) : owner;
+        }
+
+        private void emitObservationPoint(String detail) {
+            super.visitLdcInsn(detail);
+            pushFileLine();
+            super.visitMethodInsn(
+                    Opcodes.INVOKESTATIC,
+                    HOOKS,
+                    "onObservationPoint",
+                    "(Ljava/lang/String;Ljava/lang/String;I)V",
+                    false
+            );
+        }
+
+        private boolean tryRewriteDescriptorAsyncCall(
+                int opcode,
+                String owner,
+                String name,
+                String descriptor,
+                boolean isInterface
+        ) {
+            if (opcode == Opcodes.INVOKESPECIAL && "<init>".equals(name)) {
+                return false;
+            }
+            if ("<init>".equals(name) || "<clinit>".equals(name) || owner == null || isRewindInternal(owner)) {
+                return false;
+            }
+            ExecutorDescriptorRegistry.MatchedCall matched =
+                    descriptorRegistry.matchCallSite(owner, name, descriptor, hierarchyLookup);
+            if (matched == null) {
+                return false;
+            }
+            ExecutorDescriptorRegistry.MethodKind kind = matched.rule.kind;
+            if (kind != ExecutorDescriptorRegistry.MethodKind.SUBMIT
+                    && kind != ExecutorDescriptorRegistry.MethodKind.CALLBACK) {
+                return false;
+            }
+            if (kind == ExecutorDescriptorRegistry.MethodKind.SUBMIT
+                    && ("invokeAll".equals(name) || "invokeAny".equals(name))) {
+                if (!isInit || methodEntered) {
+                    super.visitLdcInsn(className);
+                    pushFileLine();
+                    super.visitLdcInsn("submit:" + matched.descriptor.id);
+                    super.visitMethodInsn(
+                            Opcodes.INVOKESTATIC,
+                            HOOKS,
+                            "onStep",
+                            "(Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;)V",
+                            false
+                    );
+                }
+                super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                return true;
+            }
+
+            Type[] argTypes = Type.getArgumentTypes(descriptor);
+            boolean isStaticCall = (opcode == Opcodes.INVOKESTATIC);
+            int[] argLocals = new int[argTypes.length];
+            for (int i = argTypes.length - 1; i >= 0; i--) {
+                argLocals[i] = newLocal(argTypes[i]);
+                storeLocal(argLocals[i]);
+            }
+            int recvLocal = -1;
+            if (!isStaticCall) {
+                recvLocal = newLocal(Type.getObjectType(owner));
+                storeLocal(recvLocal);
+            }
+
+            int targetIdx = selectDescriptorTargetArgIndex(kind, matched.rule.taskParam, argTypes);
+            String paramDesc = (targetIdx >= 0 && targetIdx < argTypes.length)
+                    ? argTypes[targetIdx].getDescriptor()
+                    : null;
+
+            if (kind == ExecutorDescriptorRegistry.MethodKind.CALLBACK) {
+                String op = "cb:" + matched.descriptor.id;
+                String wrapMethod = null;
+                String wrapDesc = null;
+                if ("Ljava/lang/Runnable;".equals(paramDesc)) {
+                    wrapMethod = "wrapCallbackRunnable";
+                    wrapDesc = "(Ljava/lang/Object;Ljava/lang/Runnable;Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/Runnable;";
+                } else if ("Ljava/util/function/Consumer;".equals(paramDesc)) {
+                    wrapMethod = "wrapCallbackConsumer";
+                    wrapDesc = "(Ljava/lang/Object;Ljava/util/function/Consumer;Ljava/lang/String;Ljava/lang/String;I)Ljava/util/function/Consumer;";
+                } else if ("Ljava/util/function/BiConsumer;".equals(paramDesc)) {
+                    wrapMethod = "wrapCallbackBiConsumer";
+                    wrapDesc = "(Ljava/lang/Object;Ljava/util/function/BiConsumer;Ljava/lang/String;Ljava/lang/String;I)Ljava/util/function/BiConsumer;";
+                } else if ("Ljava/util/function/Function;".equals(paramDesc)) {
+                    wrapMethod = "wrapCallbackFunction";
+                    wrapDesc = "(Ljava/lang/Object;Ljava/util/function/Function;Ljava/lang/String;Ljava/lang/String;I)Ljava/util/function/Function;";
+                } else if ("Ljava/util/function/BiFunction;".equals(paramDesc)) {
+                    wrapMethod = "wrapCallbackBiFunction";
+                    wrapDesc = "(Ljava/lang/Object;Ljava/util/function/BiFunction;Ljava/lang/String;Ljava/lang/String;I)Ljava/util/function/BiFunction;";
+                } else if ("Ljava/util/function/Supplier;".equals(paramDesc)) {
+                    wrapMethod = "wrapCallbackSupplier";
+                    wrapDesc = "(Ljava/lang/Object;Ljava/util/function/Supplier;Ljava/lang/String;Ljava/lang/String;I)Ljava/util/function/Supplier;";
+                }
+
+                pushReceiverOrNull(recvLocal);
+                if (wrapMethod != null) {
+                    loadLocal(argLocals[targetIdx]);
+                    super.visitLdcInsn(op);
+                    pushFileLine();
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, ASYNC_BOUNDARY, wrapMethod, wrapDesc, false);
+                    storeLocal(argLocals[targetIdx]);
+                } else {
+                    super.visitLdcInsn(op);
+                    pushFileLine();
+                    super.visitMethodInsn(
+                            Opcodes.INVOKESTATIC,
+                            ASYNC_BOUNDARY,
+                            "onCallbackRegisterPoint",
+                            "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;I)V",
+                            false
+                    );
+                }
+
+                if (recvLocal >= 0) {
+                    loadLocal(recvLocal);
+                }
+                for (int i = 0; i < argLocals.length; i++) {
+                    loadLocal(argLocals[i]);
+                }
+                super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                return true;
+            }
+
+            // MethodKind.SUBMIT
+            String op = "submit:" + matched.descriptor.id;
+            if ("Ljava/lang/Runnable;".equals(paramDesc)) {
+                pushReceiverOrNull(recvLocal);
+                loadLocal(argLocals[targetIdx]);
+                super.visitLdcInsn(op);
+                pushFileLine();
+                super.visitMethodInsn(
+                        Opcodes.INVOKESTATIC,
+                        ASYNC_BOUNDARY,
+                        "wrapSubmitRunnable",
+                        "(Ljava/lang/Object;Ljava/lang/Runnable;Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/Runnable;",
+                        false
+                );
+                storeLocal(argLocals[targetIdx]);
+            } else if ("Ljava/util/concurrent/Callable;".equals(paramDesc)) {
+                pushReceiverOrNull(recvLocal);
+                loadLocal(argLocals[targetIdx]);
+                super.visitLdcInsn(op);
+                pushFileLine();
+                super.visitMethodInsn(
+                        Opcodes.INVOKESTATIC,
+                        ASYNC_BOUNDARY,
+                        "wrapSubmitCallable",
+                        "(Ljava/lang/Object;Ljava/util/concurrent/Callable;Ljava/lang/String;Ljava/lang/String;I)Ljava/util/concurrent/Callable;",
+                        false
+                );
+                storeLocal(argLocals[targetIdx]);
+            } else {
+                pushReceiverOrNull(recvLocal);
+                if (targetIdx >= 0 && isReferenceType(argTypes[targetIdx])) {
+                    loadLocal(argLocals[targetIdx]);
+                } else {
+                    super.visitInsn(Opcodes.ACONST_NULL);
+                }
+                super.visitLdcInsn(op);
+                pushFileLine();
+                super.visitMethodInsn(
+                        Opcodes.INVOKESTATIC,
+                        ASYNC_BOUNDARY,
+                        "beforeSubmitPayload",
+                        "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;I)V",
+                        false
+                );
+            }
+
+            if (recvLocal >= 0) {
+                loadLocal(recvLocal);
+            }
+            for (int i = 0; i < argLocals.length; i++) {
+                loadLocal(argLocals[i]);
+            }
+            super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+
+            pushReceiverOrNull(recvLocal);
+            super.visitLdcInsn(op);
+            pushFileLine();
+            super.visitMethodInsn(
+                    Opcodes.INVOKESTATIC,
+                    ASYNC_BOUNDARY,
+                    "afterSubmit",
+                    "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;I)V",
+                    false
+            );
+            return true;
+        }
+
+        private void pushReceiverOrNull(int recvLocal) {
+            if (recvLocal >= 0) {
+                loadLocal(recvLocal);
+            } else {
+                super.visitInsn(Opcodes.ACONST_NULL);
+            }
+        }
+
+        private static boolean isReferenceType(Type type) {
+            int sort = type.getSort();
+            return sort == Type.OBJECT || sort == Type.ARRAY;
+        }
+
+        private static int selectDescriptorTargetArgIndex(
+                ExecutorDescriptorRegistry.MethodKind kind,
+                int ruleTaskParam,
+                Type[] argTypes
+        ) {
+            if (argTypes.length == 0) {
+                return -1;
+            }
+            if (ruleTaskParam >= 0 && ruleTaskParam < argTypes.length) {
+                return ruleTaskParam;
+            }
+            if (kind == ExecutorDescriptorRegistry.MethodKind.SUBMIT) {
+                for (int i = 0; i < argTypes.length; i++) {
+                    if ("Ljava/lang/Runnable;".equals(argTypes[i].getDescriptor())) {
+                        return i;
+                    }
+                }
+                for (int i = 0; i < argTypes.length; i++) {
+                    if ("Ljava/util/concurrent/Callable;".equals(argTypes[i].getDescriptor())) {
+                        return i;
+                    }
+                }
+                for (int i = 0; i < argTypes.length; i++) {
+                    if (isReferenceType(argTypes[i])) {
+                        return i;
+                    }
+                }
+                return -1;
+            }
+            // MethodKind.CALLBACK
+            for (int i = 0; i < argTypes.length; i++) {
+                String d = argTypes[i].getDescriptor();
+                if ("Ljava/lang/Runnable;".equals(d)
+                        || "Ljava/util/function/Consumer;".equals(d)
+                        || "Ljava/util/function/BiConsumer;".equals(d)
+                        || "Ljava/util/function/Function;".equals(d)
+                        || "Ljava/util/function/BiFunction;".equals(d)
+                        || "Ljava/util/function/Supplier;".equals(d)) {
+                    return i;
+                }
+            }
+            return -1;
         }
 
         private boolean tryRewriteFilesystem(int opcode, String owner, String name, String descriptor) {
@@ -2592,7 +3374,57 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                             "()Ljava/nio/channels/ServerSocketChannel;", false);
                     return true;
                 }
+                if ("java/net/http/HttpClient".equals(owner)
+                        && "newHttpClient".equals(name)
+                        && "()Ljava/net/http/HttpClient;".equals(descriptor)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HTTP_SUPPORT, "httpClientNewHttpClient",
+                            "()Ljava/lang/Object;", false);
+                    super.visitTypeInsn(Opcodes.CHECKCAST, "java/net/http/HttpClient");
+                    return true;
+                }
+                if ("com/sun/net/httpserver/HttpServer".equals(owner) && "create".equals(name)) {
+                    if ("()Lcom/sun/net/httpserver/HttpServer;".equals(descriptor)) {
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HTTP_SUPPORT, "httpServerCreate",
+                                "()Ljava/lang/Object;", false);
+                        super.visitTypeInsn(Opcodes.CHECKCAST, "com/sun/net/httpserver/HttpServer");
+                        return true;
+                    }
+                    if ("(Ljava/net/InetSocketAddress;I)Lcom/sun/net/httpserver/HttpServer;".equals(descriptor)) {
+                        pushFileLine();
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HTTP_SUPPORT, "httpServerCreate",
+                                "(Ljava/net/InetSocketAddress;ILjava/lang/String;I)Ljava/lang/Object;", false);
+                        super.visitTypeInsn(Opcodes.CHECKCAST, "com/sun/net/httpserver/HttpServer");
+                        return true;
+                    }
+                }
                 return false;
+            }
+            if ((opcode == Opcodes.INVOKEINTERFACE || opcode == Opcodes.INVOKEVIRTUAL)
+                    && isSubclassOf(owner, "java/net/http/HttpClient$Builder")) {
+                if ("executor".equals(name)
+                        && "(Ljava/util/concurrent/Executor;)Ljava/net/http/HttpClient$Builder;".equals(descriptor)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HTTP_SUPPORT, "httpClientBuilderExecutor",
+                            "(Ljava/lang/Object;Ljava/util/concurrent/Executor;)Ljava/lang/Object;", false);
+                    super.visitTypeInsn(Opcodes.CHECKCAST, "java/net/http/HttpClient$Builder");
+                    return true;
+                }
+                if ("build".equals(name) && "()Ljava/net/http/HttpClient;".equals(descriptor)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HTTP_SUPPORT, "httpClientBuilderBuild",
+                            "(Ljava/lang/Object;)Ljava/lang/Object;", false);
+                    super.visitTypeInsn(Opcodes.CHECKCAST, "java/net/http/HttpClient");
+                    return true;
+                }
+            }
+            if ((opcode == Opcodes.INVOKEVIRTUAL || opcode == Opcodes.INVOKEINTERFACE)
+                    && isSubclassOf(owner, "io/grpc/Channel")
+                    && "newCall".equals(name)
+                    && "(Lio/grpc/MethodDescriptor;Lio/grpc/CallOptions;)Lio/grpc/ClientCall;".equals(descriptor)) {
+                pushFileLine();
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, NET_BOUNDARY, "grpcChannelNewCall",
+                        "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;I)Ljava/lang/Object;",
+                        false);
+                super.visitTypeInsn(Opcodes.CHECKCAST, "io/grpc/ClientCall");
+                return true;
             }
             if (opcode != Opcodes.INVOKEVIRTUAL) {
                 return false;
@@ -2674,7 +3506,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     return true;
                 }
             }
-            if ("java/net/Socket".equals(owner)) {
+            if ("java/net/Socket".equals(owner) || REWIND_SOCKET.equals(owner)) {
                 if ("connect".equals(name)) {
                     if ("(Ljava/net/SocketAddress;)V".equals(descriptor)) {
                         pushFileLine();
@@ -2776,30 +3608,141 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     }
                 }
             }
-            if ("java/net/URL".equals(owner) && "openConnection".equals(name)) {
-                if ("()Ljava/net/URLConnection;".equals(descriptor)) {
-                    pushFileLine();
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "urlOpenConnection",
-                            "(Ljava/net/URL;Ljava/lang/String;I)Ljava/net/URLConnection;", false);
-                    return true;
+            if ("java/net/URL".equals(owner)) {
+                if ("openConnection".equals(name)) {
+                    if ("()Ljava/net/URLConnection;".equals(descriptor)) {
+                        pushFileLine();
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "urlOpenConnection",
+                                "(Ljava/net/URL;Ljava/lang/String;I)Ljava/net/URLConnection;", false);
+                        return true;
+                    }
+                    if ("(Ljava/net/Proxy;)Ljava/net/URLConnection;".equals(descriptor)) {
+                        pushFileLine();
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "urlOpenConnection",
+                                "(Ljava/net/URL;Ljava/net/Proxy;Ljava/lang/String;I)Ljava/net/URLConnection;", false);
+                        return true;
+                    }
                 }
-                if ("(Ljava/net/Proxy;)Ljava/net/URLConnection;".equals(descriptor)) {
+                if ("openStream".equals(name) && "()Ljava/io/InputStream;".equals(descriptor)) {
                     pushFileLine();
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "urlOpenConnection",
-                            "(Ljava/net/URL;Ljava/net/Proxy;Ljava/lang/String;I)Ljava/net/URLConnection;", false);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HTTP_SUPPORT, "urlOpenStream",
+                            "(Ljava/net/URL;Ljava/lang/String;I)Ljava/io/InputStream;", false);
                     return true;
                 }
             }
-            if ("java/net/http/HttpClient".equals(owner) && "send".equals(name)
-                    && "(Ljava/net/http/HttpRequest;Ljava/net/http/HttpResponse$BodyHandler;)Ljava/net/http/HttpResponse;".equals(descriptor)) {
-                super.visitInsn(Opcodes.SWAP);
-                super.visitInsn(Opcodes.DUP);
+            if (isSubclassOf(owner, "java/net/URLConnection")) {
+                if ("connect".equals(name) && "()V".equals(descriptor)) {
+                    pushFileLine();
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HTTP_SUPPORT, "urlConnectionConnect",
+                            "(Ljava/net/URLConnection;Ljava/lang/String;I)V", false);
+                    return true;
+                }
+                if ("getInputStream".equals(name) && "()Ljava/io/InputStream;".equals(descriptor)) {
+                    pushFileLine();
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HTTP_SUPPORT, "urlConnectionGetInputStream",
+                            "(Ljava/net/URLConnection;Ljava/lang/String;I)Ljava/io/InputStream;", false);
+                    return true;
+                }
+                if (isSubclassOf(owner, "java/net/HttpURLConnection")) {
+                    if ("getResponseCode".equals(name) && "()I".equals(descriptor)) {
+                        pushFileLine();
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HTTP_SUPPORT, "httpUrlConnectionGetResponseCode",
+                                "(Ljava/net/HttpURLConnection;Ljava/lang/String;I)I", false);
+                        return true;
+                    }
+                    if ("getResponseMessage".equals(name) && "()Ljava/lang/String;".equals(descriptor)) {
+                        pushFileLine();
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HTTP_SUPPORT, "httpUrlConnectionGetResponseMessage",
+                                "(Ljava/net/HttpURLConnection;Ljava/lang/String;I)Ljava/lang/String;", false);
+                        return true;
+                    }
+                    if ("getErrorStream".equals(name) && "()Ljava/io/InputStream;".equals(descriptor)) {
+                        pushFileLine();
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HTTP_SUPPORT, "httpUrlConnectionGetErrorStream",
+                                "(Ljava/net/HttpURLConnection;Ljava/lang/String;I)Ljava/io/InputStream;", false);
+                        return true;
+                    }
+                    if ("disconnect".equals(name) && "()V".equals(descriptor)) {
+                        pushFileLine();
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HTTP_SUPPORT, "httpUrlConnectionDisconnect",
+                                "(Ljava/net/HttpURLConnection;Ljava/lang/String;I)V", false);
+                        return true;
+                    }
+                }
+            }
+            if (isSubclassOf(owner, "io/grpc/ClientCall")
+                    && "start".equals(name)
+                    && "(Lio/grpc/ClientCall$Listener;Lio/grpc/Metadata;)V".equals(descriptor)) {
                 pushFileLine();
-                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onHttpSend",
-                        "(Ljava/lang/Object;Ljava/lang/String;I)V", false);
-                super.visitInsn(Opcodes.SWAP);
-                super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, NET_BOUNDARY, "grpcClientCallStart",
+                        "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;I)V", false);
                 return true;
+            }
+            if (isSubclassOf(owner, "com/sun/net/httpserver/HttpServer")) {
+                if ("bind".equals(name) && "(Ljava/net/InetSocketAddress;I)V".equals(descriptor)) {
+                    pushFileLine();
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HTTP_SUPPORT, "httpServerBind",
+                            "(Ljava/lang/Object;Ljava/net/InetSocketAddress;ILjava/lang/String;I)V", false);
+                    return true;
+                }
+                if ("getAddress".equals(name) && "()Ljava/net/InetSocketAddress;".equals(descriptor)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HTTP_SUPPORT, "httpServerGetAddress",
+                            "(Ljava/lang/Object;)Ljava/net/InetSocketAddress;", false);
+                    return true;
+                }
+                if ("start".equals(name) && "()V".equals(descriptor)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HTTP_SUPPORT, "httpServerStart",
+                            "(Ljava/lang/Object;)V", false);
+                    return true;
+                }
+                if ("stop".equals(name) && "(I)V".equals(descriptor)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HTTP_SUPPORT, "httpServerStop",
+                            "(Ljava/lang/Object;I)V", false);
+                    return true;
+                }
+                if ("setExecutor".equals(name) && "(Ljava/util/concurrent/Executor;)V".equals(descriptor)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HTTP_SUPPORT, "httpServerSetExecutor",
+                            "(Ljava/lang/Object;Ljava/util/concurrent/Executor;)V", false);
+                    return true;
+                }
+                if ("getExecutor".equals(name) && "()Ljava/util/concurrent/Executor;".equals(descriptor)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HTTP_SUPPORT, "httpServerGetExecutor",
+                            "(Ljava/lang/Object;)Ljava/util/concurrent/Executor;", false);
+                    return true;
+                }
+                if ("createContext".equals(name)
+                        && "(Ljava/lang/String;Lcom/sun/net/httpserver/HttpHandler;)Lcom/sun/net/httpserver/HttpContext;".equals(descriptor)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HTTP_SUPPORT, "httpServerCreateContext",
+                            "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/Object;", false);
+                    super.visitTypeInsn(Opcodes.CHECKCAST, "com/sun/net/httpserver/HttpContext");
+                    return true;
+                }
+            }
+            if (isSubclassOf(owner, "com/sun/net/httpserver/HttpContext")
+                    && "setHandler".equals(name)
+                    && "(Lcom/sun/net/httpserver/HttpHandler;)V".equals(descriptor)) {
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, HTTP_SUPPORT, "httpContextSetHandler",
+                        "(Ljava/lang/Object;Ljava/lang/Object;)V", false);
+                return true;
+            }
+            if (isSubclassOf(owner, "java/net/http/HttpClient")) {
+                if ("send".equals(name)
+                        && "(Ljava/net/http/HttpRequest;Ljava/net/http/HttpResponse$BodyHandler;)Ljava/net/http/HttpResponse;".equals(descriptor)) {
+                    pushFileLine();
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HTTP_SUPPORT, "httpClientSend",
+                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;I)Ljava/lang/Object;",
+                            false);
+                    super.visitTypeInsn(Opcodes.CHECKCAST, "java/net/http/HttpResponse");
+                    return true;
+                }
+                if ("sendAsync".equals(name)
+                        && "(Ljava/net/http/HttpRequest;Ljava/net/http/HttpResponse$BodyHandler;)Ljava/util/concurrent/CompletableFuture;".equals(descriptor)) {
+                    pushFileLine();
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HTTP_SUPPORT, "httpClientSendAsync",
+                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;I)Ljava/util/concurrent/CompletableFuture;",
+                            false);
+                    return true;
+                }
             }
             if ("java/lang/ProcessBuilder".equals(owner)
                     && "start".equals(name) && "()Ljava/lang/Process;".equals(descriptor)) {
@@ -2872,6 +3815,22 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 String descriptor,
                 boolean isInterface
         ) {
+            if (opcode == Opcodes.INVOKESTATIC
+                    && VARHANDLE_OWNER.equals(owner)
+                    && "()V".equals(descriptor)
+                    && VARHANDLE_FENCE_METHODS.contains(name)) {
+                super.visitLdcInsn(name);
+                pushFileLine();
+                super.visitMethodInsn(
+                        Opcodes.INVOKESTATIC,
+                        HOOKS,
+                        "varHandleFence",
+                        "(Ljava/lang/String;Ljava/lang/String;I)V",
+                        false
+                );
+                super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                return true;
+            }
             if (opcode != Opcodes.INVOKEVIRTUAL
                     || !VARHANDLE_OWNER.equals(owner)
                     || !VARHANDLE_METHODS.contains(name)) {
@@ -3119,17 +4078,21 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         }
 
         private boolean isParallelStreamCollectionOwner(String owner) {
-            if (PARALLEL_STREAM_COLLECTION_OWNERS.contains(owner)) {
+            return isSubclassOf(owner, PARALLEL_STREAM_COLLECTION_OWNERS);
+        }
+
+        private boolean isSubclassOf(String owner, String targetBase) {
+            if (targetBase.equals(owner)) {
                 return true;
             }
             TypeInfo info = readTypeInfo(loader, owner);
             int depth = 0;
             while (info != null && depth < 16) {
-                if (info.superName != null && PARALLEL_STREAM_COLLECTION_OWNERS.contains(info.superName)) {
+                if (targetBase.equals(info.superName)) {
                     return true;
                 }
                 for (String iface : info.interfaces) {
-                    if (PARALLEL_STREAM_COLLECTION_OWNERS.contains(iface)) {
+                    if (targetBase.equals(iface)) {
                         return true;
                     }
                 }
@@ -3142,7 +4105,212 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             return false;
         }
 
-        private boolean tryRewriteCollectionShuffle(int opcode, String owner, String name, String descriptor) {
+        private boolean isSubclassOf(String owner, Set<String> targets) {
+            if (targets.contains(owner)) {
+                return true;
+            }
+            TypeInfo info = readTypeInfo(loader, owner);
+            int depth = 0;
+            while (info != null && depth < 16) {
+                if (info.superName != null && targets.contains(info.superName)) {
+                    return true;
+                }
+                for (String iface : info.interfaces) {
+                    if (targets.contains(iface)) {
+                        return true;
+                    }
+                }
+                if (info.superName == null || "java/lang/Object".equals(info.superName)) {
+                    break;
+                }
+                info = readTypeInfo(loader, info.superName);
+                depth++;
+            }
+            return false;
+        }
+
+        private void emitCollectionHookSpec(HookSpec spec) {
+            pushFileLine();
+            super.visitMethodInsn(Opcodes.INVOKESTATIC, spec.owner, spec.method, spec.descriptor, false);
+            if (spec.checkcast != null) {
+                super.visitTypeInsn(Opcodes.CHECKCAST, spec.checkcast);
+            }
+        }
+
+        private boolean tryRewriteCollectionShadowLock(int opcode, String owner, String name, String descriptor) {
+            if (opcode != Opcodes.INVOKEINTERFACE && opcode != Opcodes.INVOKEVIRTUAL) {
+                return false;
+            }
+            if ("java/util/ServiceLoader".equals(owner)) {
+                return false;
+            }
+            if ("java/lang/StringBuffer".equals(owner)) {
+                HookSpec spec = STRING_BUFFER_HOOKS.get(name + descriptor);
+                if (spec != null) {
+                    emitCollectionHookSpec(spec);
+                    return true;
+                }
+                return false;
+            }
+            if ("java/util/Dictionary".equals(owner)) {
+                HookSpec spec = DICTIONARY_HOOKS.get(name + descriptor);
+                if (spec != null) {
+                    emitCollectionHookSpec(spec);
+                    return true;
+                }
+                return false;
+            }
+            if (!isSubclassOf(owner, COLLECTION_SHADOW_OWNERS)) {
+                return false;
+            }
+            String key = name + descriptor;
+            if (isSubclassOf(owner, "java/util/Stack")) {
+                HookSpec spec = STACK_HOOKS.get(key);
+                if (spec != null) {
+                    emitCollectionHookSpec(spec);
+                    return true;
+                }
+            }
+            if (isSubclassOf(owner, "java/util/Vector")) {
+                HookSpec spec = VECTOR_HOOKS.get(key);
+                if (spec != null) {
+                    emitCollectionHookSpec(spec);
+                    return true;
+                }
+            }
+            if (isSubclassOf(owner, "java/util/concurrent/CopyOnWriteArrayList")) {
+                HookSpec spec = COW_HOOKS.get(key);
+                if (spec != null) {
+                    emitCollectionHookSpec(spec);
+                    return true;
+                }
+            }
+            if (isSubclassOf(owner, "java/util/Properties")) {
+                HookSpec spec = PROPERTIES_HOOKS.get(key);
+                if (spec != null) {
+                    emitCollectionHookSpec(spec);
+                    return true;
+                }
+            }
+            if (isSubclassOf(owner, "java/util/Hashtable")) {
+                HookSpec spec = HASHTABLE_HOOKS.get(key);
+                if (spec != null) {
+                    emitCollectionHookSpec(spec);
+                    return true;
+                }
+            }
+            if (isSubclassOf(owner, "java/util/concurrent/ConcurrentHashMap")) {
+                HookSpec spec = CHM_HOOKS.get(key);
+                if (spec != null) {
+                    emitCollectionHookSpec(spec);
+                    return true;
+                }
+            }
+            if (isSubclassOf(owner, MAP_SHADOW_OWNERS)) {
+                HookSpec spec = MAP_METHOD_HOOKS.get(key);
+                if (spec != null) {
+                    emitCollectionHookSpec(spec);
+                    return true;
+                }
+            }
+            if (isSubclassOf(owner, COLLECTION_ITERABLE_OWNERS)) {
+                HookSpec spec = COLLECTION_METHOD_HOOKS.get(key);
+                if (spec != null) {
+                    emitCollectionHookSpec(spec);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private boolean tryRewriteUnshadowedJdkCallbacks(int opcode, String owner, String name, String descriptor) {
+            if (opcode == Opcodes.INVOKEVIRTUAL && "java/io/PrintStream".equals(owner)) {
+                if ("print".equals(name) && "(Ljava/lang/Object;)V".equals(descriptor)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "printStreamPrint",
+                            "(Ljava/io/PrintStream;Ljava/lang/Object;)V", false);
+                    return true;
+                }
+                if ("println".equals(name) && "(Ljava/lang/Object;)V".equals(descriptor)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "printStreamPrintln",
+                            "(Ljava/io/PrintStream;Ljava/lang/Object;)V", false);
+                    return true;
+                }
+                if ("printf".equals(name)
+                        && ("(Ljava/lang/String;[Ljava/lang/Object;)Ljava/io/PrintStream;".equals(descriptor)
+                        || "(Ljava/util/Locale;Ljava/lang/String;[Ljava/lang/Object;)Ljava/io/PrintStream;".equals(descriptor))) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "printStreamPrintf",
+                            "(Ljava/io/PrintStream;" + descriptor.substring(1), false);
+                    return true;
+                }
+                if ("format".equals(name)
+                        && ("(Ljava/lang/String;[Ljava/lang/Object;)Ljava/io/PrintStream;".equals(descriptor)
+                        || "(Ljava/util/Locale;Ljava/lang/String;[Ljava/lang/Object;)Ljava/io/PrintStream;".equals(descriptor))) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "printStreamFormat",
+                            "(Ljava/io/PrintStream;" + descriptor.substring(1), false);
+                    return true;
+                }
+            }
+            if (opcode == Opcodes.INVOKEVIRTUAL && "java/io/PrintWriter".equals(owner)) {
+                if ("print".equals(name) && "(Ljava/lang/Object;)V".equals(descriptor)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "printWriterPrint",
+                            "(Ljava/io/PrintWriter;Ljava/lang/Object;)V", false);
+                    return true;
+                }
+                if ("println".equals(name) && "(Ljava/lang/Object;)V".equals(descriptor)) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "printWriterPrintln",
+                            "(Ljava/io/PrintWriter;Ljava/lang/Object;)V", false);
+                    return true;
+                }
+                if ("printf".equals(name)
+                        && ("(Ljava/lang/String;[Ljava/lang/Object;)Ljava/io/PrintWriter;".equals(descriptor)
+                        || "(Ljava/util/Locale;Ljava/lang/String;[Ljava/lang/Object;)Ljava/io/PrintWriter;".equals(descriptor))) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "printWriterPrintf",
+                            "(Ljava/io/PrintWriter;" + descriptor.substring(1), false);
+                    return true;
+                }
+                if ("format".equals(name)
+                        && ("(Ljava/lang/String;[Ljava/lang/Object;)Ljava/io/PrintWriter;".equals(descriptor)
+                        || "(Ljava/util/Locale;Ljava/lang/String;[Ljava/lang/Object;)Ljava/io/PrintWriter;".equals(descriptor))) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "printWriterFormat",
+                            "(Ljava/io/PrintWriter;" + descriptor.substring(1), false);
+                    return true;
+                }
+            }
+            if (opcode == Opcodes.INVOKESTATIC && "java/util/Arrays".equals(owner)) {
+                if ("sort".equals(name)
+                        && ("([Ljava/lang/Object;)V".equals(descriptor)
+                        || "([Ljava/lang/Object;II)V".equals(descriptor)
+                        || "([Ljava/lang/Object;Ljava/util/Comparator;)V".equals(descriptor)
+                        || "([Ljava/lang/Object;IILjava/util/Comparator;)V".equals(descriptor))) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "arraysSort", descriptor, false);
+                    return true;
+                }
+                if ("parallelSort".equals(name)
+                        && ("([Ljava/lang/Object;Ljava/util/Comparator;)V".equals(descriptor)
+                        || "([Ljava/lang/Object;IILjava/util/Comparator;)V".equals(descriptor))) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "arraysParallelSort", descriptor, false);
+                    return true;
+                }
+            }
+            if (opcode == Opcodes.INVOKESTATIC && "java/util/Collections".equals(owner) && "sort".equals(name)) {
+                if ("(Ljava/util/List;)V".equals(descriptor)) {
+                    pushFileLine();
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "collectionsSort",
+                            "(Ljava/util/List;Ljava/lang/String;I)V", false);
+                    return true;
+                }
+                if ("(Ljava/util/List;Ljava/util/Comparator;)V".equals(descriptor)) {
+                    pushFileLine();
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "collectionsSort",
+                            "(Ljava/util/List;Ljava/util/Comparator;Ljava/lang/String;I)V", false);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private boolean tryRewriteCollectionShuffle(
+                int opcode, String owner, String name, String descriptor, boolean isInterface) {
             if (opcode != Opcodes.INVOKEINTERFACE && opcode != Opcodes.INVOKEVIRTUAL) {
                 return false;
             }
@@ -3193,23 +4361,27 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             }
             if (opcode == Opcodes.INVOKEVIRTUAL && "java/lang/Class".equals(owner)) {
                 if ("getDeclaredMethods".equals(name) && "()[Ljava/lang/reflect/Method;".equals(descriptor)) {
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "classGetDeclaredMethods",
-                            "(Ljava/lang/Class;)[Ljava/lang/reflect/Method;", false);
+                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "afterClassGetDeclaredMethods",
+                            "([Ljava/lang/reflect/Method;)[Ljava/lang/reflect/Method;", false);
                     return true;
                 }
                 if ("getDeclaredFields".equals(name) && "()[Ljava/lang/reflect/Field;".equals(descriptor)) {
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "classGetDeclaredFields",
-                            "(Ljava/lang/Class;)[Ljava/lang/reflect/Field;", false);
+                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "afterClassGetDeclaredFields",
+                            "([Ljava/lang/reflect/Field;)[Ljava/lang/reflect/Field;", false);
                     return true;
                 }
                 if ("getMethods".equals(name) && "()[Ljava/lang/reflect/Method;".equals(descriptor)) {
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "classGetMethods",
-                            "(Ljava/lang/Class;)[Ljava/lang/reflect/Method;", false);
+                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "afterClassGetMethods",
+                            "([Ljava/lang/reflect/Method;)[Ljava/lang/reflect/Method;", false);
                     return true;
                 }
                 if ("getFields".equals(name) && "()[Ljava/lang/reflect/Field;".equals(descriptor)) {
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "classGetFields",
-                            "(Ljava/lang/Class;)[Ljava/lang/reflect/Field;", false);
+                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "afterClassGetFields",
+                            "([Ljava/lang/reflect/Field;)[Ljava/lang/reflect/Field;", false);
                     return true;
                 }
             }

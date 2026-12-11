@@ -3,7 +3,10 @@
 use crate::prng::derive_seed;
 use crate::runner::{execute_single_run, RunMode, RunRequest, WorkerAdapter};
 use crate::schedule::{DecisionKind, Schedule};
-use crate::schema::{CanonicalEvent, EventKind, RunRecord, StrategyKind};
+use crate::schema::{
+    classify_outcome, CanonicalEvent, EventKind, OutcomeBreakdown, OutcomeClass, RunRecord,
+    StrategyKind,
+};
 use crate::store::RunStore;
 use anyhow::Result;
 use rayon::prelude::*;
@@ -54,6 +57,8 @@ pub struct ExhaustiveReport {
     pub budget_exhausted: bool,
     pub passed: usize,
     pub failed: usize,
+    #[serde(default)]
+    pub outcome_breakdown: OutcomeBreakdown,
     pub records: Vec<RunRecord>,
     pub retained_passing: Vec<RunRecord>,
     pub failed_runs: Vec<RunRecord>,
@@ -259,6 +264,7 @@ pub fn execute_exhaustive_check(
             budget_exhausted: true,
             passed: 0,
             failed: 0,
+            outcome_breakdown: OutcomeBreakdown::default(),
             records: Vec::new(),
             retained_passing: Vec::new(),
             failed_runs: Vec::new(),
@@ -287,10 +293,18 @@ pub fn execute_exhaustive_check(
 
     let mut bfs_queue: VecDeque<(RunRecord, PathBuf, Vec<CanonicalEvent>)> = VecDeque::new();
     let root_preemptions = count_preemptions(&root_events, root_sched.as_ref());
+    let root_outcome = classify_outcome(&root_rec);
     if root_preemptions > cfg.max_preemptions {
         pruned_preemption_bound += 1;
-    } else if let Some(root_dir) = root_dir_opt {
-        bfs_queue.push_back((root_rec, root_dir, root_events));
+    } else if !matches!(
+        root_outcome,
+        OutcomeClass::HarnessError
+            | OutcomeClass::EnvironmentFailure
+            | OutcomeClass::TargetNotReached
+    ) {
+        if let Some(root_dir) = root_dir_opt {
+            bfs_queue.push_back((root_rec, root_dir, root_events));
+        }
     }
 
     let probes_per_step = cfg.branch_probe_seeds.max(1);
@@ -376,8 +390,16 @@ pub fn execute_exhaustive_check(
                 continue;
             }
 
-            if let Some(child_dir) = child_dir_opt {
-                bfs_queue.push_back((child_rec, child_dir, child_events));
+            let child_outcome = classify_outcome(&child_rec);
+            if !matches!(
+                child_outcome,
+                OutcomeClass::HarnessError
+                    | OutcomeClass::EnvironmentFailure
+                    | OutcomeClass::TargetNotReached
+            ) {
+                if let Some(child_dir) = child_dir_opt {
+                    bfs_queue.push_back((child_rec, child_dir, child_events));
+                }
             }
         }
 
@@ -386,26 +408,37 @@ pub fn execute_exhaustive_check(
         }
     }
 
-    let mut passed = 0usize;
-    let mut failed = 0usize;
+    let mut outcome_breakdown = OutcomeBreakdown::default();
     let mut retained_passing = Vec::new();
     let mut failed_runs = Vec::new();
 
     for rec in &records {
-        if rec.status.is_pass() {
-            passed += 1;
-            if retained_passing.len() < cfg.keep_passing {
-                retained_passing.push(rec.clone());
-            } else {
-                let _ = store.delete_run(&rec.run_id);
+        let outcome = classify_outcome(rec);
+        outcome_breakdown.add_outcome(outcome);
+        match outcome {
+            OutcomeClass::TargetPass => {
+                if retained_passing.len() < cfg.keep_passing {
+                    retained_passing.push(rec.clone());
+                } else {
+                    let _ = store.delete_run(&rec.run_id);
+                }
             }
-        } else {
-            failed += 1;
-            failed_runs.push(rec.clone());
+            OutcomeClass::TargetFailure => {
+                failed_runs.push(rec.clone());
+            }
+            OutcomeClass::HarnessError
+            | OutcomeClass::EnvironmentFailure
+            | OutcomeClass::InstrumentationAbort
+            | OutcomeClass::TargetNotReached => {}
         }
     }
 
-    let exhaustive_proven = !budget_exhausted && failed == 0;
+    let passed = outcome_breakdown.target_pass;
+    let failed = outcome_breakdown.target_failure;
+    let exhaustive_proven = !budget_exhausted
+        && outcome_breakdown.target_failure == 0
+        && outcome_breakdown.invalid_runs() == 0
+        && outcome_breakdown.target_pass > 0;
 
     Ok(ExhaustiveReport {
         max_preemptions: cfg.max_preemptions,
@@ -416,6 +449,7 @@ pub fn execute_exhaustive_check(
         budget_exhausted,
         passed,
         failed,
+        outcome_breakdown,
         records,
         retained_passing,
         failed_runs,
@@ -479,6 +513,11 @@ mod tests {
             forced_step: None,
             forced_tid: None,
             record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: crate::snapshot::SnapshotRunConfig::default(),
         }
     }
 
@@ -872,5 +911,163 @@ exit 0
         assert!(rep.budget_exhausted);
         assert!(!rep.exhaustive_proven);
         assert!(rep.pruned_preemption_bound >= 1);
+    }
+
+    #[test]
+    fn exhaustive_classifies_all_six_outcomes_and_skips_non_target_bfs_children() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let call_count = std::sync::Arc::new(AtomicUsize::new(0));
+
+        struct SixOutcomeExhaustiveAdapter {
+            calls: std::sync::Arc<AtomicUsize>,
+        }
+
+        impl WorkerAdapter for SixOutcomeExhaustiveAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                let script = format!(
+                    r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+idx={idx}
+cat > "$run_dir/events.jsonl" <<EOF
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"idx=$idx"}}
+{{"step":1,"t":10,"tid":"T0","kind":"THREAD_CREATE","op":"spawn","loc":"A.java:1","res":"T1","detail":""}}
+{{"step":2,"t":20,"tid":"T1","kind":"MEM_READ","op":"read","loc":"A.java:2","res":"x","detail":""}}
+EOF
+case "$idx" in
+  0)
+    cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"pass","exitCode":0,"steps":2,"virtualTimeNs":20,"failure":null}}
+EOF
+    exit 0
+    ;;
+  1)
+    cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"fail","exitCode":1,"steps":2,"virtualTimeNs":20,"failure":{{"kind":"assertion","message":"real bug","step":2,"thread":"T1","location":null,"deadlock":null,"divergence":null}}}}
+EOF
+    exit 1
+    ;;
+  2)
+    cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"unmanaged_error","exitCode":1,"steps":2,"virtualTimeNs":20,"failure":{{"kind":"unmanaged_error","message":"raw thread","step":2,"thread":"T1","location":null,"deadlock":null,"divergence":null}}}}
+EOF
+    exit 1
+    ;;
+  3)
+    cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"fail","exitCode":1,"steps":2,"virtualTimeNs":20,"failure":{{"kind":"bind_collision","message":"Address already in use","step":2,"thread":"T1","location":null,"deadlock":null,"divergence":null}}}}
+EOF
+    exit 1
+    ;;
+  4)
+    cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"harness_error","exitCode":2,"steps":0,"virtualTimeNs":0,"failure":{{"kind":"missing_agent_jar","message":"missing jar","step":null,"thread":null,"location":null,"deadlock":null,"divergence":null}}}}
+EOF
+    exit 2
+    ;;
+  *)
+    cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"fail","exitCode":1,"steps":0,"virtualTimeNs":0,"targetReached":false,"failure":{{"kind":"assertion","message":"no tests collected","step":null,"thread":null,"location":null,"deadlock":null,"divergence":null}}}}
+EOF
+    exit 1
+    ;;
+esac
+"#
+                );
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = SixOutcomeExhaustiveAdapter {
+            calls: call_count.clone(),
+        };
+        let rep = execute_exhaustive_check(
+            &store,
+            &adapter,
+            &base_req(0),
+            &ExhaustiveConfig {
+                max_preemptions: 2,
+                max_runs: 6,
+                keep_passing: 1,
+                jobs: Some(1),
+                branch_probe_seeds: 6,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(rep.explored, 6);
+        assert_eq!(rep.passed, 1);
+        assert_eq!(rep.failed, 1);
+        assert_eq!(rep.failed_runs.len(), 1);
+        assert_eq!(rep.retained_passing.len(), 1);
+        assert!(!rep.exhaustive_proven);
+        assert_eq!(rep.outcome_breakdown.target_pass, 1);
+        assert_eq!(rep.outcome_breakdown.target_failure, 1);
+        assert_eq!(rep.outcome_breakdown.instrumentation_abort, 1);
+        assert_eq!(rep.outcome_breakdown.environment_failure, 1);
+        assert_eq!(rep.outcome_breakdown.harness_error, 1);
+        assert_eq!(rep.outcome_breakdown.target_not_reached, 1);
+
+        // Verify a HarnessError root does not expand into BFS children.
+        struct HarnessRootAdapter;
+        impl WorkerAdapter for HarnessRootAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":10,"tid":"T0","kind":"THREAD_CREATE","op":"spawn","loc":"A.java:1","res":"T1","detail":""}
+{"step":2,"t":20,"tid":"T1","kind":"MEM_READ","op":"read","loc":"A.java:2","res":"x","detail":""}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"harness_error","exitCode":2,"steps":0,"virtualTimeNs":0,"failure":{"kind":"missing_agent_jar","message":"missing jar","step":null,"thread":null,"location":null,"deadlock":null,"divergence":null}}
+EOF
+exit 2
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+        let dir2 = tempdir().unwrap();
+        let store2 = RunStore::new(dir2.path().join("runs"));
+        let rep_h = execute_exhaustive_check(
+            &store2,
+            &HarnessRootAdapter,
+            &base_req(0),
+            &ExhaustiveConfig {
+                max_preemptions: 2,
+                max_runs: 16,
+                keep_passing: 1,
+                jobs: Some(1),
+                branch_probe_seeds: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(rep_h.explored, 1);
+        assert_eq!(rep_h.outcome_breakdown.harness_error, 1);
+        assert!(!rep_h.exhaustive_proven);
     }
 }

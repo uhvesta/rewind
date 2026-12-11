@@ -26,6 +26,7 @@ fn help_displays_four_step_workflow_and_subcommands() {
     assert!(stdout.contains("diagnose"));
     assert!(stdout.contains("check"));
     assert!(stdout.contains("where"));
+    assert!(stdout.contains("why-no-repro"));
     assert!(stdout.contains("replay"));
     assert!(stdout.contains("fork"));
     assert!(stdout.contains("fork-sweep"));
@@ -43,6 +44,8 @@ fn help_displays_four_step_workflow_and_subcommands() {
         "confirm",
         "sleep-sweep",
         "bisect-time",
+        "sweep-queue-delay",
+        "fault-spec",
         "sweep-env",
         "replay-fork",
         "cluster",
@@ -62,6 +65,9 @@ fn help_displays_four_step_workflow_and_subcommands() {
         "check-history",
         "prove",
         "prove-build",
+        "audit-build-syscalls",
+        "snapshot-doctor",
+        "jdk-fetch",
     ] {
         assert!(
             stdout.contains(sub),
@@ -234,6 +240,10 @@ fn ls_where_and_events_auto_resolve_gradle_store_and_emit_pointers() {
         timezone: DEFAULT_TIMEZONE.to_string(),
         locale: DEFAULT_LOCALE.to_string(),
         replayable: Some(true),
+        unmanaged_threads_observed: None,
+        unmanaged_thread_names: None,
+        target_reached: None,
+        target_name: None,
         perturbations: Default::default(),
     };
     store.write_run_record(&run_dir, &rec).unwrap();
@@ -593,7 +603,7 @@ cat > "$run_dir/events.jsonl" <<EOF
 EOF
 if [ "$fork_step" = "2" ] || [ "$fork_step" = "4" ]; then
   cat > "$run_dir/.worker_result.json" <<EOF
-{"status":"fail","exitCode":1,"steps":3,"virtualTimeNs":0,"failure":{"kind":"assertion","message":"boom at $fork_step","step":3,"thread":"T0","location":"app.py:3","deadlock":null,"divergence":null}}
+{"status":"fail","exitCode":1,"steps":3,"virtualTimeNs":0,"failure":{"kind":"assertion","message":"boom at $fork_step","step":3,"thread":"T0","location":{"file":"app.py","line":3,"function":null},"deadlock":null,"divergence":null}}
 EOF
   exit 1
 else
@@ -641,6 +651,10 @@ fi
         timezone: DEFAULT_TIMEZONE.to_string(),
         locale: DEFAULT_LOCALE.to_string(),
         replayable: Some(true),
+        unmanaged_threads_observed: None,
+        unmanaged_thread_names: None,
+        target_reached: None,
+        target_name: None,
         perturbations: Default::default(),
     };
     store.write_run_record(&run_dir, &rec).unwrap();
@@ -836,6 +850,10 @@ fn diff_runs_cli_auto_resolves_cross_store_and_emits_context_and_pointers() {
         timezone: DEFAULT_TIMEZONE.to_string(),
         locale: DEFAULT_LOCALE.to_string(),
         replayable: Some(true),
+        unmanaged_threads_observed: None,
+        unmanaged_thread_names: None,
+        target_reached: None,
+        target_name: None,
         perturbations: Default::default(),
     };
     let mut rec_b = rec_a.clone();
@@ -1042,6 +1060,10 @@ fi
         timezone: DEFAULT_TIMEZONE.to_string(),
         locale: DEFAULT_LOCALE.to_string(),
         replayable: Some(true),
+        unmanaged_threads_observed: None,
+        unmanaged_thread_names: None,
+        target_reached: None,
+        target_name: None,
         perturbations: Default::default(),
     };
     store.write_run_record(&orig_dir, &rec).unwrap();
@@ -1745,6 +1767,10 @@ fn cluster_replay_fork_and_audit_blindspots_cli_end_to_end() {
         timezone: DEFAULT_TIMEZONE.to_string(),
         locale: DEFAULT_LOCALE.to_string(),
         replayable: Some(true),
+        unmanaged_threads_observed: None,
+        unmanaged_thread_names: None,
+        target_reached: None,
+        target_name: None,
         perturbations: Default::default(),
     };
     let fail_evs = serialize_events(&[
@@ -2151,6 +2177,10 @@ fi
                 timezone: DEFAULT_TIMEZONE.to_string(),
                 locale: DEFAULT_LOCALE.to_string(),
                 replayable: Some(true),
+                unmanaged_threads_observed: None,
+                unmanaged_thread_names: None,
+                target_reached: None,
+                target_name: None,
                 perturbations: Default::default(),
             },
         )
@@ -2381,6 +2411,10 @@ fn seed_python_fail_run(
                 timezone: DEFAULT_TIMEZONE.to_string(),
                 locale: DEFAULT_LOCALE.to_string(),
                 replayable,
+                unmanaged_threads_observed: None,
+                unmanaged_thread_names: None,
+                target_reached: None,
+                target_name: None,
                 perturbations,
             },
         )
@@ -2872,4 +2906,1291 @@ exit 0
     );
     let v_json: Value = serde_json::from_slice(&verify_out.stdout).unwrap();
     assert_eq!(v_json["verdict"], "FIXED");
+}
+
+#[cfg(unix)]
+#[test]
+fn triage_and_harness_error_and_zero_step_cli_e2e() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+
+    // 1. `rewind triage --help`
+    let help_out = Command::new(rewind_bin())
+        .args(["triage", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(help_out.status.code(), Some(0));
+    let help_txt = String::from_utf8_lossy(&help_out.stdout);
+    assert!(help_txt.contains("Intent & Outcome:"));
+    assert!(help_txt.contains("How It Works:"));
+    assert!(help_txt.contains("Examples:"));
+
+    // 2. `rewind triage --log ... --json` -> infrastructure
+    let log_path = dir.path().join("ci.log");
+    fs::write(
+        &log_path,
+        "urllib.error.URLError: <urlopen error [Errno 61] Connection refused>\n",
+    )
+    .unwrap();
+    let log_out = Command::new(rewind_bin())
+        .args(["triage", "--log"])
+        .arg(&log_path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(log_out.status.code(), Some(0));
+    let log_json: Value = serde_json::from_slice(&log_out.stdout).unwrap();
+    assert_eq!(log_json["category"], "infrastructure");
+    assert!(!log_json["next"].as_array().unwrap().is_empty());
+
+    // 3. `rewind triage` live order-dependency detection with mock python
+    let order_py = dir.path().join("mock_order_py.sh");
+    fs::write(
+        &order_py,
+        r#"#!/bin/sh
+if [ "$1" = "-c" ]; then
+  echo "3.12.0"
+  echo "1"
+  exit 0
+fi
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+target=$(sed -n 's/.*"target": *"\([^"]*\)".*/\1/p' "$cfg")
+if echo "$target" | grep -q "suite.py"; then
+  cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":0,"tid":"T0","kind":"STEP","op":"line","loc":"suite.py:10","res":"","detail":""}
+EOF
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":10,"failure":{"kind":"assertion","message":"polluted state","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+  exit 1
+else
+  cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":0,"tid":"T0","kind":"STEP","op":"line","loc":"isolated.py:5","res":"","detail":""}
+EOF
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":10,"failure":null}
+EOF
+  exit 0
+fi
+"#,
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&order_py).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&order_py, perms).unwrap();
+
+    let order_proj = dir.path().join("order_proj");
+    fs::create_dir_all(&order_proj).unwrap();
+    let order_out = Command::new(rewind_bin())
+        .args([
+            "triage",
+            "--runtime",
+            "python",
+            "--python",
+        ])
+        .arg(&order_py)
+        .args([
+            "--suite",
+            "suite.py",
+            "--json",
+            "--",
+            "isolated.py::test_x",
+        ])
+        .current_dir(&order_proj)
+        .output()
+        .unwrap();
+    assert_eq!(order_out.status.code(), Some(0));
+    let order_json: Value = serde_json::from_slice(&order_out.stdout).unwrap();
+    assert_eq!(order_json["category"], "order_dependency");
+    assert_eq!(order_json["orderDependent"], true);
+    assert!(order_json["next"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str().unwrap().starts_with("rewind bisect-order")));
+
+    // 4. `rewind check` when worker crashes before `.worker_result.json` -> harness_error (never failed bug)
+    let crash_py = dir.path().join("mock_crash_py.sh");
+    fs::write(
+        &crash_py,
+        r#"#!/bin/sh
+if [ "$1" = "-c" ]; then
+  echo "3.12.0"
+  echo "1"
+  exit 0
+fi
+echo "ModuleNotFoundError: No module named 'rewindpy'" >&2
+exit 1
+"#,
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&crash_py).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&crash_py, perms).unwrap();
+
+    let crash_proj = dir.path().join("crash_proj");
+    fs::create_dir_all(&crash_proj).unwrap();
+    let crash_out = Command::new(rewind_bin())
+        .args([
+            "check",
+            "--runtime",
+            "python",
+            "--python",
+        ])
+        .arg(&crash_py)
+        .args(["--seeds", "3", "--jobs", "1", "--json", "--", "t.py::test_x"])
+        .current_dir(&crash_proj)
+        .output()
+        .unwrap();
+    assert_eq!(crash_out.status.code(), Some(1));
+    let crash_json: Value = serde_json::from_slice(&crash_out.stdout).unwrap();
+    assert_eq!(crash_json["passed"], 0);
+    assert_eq!(crash_json["failed"], 0);
+    assert_eq!(crash_json["harnessErrors"], 3);
+    assert!(!crash_json["next"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str().unwrap().contains("rewind prove")));
+
+    // 5. `rewind check` with 0 steps across seeds -> distinctSchedules == 0, zeroStepRuns == 3
+    let zero_py = dir.path().join("mock_zero_py.sh");
+    fs::write(
+        &zero_py,
+        r#"#!/bin/sh
+if [ "$1" = "-c" ]; then
+  echo "3.12.0"
+  echo "1"
+  exit 0
+fi
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+seed=$(sed -n 's/.*"seed": *\([0-9]*\).*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"seed=$seed"}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":0,"virtualTimeNs":0,"failure":null}
+EOF
+exit 0
+"#,
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&zero_py).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&zero_py, perms).unwrap();
+
+    let zero_proj = dir.path().join("zero_proj");
+    fs::create_dir_all(&zero_proj).unwrap();
+    let zero_out = Command::new(rewind_bin())
+        .args(["check", "--runtime", "python", "--python"])
+        .arg(&zero_py)
+        .args(["--seeds", "3", "--jobs", "1", "--", "t.py::test_zero"])
+        .current_dir(&zero_proj)
+        .output()
+        .unwrap();
+    assert_eq!(zero_out.status.code(), Some(0));
+    let zero_txt = String::from_utf8_lossy(&zero_out.stdout);
+    assert!(
+        zero_txt.contains("0 distinct schedules explored (0 scheduling steps recorded"),
+        "zero_txt={zero_txt}"
+    );
+}
+
+#[test]
+fn why_no_repro_cli_supports_capsule_match_mismatch_and_seven_diagnostics() {
+    let dir = tempdir().unwrap();
+    let store_dir = dir.path().join("runs");
+    let store = RunStore::new(store_dir.clone());
+
+    let run_id = "wnr00001";
+    let (_, run_dir) = store.allocate_run_dir(run_id).unwrap();
+    let events = vec![
+        CanonicalEvent {
+            step: 0,
+            t: 0,
+            tid: "T0".to_string(),
+            kind: EventKind::RunStart,
+            op: "start".to_string(),
+            loc: String::new(),
+            res: String::new(),
+            detail: String::new(),
+        },
+        CanonicalEvent {
+            step: 1,
+            t: 100,
+            tid: "T0".to_string(),
+            kind: EventKind::Step,
+            op: "line".to_string(),
+            loc: "app.py:12".to_string(),
+            res: String::new(),
+            detail: String::new(),
+        },
+    ];
+    let serialized = serialize_events(&events).unwrap();
+    fs::write(run_dir.join("events.jsonl"), &serialized).unwrap();
+    let event_hash = compute_event_hash(&serialized);
+
+    let rec = RunRecord {
+        format_version: 1,
+        run_id: run_id.to_string(),
+        runtime: RuntimeKind::Jvm,
+        runtime_version: "21".to_string(),
+        target: "com.example.AppTest#testFlaky".to_string(),
+        command: vec!["java".to_string()],
+        inputs_hash: "sha256:cap1".to_string(),
+        strategy: StrategyKind::Pct,
+        seed: 0,
+        depth: 3,
+        max_steps: 100,
+        timeout_virtual_ns: 1_000_000_000,
+        parent_run_id: None,
+        fork_from_step: None,
+        status: RunStatus::Pass,
+        exit_code: 0,
+        steps: 1,
+        virtual_time_ns: 100,
+        event_count: 2,
+        event_hash,
+        failure: None,
+        started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+        duration_ms: 5,
+        detect_external_io: true,
+        fail_on_external_io: false,
+        fault_inject: Vec::new(),
+        granularity: "full".to_string(),
+        virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+        timezone: DEFAULT_TIMEZONE.to_string(),
+        locale: DEFAULT_LOCALE.to_string(),
+        replayable: Some(true),
+        unmanaged_threads_observed: None,
+        unmanaged_thread_names: None,
+        target_reached: Some(true),
+        target_name: Some("com.example.AppTest#testFlaky".to_string()),
+        perturbations: PerturbationConfig::default(),
+    };
+    store.write_run_record(&run_dir, &rec).unwrap();
+
+    let match_capsule = dir.path().join("capsule_match.json");
+    fs::write(
+        &match_capsule,
+        serde_json::to_string_pretty(&json!({
+            "jdkVersion": "21",
+            "classpathHash": "sha256:cap1",
+            "os": std::env::consts::OS,
+            "cpuCount": DEFAULT_VIRTUAL_CPUS,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let match_out = Command::new(rewind_bin())
+        .args(["why-no-repro", run_id, "--store"])
+        .arg(&store_dir)
+        .arg("--capsule")
+        .arg(&match_capsule)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(match_out.status.code(), Some(0));
+    let match_val: Value = serde_json::from_slice(&match_out.stdout).unwrap();
+    assert_eq!(match_val["runId"], run_id);
+    assert_eq!(match_val["environment"]["capsuleProvided"], true);
+    assert_eq!(match_val["environment"]["matched"], true);
+    assert!(match_val["environment"].get("mismatches").is_none());
+    let diag_keys: Vec<&str> = match_val["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        diag_keys,
+        vec![
+            "target_executed",
+            "threads",
+            "callbacks",
+            "external_boundaries",
+            "clock",
+            "environment",
+            "schedule_diversity",
+        ]
+    );
+    assert!(!match_val["next"].as_array().unwrap().is_empty());
+
+    let mismatch_capsule = dir.path().join("capsule_mismatch.json");
+    fs::write(
+        &mismatch_capsule,
+        serde_json::to_string_pretty(&json!({
+            "jdkVersion": "17",
+            "classpathHash": "sha256:other",
+            "os": "linux",
+            "cpuCount": 32,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mismatch_out = Command::new(rewind_bin())
+        .args(["why-no-repro", run_id, "--store"])
+        .arg(&store_dir)
+        .arg("--capsule")
+        .arg(&mismatch_capsule)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(mismatch_out.status.code(), Some(0));
+    let mismatch_val: Value = serde_json::from_slice(&mismatch_out.stdout).unwrap();
+    assert_eq!(mismatch_val["environment"]["capsuleProvided"], true);
+    assert_eq!(mismatch_val["environment"]["matched"], false);
+    assert!(!mismatch_val["environment"]["mismatches"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let human_out = Command::new(rewind_bin())
+        .args(["why-no-repro", "--store"])
+        .arg(&store_dir)
+        .output()
+        .unwrap();
+    assert_eq!(human_out.status.code(), Some(0));
+    let human_txt = String::from_utf8_lossy(&human_out.stdout);
+    assert!(human_txt.contains("why-no-repro:"), "human_txt={human_txt}");
+    assert!(human_txt.contains("[target_executed]"), "human_txt={human_txt}");
+    assert!(human_txt.contains("[schedule_diversity]"), "human_txt={human_txt}");
+    assert!(human_txt.contains("next: "), "human_txt={human_txt}");
+}
+
+#[test]
+fn check_real_python_passing_and_empty_selection_surface_why_no_repro_and_target_not_reached() {
+    let py_proj = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/py-uv-project");
+    let venv_python = py_proj.join(".venv/bin/python");
+    assert!(
+        venv_python.is_file(),
+        "expected example venv python at {}",
+        venv_python.display()
+    );
+
+    let dir = tempdir().unwrap();
+    let pass_store = dir.path().join("pass_runs");
+    let empty_store = dir.path().join("empty_runs");
+
+    // 1. Passing real Python test in human mode -> control footer.
+    let pass_human = Command::new(rewind_bin())
+        .args(["check", "--runtime", "python", "--python"])
+        .arg(&venv_python)
+        .arg("--store")
+        .arg(&pass_store)
+        .args([
+            "--seeds",
+            "2",
+            "--jobs",
+            "1",
+            "--no-cache",
+            "--",
+            "tests/test_counter.py::test_counter_fixed",
+        ])
+        .current_dir(&py_proj)
+        .env("REWIND_FORK_SERVER", "0")
+        .env("REWIND_STDIN_SENTINEL", "0")
+        .output()
+        .unwrap();
+    assert_eq!(
+        pass_human.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&pass_human.stderr)
+    );
+    let pass_txt = String::from_utf8_lossy(&pass_human.stdout);
+    assert!(pass_txt.contains("2 passed, 0 failed"), "pass_txt={pass_txt}");
+    assert!(
+        pass_txt.contains("control: target_executed="),
+        "missing control footer in pass_txt:\n{pass_txt}"
+    );
+    assert!(
+        pass_txt.contains("boundaries: external_io="),
+        "missing boundaries footer in pass_txt:\n{pass_txt}"
+    );
+
+    // 2. Passing real Python test in JSON mode -> whyNoRepro + outcomeBreakdown.
+    let pass_json_store = dir.path().join("pass_json_runs");
+    let pass_json_out = Command::new(rewind_bin())
+        .args(["check", "--runtime", "python", "--python"])
+        .arg(&venv_python)
+        .arg("--store")
+        .arg(&pass_json_store)
+        .args([
+            "--seeds",
+            "2",
+            "--jobs",
+            "1",
+            "--no-cache",
+            "--json",
+            "--",
+            "tests/test_counter.py::test_counter_fixed",
+        ])
+        .current_dir(&py_proj)
+        .env("REWIND_FORK_SERVER", "0")
+        .env("REWIND_STDIN_SENTINEL", "0")
+        .output()
+        .unwrap();
+    assert_eq!(pass_json_out.status.code(), Some(0));
+    let pass_val: Value = serde_json::from_slice(&pass_json_out.stdout).unwrap();
+    assert_eq!(pass_val["passed"], 2);
+    assert_eq!(pass_val["failed"], 0);
+    assert_eq!(pass_val["validRuns"], 2);
+    assert_eq!(pass_val["outcomeBreakdown"]["targetPass"], 2);
+    assert_eq!(pass_val["outcomeBreakdown"]["targetNotReached"], 0);
+    assert_eq!(pass_val["whyNoRepro"]["targetExecuted"]["status"], "yes");
+    assert_eq!(
+        pass_val["whyNoRepro"]["diagnostics"].as_array().unwrap().len(),
+        7
+    );
+
+    // 3. Empty pytest selection `-k no_such_test_xyz` -> target_not_reached, validRuns == 0, non-zero exit, no confidenceBound95.
+    let empty_out = Command::new(rewind_bin())
+        .args(["check", "--runtime", "python", "--python"])
+        .arg(&venv_python)
+        .arg("--store")
+        .arg(&empty_store)
+        .args([
+            "--seeds",
+            "2",
+            "--jobs",
+            "1",
+            "--no-cache",
+            "--json",
+            "--",
+            "tests/test_counter.py",
+            "-k",
+            "no_such_test_xyz",
+        ])
+        .current_dir(&py_proj)
+        .env("REWIND_FORK_SERVER", "0")
+        .env("REWIND_STDIN_SENTINEL", "0")
+        .output()
+        .unwrap();
+    assert_ne!(
+        empty_out.status.code(),
+        Some(0),
+        "empty pytest selection must fail: stdout={}",
+        String::from_utf8_lossy(&empty_out.stdout)
+    );
+    let empty_val: Value = serde_json::from_slice(&empty_out.stdout).unwrap();
+    assert_eq!(empty_val["validRuns"], 0);
+    assert_eq!(empty_val["outcomeBreakdown"]["targetNotReached"], 2);
+    assert!(empty_val.get("confidenceBound95").is_none());
+    assert_eq!(
+        empty_val["whyNoRepro"]["targetExecuted"]["targetNotReachedRuns"],
+        2
+    );
+}
+
+#[test]
+fn triage_cli_classifies_statistical_hypothesis_and_bind_collision_fixtures() {
+    let dir = tempdir().unwrap();
+
+    // 1. Statistical hypothesis offline log fixture.
+    let stat_log = dir.path().join("stat.log");
+    fs::write(
+        &stat_log,
+        "FAILED tests/test_mc.py::test_monte_carlo - AssertionError: Monte Carlo estimate outside tolerance (p-value=0.02)\n",
+    )
+    .unwrap();
+    let stat_out = Command::new(rewind_bin())
+        .args(["triage", "--log"])
+        .arg(&stat_log)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(stat_out.status.code(), Some(0));
+    let stat_val: Value = serde_json::from_slice(&stat_out.stdout).unwrap();
+    assert_eq!(stat_val["category"], "statistical_hypothesis");
+    assert_eq!(stat_val["recommendedVerifySeeds"], 0);
+    let stat_next = stat_val["next"].as_array().unwrap();
+    assert!(!stat_next.iter().any(|v| {
+        let s = v.as_str().unwrap();
+        s.contains("rewind check --seeds")
+            || s.contains("rewind check --all-deterministic")
+            || s.contains("rewind prove")
+    }));
+
+    // 2. bind_collision fixture stored as a run -> environment_failure.
+    let store_dir = dir.path().join("runs");
+    let store = RunStore::new(store_dir.clone());
+    let run_id = "bind0001";
+    let (_, run_dir) = store.allocate_run_dir(run_id).unwrap();
+    let events = vec![CanonicalEvent {
+        step: 0,
+        t: 0,
+        tid: "T0".to_string(),
+        kind: EventKind::RunStart,
+        op: "start".to_string(),
+        loc: String::new(),
+        res: String::new(),
+        detail: String::new(),
+    }];
+    let serialized = serialize_events(&events).unwrap();
+    fs::write(run_dir.join("events.jsonl"), &serialized).unwrap();
+    let event_hash = compute_event_hash(&serialized);
+    let rec = RunRecord {
+        format_version: 1,
+        run_id: run_id.to_string(),
+        runtime: RuntimeKind::Jvm,
+        runtime_version: "21".to_string(),
+        target: "com.example.ServerTest#testBind".to_string(),
+        command: vec!["java".to_string()],
+        inputs_hash: "sha256:bind".to_string(),
+        strategy: StrategyKind::Pct,
+        seed: 0,
+        depth: 3,
+        max_steps: 100,
+        timeout_virtual_ns: 1_000_000_000,
+        parent_run_id: None,
+        fork_from_step: None,
+        status: RunStatus::Fail,
+        exit_code: 1,
+        steps: 1,
+        virtual_time_ns: 10,
+        event_count: 1,
+        event_hash,
+        failure: Some(FailureInfo {
+            kind: "bind_collision".to_string(),
+            message: "java.net.BindException: Address already in use".to_string(),
+            step: Some(1),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        }),
+        started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+        duration_ms: 5,
+        detect_external_io: false,
+        fail_on_external_io: false,
+        fault_inject: Vec::new(),
+        granularity: "full".to_string(),
+        virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+        timezone: DEFAULT_TIMEZONE.to_string(),
+        locale: DEFAULT_LOCALE.to_string(),
+        replayable: Some(true),
+        unmanaged_threads_observed: None,
+        unmanaged_thread_names: None,
+        target_reached: Some(true),
+        target_name: None,
+        perturbations: PerturbationConfig::default(),
+    };
+    store.write_run_record(&run_dir, &rec).unwrap();
+
+    let bind_out = Command::new(rewind_bin())
+        .args(["triage", "--run-id", run_id, "--store"])
+        .arg(&store_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(bind_out.status.code(), Some(0));
+    let bind_val: Value = serde_json::from_slice(&bind_out.stdout).unwrap();
+    assert_eq!(bind_val["category"], "environment_failure");
+    assert_eq!(bind_val["recommendedVerifySeeds"], 0);
+    let bind_next = bind_val["next"].as_array().unwrap();
+    assert!(!bind_next.iter().any(|v| {
+        let s = v.as_str().unwrap();
+        s.contains("--seeds") || s.contains("--all-deterministic") || s.contains("rewind prove")
+    }));
+}
+
+#[test]
+fn fault_spec_cli_extracts_from_trace_and_capsule_and_emits_next_pointer() {
+    let dir = tempdir().unwrap();
+    let trace_path = dir.path().join("trace.log");
+    let capsule_path = dir.path().join("capsule-v1.json");
+    let out_path = dir.path().join("fault-spec.json");
+
+    fs::write(
+        &trace_path,
+        "java.net.http.HttpTimeoutException: request timed out after 750ms calling https://api.example.com/v1/orders\n",
+    )
+    .unwrap();
+    fs::write(
+        &capsule_path,
+        serde_json::to_string_pretty(&json!({
+            "schemaVersion": "rewind-capsule/v1",
+            "createdAt": "2026-12-11T00:00:00Z",
+            "host": { "os": "macOS" },
+            "testRuns": [{
+                "order": 0,
+                "taskPath": ":test",
+                "className": "com.example.OrderClientTest",
+                "methodName": "testRetry",
+                "displayName": "testRetry()",
+                "outcome": "FAILED",
+                "failureMessage": "HTTP/2 503 Service Unavailable"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let json_out = Command::new(rewind_bin())
+        .args(["fault-spec", "--from-trace"])
+        .arg(&trace_path)
+        .arg("--from-capsule")
+        .arg(&capsule_path)
+        .arg("--out")
+        .arg(&out_path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        json_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let val: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(val["schemaVersion"], "rewind-fault-spec/v1");
+    assert_eq!(val["outPath"], out_path.to_string_lossy().as_ref());
+    assert_eq!(val["rules"].as_array().unwrap().len(), 2);
+    let next = val["next"].as_array().unwrap();
+    assert_eq!(next.len(), 1);
+    let next_cmd = next[0].as_str().unwrap();
+    assert!(next_cmd.starts_with("rewind check --fault-spec "), "next={next_cmd}");
+    assert!(next_cmd.contains("fault-spec.json"), "next={next_cmd}");
+    assert!(
+        next_cmd.ends_with(" --runtime jvm --junit -- com.example.OrderClientTest#testRetry"),
+        "next={next_cmd}"
+    );
+    let written: Value =
+        serde_json::from_str(&fs::read_to_string(&out_path).unwrap()).unwrap();
+    assert_eq!(written["schemaVersion"], "rewind-fault-spec/v1");
+    assert_eq!(written["rules"].as_array().unwrap().len(), 2);
+
+    // Also verify stdin (`--from-trace -`) in human-readable text mode without `--out`.
+    let mut child = Command::new(rewind_bin())
+        .args(["fault-spec", "--from-trace", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin
+            .write_all(b"io.grpc.StatusRuntimeException: UNAVAILABLE: /pkg.Svc/Call\n")
+            .unwrap();
+    }
+    let text_out = child.wait_with_output().unwrap();
+    assert!(
+        text_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let txt = String::from_utf8_lossy(&text_out.stdout);
+    assert!(txt.contains("fault-spec: extracted 1 rule(s) (schemaVersion=rewind-fault-spec/v1)"), "txt={txt}");
+    assert!(txt.contains("next: rewind check --fault-spec "), "txt={txt}");
+    assert!(txt.contains("status_code:UNAVAILABLE"), "txt={txt}");
+}
+
+#[test]
+fn where_cli_renders_connection_reuse_and_async_chains_in_text_and_json() {
+    let proj = tempdir().unwrap();
+    let store_dir = proj.path().join(".rewind/runs");
+    let store = RunStore::new(store_dir.clone());
+    let (run_id, run_dir) = store.allocate_run_dir("netasync").unwrap();
+
+    let events = vec![
+        CanonicalEvent {
+            step: 0,
+            t: 0,
+            tid: "T0".to_string(),
+            kind: EventKind::RunStart,
+            op: "start".to_string(),
+            loc: String::new(),
+            res: String::new(),
+            detail: String::new(),
+        },
+        CanonicalEvent {
+            step: 1,
+            t: 1_000_000,
+            tid: "T0".to_string(),
+            kind: EventKind::ExternalIo,
+            op: "NET_CHECKOUT".to_string(),
+            loc: "Pool.java:20".to_string(),
+            res: "conn-1".to_string(),
+            detail: "authority=api.example.com:8443 logical_port=8443 local_port=51234 new=true".to_string(),
+        },
+        CanonicalEvent {
+            step: 2,
+            t: 2_000_000,
+            tid: "T0".to_string(),
+            kind: EventKind::ExternalIo,
+            op: "NET_RETURN".to_string(),
+            loc: "Pool.java:25".to_string(),
+            res: "conn-1".to_string(),
+            detail: "authority=api.example.com:8443".to_string(),
+        },
+        CanonicalEvent {
+            step: 3,
+            t: 44_000_000,
+            tid: "T1".to_string(),
+            kind: EventKind::ExternalIo,
+            op: "NET_CHECKOUT".to_string(),
+            loc: "Pool.java:44".to_string(),
+            res: "conn-1".to_string(),
+            detail: "authority=api.example.com:8443 logical_port=8443 local_port=51234".to_string(),
+        },
+        CanonicalEvent {
+            step: 4,
+            t: 45_000_000,
+            tid: "T0".to_string(),
+            kind: EventKind::Step,
+            op: "CF_REGISTER".to_string(),
+            loc: "Service.java:20".to_string(),
+            res: "cf#1".to_string(),
+            detail: "op=thenApplyAsync".to_string(),
+        },
+        CanonicalEvent {
+            step: 5,
+            t: 46_000_000,
+            tid: "T1".to_string(),
+            kind: EventKind::Step,
+            op: "CF_COMPLETE".to_string(),
+            loc: "Service.java:30".to_string(),
+            res: "cf#1".to_string(),
+            detail: String::new(),
+        },
+        CanonicalEvent {
+            step: 6,
+            t: 47_000_000,
+            tid: "T2".to_string(),
+            kind: EventKind::SyncAcquire,
+            op: "CF_CALLBACK_START".to_string(),
+            loc: "Service.java:40".to_string(),
+            res: "cf#1".to_string(),
+            detail: String::new(),
+        },
+    ];
+    let serialized = serialize_events(&events).unwrap();
+    fs::write(run_dir.join("events.jsonl"), &serialized).unwrap();
+    let rec = RunRecord {
+        format_version: 1,
+        run_id: run_id.clone(),
+        runtime: RuntimeKind::Jvm,
+        runtime_version: "21".to_string(),
+        target: "com.example.NetAsyncTest#testFlow".to_string(),
+        command: vec!["java".to_string()],
+        inputs_hash: "sha256:00".to_string(),
+        strategy: StrategyKind::Pct,
+        seed: 0,
+        depth: 3,
+        max_steps: 1000,
+        timeout_virtual_ns: 30_000_000_000,
+        parent_run_id: None,
+        fork_from_step: None,
+        status: RunStatus::Fail,
+        exit_code: 1,
+        steps: 6,
+        virtual_time_ns: 47_000_000,
+        event_count: events.len() as u64,
+        event_hash: compute_event_hash(&serialized),
+        failure: Some(FailureInfo {
+            kind: "assertion_error".to_string(),
+            message: "stale pooled conn".to_string(),
+            step: Some(6),
+            thread: Some("T2".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        }),
+        started_at_utc: "2026-12-11T00:00:00Z".to_string(),
+        duration_ms: 5,
+        detect_external_io: false,
+        fail_on_external_io: false,
+        fault_inject: Vec::new(),
+        granularity: "full".to_string(),
+        virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+        timezone: DEFAULT_TIMEZONE.to_string(),
+        locale: DEFAULT_LOCALE.to_string(),
+        replayable: Some(true),
+        unmanaged_threads_observed: None,
+        unmanaged_thread_names: None,
+        target_reached: Some(true),
+        target_name: None,
+        perturbations: PerturbationConfig::default(),
+    };
+    store.write_run_record(&run_dir, &rec).unwrap();
+
+    let text_out = Command::new(rewind_bin())
+        .args(["where", &run_id, "--store"])
+        .arg(&store_dir)
+        .output()
+        .unwrap();
+    assert!(
+        text_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let txt = String::from_utf8_lossy(&text_out.stdout);
+    assert!(txt.contains("connections (1):"), "txt={txt}");
+    assert!(txt.contains("conn-1: state=checked_out origin=reused (1x) authority=api.example.com:8443 logical_port=8443 local_port=51234 owner=T1 idle_age=42ms op=NET_CHECKOUT loc=Pool.java:44"), "txt={txt}");
+    assert!(txt.contains("async chains (1):"), "txt={txt}");
+    assert!(txt.contains("cf#1: state=running stage_op=thenApplyAsync registered=(loc=Service.java:20 thread=T0 step=4) completed=(loc=Service.java:30 thread=T1 step=5) executed=(loc=Service.java:40 thread=T2 step=6)"), "txt={txt}");
+
+    let json_out = Command::new(rewind_bin())
+        .args(["where", &run_id, "--store"])
+        .arg(&store_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    let val: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(val["connections"]["conn-1"]["reused"], true);
+    assert_eq!(val["connections"]["conn-1"]["reuseCount"], 1);
+    assert_eq!(val["connections"]["conn-1"]["idleAgeMs"], 42);
+    assert_eq!(val["async_chains"]["cf#1"]["stageOp"], "thenApplyAsync");
+    assert_eq!(val["async_chains"]["cf#1"]["registeredStep"], 4);
+    assert_eq!(val["async_chains"]["cf#1"]["completedStep"], 5);
+    assert_eq!(val["async_chains"]["cf#1"]["callbackStartStep"], 6);
+    assert!(!val["next"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn check_prove_and_bisect_time_help_expose_network_and_async_flags() {
+    let check_help = Command::new(rewind_bin())
+        .args(["check", "--help"])
+        .output()
+        .unwrap();
+    assert!(check_help.status.success());
+    let check_txt = String::from_utf8_lossy(&check_help.stdout);
+    for flag in [
+        "--unmanaged",
+        "--executor-descriptors",
+        "--queue-delay-max-ms",
+        "--fault-spec",
+        "--port-isolation",
+        "--port-range-base",
+        "--port-range-size",
+        "--netns",
+    ] {
+        assert!(
+            check_txt.contains(flag),
+            "`rewind check --help` missing `{flag}`:\n{check_txt}"
+        );
+    }
+
+    let prove_help = Command::new(rewind_bin())
+        .args(["prove", "--help"])
+        .output()
+        .unwrap();
+    assert!(prove_help.status.success());
+    let prove_txt = String::from_utf8_lossy(&prove_help.stdout);
+    for flag in [
+        "--unmanaged",
+        "--executor-descriptors",
+        "--queue-delay-max-ms",
+        "--fault-spec",
+    ] {
+        assert!(
+            prove_txt.contains(flag),
+            "`rewind prove --help` missing `{flag}`:\n{prove_txt}"
+        );
+    }
+
+    let bisect_help = Command::new(rewind_bin())
+        .args(["bisect-time", "--help"])
+        .output()
+        .unwrap();
+    assert!(bisect_help.status.success());
+    let bisect_txt = String::from_utf8_lossy(&bisect_help.stdout);
+    for flag in [
+        "--queue-delay",
+        "--queue-delay-min-ms",
+        "--queue-delay-max-ms",
+    ] {
+        assert!(
+            bisect_txt.contains(flag),
+            "`rewind bisect-time --help` missing `{flag}`:\n{bisect_txt}"
+        );
+    }
+
+    let sweep_help = Command::new(rewind_bin())
+        .args(["sweep-queue-delay", "--help"])
+        .output()
+        .unwrap();
+    assert!(sweep_help.status.success());
+    let sweep_txt = String::from_utf8_lossy(&sweep_help.stdout);
+    for flag in [
+        "--queue-delay-min-ms",
+        "--queue-delay-max-ms",
+        "--tolerance-ms",
+    ] {
+        assert!(
+            sweep_txt.contains(flag),
+            "`rewind sweep-queue-delay --help` missing `{flag}`:\n{sweep_txt}"
+        );
+    }
+
+    let alias_help = Command::new(rewind_bin())
+        .args(["queue-delay-sweep", "--help"])
+        .output()
+        .unwrap();
+    assert!(alias_help.status.success());
+
+    let fault_spec_help = Command::new(rewind_bin())
+        .args(["fault-spec", "--help"])
+        .output()
+        .unwrap();
+    assert!(fault_spec_help.status.success());
+    let fs_txt = String::from_utf8_lossy(&fault_spec_help.stdout);
+    for flag in ["--from-trace", "--from-capsule", "--out"] {
+        assert!(
+            fs_txt.contains(flag),
+            "`rewind fault-spec --help` missing `{flag}`:\n{fs_txt}"
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn check_netns_rejects_gracefully_on_non_linux() {
+    let out = Command::new(rewind_bin())
+        .args(["check", "--netns", "--", "tests/test_dummy.py::test_x"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--netns is only supported on Linux")
+            && stderr.contains("--port-isolation"),
+        "unexpected stderr for `--netns`: {stderr}"
+    );
+}
+
+#[test]
+fn snapshot_doctor_json_outputs_capabilities_and_next_pointers() {
+    let toolchains_dir = tempdir().unwrap();
+    let out = Command::new(rewind_bin())
+        .args(["snapshot-doctor", "--json"])
+        .env("REWIND_TOOLCHAINS_DIR", toolchains_dir.path())
+        .output()
+        .expect("run rewind snapshot-doctor --json");
+    assert!(
+        out.status.success(),
+        "snapshot-doctor failed: exit={:?}, stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid snapshot-doctor JSON");
+    assert_eq!(parsed["proprietaryRuntimesRequired"], Value::Bool(false));
+    assert!(
+        parsed["recommendedSnapshotMode"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "missing recommendedSnapshotMode: {parsed}"
+    );
+    for tool_key in [
+        "criu",
+        "limactl",
+        "appleContainer",
+        "vfkit",
+        "firecracker",
+        "colima",
+    ] {
+        assert!(
+            parsed[tool_key].is_object() && parsed[tool_key]["available"].is_boolean(),
+            "missing tool status `{tool_key}` in: {parsed}"
+        );
+    }
+    let next = parsed["next"].as_array().expect("next array");
+    assert!(!next.is_empty(), "expected non-empty next pointers: {parsed}");
+}
+
+#[test]
+fn jdk_fetch_list_json_outputs_all_vendors_and_versions() {
+    let toolchains_dir = tempdir().unwrap();
+    let out = Command::new(rewind_bin())
+        .args(["jdk-fetch", "--list", "--json"])
+        .env("REWIND_TOOLCHAINS_DIR", toolchains_dir.path())
+        .output()
+        .expect("run rewind jdk-fetch --list --json");
+    assert!(
+        out.status.success(),
+        "jdk-fetch --list --json failed: exit={:?}, stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid jdk-fetch JSON");
+    assert_eq!(parsed["mode"], "list");
+    let matrix = parsed["matrix"].as_array().expect("matrix array");
+    assert!(!matrix.is_empty());
+
+    let vendors: std::collections::BTreeSet<&str> = matrix
+        .iter()
+        .filter_map(|e| e["vendor"].as_str())
+        .collect();
+    for expected_vendor in [
+        "temurin",
+        "zulu",
+        "zulu-crac",
+        "microsoft",
+        "corretto",
+        "openjdk",
+    ] {
+        assert!(
+            vendors.contains(expected_vendor),
+            "missing vendor `{expected_vendor}` in matrix: {vendors:?}"
+        );
+    }
+
+    let versions: std::collections::BTreeSet<u64> = matrix
+        .iter()
+        .filter_map(|e| e["version"].as_u64())
+        .collect();
+    for expected_version in [8, 11, 17, 19, 21, 25] {
+        assert!(
+            versions.contains(&expected_version),
+            "missing version `{expected_version}` in matrix: {versions:?}"
+        );
+    }
+
+    let next = parsed["next"].as_array().expect("next array");
+    assert!(!next.is_empty(), "expected non-empty next pointers: {parsed}");
+}
+
+#[test]
+fn audit_build_syscalls_offline_trace_flags_undeclared_io_and_passes_when_declared() {
+    let proj = tempdir().unwrap();
+    let report_dir = proj.path().join("build/reports/rewind");
+    fs::create_dir_all(&report_dir).unwrap();
+    let fp_path = report_dir.join("cache-fingerprints.json");
+
+    fs::write(
+        &fp_path,
+        serde_json::to_string_pretty(&json!({
+            "tasks": [{
+                "taskPath": ":compileJava",
+                "hasActions": true,
+                "outcome": "EXECUTED",
+                "inputFiles": {
+                    "src/main/java/App.java": {"size": 12, "mtimeMillis": 100, "sha256": "aaa"}
+                },
+                "outputFiles": {
+                    "build/classes/App.class": {"size": 24, "mtimeMillis": 200, "sha256": "bbb"}
+                }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let log_path = proj.path().join("build.strace");
+    fs::write(
+        &log_path,
+        format!(
+            "101 openat(AT_FDCWD, \"{proj}/src/main/java/App.java\", O_RDONLY) = 3\n\
+             101 openat(AT_FDCWD, \"{proj}/secret.env\", O_RDONLY) = 4\n\
+             101 openat(AT_FDCWD, \"{proj}/build/classes/App.class\", O_WRONLY|O_CREAT|O_TRUNC, 0644) = 5\n\
+             101 openat(AT_FDCWD, \"{proj}/build/untracked.txt\", O_WRONLY|O_CREAT|O_TRUNC, 0644) = 6\n\
+             101 rename(\"{proj}/build/tmp/stage.bin\", \"{proj}/build/dist/renamed.bin\") = 0\n\
+             101 unlink(\"{proj}/build/stale/deleted.txt\") = 0\n",
+            proj = proj.path().display()
+        ),
+    )
+    .unwrap();
+
+    // 1. Undeclared openat/rename/unlink -> exit code 1 with findings and next pointers.
+    let fail_out = Command::new(rewind_bin())
+        .args([
+            "audit-build-syscalls",
+            "--dir",
+            proj.path().to_str().unwrap(),
+            "--syscall-log",
+            log_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run audit-build-syscalls (undeclared)");
+    assert_eq!(
+        fail_out.status.code(),
+        Some(1),
+        "expected exit 1, got {:?}, stderr={}",
+        fail_out.status.code(),
+        String::from_utf8_lossy(&fail_out.stderr)
+    );
+    let fail_json: Value = serde_json::from_slice(&fail_out.stdout).expect("valid fail JSON");
+    assert_eq!(fail_json["passed"], Value::Bool(false));
+    let reads: Vec<&str> = fail_json["undeclaredReads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .collect();
+    let writes: Vec<&str> = fail_json["undeclaredWrites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .collect();
+    assert!(reads.contains(&"secret.env"), "reads={reads:?}");
+    assert!(writes.contains(&"build/untracked.txt"), "writes={writes:?}");
+    assert!(writes.contains(&"build/dist/renamed.bin"), "writes={writes:?}");
+    assert!(writes.contains(&"build/stale/deleted.txt"), "writes={writes:?}");
+    assert!(!fail_json["next"].as_array().unwrap().is_empty());
+
+    // 2. Declare all observed inputs and outputs -> exit code 0.
+    fs::write(
+        &fp_path,
+        serde_json::to_string_pretty(&json!({
+            "tasks": [{
+                "taskPath": ":compileJava",
+                "hasActions": true,
+                "outcome": "EXECUTED",
+                "inputFiles": {
+                    "src/main/java/App.java": {"size": 12, "mtimeMillis": 100, "sha256": "aaa"},
+                    "secret.env": {"size": 8, "mtimeMillis": 100, "sha256": "ccc"}
+                },
+                "outputFiles": {
+                    "build/classes/App.class": {"size": 24, "mtimeMillis": 200, "sha256": "bbb"},
+                    "build/untracked.txt": {"size": 10, "mtimeMillis": 200, "sha256": "ddd"},
+                    "build/dist/renamed.bin": {"size": 10, "mtimeMillis": 200, "sha256": "eee"},
+                    "build/stale/deleted.txt": {"size": 0, "mtimeMillis": 200, "sha256": "fff"}
+                }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let pass_out = Command::new(rewind_bin())
+        .args([
+            "audit-build-syscalls",
+            "--dir",
+            proj.path().to_str().unwrap(),
+            "--syscall-log",
+            log_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run audit-build-syscalls (declared)");
+    assert_eq!(
+        pass_out.status.code(),
+        Some(0),
+        "expected exit 0, got {:?}, stdout={}, stderr={}",
+        pass_out.status.code(),
+        String::from_utf8_lossy(&pass_out.stdout),
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+    let pass_json: Value = serde_json::from_slice(&pass_out.stdout).expect("valid pass JSON");
+    assert_eq!(pass_json["passed"], Value::Bool(true));
+    assert!(pass_json["undeclaredReads"].as_array().unwrap().is_empty());
+    assert!(pass_json["undeclaredWrites"].as_array().unwrap().is_empty());
+    assert!(!pass_json["next"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn new_snapshot_and_vm_flags_appear_in_subcommand_help() {
+    let checks: &[(&str, &[&str])] = &[
+        (
+            "prove",
+            &["--snapshot-mode", "--criu-vm", "--snapshot-threshold-steps"],
+        ),
+        (
+            "fork",
+            &[
+                "--snapshot-mode",
+                "--criu-vm",
+                "--snapshot-threshold-steps",
+                "--jdk-vendor",
+                "--jdk-version",
+            ],
+        ),
+        (
+            "fork-sweep",
+            &[
+                "--snapshot-mode",
+                "--criu-vm",
+                "--snapshot-threshold-steps",
+                "--jdk-vendor",
+                "--jdk-version",
+            ],
+        ),
+        (
+            "minimize",
+            &[
+                "--snapshot-mode",
+                "--criu-vm",
+                "--snapshot-threshold-steps",
+                "--jdk-vendor",
+                "--jdk-version",
+            ],
+        ),
+        (
+            "bisect-tasks",
+            &["--snapshot-mode", "--criu-vm", "--snapshot-threshold-steps"],
+        ),
+        (
+            "prove-build",
+            &["--snapshot-mode", "--criu-vm", "--snapshot-threshold-steps"],
+        ),
+        (
+            "check-build",
+            &[
+                "--snapshot-mode",
+                "--criu-vm",
+                "--snapshot-threshold-steps",
+                "--vm-offline",
+                "--jdk-vendor",
+                "--jdk-version",
+            ],
+        ),
+        ("verify-inputs", &["--vm", "--vm-offline", "--criu-vm"]),
+        ("audit-relocatability", &["--vm-matrix", "--criu-vm"]),
+        (
+            "audit-build-syscalls",
+            &[
+                "--dir",
+                "--fingerprints",
+                "--syscall-log",
+                "--vm",
+                "--criu-vm",
+                "--gradle-arg",
+                "--json",
+            ],
+        ),
+        (
+            "jdk-fetch",
+            &[
+                "--version",
+                "--vendor",
+                "--os",
+                "--arch",
+                "--list",
+                "--json",
+            ],
+        ),
+        ("snapshot-doctor", &["--criu-vm", "--json"]),
+    ];
+
+    for (subcmd, expected_flags) in checks {
+        let out = Command::new(rewind_bin())
+            .args([subcmd, "--help"])
+            .output()
+            .unwrap_or_else(|e| panic!("failed running `rewind {subcmd} --help`: {e}"));
+        assert!(
+            out.status.success(),
+            "`rewind {subcmd} --help` exited with {:?}",
+            out.status.code()
+        );
+        let help = String::from_utf8_lossy(&out.stdout);
+        for flag in *expected_flags {
+            assert!(
+                help.contains(flag),
+                "`rewind {subcmd} --help` missing `{flag}`:\n{help}"
+            );
+        }
+    }
 }

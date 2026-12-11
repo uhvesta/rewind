@@ -1,0 +1,2308 @@
+use crate::analysis::recommended_verify_seeds;
+use crate::log_signatures::{classify_failure_signatures, LogSignatureMatch, SignatureCategory};
+use crate::runner::{
+    execute_single_run_detailed, infer_concurrent_step_window, RunMode, RunRequest, WorkerAdapter,
+};
+use crate::schema::{
+    classify_outcome, CanonicalEvent, EventKind, OutcomeBreakdown, OutcomeClass, RunRecord,
+    RunStatus, RuntimeKind,
+};
+use crate::store::RunStore;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Default number of `--test-order-seed` probes for suite-level single-target triage.
+pub const DEFAULT_TRIAGE_ORDER_SEEDS: u64 = 3;
+
+/// High-level root-cause bucket produced by `rewind triage`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriageCategory {
+    OrderDependency,
+    Infrastructure,
+    EnvironmentFailure,
+    HarnessError,
+    OutsideManagedBoundary,
+    StatisticalHypothesis,
+    ConcurrencyOrTiming,
+    DeterministicFailure,
+}
+
+impl TriageCategory {
+    /// Return the canonical `snake_case` identifier for this triage category.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TriageCategory::OrderDependency => "order_dependency",
+            TriageCategory::Infrastructure => "infrastructure",
+            TriageCategory::EnvironmentFailure => "environment_failure",
+            TriageCategory::HarnessError => "harness_error",
+            TriageCategory::OutsideManagedBoundary => "outside_managed_boundary",
+            TriageCategory::StatisticalHypothesis => "statistical_hypothesis",
+            TriageCategory::ConcurrencyOrTiming => "concurrency_or_timing",
+            TriageCategory::DeterministicFailure => "deterministic_failure",
+        }
+    }
+}
+
+impl fmt::Display for TriageCategory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Parameters controlling a live or stored-run triage classification.
+#[derive(Clone, Debug)]
+pub struct TriageRequest {
+    pub base_req: RunRequest,
+    pub suite_target: Option<String>,
+    pub suite_tests: Vec<String>,
+    pub order_seeds: u64,
+    pub extra_log_path: Option<PathBuf>,
+    pub existing_run_id: Option<String>,
+    pub project_dir: PathBuf,
+}
+
+impl TriageRequest {
+    /// Construct a `TriageRequest` with default `order_seeds = 3` and no optional overrides.
+    pub fn new(base_req: RunRequest, project_dir: PathBuf) -> Self {
+        Self {
+            base_req,
+            suite_target: None,
+            suite_tests: Vec::new(),
+            order_seeds: DEFAULT_TRIAGE_ORDER_SEEDS,
+            extra_log_path: None,
+            existing_run_id: None,
+            project_dir,
+        }
+    }
+}
+
+/// Structured diagnosis and actionable next commands produced by triage.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriageReport {
+    pub category: TriageCategory,
+    pub target: String,
+    pub summary: String,
+    pub runs_executed: usize,
+    pub order_dependent: bool,
+    pub zero_steps: bool,
+    pub unmanaged_threads_observed: u64,
+    pub unmanaged_thread_names: Vec<String>,
+    pub isolated_status: Option<RunStatus>,
+    pub isolated_run_id: Option<String>,
+    pub failing_run_id: Option<String>,
+    pub signatures: Vec<LogSignatureMatch>,
+    pub recommended_verify_seeds: u64,
+    pub diagnostics: Vec<String>,
+    pub next_commands: Vec<String>,
+}
+
+/// Captured run record, canonical events, and raw log outputs for a single triage observation.
+#[derive(Clone, Debug)]
+pub struct TriageRunObservation {
+    pub record: RunRecord,
+    pub events: Vec<CanonicalEvent>,
+    pub stdout: String,
+    pub stderr: String,
+    pub entropy_reads: u64,
+}
+
+/// Complete set of observations fed into the pure triage classifier.
+#[derive(Clone, Debug)]
+pub struct TriageObservations {
+    pub target: String,
+    pub suite_target: Option<String>,
+    pub suite_tests: Vec<String>,
+    pub project_dir: PathBuf,
+    pub runs_executed: usize,
+    pub isolated_run: Option<TriageRunObservation>,
+    pub suite_run: Option<TriageRunObservation>,
+    pub order_runs: Vec<TriageRunObservation>,
+    pub schedule_runs: Vec<TriageRunObservation>,
+    pub entropy_runs: Vec<TriageRunObservation>,
+    pub extra_log: Option<(String, String)>,
+    pub prior_runs: Vec<RunRecord>,
+}
+
+fn push_unique(vec: &mut Vec<String>, item: String) {
+    if !item.is_empty() && !vec.contains(&item) {
+        vec.push(item);
+    }
+}
+
+fn failure_summary(rec: &RunRecord) -> String {
+    match &rec.failure {
+        Some(f) if !f.message.trim().is_empty() => format!("{}: {}", f.kind, f.message.trim()),
+        Some(f) => f.kind.clone(),
+        None => format!("status={} exit_code={}", rec.status, rec.exit_code),
+    }
+}
+
+fn contains_ci_any(haystack: &str, needles: &[&str]) -> bool {
+    let lower = haystack.to_ascii_lowercase();
+    needles.iter().any(|n| lower.contains(n))
+}
+
+fn has_state_leak_failure(rec: &RunRecord) -> bool {
+    let Some(f) = &rec.failure else {
+        return false;
+    };
+    const PATTERNS: &[&str] = &[
+        "state_leak",
+        "state leak",
+        "static_mutation",
+        "static mutation",
+        "order_dependent_state_leak",
+        "order-dependent",
+        "order dependent",
+        "test pollution",
+    ];
+    contains_ci_any(&f.kind, PATTERNS) || contains_ci_any(&f.message, PATTERNS)
+}
+
+fn is_external_or_network_io_failure(rec: &RunRecord, stdout: &str, stderr: &str) -> bool {
+    if rec.fail_on_external_io {
+        return true;
+    }
+    const IO_PATTERNS: &[&str] = &[
+        "external_io",
+        "external-io",
+        "external io",
+        "network",
+        "socket",
+        "connection",
+        "connect",
+        "econnrefused",
+        "urlerror",
+        "dns",
+        "http",
+        "unknownhost",
+        "gaierror",
+        "timeout",
+    ];
+    if let Some(f) = &rec.failure {
+        if contains_ci_any(&f.kind, IO_PATTERNS) || contains_ci_any(&f.message, IO_PATTERNS) {
+            return true;
+        }
+    }
+    contains_ci_any(stdout, IO_PATTERNS) || contains_ci_any(stderr, IO_PATTERNS)
+}
+
+fn is_concurrency_failure_kind(kind: &str) -> bool {
+    let k = kind.trim().to_ascii_lowercase();
+    matches!(
+        k.as_str(),
+        "race"
+            | "data_race"
+            | "lock_cycle"
+            | "deadlock"
+            | "port_leak"
+            | "timing_margin"
+            | "check_then_act"
+            | "fragile_assert"
+            | "fragile_assertion"
+            | "divergence"
+    ) || k.contains("race")
+        || k.contains("lock_cycle")
+        || k.contains("port_leak")
+        || k.contains("timing_margin")
+        || k.contains("check_then_act")
+        || k.contains("fragile_assert")
+}
+
+fn compute_prior_recommended_seeds(target: &str, prior_runs: &[RunRecord]) -> u64 {
+    let matching: Vec<RunRecord> = prior_runs
+        .iter()
+        .filter(|r| r.target == target)
+        .cloned()
+        .collect();
+    let breakdown = OutcomeBreakdown::from_records(&matching);
+    recommended_verify_seeds(breakdown.target_failure, breakdown.valid_runs(), 0.95)
+}
+
+fn collect_signatures(
+    runs: &[&TriageRunObservation],
+    extra_log: Option<&(String, String)>,
+    project_dir: &Path,
+) -> Vec<LogSignatureMatch> {
+    let mut owned_texts: Vec<(String, String)> = Vec::new();
+    for obs in runs {
+        if obs.record.status.is_pass() {
+            continue;
+        }
+        let id = &obs.record.run_id;
+        if !obs.stdout.trim().is_empty() {
+            owned_texts.push((format!("{id}:stdout.log"), obs.stdout.clone()));
+        }
+        if !obs.stderr.trim().is_empty() {
+            owned_texts.push((format!("{id}:stderr.log"), obs.stderr.clone()));
+        }
+        if let Some(f) = &obs.record.failure {
+            let combined = format!("{}: {}", f.kind, f.message);
+            if !combined.trim().is_empty() {
+                owned_texts.push((format!("{id}:failure"), combined));
+            }
+        }
+    }
+    if let Some((src, text)) = extra_log {
+        if !text.trim().is_empty() {
+            owned_texts.push((src.clone(), text.clone()));
+        }
+    }
+
+    let refs: Vec<(&str, &str)> = owned_texts
+        .iter()
+        .map(|(s, t)| (s.as_str(), t.as_str()))
+        .collect();
+    classify_failure_signatures(&refs, project_dir)
+}
+
+/// Pure, deterministic triage classifier over captured run observations and logs.
+///
+/// Classification priority (strict):
+/// 1. `HarnessError`
+/// 2. `OrderDependency`
+/// 3. `Infrastructure`
+/// 4. `OutsideManagedBoundary`
+/// 5. `ConcurrencyOrTiming` vs `DeterministicFailure`
+pub fn classify_triage_observations(obs: &TriageObservations) -> TriageReport {
+    let mut all_runs: Vec<&TriageRunObservation> = Vec::new();
+    if let Some(iso) = obs.isolated_run.as_ref() {
+        all_runs.push(iso);
+    }
+    if let Some(suite) = obs.suite_run.as_ref() {
+        all_runs.push(suite);
+    }
+    for ord in &obs.order_runs {
+        all_runs.push(ord);
+    }
+    for sched in &obs.schedule_runs {
+        all_runs.push(sched);
+    }
+    for ent in &obs.entropy_runs {
+        all_runs.push(ent);
+    }
+
+    let zero_steps = all_runs.iter().any(|r| r.record.steps == 0);
+
+    let mut unmanaged_threads_observed = 0u64;
+    let mut unmanaged_thread_names: Vec<String> = Vec::new();
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+    for r in &all_runs {
+        let mut count = r.record.unmanaged_threads_observed.unwrap_or(0);
+        if count == 0 && r.events.iter().any(|ev| ev.kind == EventKind::Unmanaged) {
+            count = 1;
+        }
+        unmanaged_threads_observed = unmanaged_threads_observed.max(count);
+        if let Some(names) = &r.record.unmanaged_thread_names {
+            for name in names {
+                if seen_names.insert(name.clone()) {
+                    unmanaged_thread_names.push(name.clone());
+                }
+            }
+        }
+    }
+
+    let isolated_status = obs.isolated_run.as_ref().map(|r| r.record.status);
+    let isolated_run_id = obs.isolated_run.as_ref().map(|r| r.record.run_id.clone());
+    let failing_run_id = all_runs
+        .iter()
+        .find(|r| !r.record.status.is_pass())
+        .map(|r| r.record.run_id.clone());
+
+    let signatures = collect_signatures(&all_runs, obs.extra_log.as_ref(), &obs.project_dir);
+
+    let mut diagnostics: Vec<String> = Vec::new();
+    let mut next_commands: Vec<String> = Vec::new();
+
+    // 1) HarnessError: any inspected run failed at the harness/worker boundary.
+    let harness_runs: Vec<&TriageRunObservation> = all_runs
+        .iter()
+        .copied()
+        .filter(|r| classify_outcome(&r.record) == OutcomeClass::HarnessError)
+        .collect();
+    if !harness_runs.is_empty() {
+        for r in &harness_runs {
+            diagnostics.push(format!(
+                "run {} ended with harness_error (exit_code={}): {}",
+                r.record.run_id,
+                r.record.exit_code,
+                failure_summary(&r.record)
+            ));
+        }
+        push_unique(&mut next_commands, "rewind ls --status harness_error".to_string());
+        let has_jvm = harness_runs
+            .iter()
+            .any(|r| r.record.runtime == RuntimeKind::Jvm);
+        let has_py = harness_runs
+            .iter()
+            .any(|r| r.record.runtime == RuntimeKind::Python);
+        if has_jvm {
+            push_unique(
+                &mut next_commands,
+                "Check --agent-jar, --cp, and JVM worker launcher arguments".to_string(),
+            );
+        }
+        if has_py {
+            push_unique(
+                &mut next_commands,
+                "Check --python interpreter path and rewindpy worker environment".to_string(),
+            );
+        }
+        if !has_jvm && !has_py {
+            push_unique(
+                &mut next_commands,
+                "Check --agent-jar / --python / --cp configuration".to_string(),
+            );
+        }
+
+        return TriageReport {
+            category: TriageCategory::HarnessError,
+            target: obs.target.clone(),
+            summary: format!(
+                "Harness/worker setup failed before test execution completed ({}).",
+                failure_summary(&harness_runs[0].record)
+            ),
+            runs_executed: obs.runs_executed,
+            order_dependent: false,
+            zero_steps,
+            unmanaged_threads_observed,
+            unmanaged_thread_names,
+            isolated_status,
+            isolated_run_id,
+            failing_run_id,
+            signatures,
+            recommended_verify_seeds: 0,
+            diagnostics,
+            next_commands,
+        };
+    }
+
+    // 2) OrderDependency: isolated pass vs suite fail, --test-order-seed disagreement, or state-leak signal.
+    let isolated_pass_suite_fail = obs
+        .isolated_run
+        .as_ref()
+        .is_some_and(|r| r.record.status.is_pass())
+        && obs
+            .suite_run
+            .as_ref()
+            .is_some_and(|r| r.record.status.is_test_failure());
+
+    let order_seed_disagreed = if !obs.order_runs.is_empty() {
+        let mut any_pass = obs
+            .isolated_run
+            .as_ref()
+            .is_some_and(|r| r.record.status.is_pass());
+        let mut any_fail = obs
+            .isolated_run
+            .as_ref()
+            .is_some_and(|r| r.record.status.is_test_failure());
+        for r in &obs.order_runs {
+            if r.record.status.is_pass() {
+                any_pass = true;
+            } else if r.record.status.is_test_failure() {
+                any_fail = true;
+            }
+        }
+        any_pass && any_fail
+    } else {
+        false
+    };
+
+    let state_leak_matched = signatures
+        .iter()
+        .any(|m| m.id == "order_dependent_state_leak")
+        || all_runs.iter().any(|r| has_state_leak_failure(&r.record));
+
+    if isolated_pass_suite_fail || order_seed_disagreed || state_leak_matched {
+        if isolated_pass_suite_fail {
+            diagnostics.push(
+                "isolated run passed while suite run failed, indicating cross-test order pollution"
+                    .to_string(),
+            );
+        }
+        if order_seed_disagreed {
+            diagnostics.push(
+                "--test-order-seed runs disagreed (pass vs fail), indicating intra-module order dependency"
+                    .to_string(),
+            );
+        }
+        if state_leak_matched {
+            diagnostics.push(
+                "failure metadata or logs matched state_leak / static_mutation / order_dependent_state_leak"
+                    .to_string(),
+            );
+        }
+
+        let bisect_cmd = if !obs.suite_tests.is_empty() {
+            format!("rewind bisect-order -- {}", obs.suite_tests.join(" "))
+        } else if let Some(suite) = &obs.suite_target {
+            if suite != &obs.target {
+                format!("rewind bisect-order -- {suite} {}", obs.target)
+            } else {
+                format!("rewind bisect-order -- {suite}")
+            }
+        } else {
+            format!("rewind bisect-order -- {}", obs.target)
+        };
+        push_unique(&mut next_commands, bisect_cmd);
+        if let Some(fid) = &failing_run_id {
+            push_unique(&mut next_commands, format!("rewind where {fid}"));
+        }
+
+        return TriageReport {
+            category: TriageCategory::OrderDependency,
+            target: obs.target.clone(),
+            summary: format!(
+                "Failure is order-dependent for '{}' (cross-test pollution or test-order sensitivity).",
+                obs.target
+            ),
+            runs_executed: obs.runs_executed,
+            order_dependent: true,
+            zero_steps,
+            unmanaged_threads_observed,
+            unmanaged_thread_names,
+            isolated_status,
+            isolated_run_id,
+            failing_run_id,
+            signatures,
+            recommended_verify_seeds: 0,
+            diagnostics,
+            next_commands,
+        };
+    }
+
+    // 3) EnvironmentFailure (bind_collision / explicit environment_failure without port_leak)
+    //    vs Infrastructure (infra log signatures, wall_timeout / exit 137, or external/network IO failure).
+    let has_port_leak = all_runs.iter().any(|r| {
+        r.record
+            .failure
+            .as_ref()
+            .is_some_and(|f| f.kind.eq_ignore_ascii_case("port_leak"))
+    });
+    let bind_collision_sigs: Vec<&LogSignatureMatch> = signatures
+        .iter()
+        .filter(|m| m.id == "bind_collision")
+        .collect();
+    let explicit_env_failure_run = all_runs.iter().copied().find(|r| {
+        !r.record.status.is_pass()
+            && r.record.failure.as_ref().is_some_and(|f| {
+                let k = f.kind.to_ascii_lowercase();
+                k == "environment_failure" || k == "bind_collision"
+            })
+    });
+
+    if !has_port_leak && (!bind_collision_sigs.is_empty() || explicit_env_failure_run.is_some()) {
+        for sig in &bind_collision_sigs {
+            diagnostics.push(format!(
+                "matched environment signature '{}' from {}: {}",
+                sig.label, sig.source, sig.matched_text
+            ));
+            for cmd in &sig.next_commands {
+                if !cmd.contains("--seeds")
+                    && !cmd.contains("--all-deterministic")
+                    && !cmd.contains("sleep-sweep")
+                    && !cmd.contains("rewind prove")
+                {
+                    push_unique(&mut next_commands, cmd.clone());
+                }
+            }
+        }
+        if let Some(env_run) = explicit_env_failure_run {
+            diagnostics.push(format!(
+                "run {} failed with environment/bind failure ({})",
+                env_run.record.run_id,
+                failure_summary(&env_run.record)
+            ));
+        }
+        push_unique(
+            &mut next_commands,
+            format!("rewind audit-blindspots -- {}", obs.target),
+        );
+
+        let summary = if let Some(first) = bind_collision_sigs.first() {
+            format!(
+                "Environment failure detected ({}): {}",
+                first.label, first.matched_text
+            )
+        } else {
+            format!(
+                "Environment failure detected for '{}' (not a concurrency schedule bug).",
+                obs.target
+            )
+        };
+
+        return TriageReport {
+            category: TriageCategory::EnvironmentFailure,
+            target: obs.target.clone(),
+            summary,
+            runs_executed: obs.runs_executed,
+            order_dependent: false,
+            zero_steps,
+            unmanaged_threads_observed,
+            unmanaged_thread_names,
+            isolated_status,
+            isolated_run_id,
+            failing_run_id,
+            signatures,
+            recommended_verify_seeds: 0,
+            diagnostics,
+            next_commands,
+        };
+    }
+
+    let infra_sigs: Vec<&LogSignatureMatch> = signatures
+        .iter()
+        .filter(|m| m.category == SignatureCategory::Infra && (!has_port_leak || m.id != "bind_collision"))
+        .collect();
+    let has_wall_timeout_or_137 = all_runs.iter().any(|r| {
+        !r.record.status.is_pass()
+            && (r.record.exit_code == 137
+                || (r.record.status == RunStatus::Timeout
+                    && r.record
+                        .failure
+                        .as_ref()
+                        .is_some_and(|f| f.kind == "wall_timeout")))
+    });
+    let has_external_io_failure = all_runs.iter().any(|r| {
+        !r.record.status.is_pass()
+            && r.events.iter().any(|ev| ev.kind == EventKind::ExternalIo)
+            && is_external_or_network_io_failure(&r.record, &r.stdout, &r.stderr)
+    });
+
+    if !infra_sigs.is_empty() || has_wall_timeout_or_137 || has_external_io_failure {
+        for sig in &infra_sigs {
+            diagnostics.push(format!(
+                "matched infra signature '{}' from {}: {}",
+                sig.label, sig.source, sig.matched_text
+            ));
+            for cmd in &sig.next_commands {
+                push_unique(&mut next_commands, cmd.clone());
+            }
+        }
+        if has_wall_timeout_or_137 {
+            diagnostics.push(
+                "run hit wall-clock timeout (wall_timeout) or OS SIGKILL (exit_code=137)"
+                    .to_string(),
+            );
+        }
+        if has_external_io_failure {
+            diagnostics.push(
+                "non-passing run recorded EventKind::ExternalIo with external/network I/O failure"
+                    .to_string(),
+            );
+        }
+
+        push_unique(
+            &mut next_commands,
+            format!("rewind audit-blindspots -- {}", obs.target),
+        );
+        push_unique(
+            &mut next_commands,
+            format!(
+                "rewind check --detect-external-io --fail-on-external-io --seeds 1 -- {}",
+                obs.target
+            ),
+        );
+
+        let summary = if let Some(first) = infra_sigs.first() {
+            format!(
+                "Infrastructure/environment failure detected ({}): {}",
+                first.label, first.matched_text
+            )
+        } else if has_wall_timeout_or_137 {
+            "Infrastructure failure detected (wall-clock timeout or SIGKILL exit 137).".to_string()
+        } else {
+            "Infrastructure failure detected (unvirtualized external/network I/O failure)."
+                .to_string()
+        };
+
+        return TriageReport {
+            category: TriageCategory::Infrastructure,
+            target: obs.target.clone(),
+            summary,
+            runs_executed: obs.runs_executed,
+            order_dependent: false,
+            zero_steps,
+            unmanaged_threads_observed,
+            unmanaged_thread_names,
+            isolated_status,
+            isolated_run_id,
+            failing_run_id,
+            signatures,
+            recommended_verify_seeds: 0,
+            diagnostics,
+            next_commands,
+        };
+    }
+
+    // 4) OutsideManagedBoundary: UnmanagedError, unmanaged_threads_observed > 0, !is_replayable(), or steps == 0.
+    let outside_boundary = !all_runs.is_empty()
+        && all_runs.iter().any(|r| {
+            r.record.status == RunStatus::UnmanagedError
+                || r.record.unmanaged_threads_observed.unwrap_or(0) > 0
+                || !r.record.is_replayable()
+                || r.record.steps == 0
+                || r.events.iter().any(|ev| ev.kind == EventKind::Unmanaged)
+        });
+
+    if outside_boundary {
+        if zero_steps {
+            diagnostics.push(
+                "zero_steps=true (steps == 0): execution did not enter Rewind-managed steps"
+                    .to_string(),
+            );
+        }
+        if unmanaged_threads_observed > 0 {
+            let names_desc = if unmanaged_thread_names.is_empty() {
+                "unnamed".to_string()
+            } else {
+                unmanaged_thread_names.join(", ")
+            };
+            diagnostics.push(format!(
+                "unmanaged_threads_observed={unmanaged_threads_observed} ({names_desc})"
+            ));
+        }
+        if all_runs
+            .iter()
+            .any(|r| r.record.status == RunStatus::UnmanagedError || !r.record.is_replayable())
+        {
+            diagnostics.push(
+                "run is non-replayable or reported unmanaged_error outside deterministic scheduler"
+                    .to_string(),
+            );
+        }
+
+        push_unique(
+            &mut next_commands,
+            format!("rewind audit-blindspots -- {}", obs.target),
+        );
+        push_unique(
+            &mut next_commands,
+            format!(
+                "rewind check --fail-on-unmanaged --preempt-on line -- {}",
+                obs.target
+            ),
+        );
+        push_unique(
+            &mut next_commands,
+            "Verify -javaagent instrumentation and --preempt-on line cover all worker threads"
+                .to_string(),
+        );
+
+        return TriageReport {
+            category: TriageCategory::OutsideManagedBoundary,
+            target: obs.target.clone(),
+            summary: format!(
+                "Execution escaped or bypassed Rewind's managed boundary (zero_steps={zero_steps}, unmanaged_threads_observed={unmanaged_threads_observed})."
+            ),
+            runs_executed: obs.runs_executed,
+            order_dependent: false,
+            zero_steps,
+            unmanaged_threads_observed,
+            unmanaged_thread_names,
+            isolated_status,
+            isolated_run_id,
+            failing_run_id,
+            signatures,
+            recommended_verify_seeds: 0,
+            diagnostics,
+            next_commands,
+        };
+    }
+
+    // 5) StatisticalHypothesis vs ConcurrencyOrTiming vs DeterministicFailure.
+    let has_statistical_sig = signatures
+        .iter()
+        .any(|m| m.id == "statistical_assertion");
+    let has_entropy_reads = all_runs.iter().any(|r| {
+        r.entropy_reads > 0 || r.events.iter().any(|ev| ev.kind == EventKind::Random)
+    });
+
+    let schedule_flipped = if !obs.schedule_runs.is_empty() {
+        let mut any_pass = false;
+        let mut any_fail = false;
+        let iso_iter = obs
+            .isolated_run
+            .iter()
+            .filter(|r| !r.record.perturbations.seed_entropy);
+        for r in iso_iter.chain(obs.schedule_runs.iter()) {
+            match classify_outcome(&r.record) {
+                OutcomeClass::TargetPass => any_pass = true,
+                OutcomeClass::TargetFailure => any_fail = true,
+                _ => {}
+            }
+        }
+        any_pass && any_fail
+    } else {
+        false
+    };
+
+    let entropy_flipped = if !obs.entropy_runs.is_empty() {
+        let mut any_pass = false;
+        let mut any_fail = false;
+        let iso_iter = obs
+            .isolated_run
+            .iter()
+            .filter(|r| !r.record.perturbations.seed_entropy);
+        for r in iso_iter.chain(obs.entropy_runs.iter()) {
+            match classify_outcome(&r.record) {
+                OutcomeClass::TargetPass => any_pass = true,
+                OutcomeClass::TargetFailure => any_fail = true,
+                _ => {}
+            }
+        }
+        any_pass && any_fail
+    } else {
+        false
+    };
+
+    let has_multi_thread_overlap = all_runs
+        .iter()
+        .any(|r| infer_concurrent_step_window(&r.events).0.is_some());
+    let is_single_or_offline = obs.suite_run.is_none()
+        && obs.order_runs.is_empty()
+        && obs.schedule_runs.is_empty()
+        && obs.entropy_runs.is_empty();
+
+    if (has_statistical_sig && has_entropy_reads && entropy_flipped && !schedule_flipped)
+        || (has_statistical_sig
+            && is_single_or_offline
+            && !schedule_flipped
+            && !has_multi_thread_overlap)
+    {
+        diagnostics.push(
+            "matched statistical/stochastic assertion failure (statistical_assertion)".to_string(),
+        );
+        if entropy_flipped {
+            diagnostics.push(
+                "outcome flipped across --seed-entropy probes while remaining invariant across schedule seeds"
+                    .to_string(),
+            );
+        }
+        diagnostics.push(
+            "expected per-run false-failure rate alpha ~1%-5% compounds across N repeated runs as 1 - (1 - alpha)^N (e.g. ~39% at 10 runs, ~64% at 20 runs for alpha=5%); pin RNG seed, widen sample size, or adjust statistical tolerance"
+                .to_string(),
+        );
+
+        push_unique(
+            &mut next_commands,
+            format!("rewind check --seed-entropy -- {}", obs.target),
+        );
+        if let Some(fid) = &failing_run_id {
+            push_unique(&mut next_commands, format!("rewind where {fid}"));
+        }
+        push_unique(
+            &mut next_commands,
+            format!("rewind why-failed --dir {}", obs.project_dir.display()),
+        );
+
+        return TriageReport {
+            category: TriageCategory::StatisticalHypothesis,
+            target: obs.target.clone(),
+            summary: format!(
+                "Failure in '{}' is a statistical/stochastic hypothesis check (not a schedule race): per-run false-failure rate alpha ~1-5% compounds over repeated runs as 1 - (1 - alpha)^N; pin RNG seed or widen sample size/tolerance.",
+                obs.target
+            ),
+            runs_executed: obs.runs_executed,
+            order_dependent: false,
+            zero_steps,
+            unmanaged_threads_observed,
+            unmanaged_thread_names,
+            isolated_status,
+            isolated_run_id,
+            failing_run_id,
+            signatures,
+            recommended_verify_seeds: 0,
+            diagnostics,
+            next_commands,
+        };
+    }
+
+    let failing_obs = all_runs.iter().copied().find(|r| !r.record.status.is_pass());
+    if let Some(fail_obs) = failing_obs {
+        let (conc_first, _) = infer_concurrent_step_window(&fail_obs.events);
+        let has_overlap = conc_first.is_some();
+        let is_conc_status = matches!(
+            fail_obs.record.status,
+            RunStatus::Deadlock | RunStatus::Divergence | RunStatus::Timeout
+        );
+        let is_conc_kind = fail_obs
+            .record
+            .failure
+            .as_ref()
+            .is_some_and(|f| is_concurrency_failure_kind(&f.kind));
+
+        if has_overlap || is_conc_status || is_conc_kind || schedule_flipped {
+            let rec_seeds = compute_prior_recommended_seeds(&obs.target, &obs.prior_runs);
+            if let Some(step) = conc_first {
+                diagnostics.push(format!(
+                    "concurrent thread overlap detected starting at step {step} in run {}",
+                    fail_obs.record.run_id
+                ));
+            }
+            if is_conc_status || is_conc_kind {
+                diagnostics.push(format!(
+                    "run {} failed with concurrency/timing signal ({})",
+                    fail_obs.record.run_id,
+                    failure_summary(&fail_obs.record)
+                ));
+            }
+
+            push_unique(
+                &mut next_commands,
+                format!("rewind where {}", fail_obs.record.run_id),
+            );
+            push_unique(
+                &mut next_commands,
+                format!(
+                    "rewind check --all-deterministic --seeds 50 -- {}",
+                    obs.target
+                ),
+            );
+            push_unique(
+                &mut next_commands,
+                format!("rewind sleep-sweep -- {}", obs.target),
+            );
+            push_unique(
+                &mut next_commands,
+                format!("rewind prove {}", fail_obs.record.run_id),
+            );
+
+            return TriageReport {
+                category: TriageCategory::ConcurrencyOrTiming,
+                target: obs.target.clone(),
+                summary: format!(
+                    "Failure in '{}' exhibits concurrency or virtual-timing sensitivity ({}).",
+                    obs.target,
+                    failure_summary(&fail_obs.record)
+                ),
+                runs_executed: obs.runs_executed,
+                order_dependent: false,
+                zero_steps,
+                unmanaged_threads_observed,
+                unmanaged_thread_names,
+                isolated_status,
+                isolated_run_id,
+                failing_run_id,
+                signatures,
+                recommended_verify_seeds: rec_seeds,
+                diagnostics,
+                next_commands,
+            };
+        }
+
+        // DeterministicFailure: single-threaded / deterministic assertion or ABI linkage failure.
+        diagnostics.push(format!(
+            "deterministic failure in run {} with {} managed step(s) and no concurrent thread overlap: {}",
+            fail_obs.record.run_id,
+            fail_obs.record.steps,
+            failure_summary(&fail_obs.record)
+        ));
+
+        push_unique(
+            &mut next_commands,
+            format!("rewind where {}", fail_obs.record.run_id),
+        );
+        let mut saw_classpath_audit = false;
+        for sig in &signatures {
+            if sig.id == "classpath_abi_linkage" {
+                for cmd in &sig.next_commands {
+                    if cmd.starts_with("rewind audit-classpath") {
+                        push_unique(&mut next_commands, cmd.clone());
+                        saw_classpath_audit = true;
+                    }
+                }
+            }
+        }
+        if !saw_classpath_audit
+            && signatures
+                .iter()
+                .any(|m| m.id == "classpath_abi_linkage")
+        {
+            push_unique(
+                &mut next_commands,
+                format!("rewind audit-classpath --dir {}", obs.project_dir.display()),
+            );
+        }
+
+        return TriageReport {
+            category: TriageCategory::DeterministicFailure,
+            target: obs.target.clone(),
+            summary: format!(
+                "Deterministic failure in '{}' ({}).",
+                obs.target,
+                failure_summary(&fail_obs.record)
+            ),
+            runs_executed: obs.runs_executed,
+            order_dependent: false,
+            zero_steps,
+            unmanaged_threads_observed,
+            unmanaged_thread_names,
+            isolated_status,
+            isolated_run_id,
+            failing_run_id,
+            signatures,
+            recommended_verify_seeds: 0,
+            diagnostics,
+            next_commands,
+        };
+    }
+
+    // Baseline passed cleanly with steps > 0 -> likely rare schedule / timing flakiness.
+    let rec_seeds = compute_prior_recommended_seeds(&obs.target, &obs.prior_runs);
+    let baseline_steps = obs.isolated_run.as_ref().map_or(0, |r| r.record.steps);
+    diagnostics.push(format!(
+        "baseline passed cleanly with {baseline_steps} managed step(s); escalate to multi-seed schedule and sleep perturbations"
+    ));
+
+    push_unique(
+        &mut next_commands,
+        format!(
+            "rewind check --all-deterministic --seeds {rec_seeds} -- {}",
+            obs.target
+        ),
+    );
+    push_unique(
+        &mut next_commands,
+        format!("rewind sleep-sweep -- {}", obs.target),
+    );
+
+    TriageReport {
+        category: TriageCategory::ConcurrencyOrTiming,
+        target: obs.target.clone(),
+        summary: format!(
+            "Baseline run for '{}' passed cleanly ({baseline_steps} steps); test is likely sensitive to schedule interleaving or virtual timing.",
+            obs.target
+        ),
+        runs_executed: obs.runs_executed,
+        order_dependent: false,
+        zero_steps,
+        unmanaged_threads_observed,
+        unmanaged_thread_names,
+        isolated_status,
+        isolated_run_id,
+        failing_run_id,
+        signatures,
+        recommended_verify_seeds: rec_seeds,
+        diagnostics,
+        next_commands,
+    }
+}
+
+fn read_run_observation_from_dir(
+    store: &RunStore,
+    record: RunRecord,
+    run_dir: &Path,
+) -> TriageRunObservation {
+    let events = store
+        .read_run_events(run_dir)
+        .map(|(evs, _)| evs)
+        .unwrap_or_default();
+    let stdout = fs::read_to_string(run_dir.join("stdout.log")).unwrap_or_default();
+    let stderr = fs::read_to_string(run_dir.join("stderr.log")).unwrap_or_default();
+    let manifest_entropy = crate::manifest::InputManifest::read_from_file(&run_dir.join("manifest.json"))
+        .map(|m| m.entropy_reads)
+        .unwrap_or(0);
+    let random_event_count = events
+        .iter()
+        .filter(|ev| ev.kind == EventKind::Random)
+        .count() as u64;
+    let entropy_reads = manifest_entropy.max(random_event_count);
+    TriageRunObservation {
+        record,
+        events,
+        stdout,
+        stderr,
+        entropy_reads,
+    }
+}
+
+fn execute_probe_run(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    req: &RunRequest,
+) -> Result<(TriageRunObservation, bool)> {
+    let mut probe_req = req.clone();
+    probe_req.mode = RunMode::Check;
+    probe_req.pass_fast = false;
+    probe_req.no_cache = true;
+
+    let outcome = execute_single_run_detailed(store, adapter, &probe_req)?;
+    let run_dir = store.root().join(&outcome.record.run_id);
+    let obs = read_run_observation_from_dir(store, outcome.record, &run_dir);
+
+    let mut deleted = false;
+    if obs.record.status.is_pass() && !outcome.cache_hit {
+        if store.delete_run(&obs.record.run_id).is_ok() {
+            deleted = true;
+        }
+    }
+    Ok((obs, deleted))
+}
+
+fn read_extra_log(path: Option<&Path>) -> Result<Option<(String, String)>> {
+    let Some(p) = path else {
+        return Ok(None);
+    };
+    let text = fs::read_to_string(p)
+        .with_context(|| format!("failed to read extra triage log {}", p.display()))?;
+    Ok(Some((p.display().to_string(), text)))
+}
+
+fn load_prior_runs(store: &RunStore, target: &str) -> Vec<RunRecord> {
+    store
+        .list_runs(None, Some(target), 0)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.target == target)
+        .collect()
+}
+
+fn is_specific_test_target(target: &str) -> bool {
+    target.contains("::") || target.contains('#')
+}
+
+/// Run lightweight, bounded triage probes (or inspect `existing_run_id` without re-running)
+/// and classify the failure/flakiness root cause.
+pub fn run_triage(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    req: &TriageRequest,
+) -> Result<TriageReport> {
+    let extra_log = read_extra_log(req.extra_log_path.as_deref())?;
+
+    if let Some(existing_id) = req.existing_run_id.as_deref() {
+        let (record, run_dir) = store.read_run_record(existing_id)?;
+        let target = record.target.clone();
+        let prior_runs: Vec<RunRecord> = load_prior_runs(store, &target)
+            .into_iter()
+            .filter(|r| r.run_id != record.run_id)
+            .collect();
+        let obs = read_run_observation_from_dir(store, record, &run_dir);
+
+        let observations = TriageObservations {
+            target,
+            suite_target: req.suite_target.clone(),
+            suite_tests: req.suite_tests.clone(),
+            project_dir: req.project_dir.clone(),
+            runs_executed: 0,
+            isolated_run: Some(obs),
+            suite_run: None,
+            order_runs: Vec::new(),
+            schedule_runs: Vec::new(),
+            entropy_runs: Vec::new(),
+            extra_log,
+            prior_runs,
+        };
+        return Ok(classify_triage_observations(&observations));
+    }
+
+    let target = req.base_req.target.clone();
+    let prior_runs = load_prior_runs(store, &target);
+
+    let mut runs_executed = 0usize;
+    let (iso_obs, iso_deleted) = execute_probe_run(store, adapter, &req.base_req)?;
+    runs_executed += 1;
+
+    let mut suite_obs: Option<TriageRunObservation> = None;
+    let mut order_runs: Vec<TriageRunObservation> = Vec::new();
+    let mut schedule_runs: Vec<TriageRunObservation> = Vec::new();
+    let mut entropy_runs: Vec<TriageRunObservation> = Vec::new();
+
+    let baseline_clean_pass = iso_obs.record.status.is_pass()
+        && iso_obs.record.steps > 0
+        && iso_obs.record.is_replayable()
+        && iso_obs.record.unmanaged_threads_observed.unwrap_or(0) == 0;
+
+    if baseline_clean_pass {
+        if let Some(suite) = &req.suite_target {
+            let mut suite_req = req.base_req.clone();
+            suite_req.target = suite.clone();
+            let (obs, _deleted) = execute_probe_run(store, adapter, &suite_req)?;
+            runs_executed += 1;
+            suite_obs = Some(obs);
+        } else if !is_specific_test_target(&target) && req.order_seeds > 1 {
+            let max_order_checks = req.order_seeds.min(3);
+            for order_seed in 1..=max_order_checks {
+                let mut order_req = req.base_req.clone();
+                order_req.perturbations.test_order_seed = Some(order_seed);
+                let (obs, _deleted) = execute_probe_run(store, adapter, &order_req)?;
+                runs_executed += 1;
+                let failed = !obs.record.status.is_pass();
+                order_runs.push(obs);
+                if failed {
+                    break;
+                }
+            }
+        }
+    }
+
+    let iso_sigs = collect_signatures(&[&iso_obs], extra_log.as_ref(), &req.project_dir);
+    let iso_has_stat_sig = iso_sigs.iter().any(|m| m.id == "statistical_assertion");
+    let iso_has_entropy = iso_obs.entropy_reads > 0
+        || iso_obs.events.iter().any(|ev| ev.kind == EventKind::Random);
+    let iso_probe_eligible = !iso_obs.record.status.is_harness_error()
+        && iso_obs.record.steps > 0
+        && iso_obs.record.is_replayable()
+        && iso_obs.record.unmanaged_threads_observed.unwrap_or(0) == 0
+        && suite_obs.as_ref().is_none_or(|s| s.record.status.is_pass())
+        && order_runs.iter().all(|r| r.record.status.is_pass());
+
+    if iso_probe_eligible && (iso_has_entropy || iso_has_stat_sig) {
+        for probe_seed in 1..=2u64 {
+            let mut sched_req = req.base_req.clone();
+            sched_req.seed = probe_seed;
+            sched_req.perturbations.seed_entropy = false;
+            let (obs, _deleted) = execute_probe_run(store, adapter, &sched_req)?;
+            runs_executed += 1;
+            schedule_runs.push(obs);
+        }
+        for probe_seed in 1..=2u64 {
+            let mut ent_req = req.base_req.clone();
+            ent_req.seed = probe_seed;
+            ent_req.perturbations.seed_entropy = true;
+            let (obs, _deleted) = execute_probe_run(store, adapter, &ent_req)?;
+            runs_executed += 1;
+            entropy_runs.push(obs);
+        }
+    }
+
+    let observations = TriageObservations {
+        target,
+        suite_target: req.suite_target.clone(),
+        suite_tests: req.suite_tests.clone(),
+        project_dir: req.project_dir.clone(),
+        runs_executed,
+        isolated_run: Some(iso_obs),
+        suite_run: suite_obs,
+        order_runs,
+        schedule_runs,
+        entropy_runs,
+        extra_log,
+        prior_runs,
+    };
+
+    let mut report = classify_triage_observations(&observations);
+    if iso_deleted {
+        report.isolated_run_id = None;
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::WorkerCommand;
+    use crate::schema::{
+        FailureInfo, PerturbationConfig, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE,
+        DEFAULT_VIRTUAL_CPUS,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tempfile::tempdir;
+
+    fn base_test_req(target: &str) -> RunRequest {
+        RunRequest {
+            runtime: RuntimeKind::Python,
+            target: target.to_string(),
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 200,
+            timeout_virtual_ns: 1_000_000_000,
+            debug: false,
+            inputs_hash: "sha256:triage".to_string(),
+            runtime_version: "3.12.0".to_string(),
+            unmanaged_block_ms: 2000,
+            target_kind: "pytest".to_string(),
+            preempt_on: "line".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: true,
+            wall_timeout_ms: 5000,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: crate::snapshot::SnapshotRunConfig::default(),
+        }
+    }
+
+    fn dummy_record(run_id: &str, target: &str, status: RunStatus, steps: u64) -> RunRecord {
+        RunRecord {
+            format_version: 1,
+            run_id: run_id.to_string(),
+            runtime: RuntimeKind::Python,
+            runtime_version: "3.12.0".to_string(),
+            target: target.to_string(),
+            command: vec!["python".to_string()],
+            inputs_hash: "sha256:triage".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 200,
+            timeout_virtual_ns: 1_000_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status,
+            exit_code: if status.is_pass() { 0 } else { 1 },
+            steps,
+            virtual_time_ns: 100,
+            event_count: 2,
+            event_hash: "sha256:ev".to_string(),
+            failure: None,
+            started_at_utc: "2026-01-01T00:00:00Z".to_string(),
+            duration_ms: 5,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
+            perturbations: PerturbationConfig::default(),
+        }
+    }
+
+    fn step_event(step: u64, tid: &str, kind: EventKind) -> CanonicalEvent {
+        CanonicalEvent {
+            step,
+            t: step * 10,
+            tid: tid.to_string(),
+            kind,
+            op: "line".to_string(),
+            loc: format!("app.py:{step}"),
+            res: String::new(),
+            detail: String::new(),
+        }
+    }
+
+    struct ScriptedTriageAdapter {
+        calls: Arc<AtomicUsize>,
+        script_body: String,
+    }
+
+    impl ScriptedTriageAdapter {
+        fn new(script_body: &str) -> Self {
+            Self {
+                calls: Arc::new(AtomicUsize::new(0)),
+                script_body: script_body.to_string(),
+            }
+        }
+    }
+
+    impl WorkerAdapter for ScriptedTriageAdapter {
+        fn build_command(
+            &self,
+            _req: &RunRequest,
+            _run_dir: &Path,
+            _config_path: &Path,
+        ) -> Result<WorkerCommand> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(WorkerCommand {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), self.script_body.clone()],
+                env: Vec::new(),
+                cwd: None,
+            })
+        }
+    }
+
+    #[test]
+    fn triage_detects_order_dependency_between_isolated_pass_and_suite_fail() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = ScriptedTriageAdapter::new(
+            r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+target=$(sed -n 's/.*"target": *"\([^"]*\)".*/\1/p' "$cfg")
+
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+{"step":1,"t":10,"tid":"T0","kind":"STEP","op":"line","loc":"suite.py:1","res":"","detail":""}
+EOF
+
+if [ "$target" = "tests/test_suite.py::test_victim" ]; then
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":10,"failure":null}
+EOF
+  exit 0
+else
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":10,"failure":{"kind":"assertion","message":"expected clean state","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+  exit 1
+fi
+"#,
+        );
+
+        let mut req = TriageRequest::new(
+            base_test_req("tests/test_suite.py::test_victim"),
+            dir.path().to_path_buf(),
+        );
+        req.suite_target = Some("tests/test_suite.py".to_string());
+        req.suite_tests = vec![
+            "tests/test_suite.py::test_polluter".to_string(),
+            "tests/test_suite.py::test_victim".to_string(),
+        ];
+
+        let report = run_triage(&store, &adapter, &req).unwrap();
+        assert_eq!(report.category, TriageCategory::OrderDependency);
+        assert!(report.order_dependent);
+        assert_eq!(report.isolated_status, Some(RunStatus::Pass));
+        assert_eq!(report.runs_executed, 2);
+        assert!(
+            report
+                .next_commands
+                .first()
+                .is_some_and(|c| c.starts_with("rewind bisect-order")),
+            "expected rewind bisect-order first, got {:?}",
+            report.next_commands
+        );
+        assert!(
+            report.isolated_run_id.is_none(),
+            "ephemeral passing run should be cleaned up"
+        );
+        let fid = report
+            .failing_run_id
+            .as_deref()
+            .expect("failing suite run must be retained");
+        assert!(store.read_run_record(fid).is_ok());
+        // Only the failing suite run remains in the store.
+        assert_eq!(store.list_runs(None, None, 0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn triage_detects_infra_errors_from_stdout_stderr_and_logs() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        let cases = [
+            ("stdout", "ConnectionRefusedError: [Errno 111] Connection refused", ""),
+            ("stderr", "", "connect ECONNREFUSED 127.0.0.1:5432"),
+            ("stdout", "urllib.error.URLError: <urlopen error timed out>", ""),
+            ("stderr", "", "Received status code 503 from server: Service Unavailable"),
+            ("stderr", "", "Worker process terminated with exit 137 (SIGKILL)"),
+            ("stdout", "java.lang.OutOfMemoryError: Java heap space", ""),
+        ];
+
+        for (idx, (source_kind, stdout_msg, stderr_msg)) in cases.iter().enumerate() {
+            let extra_path = dir.path().join(format!("ci_{idx}.log"));
+            let script = if *source_kind == "stdout" {
+                format!(
+                    r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}}
+{{"step":1,"t":10,"tid":"T0","kind":"STEP","op":"line","loc":"net.py:1","res":"","detail":""}}
+EOF
+echo "{stdout_msg}"
+cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":10,"failure":{{"kind":"runtime_error","message":"infra fail","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}
+EOF
+exit 1
+"#
+                )
+            } else {
+                format!(
+                    r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}}
+{{"step":1,"t":10,"tid":"T0","kind":"STEP","op":"line","loc":"net.py:1","res":"","detail":""}}
+EOF
+echo "{stderr_msg}" >&2
+cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":10,"failure":{{"kind":"runtime_error","message":"infra fail","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}
+EOF
+exit 1
+"#
+                )
+            };
+
+            let adapter = ScriptedTriageAdapter::new(&script);
+            let req = TriageRequest::new(
+                base_test_req(&format!("tests/test_infra.py::test_{idx}")),
+                dir.path().to_path_buf(),
+            );
+            let report = run_triage(&store, &adapter, &req).unwrap();
+            assert_eq!(
+                report.category,
+                TriageCategory::Infrastructure,
+                "failed for case {idx}"
+            );
+            assert!(
+                report
+                    .signatures
+                    .iter()
+                    .any(|m| m.category == SignatureCategory::Infra),
+                "expected infra signature for case {idx}"
+            );
+            assert!(report
+                .next_commands
+                .iter()
+                .any(|c| c.contains("rewind audit-blindspots")));
+            assert!(report
+                .next_commands
+                .iter()
+                .any(|c| c.contains("--fail-on-external-io")));
+            assert!(
+                !report
+                    .next_commands
+                    .iter()
+                    .any(|c| c.contains("--seeds 200") || c.contains("rewind prove")),
+                "infra triage must never recommend 200 schedule seeds or prove: {:?}",
+                report.next_commands
+            );
+
+            // Also verify detection when the same infra text arrives solely via extra_log_path.
+            let combined_log = if stdout_msg.is_empty() {
+                *stderr_msg
+            } else {
+                *stdout_msg
+            };
+            fs::write(&extra_path, combined_log).unwrap();
+            let rec = dummy_record(
+                &format!("existing_infra_{idx}"),
+                "tests/test_infra.py::test_log",
+                RunStatus::Fail,
+                2,
+            );
+            let obs = TriageObservations {
+                target: rec.target.clone(),
+                suite_target: None,
+                suite_tests: Vec::new(),
+                project_dir: dir.path().to_path_buf(),
+                runs_executed: 0,
+                isolated_run: Some(TriageRunObservation {
+                    record: rec,
+                    events: vec![step_event(1, "T0", EventKind::Step)],
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    entropy_reads: 0,
+                }),
+                suite_run: None,
+                order_runs: Vec::new(),
+                schedule_runs: Vec::new(),
+                entropy_runs: Vec::new(),
+                extra_log: Some((
+                    extra_path.display().to_string(),
+                    fs::read_to_string(&extra_path).unwrap(),
+                )),
+                prior_runs: Vec::new(),
+            };
+            let log_report = classify_triage_observations(&obs);
+            assert_eq!(log_report.category, TriageCategory::Infrastructure);
+        }
+    }
+
+    #[test]
+    fn triage_detects_harness_error_before_test_runs() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = ScriptedTriageAdapter::new(
+            r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"harness_error","exitCode":2,"steps":0,"virtualTimeNs":0,"failure":{"kind":"missing_agent_jar","message":"agent jar not found","step":null,"thread":null,"location":null,"deadlock":null,"divergence":null}}
+EOF
+exit 2
+"#,
+        );
+
+        let mut base = base_test_req("com.example.AppTest");
+        base.runtime = RuntimeKind::Jvm;
+        let req = TriageRequest::new(base, dir.path().to_path_buf());
+        let report = run_triage(&store, &adapter, &req).unwrap();
+
+        assert_eq!(report.category, TriageCategory::HarnessError);
+        assert_eq!(report.runs_executed, 1);
+        assert!(report
+            .next_commands
+            .iter()
+            .any(|c| c.contains("rewind ls --status harness_error")));
+        assert!(report
+            .next_commands
+            .iter()
+            .any(|c| c.contains("--agent-jar") || c.contains("--cp")));
+        assert!(!report
+            .next_commands
+            .iter()
+            .any(|c| c.contains("--seeds 200") || c.contains("rewind prove")));
+    }
+
+    #[test]
+    fn triage_detects_outside_managed_boundary_for_zero_steps_and_unmanaged_threads() {
+        let dir = tempdir().unwrap();
+
+        // Case A: zero steps (steps == 0)
+        let zero_rec = dummy_record(
+            "run_zero_steps",
+            "tests/test_native.py::test_c_ext",
+            RunStatus::Pass,
+            0,
+        );
+        let obs_zero = TriageObservations {
+            target: zero_rec.target.clone(),
+            suite_target: None,
+            suite_tests: Vec::new(),
+            project_dir: dir.path().to_path_buf(),
+            runs_executed: 1,
+            isolated_run: Some(TriageRunObservation {
+                record: zero_rec,
+                events: Vec::new(),
+                stdout: String::new(),
+                stderr: String::new(),
+                entropy_reads: 0,
+            }),
+            suite_run: None,
+            order_runs: Vec::new(),
+            schedule_runs: Vec::new(),
+            entropy_runs: Vec::new(),
+            extra_log: None,
+            prior_runs: Vec::new(),
+        };
+        let report_zero = classify_triage_observations(&obs_zero);
+        assert_eq!(
+            report_zero.category,
+            TriageCategory::OutsideManagedBoundary
+        );
+        assert!(report_zero.zero_steps);
+        assert!(report_zero
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("zero_steps")));
+        assert!(report_zero
+            .next_commands
+            .iter()
+            .any(|c| c.contains("rewind audit-blindspots")));
+        assert!(report_zero
+            .next_commands
+            .iter()
+            .any(|c| c.contains("--fail-on-unmanaged")));
+
+        // Case B: unmanaged_threads_observed > 0 and UnmanagedError
+        let mut unm_rec = dummy_record(
+            "run_unmanaged",
+            "com.example.ExecutorTest#testPool",
+            RunStatus::UnmanagedError,
+            12,
+        );
+        unm_rec.replayable = Some(false);
+        unm_rec.unmanaged_threads_observed = Some(2);
+        unm_rec.unmanaged_thread_names = Some(vec![
+            "ForkJoinPool-1-worker-1".to_string(),
+            "pool-2-thread-1".to_string(),
+        ]);
+
+        let obs_unm = TriageObservations {
+            target: unm_rec.target.clone(),
+            suite_target: None,
+            suite_tests: Vec::new(),
+            project_dir: dir.path().to_path_buf(),
+            runs_executed: 1,
+            isolated_run: Some(TriageRunObservation {
+                record: unm_rec,
+                events: vec![step_event(1, "T0", EventKind::Unmanaged)],
+                stdout: String::new(),
+                stderr: String::new(),
+                entropy_reads: 0,
+            }),
+            suite_run: None,
+            order_runs: Vec::new(),
+            schedule_runs: Vec::new(),
+            entropy_runs: Vec::new(),
+            extra_log: None,
+            prior_runs: Vec::new(),
+        };
+        let report_unm = classify_triage_observations(&obs_unm);
+        assert_eq!(report_unm.category, TriageCategory::OutsideManagedBoundary);
+        assert!(!report_unm.zero_steps);
+        assert_eq!(report_unm.unmanaged_threads_observed, 2);
+        assert_eq!(
+            report_unm.unmanaged_thread_names,
+            vec!["ForkJoinPool-1-worker-1", "pool-2-thread-1"]
+        );
+        assert!(report_unm
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("unmanaged_threads_observed=2")));
+        assert!(report_unm
+            .next_commands
+            .iter()
+            .any(|c| c.contains("-javaagent") || c.contains("--preempt-on line")));
+    }
+
+    #[test]
+    fn triage_recommends_all_deterministic_and_sleep_sweep_when_isolated_passes_with_steps() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = ScriptedTriageAdapter::new(
+            r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+{"step":1,"t":10,"tid":"T0","kind":"STEP","op":"line","loc":"race.py:1","res":"","detail":""}
+{"step":2,"t":20,"tid":"T0","kind":"STEP","op":"line","loc":"race.py:2","res":"","detail":""}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":2,"virtualTimeNs":20,"failure":null}
+EOF
+exit 0
+"#,
+        );
+
+        let target = "tests/test_race.py::test_concurrent";
+        let req = TriageRequest::new(base_test_req(target), dir.path().to_path_buf());
+        let report = run_triage(&store, &adapter, &req).unwrap();
+
+        assert_eq!(report.category, TriageCategory::ConcurrencyOrTiming);
+        assert_eq!(report.runs_executed, 1);
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(report.isolated_status, Some(RunStatus::Pass));
+        assert!(report.recommended_verify_seeds >= 200);
+        assert!(report
+            .next_commands
+            .iter()
+            .any(|c| c.contains(&format!(
+                "rewind check --all-deterministic --seeds 200 -- {target}"
+            ))));
+        assert!(report
+            .next_commands
+            .iter()
+            .any(|c| c.contains(&format!("rewind sleep-sweep -- {target}"))));
+        // Ephemeral passing probe run must be cleaned up.
+        assert!(store.list_runs(None, None, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn triage_existing_run_id_reads_logs_without_rerunning() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        let run_id = "stored_run_abc";
+        let (_id, run_dir) = store.allocate_run_dir(run_id).unwrap();
+        let mut rec = dummy_record(
+            run_id,
+            "tests/test_http.py::test_fetch",
+            RunStatus::Fail,
+            4,
+        );
+        rec.failure = Some(FailureInfo {
+            kind: "runtime_error".to_string(),
+            message: "request aborted".to_string(),
+            step: Some(4),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        store.write_run_record(&run_dir, &rec).unwrap();
+        fs::write(
+            run_dir.join("events.jsonl"),
+            r#"{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+{"step":1,"t":10,"tid":"T0","kind":"STEP","op":"line","loc":"http.py:1","res":"","detail":""}
+"#,
+        )
+        .unwrap();
+        fs::write(run_dir.join("stdout.log"), "starting fetch\n").unwrap();
+        fs::write(
+            run_dir.join("stderr.log"),
+            "urllib.error.URLError: <urlopen error [Errno 61] Connection refused>\n",
+        )
+        .unwrap();
+
+        let adapter = ScriptedTriageAdapter::new("exit 99");
+        let mut req = TriageRequest::new(
+            base_test_req("ignored_target"),
+            dir.path().to_path_buf(),
+        );
+        req.existing_run_id = Some(run_id.to_string());
+
+        let report = run_triage(&store, &adapter, &req).unwrap();
+        assert_eq!(
+            adapter.calls.load(Ordering::SeqCst),
+            0,
+            "existing_run_id triage must not execute the worker adapter"
+        );
+        assert_eq!(report.runs_executed, 0);
+        assert_eq!(report.target, "tests/test_http.py::test_fetch");
+        assert_eq!(report.category, TriageCategory::Infrastructure);
+        assert_eq!(report.isolated_run_id.as_deref(), Some(run_id));
+        assert_eq!(report.failing_run_id.as_deref(), Some(run_id));
+        assert!(
+            store.read_run_record(run_id).is_ok(),
+            "existing run must never be deleted"
+        );
+    }
+
+    #[test]
+    fn triage_detects_intra_module_order_dependency_via_test_order_seed() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = ScriptedTriageAdapter::new(
+            r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+order_seed=$(sed -n 's/.*"testOrderSeed": *\([0-9]*\).*/\1/p' "$cfg")
+
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+{"step":1,"t":10,"tid":"T0","kind":"STEP","op":"line","loc":"suite.py:1","res":"","detail":""}
+EOF
+
+if [ -n "$order_seed" ] && [ "$order_seed" -eq 1 ]; then
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":10,"failure":{"kind":"assertion","message":"order sensitive","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+  exit 1
+else
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":10,"failure":null}
+EOF
+  exit 0
+fi
+"#,
+        );
+
+        let req = TriageRequest::new(
+            base_test_req("tests/test_suite.py"),
+            dir.path().to_path_buf(),
+        );
+        let report = run_triage(&store, &adapter, &req).unwrap();
+        assert_eq!(report.category, TriageCategory::OrderDependency);
+        assert!(report.order_dependent);
+        // Baseline (seed 0) + testOrderSeed=1 (stopped early on failure).
+        assert_eq!(report.runs_executed, 2);
+        assert!(report.failing_run_id.is_some());
+        assert_eq!(store.list_runs(None, None, 0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn triage_classifies_concurrent_vs_deterministic_failure() {
+        let dir = tempdir().unwrap();
+
+        // Concurrent thread overlap -> ConcurrencyOrTiming
+        let mut conc_rec = dummy_record(
+            "run_conc_fail",
+            "tests/test_race.py::test_counter",
+            RunStatus::Fail,
+            4,
+        );
+        conc_rec.failure = Some(FailureInfo {
+            kind: "assertion".to_string(),
+            message: "expected 2 got 1".to_string(),
+            step: Some(4),
+            thread: Some("T1".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        let conc_events = vec![
+            step_event(1, "T0", EventKind::ThreadStart),
+            CanonicalEvent {
+                step: 2,
+                t: 20,
+                tid: "T0".to_string(),
+                kind: EventKind::ThreadCreate,
+                op: "spawn".to_string(),
+                loc: "race.py:5".to_string(),
+                res: "T1".to_string(),
+                detail: String::new(),
+            },
+            step_event(3, "T1", EventKind::MemWrite),
+            step_event(4, "T0", EventKind::MemRead),
+        ];
+        let conc_report = classify_triage_observations(&TriageObservations {
+            target: conc_rec.target.clone(),
+            suite_target: None,
+            suite_tests: Vec::new(),
+            project_dir: dir.path().to_path_buf(),
+            runs_executed: 1,
+            isolated_run: Some(TriageRunObservation {
+                record: conc_rec,
+                events: conc_events,
+                stdout: String::new(),
+                stderr: String::new(),
+                entropy_reads: 0,
+            }),
+            suite_run: None,
+            order_runs: Vec::new(),
+            schedule_runs: Vec::new(),
+            entropy_runs: Vec::new(),
+            extra_log: None,
+            prior_runs: Vec::new(),
+        });
+        assert_eq!(conc_report.category, TriageCategory::ConcurrencyOrTiming);
+        assert!(conc_report
+            .next_commands
+            .iter()
+            .any(|c| c == "rewind where run_conc_fail"));
+        assert!(conc_report
+            .next_commands
+            .iter()
+            .any(|c| c.contains("rewind check --all-deterministic --seeds 50")));
+        assert!(conc_report
+            .next_commands
+            .iter()
+            .any(|c| c.contains("rewind sleep-sweep")));
+        assert!(conc_report
+            .next_commands
+            .iter()
+            .any(|c| c == "rewind prove run_conc_fail"));
+
+        // Single-threaded ABI/assertion failure -> DeterministicFailure + audit-classpath
+        let mut det_rec = dummy_record(
+            "run_det_fail",
+            "com.example.AbiTest#testCall",
+            RunStatus::Fail,
+            3,
+        );
+        det_rec.runtime = RuntimeKind::Jvm;
+        det_rec.failure = Some(FailureInfo {
+            kind: "exception".to_string(),
+            message: "java.lang.NoSuchMethodError: 'void com.example.Lib.go()'".to_string(),
+            step: Some(3),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        let det_report = classify_triage_observations(&TriageObservations {
+            target: det_rec.target.clone(),
+            suite_target: None,
+            suite_tests: Vec::new(),
+            project_dir: dir.path().to_path_buf(),
+            runs_executed: 1,
+            isolated_run: Some(TriageRunObservation {
+                record: det_rec,
+                events: vec![
+                    step_event(1, "T0", EventKind::Step),
+                    step_event(2, "T0", EventKind::Step),
+                    step_event(3, "T0", EventKind::Step),
+                ],
+                stdout: String::new(),
+                stderr: String::new(),
+                entropy_reads: 0,
+            }),
+            suite_run: None,
+            order_runs: Vec::new(),
+            schedule_runs: Vec::new(),
+            entropy_runs: Vec::new(),
+            extra_log: None,
+            prior_runs: Vec::new(),
+        });
+        assert_eq!(det_report.category, TriageCategory::DeterministicFailure);
+        assert!(det_report
+            .next_commands
+            .iter()
+            .any(|c| c == "rewind where run_det_fail"));
+        assert!(det_report
+            .next_commands
+            .iter()
+            .any(|c| c.contains("rewind audit-classpath")));
+    }
+
+    #[test]
+    fn triage_uses_prior_runs_for_recommended_verify_seeds_and_detects_external_io() {
+        let dir = tempdir().unwrap();
+        let target = "tests/test_flaky.py::test_rare";
+        let mut prior_runs = Vec::new();
+        for i in 0..100 {
+            let status = if i == 0 {
+                RunStatus::Fail
+            } else {
+                RunStatus::Pass
+            };
+            prior_runs.push(dummy_record(&format!("prior_{i}"), target, status, 5));
+        }
+
+        let pass_rec = dummy_record("iso_pass", target, RunStatus::Pass, 5);
+        let report = classify_triage_observations(&TriageObservations {
+            target: target.to_string(),
+            suite_target: None,
+            suite_tests: Vec::new(),
+            project_dir: dir.path().to_path_buf(),
+            runs_executed: 1,
+            isolated_run: Some(TriageRunObservation {
+                record: pass_rec,
+                events: vec![step_event(1, "T0", EventKind::Step)],
+                stdout: String::new(),
+                stderr: String::new(),
+                entropy_reads: 0,
+            }),
+            suite_run: None,
+            order_runs: Vec::new(),
+            schedule_runs: Vec::new(),
+            entropy_runs: Vec::new(),
+            extra_log: None,
+            prior_runs,
+        });
+        assert_eq!(report.category, TriageCategory::ConcurrencyOrTiming);
+        assert_eq!(report.recommended_verify_seeds, 299);
+        assert!(report
+            .next_commands
+            .iter()
+            .any(|c| c.contains("--seeds 299")));
+
+        // ExternalIo failure without explicit log signature -> Infrastructure
+        let mut ext_rec = dummy_record("ext_fail", target, RunStatus::Fail, 3);
+        ext_rec.fail_on_external_io = true;
+        ext_rec.failure = Some(FailureInfo {
+            kind: "external_io".to_string(),
+            message: "unvirtualized outbound socket".to_string(),
+            step: Some(2),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        let ext_report = classify_triage_observations(&TriageObservations {
+            target: target.to_string(),
+            suite_target: None,
+            suite_tests: Vec::new(),
+            project_dir: dir.path().to_path_buf(),
+            runs_executed: 1,
+            isolated_run: Some(TriageRunObservation {
+                record: ext_rec,
+                events: vec![step_event(2, "T0", EventKind::ExternalIo)],
+                stdout: String::new(),
+                stderr: String::new(),
+                entropy_reads: 0,
+            }),
+            suite_run: None,
+            order_runs: Vec::new(),
+            schedule_runs: Vec::new(),
+            entropy_runs: Vec::new(),
+            extra_log: None,
+            prior_runs: Vec::new(),
+        });
+        assert_eq!(ext_report.category, TriageCategory::Infrastructure);
+    }
+
+    #[test]
+    fn triage_priority_order_strict_and_category_display() {
+        assert_eq!(TriageCategory::OrderDependency.to_string(), "order_dependency");
+        assert_eq!(TriageCategory::Infrastructure.to_string(), "infrastructure");
+        assert_eq!(TriageCategory::HarnessError.to_string(), "harness_error");
+        assert_eq!(
+            TriageCategory::OutsideManagedBoundary.to_string(),
+            "outside_managed_boundary"
+        );
+        assert_eq!(
+            TriageCategory::ConcurrencyOrTiming.to_string(),
+            "concurrency_or_timing"
+        );
+        assert_eq!(
+            TriageCategory::DeterministicFailure.to_string(),
+            "deterministic_failure"
+        );
+
+        let dir = tempdir().unwrap();
+        let target = "tests/test_prio.py::test_x";
+
+        // 1) HarnessError beats OrderDependency (even when isolated passed & suite has state_leak + harness_error)
+        let iso_pass = dummy_record("iso_p", target, RunStatus::Pass, 5);
+        let mut suite_harness = dummy_record("suite_h", "tests/test_prio.py", RunStatus::HarnessError, 0);
+        suite_harness.failure = Some(FailureInfo {
+            kind: "state_leak".to_string(),
+            message: "ConnectionRefused".to_string(),
+            step: None,
+            thread: None,
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        let r1 = classify_triage_observations(&TriageObservations {
+            target: target.to_string(),
+            suite_target: Some("tests/test_prio.py".to_string()),
+            suite_tests: Vec::new(),
+            project_dir: dir.path().to_path_buf(),
+            runs_executed: 2,
+            isolated_run: Some(TriageRunObservation {
+                record: iso_pass.clone(),
+                events: vec![step_event(1, "T0", EventKind::Step)],
+                stdout: String::new(),
+                stderr: String::new(),
+                entropy_reads: 0,
+            }),
+            suite_run: Some(TriageRunObservation {
+                record: suite_harness,
+                events: Vec::new(),
+                stdout: String::new(),
+                stderr: String::new(),
+                entropy_reads: 0,
+            }),
+            order_runs: Vec::new(),
+            schedule_runs: Vec::new(),
+            entropy_runs: Vec::new(),
+            extra_log: None,
+            prior_runs: Vec::new(),
+        });
+        assert_eq!(r1.category, TriageCategory::HarnessError);
+
+        // 2) OrderDependency beats Infrastructure and OutsideManagedBoundary
+        let mut suite_leak_zero = dummy_record("suite_leak", "tests/test_prio.py", RunStatus::Fail, 0);
+        suite_leak_zero.failure = Some(FailureInfo {
+            kind: "state_leak".to_string(),
+            message: "static_mutation detected".to_string(),
+            step: None,
+            thread: None,
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        let r2 = classify_triage_observations(&TriageObservations {
+            target: target.to_string(),
+            suite_target: Some("tests/test_prio.py".to_string()),
+            suite_tests: Vec::new(),
+            project_dir: dir.path().to_path_buf(),
+            runs_executed: 2,
+            isolated_run: Some(TriageRunObservation {
+                record: iso_pass,
+                events: vec![step_event(1, "T0", EventKind::Step)],
+                stdout: String::new(),
+                stderr: String::new(),
+                entropy_reads: 0,
+            }),
+            suite_run: Some(TriageRunObservation {
+                record: suite_leak_zero,
+                events: Vec::new(),
+                stdout: String::new(),
+                stderr: "connect ECONNREFUSED 127.0.0.1:8080".to_string(),
+                entropy_reads: 0,
+            }),
+            order_runs: Vec::new(),
+            schedule_runs: Vec::new(),
+            entropy_runs: Vec::new(),
+            extra_log: None,
+            prior_runs: Vec::new(),
+        });
+        assert_eq!(r2.category, TriageCategory::OrderDependency);
+
+        // 3) Infrastructure beats OutsideManagedBoundary (e.g., exit 137 / wall_timeout with steps == 0)
+        let mut infra_zero = dummy_record("infra_0", target, RunStatus::Timeout, 0);
+        infra_zero.exit_code = 137;
+        infra_zero.failure = Some(FailureInfo {
+            kind: "wall_timeout".to_string(),
+            message: "killed".to_string(),
+            step: None,
+            thread: None,
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        let r3 = classify_triage_observations(&TriageObservations {
+            target: target.to_string(),
+            suite_target: None,
+            suite_tests: Vec::new(),
+            project_dir: dir.path().to_path_buf(),
+            runs_executed: 1,
+            isolated_run: Some(TriageRunObservation {
+                record: infra_zero,
+                events: Vec::new(),
+                stdout: String::new(),
+                stderr: String::new(),
+                entropy_reads: 0,
+            }),
+            suite_run: None,
+            order_runs: Vec::new(),
+            schedule_runs: Vec::new(),
+            entropy_runs: Vec::new(),
+            extra_log: None,
+            prior_runs: Vec::new(),
+        });
+        assert_eq!(r3.category, TriageCategory::Infrastructure);
+        assert_eq!(
+            TriageCategory::EnvironmentFailure.to_string(),
+            "environment_failure"
+        );
+        assert_eq!(
+            TriageCategory::StatisticalHypothesis.to_string(),
+            "statistical_hypothesis"
+        );
+    }
+
+    #[test]
+    fn triage_classifies_statistical_hypothesis_via_live_entropy_probes_and_offline_log() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        // Live target: baseline + schedule probes (seed 1, 2, seedEntropy=false) fail with
+        // statistical_assertion and manifest.entropyReads > 0; entropy probes (seed 1, 2,
+        // seedEntropy=true) flip (seed 1 passes, seed 2 fails).
+        let adapter = ScriptedTriageAdapter::new(
+            r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+seed=$(sed -n 's/.*"seed": *\([0-9]*\).*/\1/p' "$cfg")
+seed_entropy=$(sed -n 's/.*"seedEntropy": *\([a-z]*\).*/\1/p' "$cfg")
+
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+{"step":1,"t":10,"tid":"T0","kind":"RANDOM","op":"random.random","loc":"stat.py:4","res":"","detail":""}
+EOF
+cat > "$run_dir/manifest.json" <<EOF
+{"schemaVersion":"rewind-manifest/v1","entropyReads":8}
+EOF
+
+if [ "$seed_entropy" = "true" ] && [ "$seed" = "1" ]; then
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":10,"failure":null}
+EOF
+  exit 0
+else
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":10,"failure":{"kind":"assertion","message":"AssertionError: chi-square p-value 0.008 < 0.01","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+  exit 1
+fi
+"#,
+        );
+
+        let target = "tests/test_stats.py::test_distribution";
+        let req = TriageRequest::new(base_test_req(target), dir.path().to_path_buf());
+        let report = run_triage(&store, &adapter, &req).unwrap();
+
+        assert_eq!(report.category, TriageCategory::StatisticalHypothesis);
+        assert_eq!(report.runs_executed, 5); // 1 baseline + 2 schedule + 2 entropy
+        assert_eq!(report.recommended_verify_seeds, 0);
+        assert!(report.summary.contains("1 - (1 - alpha)^N") || report.summary.contains("alpha"));
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("1 - (1 - alpha)^N")));
+        assert!(
+            !report.next_commands.iter().any(|c| {
+                c.contains("rewind check --all-deterministic")
+                    || c.contains("rewind check --seeds")
+                    || c.contains("rewind sleep-sweep")
+                    || c.contains("rewind prove")
+            }),
+            "statistical triage must suppress schedule seed-search recommendations: {:?}",
+            report.next_commands
+        );
+
+        // Offline statistical log fixture (no live runs) -> StatisticalHypothesis
+        let offline = classify_triage_observations(&TriageObservations {
+            target: "tests/test_mc.py::test_monte_carlo".to_string(),
+            suite_target: None,
+            suite_tests: Vec::new(),
+            project_dir: dir.path().to_path_buf(),
+            runs_executed: 0,
+            isolated_run: None,
+            suite_run: None,
+            order_runs: Vec::new(),
+            schedule_runs: Vec::new(),
+            entropy_runs: Vec::new(),
+            extra_log: Some((
+                "ci.log".to_string(),
+                "FAILED tests/test_mc.py::test_monte_carlo - AssertionError: Monte Carlo estimate outside tolerance (p-value=0.02)\n".to_string(),
+            )),
+            prior_runs: Vec::new(),
+        });
+        assert_eq!(offline.category, TriageCategory::StatisticalHypothesis);
+        assert_eq!(offline.recommended_verify_seeds, 0);
+        assert!(!offline.next_commands.iter().any(|c| {
+            c.contains("rewind check --all-deterministic")
+                || c.contains("rewind check --seeds")
+                || c.contains("rewind sleep-sweep")
+                || c.contains("rewind prove")
+        }));
+    }
+
+    #[test]
+    fn triage_classifies_bind_collision_as_environment_failure_and_filters_prior_runs() {
+        let dir = tempdir().unwrap();
+        let mut bind_rec = dummy_record(
+            "bind_01",
+            "com.example.ServerTest#testBind",
+            RunStatus::Fail,
+            2,
+        );
+        bind_rec.failure = Some(FailureInfo {
+            kind: "bind_collision".to_string(),
+            message: "java.net.BindException: Address already in use".to_string(),
+            step: Some(2),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+
+        let report = classify_triage_observations(&TriageObservations {
+            target: bind_rec.target.clone(),
+            suite_target: None,
+            suite_tests: Vec::new(),
+            project_dir: dir.path().to_path_buf(),
+            runs_executed: 1,
+            isolated_run: Some(TriageRunObservation {
+                record: bind_rec,
+                events: vec![step_event(1, "T0", EventKind::Step)],
+                stdout: String::new(),
+                stderr: String::new(),
+                entropy_reads: 0,
+            }),
+            suite_run: None,
+            order_runs: Vec::new(),
+            schedule_runs: Vec::new(),
+            entropy_runs: Vec::new(),
+            extra_log: None,
+            prior_runs: Vec::new(),
+        });
+        assert_eq!(report.category, TriageCategory::EnvironmentFailure);
+        assert_eq!(report.recommended_verify_seeds, 0);
+        assert!(!report.next_commands.iter().any(|c| {
+            c.contains("--seeds")
+                || c.contains("--all-deterministic")
+                || c.contains("sleep-sweep")
+                || c.contains("rewind prove")
+        }));
+
+        // Prior runs with many HarnessError entries must not inflate/dilute recommended_verify_seeds.
+        let target = "tests/test_prior.py::test_bug";
+        let mut prior = Vec::new();
+        for i in 0..10 {
+            prior.push(dummy_record(&format!("p_{i}"), target, RunStatus::Pass, 2));
+        }
+        for i in 0..10 {
+            prior.push(dummy_record(&format!("f_{i}"), target, RunStatus::Fail, 2));
+        }
+        for i in 0..200 {
+            prior.push(dummy_record(&format!("h_{i}"), target, RunStatus::HarnessError, 0));
+        }
+        // Valid runs: 10 pass + 10 fail => p_hat = 0.5 => recommended_verify_seeds = 200 (not inflated by 200 harness errors)
+        assert_eq!(compute_prior_recommended_seeds(target, &prior), 200);
+    }
+}

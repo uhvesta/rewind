@@ -1780,6 +1780,14 @@ internal object RewindHermeticityAuditor {
     private val REWIND_SYSPROP_ARG_REGEX = Regex("-Drewind\\.[A-Za-z0-9_.-]+=[^\\s,\\]}\"']+")
     private val REWIND_MAP_PROP_REGEX =
         Regex("(?:^|(?<=[\\s,{\\[(\"']))rewind\\.[A-Za-z0-9_.-]+=[^\\s,\\]}\"']+")
+    private val REWIND_FS_PROVIDER_SYSPROP_REGEX =
+        Regex("-Djava\\.nio\\.file\\.spi\\.DefaultFileSystemProvider=dev\\.rewind\\.[^\\s,\\]}\"']+")
+    private val REWIND_FS_PROVIDER_MAP_PROP_REGEX =
+        Regex("(?:^|(?<=[\\s,{\\[(\"']))java\\.nio\\.file\\.spi\\.DefaultFileSystemProvider=dev\\.rewind\\.[^\\s,\\]}\"']+")
+    private val WORKER_TMPDIR_SYSPROP_REGEX =
+        Regex("-Dorg\\.gradle\\.internal\\.worker\\.tmpdir=[^\\s,\\]}\"']+")
+    private val WORKER_TMPDIR_MAP_PROP_REGEX =
+        Regex("(?:^|(?<=[\\s,{\\[(\"']))org\\.gradle\\.internal\\.worker\\.tmpdir=[^\\s,\\]}\"']+")
     private val BUILTIN_NO_OUTPUT_TASK_NAMES = setOf(
         "clean", "help", "tasks", "projects", "properties", "dependencies", "dependencyInsight",
         "buildEnvironment", "components", "dependentComponents", "model", "outgoingVariants",
@@ -1911,7 +1919,7 @@ internal object RewindHermeticityAuditor {
                     (filterTestInternalArgs &&
                         (keyStr == "rewind.storeDir" || (v is String && isRewindInternalTestArg(v)))) ||
                         (filterRewindInternalArgs &&
-                            ((keyStr != null && isRewindInternalPropertyKey(keyStr)) ||
+                            (isRewindInternalMapEntry(k, v) ||
                                 (v is String && isRewindInternalInjectedArg(v))))
                 }
                 .sortedBy { it.key.toString() }
@@ -1936,11 +1944,15 @@ internal object RewindHermeticityAuditor {
         return trimmed.startsWith("-javaagent:") || trimmed.startsWith("-Drewind.storeDir=")
     }
 
-    private fun isRewindInternalInjectedArg(value: String): Boolean {
+    internal fun isRewindInternalInjectedArg(value: String): Boolean {
         val trimmed = value.trim().replace('\\', '/')
         return (trimmed.startsWith("-javaagent:") && trimmed.contains("rewind")) ||
             (trimmed.startsWith("-Xbootclasspath/a:") && trimmed.endsWith("rewind-io-tracer.jar")) ||
-            trimmed.startsWith("-Drewind.")
+            trimmed.startsWith("-Drewind.") ||
+            trimmed.startsWith("-Djava.nio.file.spi.DefaultFileSystemProvider=dev.rewind.") ||
+            trimmed.startsWith("java.nio.file.spi.DefaultFileSystemProvider=dev.rewind.") ||
+            trimmed.startsWith("-Dorg.gradle.internal.worker.tmpdir=") ||
+            trimmed.startsWith("org.gradle.internal.worker.tmpdir=")
     }
 
     internal fun isRewindInternalPropertyKey(propertyKey: String): Boolean =
@@ -1948,9 +1960,23 @@ internal object RewindHermeticityAuditor {
             propertyKey == "rewind.taskIoOutput" ||
             propertyKey == "rewind.taskIoManifest" ||
             propertyKey == "rewind.storeDir" ||
+            propertyKey == "org.gradle.internal.worker.tmpdir" ||
+            propertyKey == "systemProperties.org.gradle.internal.worker.tmpdir" ||
             propertyKey.startsWith("rewind.") ||
             propertyKey.startsWith("systemProperties.rewind.") ||
             propertyKey == "environment.REWIND_DECLARED_TEST_INPUTS"
+
+    internal fun isRewindInternalMapEntry(key: Any?, value: Any?): Boolean {
+        val keyStr = key?.toString() ?: return false
+        if (isRewindInternalPropertyKey(keyStr)) return true
+        if (keyStr == "java.nio.file.spi.DefaultFileSystemProvider" ||
+            keyStr == "systemProperties.java.nio.file.spi.DefaultFileSystemProvider"
+        ) {
+            val resolved = unwrapProviderValue(value)
+            return resolved?.toString()?.startsWith("dev.rewind.") == true
+        }
+        return false
+    }
 
     internal fun isJavaToolchainProperty(propertyKey: String): Boolean =
         propertyKey == "javaLauncher" ||
@@ -1978,6 +2004,10 @@ internal object RewindHermeticityAuditor {
         text = REWIND_BOOTCLASSPATH_ARG_REGEX.replace(text, "")
         text = REWIND_SYSPROP_ARG_REGEX.replace(text, "")
         text = REWIND_MAP_PROP_REGEX.replace(text, "")
+        text = REWIND_FS_PROVIDER_SYSPROP_REGEX.replace(text, "")
+        text = REWIND_FS_PROVIDER_MAP_PROP_REGEX.replace(text, "")
+        text = WORKER_TMPDIR_SYSPROP_REGEX.replace(text, "")
+        text = WORKER_TMPDIR_MAP_PROP_REGEX.replace(text, "")
         return text
     }
 
@@ -2068,7 +2098,8 @@ internal object RewindHermeticityAuditor {
         runCatching {
             val rawProps = task.inputs.properties
             for (key in rawProps.keys.sorted()) {
-                if (isRewindInternalPropertyKey(key) ||
+                val rawVal = rawProps[key]
+                if (isRewindInternalMapEntry(key, rawVal) ||
                     isJavaToolchainProperty(key) ||
                     shouldSkipStandardTaskPropertyForLeakCheck(task.name, key)
                 ) {
@@ -2076,7 +2107,7 @@ internal object RewindHermeticityAuditor {
                 }
                 val strVal = sanitizeForLeakCheck(
                     stringifyPropertyValue(
-                        value = rawProps[key],
+                        value = rawVal,
                         rootPath = null,
                         filterTestInternalArgs = isTest,
                         filterRewindInternalArgs = true
@@ -2500,12 +2531,14 @@ internal object RewindHermeticityAuditor {
                     if (isRewindInternalPropertyKey(propertyName) || isJavaToolchainProperty(propertyName)) return
                     val rawVal = runCatching { value.call() }.getOrNull()
                     val unwrappedRaw = unwrapProviderValue(rawVal) ?: return
-                    val unwrapped = if (unwrappedRaw is Map<*, *>) {
-                        unwrappedRaw.entries
-                            .filterNot { (k, _) -> k is String && isRewindInternalPropertyKey(k) }
+                    if (isRewindInternalMapEntry(propertyName, unwrappedRaw)) return
+                    val unwrapped = when (unwrappedRaw) {
+                        is Map<*, *> -> unwrappedRaw.entries
+                            .filterNot { (k, v) -> isRewindInternalMapEntry(k, v) }
                             .associate { (k, v) -> k to v }
-                    } else {
-                        unwrappedRaw
+                        is Iterable<*> -> unwrappedRaw.filterNot { it is String && isRewindInternalInjectedArg(it) }
+                        is Array<*> -> unwrappedRaw.filterNot { it is String && isRewindInternalInjectedArg(it) }
+                        else -> unwrappedRaw
                     }
 
                     if (!shouldSkipStandardTaskPropertyForLeakCheck(task.name, propertyName) && !isStandardExempt) {
@@ -2589,6 +2622,7 @@ internal object RewindHermeticityAuditor {
         }
         if (unwrapped is Map<*, *>) {
             for ((k, v) in unwrapped) {
+                if (isRewindInternalMapEntry(k, v)) continue
                 if (k != null) {
                     val r = detectNonDeterministicValueReason(k)
                     if (r != null) return r

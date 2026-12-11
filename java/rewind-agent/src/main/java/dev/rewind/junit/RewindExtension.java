@@ -1,9 +1,11 @@
 package dev.rewind.junit;
 
+import dev.rewind.rt.RewindProfileRecorder;
 import dev.rewind.rt.RewindScheduler;
 import dev.rewind.rt.RewindScheduler.Mode;
 import dev.rewind.rt.RewindScheduler.SessionConfig;
 import dev.rewind.rt.RewindScheduler.SessionResult;
+import dev.rewind.rt.RewindSyncSketchRecorder;
 import org.junit.jupiter.api.extension.AfterEachCallback;
 import org.junit.jupiter.api.extension.BeforeEachCallback;
 import org.junit.jupiter.api.extension.ExtensionContext;
@@ -187,6 +189,12 @@ public final class RewindExtension implements
     }
 
     @Override
+    public void handleBeforeAllMethodExecutionException(ExtensionContext context, Throwable throwable) throws Throwable {
+        forwardProfileFailureIfActive(context, throwable);
+        throw throwable;
+    }
+
+    @Override
     public void handleBeforeEachMethodExecutionException(ExtensionContext context, Throwable throwable) throws Throwable {
         recordFailure(context, throwable);
         throw throwable;
@@ -204,11 +212,57 @@ public final class RewindExtension implements
         throw throwable;
     }
 
+    @Override
+    public void handleAfterAllMethodExecutionException(ExtensionContext context, Throwable throwable) throws Throwable {
+        forwardProfileFailureIfActive(context, throwable);
+        throw throwable;
+    }
+
     private static void recordFailure(ExtensionContext context, Throwable throwable) {
+        if (!isRewindEnabled()) {
+            forwardProfileFailureIfActive(context, throwable);
+            return;
+        }
         ExtensionContext.Store store = context.getStore(NS);
         if (store.get(KEY_FAILURE, Throwable.class) == null) {
             store.put(KEY_FAILURE, throwable);
         }
+    }
+
+    private static void forwardProfileFailureIfActive(ExtensionContext context, Throwable throwable) {
+        if (isRewindEnabled() || throwable instanceof TestAbortedException) {
+            return;
+        }
+        boolean profileOn = RewindProfileRecorder.isEnabled();
+        boolean sketchOn = RewindSyncSketchRecorder.isEnabled();
+        if (!profileOn && !sketchOn) {
+            return;
+        }
+        try {
+            String target = resolveContextTarget(context);
+            if (profileOn) {
+                RewindProfileRecorder.markFailure(target, throwable);
+            }
+            if (sketchOn) {
+                RewindSyncSketchRecorder.markFailure(target, throwable);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String resolveContextTarget(ExtensionContext context) {
+        if (context == null) {
+            return null;
+        }
+        String cls = context.getTestClass().isPresent() ? context.getTestClass().get().getName() : null;
+        String m = context.getTestMethod().isPresent() ? context.getTestMethod().get().getName() : null;
+        if (cls != null && m != null) {
+            return cls + "#" + m;
+        }
+        if (cls != null) {
+            return cls;
+        }
+        return context.getDisplayName();
     }
 
     @Override

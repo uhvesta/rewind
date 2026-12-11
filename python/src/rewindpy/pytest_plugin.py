@@ -20,8 +20,19 @@ from .manifest import (
 from .patch import install_patches
 from .prng import TEST_ORDER_SEED_MASK, SplitMix64
 from .protocol import VALID_PREEMPT_ON, VALID_STRATEGIES, normalize_preempt_on
-from .runtime import RewindSession, capture_state_snapshot, diff_state_snapshots
+from .runtime import (
+    RewindSession,
+    capture_state_snapshot,
+    diff_state_snapshots,
+    mark_active_target_reached,
+)
 from .scheduler import VALID_FAULT_INJECT, get_active_scheduler, resolve_clock_epoch_preset
+
+try:
+    from .scheduler import is_multiprocessing_child
+except ImportError:
+    def is_multiprocessing_child() -> bool:
+        return False
 
 
 def _parse_fault_inject(raw: Any) -> list[str]:
@@ -335,11 +346,15 @@ _PATCH_TRIGGER_PREFIXES = (
 def pytest_load_initial_conftests(
     early_config: pytest.Config, parser: pytest.Parser, args: list[str]
 ) -> None:
+    if is_multiprocessing_child():
+        return
     if any(a == "--rewind" or any(a.startswith(p) for p in _PATCH_TRIGGER_PREFIXES) for a in args):
         install_patches()
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    if is_multiprocessing_child():
+        return
     config.addinivalue_line(
         "markers",
         "rewind(seeds=20, seed=0, strategy='pct', depth=3, max_steps=100000): run test under rewindpy scheduler",
@@ -364,6 +379,8 @@ def pytest_configure(config: pytest.Config) -> None:
 def pytest_collection_modifyitems(
     session: pytest.Session, config: pytest.Config, items: list[pytest.Item]
 ) -> None:
+    if is_multiprocessing_child():
+        return
     seed_val = config.getoption("--rewind-test-order-seed")
     if seed_val is None:
         env_seed = os.environ.get("REWIND_TEST_ORDER_SEED")
@@ -744,6 +761,8 @@ def _emit_static_mutation(sched: Any, res: str, detail: str) -> None:
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_setup(item: pytest.Item) -> None:
+    if is_multiprocessing_child():
+        return
     if _is_state_leak_check_enabled(item):
         snap = capture_state_snapshot(exclude_tz=(get_active_scheduler() is not None))
         setattr(item, "_rewind_state_snapshot", snap)
@@ -755,6 +774,9 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
 
 @pytest.hookimpl(wrapper=True, trylast=True)
 def pytest_runtest_teardown(item: pytest.Item) -> Any:
+    if is_multiprocessing_child():
+        res = yield
+        return res
     snap = getattr(item, "_rewind_state_snapshot", None)
     static_snap = getattr(item, "_rewind_static_snapshot", None)
     res = yield
@@ -796,8 +818,10 @@ def pytest_runtest_teardown(item: pytest.Item) -> Any:
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_call(item: pytest.Item) -> Any:
+    if not is_multiprocessing_child():
+        mark_active_target_reached(item.nodeid)
     # Do not nest if already running inside a RewindSession (e.g. worker.py delegation)
-    if get_active_scheduler() is not None:
+    if is_multiprocessing_child() or get_active_scheduler() is not None:
         yield
         return
 
@@ -842,6 +866,7 @@ def _run_single_seed(
     outcome_exc: list[BaseException] = []
 
     def _wrapped_runtest() -> None:
+        mark_active_target_reached(item.nodeid)
         try:
             orig_runtest()
         except (pytest.skip.Exception, pytest.xfail.Exception, pytest.exit.Exception) as exc:
@@ -906,6 +931,8 @@ def _run_single_seed(
         record_manifest=bool(opts["record_manifest"]),
         temp_tracker=tracker,
         test_id=item.nodeid,
+        target_name=item.nodeid,
+        track_target_reached=True,
         step_cost_ns=opts["step_cost_ns"],
         sleep_jitter_pct=opts["sleep_jitter_pct"],
         fail_on_unmanaged=bool(opts["fail_on_unmanaged"]),

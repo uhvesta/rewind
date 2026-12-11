@@ -10,6 +10,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
+import java.util.Set;
 import java.util.TimeZone;
 import java.util.TreeMap;
 
@@ -18,6 +19,9 @@ import java.util.TreeMap;
  * working directory, and live non-daemon user threads) for leak detection.
  */
 public final class StateSnapshot {
+    private static final Set<String> INTERNAL_THREAD_NAMES = Collections.singleton(
+            "junit-jupiter-timeout-watcher"
+    );
     public final Map<String, String> sysProps;
     public final String timeZoneId;
     public final String localeTag;
@@ -79,13 +83,18 @@ public final class StateSnapshot {
             return false;
         }
         String name = t.getName();
-        if (RewindScheduler.isJvmInternalThread(name)) {
+        if (RewindScheduler.isJvmInternalThread(name)
+                || (name != null && (INTERNAL_THREAD_NAMES.contains(name)
+                || name.startsWith("junit-jupiter-timeout-watcher")))) {
             return false;
         }
         if (name != null && name.startsWith("rewind-")) {
             return false;
         }
         if (RewindExecutor.isIdleWorker(t)) {
+            return false;
+        }
+        if (RewindAsyncBoundary.isIdleExternalWorker(t)) {
             return false;
         }
         if (sched != null && sched.isManagedThreadExited(t)) {

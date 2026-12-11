@@ -460,6 +460,10 @@ mod tests {
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
             replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
             perturbations: PerturbationConfig::default(),
         }
     }

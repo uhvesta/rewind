@@ -34,6 +34,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -156,6 +157,7 @@ final class JUnit4Invoker {
     private static boolean executeRequest(Request request, boolean checkStateLeak) throws Throwable {
         JUnitCore core = new JUnitCore();
         AtomicReference<Throwable> leakFailure = new AtomicReference<>();
+        AtomicBoolean targetStarted = new AtomicBoolean(false);
         Map<Description, StateSnapshot> snapshots = checkStateLeak ? new ConcurrentHashMap<>() : null;
         Map<Description, RewindStaticMutationTracker.Snapshot> staticSnapshots = new ConcurrentHashMap<>();
         Set<Description> failedDescs = checkStateLeak ? ConcurrentHashMap.newKeySet() : null;
@@ -166,6 +168,10 @@ final class JUnit4Invoker {
                     String testId = resolveTestId(description);
                     RewindScheduler sched = RewindScheduler.current();
                     if (sched != null) {
+                        if (targetStarted.compareAndSet(false, true)) {
+                            String targetName = sched.getTargetName();
+                            sched.markTargetStart(targetName != null ? targetName : testId, "junit4");
+                        }
                         sched.setCurrentTestId(testId);
                         if (RewindScheduler.isCheckStaticMutationActive()) {
                             RewindStaticMutationTracker.Snapshot snap = RewindStaticMutationTracker.captureSnapshot();
@@ -220,14 +226,25 @@ final class JUnit4Invoker {
                 }
             }
         });
-        Result result = core.run(request);
-        if (result.getFailureCount() > 0) {
-            throw result.getFailures().get(0).getException();
+        boolean ok = false;
+        try {
+            Result result = core.run(request);
+            if (result.getFailureCount() > 0) {
+                throw result.getFailures().get(0).getException();
+            }
+            if (leakFailure.get() != null) {
+                throw leakFailure.get();
+            }
+            ok = true;
+            return result.getRunCount() > 0 || result.getIgnoreCount() > 0;
+        } finally {
+            if (targetStarted.get()) {
+                RewindScheduler sched = RewindScheduler.current();
+                if (sched != null) {
+                    sched.markTargetEnd(sched.getTargetName(), ok);
+                }
+            }
         }
-        if (leakFailure.get() != null) {
-            throw leakFailure.get();
-        }
-        return result.getRunCount() > 0 || result.getIgnoreCount() > 0;
     }
 
     private static String resolveTestId(Description description) {

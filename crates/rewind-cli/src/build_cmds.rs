@@ -4,9 +4,13 @@
 use crate::pointers::{attach_next_json, print_next_pointers};
 use anyhow::Result;
 use clap::{Args, ValueEnum};
+use rewind_cli_common::cli::SnapshotCliArgs;
 use rewind_cli_common::commands::{flush_ignoring_broken_pipe, write_line_ignoring_broken_pipe};
 use rewind_core::artifact_diff::{remediation_for_category, DiffCategory};
 use rewind_core::bisect_tasks::{run_bisect_tasks, BisectTasksConfig, BisectTasksReport};
+use rewind_core::build_snapshot::{
+    audit_build_syscalls, AuditBuildSyscallsConfig, AuditBuildSyscallsReport, BuildSyscallFinding,
+};
 use rewind_core::classpath_audit::{
     audit_classpath, discover_project_classpath, ClasspathAuditReport,
 };
@@ -162,12 +166,42 @@ pub struct WhyFailedArgs {
     pub json: bool,
 }
 
+fn mentions_state_leak_or_order_signal(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "state leak",
+        "state_leak",
+        "state-leak",
+        "static mutation",
+        "static_mutation",
+        "static-mutation",
+        "order-dependent",
+        "order dependent",
+        "order_dependent",
+        "test pollution",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat))
+}
+
 fn build_why_failed_next_pointers(report: &WhyFailedReport) -> Vec<String> {
     let mut next = vec![
         "rewind bisect-tasks".to_string(),
         "rewind audit-classpath".to_string(),
         "rewind suggest-task-annotations".to_string(),
     ];
+    let has_order_leak = report
+        .signatures
+        .iter()
+        .any(|s| s.id == "order_dependent_state_leak")
+        || mentions_state_leak_or_order_signal(&report.summary)
+        || report
+            .failed_tasks
+            .iter()
+            .any(|t| mentions_state_leak_or_order_signal(t));
+    if has_order_leak && !next.iter().any(|c| c == "rewind bisect-order") {
+        next.push("rewind bisect-order".to_string());
+    }
     for sig in &report.signatures {
         for cmd in &sig.next_commands {
             if !next.contains(cmd) {
@@ -455,6 +489,10 @@ pub struct BisectTasksArgs {
     #[arg(long)]
     pub json: bool,
 
+    /// Workspace/keypoint snapshot acceleration options.
+    #[command(flatten)]
+    pub snapshot: SnapshotCliArgs,
+
     /// Gradle tasks to bisect.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "TASKS")]
     pub tasks: Vec<String>,
@@ -525,6 +563,12 @@ fn write_bisect_tasks_output(
     if let Some(ref excerpt) = report.failure_excerpt {
         o.line(format_args!("failure_excerpt: {excerpt}"))?;
     }
+    if let Some(ref st) = report.snapshot_stats {
+        o.line(format_args!(
+            "snapshot_stats: cow_clones={} prefix_hits={} suffix_only_runs={} total_clone_ms={}",
+            st.cow_clones, st.prefix_hits, st.suffix_only_runs, st.total_clone_ms
+        ))?;
+    }
     o.line(format_args!("diagnosis: {}", report.diagnosis))?;
     o.finish(next)
 }
@@ -541,6 +585,7 @@ pub fn handle_bisect_tasks(args: &BisectTasksArgs) -> Result<i32> {
         check_seeds: args.seeds,
         base_seed: 0,
         max_runs: args.max_runs,
+        snapshot: args.snapshot.to_run_config(),
     };
     let report = run_bisect_tasks(&cfg)?;
     let next = build_bisect_tasks_next_pointers(&report);
@@ -576,6 +621,14 @@ pub struct VerifyCacheArgs {
     /// Maximum entry diffs per artifact comparison.
     #[arg(long, default_value_t = 64, value_name = "N")]
     pub max_entries: usize,
+
+    /// Run cross-OS APFS vs Linux ext4 + TZ/LC_ALL/umask/path-depth matrix.
+    #[arg(long)]
+    pub vm_matrix: bool,
+
+    /// Lima/VM instance name for `--vm-matrix`.
+    #[arg(long, value_name = "NAME")]
+    pub criu_vm: Option<String>,
 
     /// Emit machine-readable JSON including `"next"` pointers.
     #[arg(long)]
@@ -700,6 +753,18 @@ pub struct VerifyInputsArgs {
     #[arg(long = "gradle-arg", value_name = "ARG")]
     pub gradle_arg: Vec<String>,
 
+    /// Execute task inside a read-only allowlist VM / Linux namespace.
+    #[arg(long)]
+    pub vm: bool,
+
+    /// Drop non-loopback network in VM/netns after dependency warmup.
+    #[arg(long)]
+    pub vm_offline: bool,
+
+    /// Lima/VM instance name for `--vm` / `--vm-offline`.
+    #[arg(long, value_name = "NAME")]
+    pub criu_vm: Option<String>,
+
     /// Emit machine-readable JSON including `"next"` pointers.
     #[arg(long)]
     pub json: bool,
@@ -769,6 +834,9 @@ fn write_verify_inputs_output(
             o.line(format_args!("  fix: {fix}"))?;
         }
     }
+    if let Some(ref note) = report.vm_isolation_note {
+        o.line(format_args!("vm_isolation_note: {note}"))?;
+    }
     o.line(format_args!("summary: {}", report.summary))?;
     o.finish(next)
 }
@@ -783,6 +851,9 @@ pub fn handle_verify_inputs(args: &VerifyInputsArgs) -> Result<i32> {
         sandbox_mode: args.sandbox.into(),
         gradle_args: args.gradle_arg.clone(),
         extra_allowed_paths: args.allow.clone(),
+        use_vm: args.vm,
+        vm_offline: args.vm_offline,
+        criu_vm: args.criu_vm.clone(),
     };
     let report = verify_task_inputs(&cfg)?;
     let next = build_verify_inputs_next_pointers(&report);
@@ -818,6 +889,14 @@ pub struct VerifyNormalizersArgs {
     /// Maximum entry diffs per artifact comparison.
     #[arg(long, default_value_t = 64, value_name = "N")]
     pub max_entries: usize,
+
+    /// Run cross-OS APFS vs Linux ext4 + TZ/LC_ALL/umask/path-depth matrix.
+    #[arg(long)]
+    pub vm_matrix: bool,
+
+    /// Lima/VM instance name for `--vm-matrix`.
+    #[arg(long, value_name = "NAME")]
+    pub criu_vm: Option<String>,
 
     /// Emit machine-readable JSON including `"next"` pointers.
     #[arg(long)]
@@ -927,6 +1006,14 @@ pub struct FuzzInputsArgs {
     #[arg(long, default_value_t = 64, value_name = "N")]
     pub max_entries: usize,
 
+    /// Run cross-OS APFS vs Linux ext4 + TZ/LC_ALL/umask/path-depth matrix.
+    #[arg(long)]
+    pub vm_matrix: bool,
+
+    /// Lima/VM instance name for `--vm-matrix`.
+    #[arg(long, value_name = "NAME")]
+    pub criu_vm: Option<String>,
+
     /// Emit machine-readable JSON including `"next"` pointers.
     #[arg(long)]
     pub json: bool,
@@ -1031,6 +1118,14 @@ pub struct AuditRelocatabilityArgs {
     #[arg(long, default_value_t = 64, value_name = "N")]
     pub max_entries: usize,
 
+    /// Run cross-OS APFS vs Linux ext4 + TZ/LC_ALL/umask/path-depth matrix.
+    #[arg(long)]
+    pub vm_matrix: bool,
+
+    /// Lima/VM instance name for `--vm-matrix`.
+    #[arg(long, value_name = "NAME")]
+    pub criu_vm: Option<String>,
+
     /// Emit machine-readable JSON including `"next"` pointers.
     #[arg(long)]
     pub json: bool,
@@ -1075,6 +1170,21 @@ fn write_audit_relocatability_output(
     ))?;
     write_output_artifact_diffs(&mut o, &report.diffs)?;
     write_categories_and_remediations(&mut o, &report.categories, &report.remediations)?;
+    if let Some(ref m) = report.vm_matrix_report {
+        o.line(format_args!(
+            "vm_matrix: cells={} relocatable={} case_collisions={}",
+            m.cells.len(),
+            m.relocatable,
+            m.case_sensitivity_collisions.len()
+        ))?;
+        for col in &m.case_sensitivity_collisions {
+            o.line(format_args!(
+                "  case_collision [{}]: {}",
+                col.lower_key,
+                col.variants.join(", ")
+            ))?;
+        }
+    }
     o.line(format_args!("summary: {}", report.summary))?;
     o.finish(next)
 }
@@ -1087,6 +1197,8 @@ pub fn handle_audit_relocatability(args: &AuditRelocatabilityArgs) -> Result<i32
         output_paths: args.output_path.clone(),
         gradle_args: args.gradle_arg.clone(),
         max_diff_entries: args.max_entries,
+        vm_matrix: args.vm_matrix,
+        criu_vm: args.criu_vm.clone(),
     };
     let report = audit_relocatability(&cfg)?;
     let next = build_audit_relocatability_next_pointers(&report);
@@ -1412,6 +1524,14 @@ pub struct CheckHistoryArgs {
     #[arg(long, default_value_t = 64, value_name = "N")]
     pub max_entries: usize,
 
+    /// Run cross-OS APFS vs Linux ext4 + TZ/LC_ALL/umask/path-depth matrix.
+    #[arg(long)]
+    pub vm_matrix: bool,
+
+    /// Lima/VM instance name for `--vm-matrix`.
+    #[arg(long, value_name = "NAME")]
+    pub criu_vm: Option<String>,
+
     /// Emit machine-readable JSON including `"next"` pointers.
     #[arg(long)]
     pub json: bool,
@@ -1493,6 +1613,117 @@ pub fn handle_check_history(args: &CheckHistoryArgs) -> Result<i32> {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     write_check_history_output(&report, &next, args.json, &mut out)?;
+    Ok(if report.passed { 0 } else { 1 })
+}
+
+// ---------------------------------------------------------------------------
+// 13. audit-build-syscalls
+// ---------------------------------------------------------------------------
+
+/// CLI arguments for `rewind audit-build-syscalls`.
+#[derive(Clone, Debug, Args)]
+pub struct AuditBuildSyscallsArgs {
+    /// Gradle project directory.
+    #[arg(long, default_value = ".", value_name = "PATH")]
+    pub dir: PathBuf,
+
+    /// Optional `cache-fingerprints.json` or `task-io-manifest.json` path.
+    #[arg(long, value_name = "PATH")]
+    pub fingerprints: Option<PathBuf>,
+
+    /// Pre-recorded `strace` / `dtruss` / JSON syscall log file for offline auditing.
+    #[arg(long, value_name = "PATH")]
+    pub syscall_log: Option<PathBuf>,
+
+    /// Execute traced build inside a bridged Linux VM on macOS.
+    #[arg(long)]
+    pub vm: bool,
+
+    /// Lima/VM instance name for `--vm`.
+    #[arg(long, value_name = "NAME")]
+    pub criu_vm: Option<String>,
+
+    /// Extra Gradle CLI arguments.
+    #[arg(long = "gradle-arg", value_name = "ARG")]
+    pub gradle_arg: Vec<String>,
+
+    /// Emit machine-readable JSON including `"next"` pointers.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Gradle tasks to trace when `--syscall-log` is omitted.
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "TASKS")]
+    pub tasks: Vec<String>,
+}
+
+fn build_audit_build_syscalls_next_pointers(report: &AuditBuildSyscallsReport) -> Vec<String> {
+    if report.passed {
+        vec![
+            "rewind verify-cache".to_string(),
+            "rewind ls".to_string(),
+        ]
+    } else {
+        vec![
+            "rewind verify-inputs --vm".to_string(),
+            "rewind suggest-task-annotations".to_string(),
+            "rewind verify-cache".to_string(),
+        ]
+    }
+}
+
+fn write_audit_build_syscalls_findings<W: Write>(
+    out: &mut Out<'_, W>,
+    label: &str,
+    findings: &[BuildSyscallFinding],
+) -> Result<()> {
+    for f in findings {
+        out.line(format_args!("  {label} [{:?}]: {}", f.op, f.path))?;
+        out.line(format_args!("    fix: {}", f.suggested_fix))?;
+    }
+    Ok(())
+}
+
+fn write_audit_build_syscalls_output(
+    report: &AuditBuildSyscallsReport,
+    next: &[String],
+    json_mode: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    if json_mode {
+        return write_json_report(report, next, out);
+    }
+    let mut o = Out::new(out);
+    o.line(format_args!(
+        "audit-build-syscalls: passed={} syscalls={} undeclared_reads={} undeclared_writes={} tracer={} manifest={}",
+        report.passed,
+        report.total_syscalls_parsed,
+        report.undeclared_reads.len(),
+        report.undeclared_writes.len(),
+        report.tracer_mode,
+        report.manifest_source
+    ))?;
+    write_audit_build_syscalls_findings(&mut o, "undeclared_read", &report.undeclared_reads)?;
+    write_audit_build_syscalls_findings(&mut o, "undeclared_write", &report.undeclared_writes)?;
+    o.line(format_args!("summary: {}", report.summary))?;
+    o.finish(next)
+}
+
+/// CLI handler for `rewind audit-build-syscalls`.
+pub fn handle_audit_build_syscalls(args: &AuditBuildSyscallsArgs) -> Result<i32> {
+    let cfg = AuditBuildSyscallsConfig {
+        project_dir: args.dir.clone(),
+        tasks: args.tasks.clone(),
+        fingerprints_path: args.fingerprints.clone(),
+        syscall_log: args.syscall_log.clone(),
+        use_vm: args.vm,
+        criu_vm: args.criu_vm.clone(),
+        gradle_args: args.gradle_arg.clone(),
+    };
+    let report = audit_build_syscalls(&cfg)?;
+    let next = build_audit_build_syscalls_next_pointers(&report);
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    write_audit_build_syscalls_output(&report, &next, args.json, &mut out)?;
     Ok(if report.passed { 0 } else { 1 })
 }
 
@@ -1773,6 +2004,388 @@ mod tests {
         write_suggest_task_annotations_output(&report, &next, true, &mut json_buf).unwrap();
         let parsed: Value = serde_json::from_slice(&json_buf).unwrap();
         assert!(parsed["totalSuggestions"].as_u64().unwrap() >= 1);
+        assert!(!parsed["next"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn build_why_failed_next_pointers_emits_bisect_order_on_state_leak_signals() {
+        use rewind_core::log_signatures::{LogSignatureMatch, SignatureCategory};
+
+        let sig_report = WhyFailedReport {
+            project_dir: ".".to_string(),
+            status: "failed".to_string(),
+            reports_read: Vec::new(),
+            failed_tasks: vec![":test".to_string()],
+            first_changed_task: None,
+            upstream_causal_chain: Vec::new(),
+            missing_producers: Vec::new(),
+            signatures: vec![LogSignatureMatch {
+                id: "order_dependent_state_leak".to_string(),
+                category: SignatureCategory::Code,
+                label: "Order-dependent state leak".to_string(),
+                matched_text: "state leak".to_string(),
+                remediation: "Run bisect-order".to_string(),
+                next_commands: Vec::new(),
+                source: "build.log".to_string(),
+            }],
+            summary: "Task :test failed".to_string(),
+        };
+        let sig_next = build_why_failed_next_pointers(&sig_report);
+        assert!(sig_next.contains(&"rewind bisect-order".to_string()));
+
+        let summary_report = WhyFailedReport {
+            project_dir: ".".to_string(),
+            status: "failed".to_string(),
+            reports_read: Vec::new(),
+            failed_tasks: vec![":test".to_string()],
+            first_changed_task: None,
+            upstream_causal_chain: Vec::new(),
+            missing_producers: Vec::new(),
+            signatures: Vec::new(),
+            summary: "Detected static mutation / state-leak across test execution".to_string(),
+        };
+        let summary_next = build_why_failed_next_pointers(&summary_report);
+        assert!(summary_next.contains(&"rewind bisect-order".to_string()));
+    }
+
+    #[test]
+    fn parse_bisect_tasks_snapshot_flags_and_format_snapshot_stats() {
+        use clap::Parser;
+        use rewind_core::build_snapshot::BuildSnapshotStats;
+        use rewind_core::snapshot::SnapshotMode;
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: BisectTasksArgs,
+        }
+
+        let parsed = Wrap::try_parse_from([
+            "bisect-tasks",
+            "--dir",
+            "/tmp/proj",
+            "--snapshot-mode",
+            "vm",
+            "--criu-vm",
+            "rewind-linux",
+            "--snapshot-threshold-steps",
+            "42",
+            "--",
+            ":compileJava",
+            ":test",
+        ])
+        .unwrap();
+        let cfg = parsed.args.snapshot.to_run_config();
+        assert_eq!(cfg.mode, SnapshotMode::Vm);
+        assert_eq!(cfg.criu_vm.as_deref(), Some("rewind-linux"));
+        assert_eq!(cfg.threshold_steps, Some(42));
+        assert_eq!(parsed.args.tasks, vec![":compileJava", ":test"]);
+
+        let report = BisectTasksReport {
+            status: "found".to_string(),
+            passing_order: vec![":a".to_string(), ":b".to_string()],
+            failing_order: vec![":b".to_string(), ":a".to_string()],
+            interpolation_steps: 1,
+            transition_index: Some(0),
+            minimal_subset: vec![":a".to_string(), ":b".to_string()],
+            critical_pass_order: Vec::new(),
+            critical_fail_order: Vec::new(),
+            critical_pair: None,
+            runs_executed: 3,
+            cache_hits: 1,
+            truncated_by_budget: false,
+            failure_excerpt: None,
+            lazy_config_note: "use lazy".to_string(),
+            diagnosis: "done".to_string(),
+            snapshot_stats: Some(BuildSnapshotStats {
+                cow_clones: 4,
+                prefix_hits: 2,
+                suffix_only_runs: 2,
+                full_runs: 1,
+                total_clone_ms: 17,
+            }),
+        };
+        let next = build_bisect_tasks_next_pointers(&report);
+        let mut buf = Vec::new();
+        write_bisect_tasks_output(&report, &next, false, &mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains(
+            "snapshot_stats: cow_clones=4 prefix_hits=2 suffix_only_runs=2 total_clone_ms=17"
+        ));
+    }
+
+    #[test]
+    fn parse_verify_inputs_vm_flags_and_format_vm_isolation_note() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: VerifyInputsArgs,
+        }
+
+        let parsed = Wrap::try_parse_from([
+            "verify-inputs",
+            "--dir",
+            "/tmp/proj",
+            "--vm",
+            "--vm-offline",
+            "--criu-vm",
+            "lima-rewind",
+            "--",
+            ":compileJava",
+        ])
+        .unwrap();
+        assert!(parsed.args.vm);
+        assert!(parsed.args.vm_offline);
+        assert_eq!(parsed.args.criu_vm.as_deref(), Some("lima-rewind"));
+        assert_eq!(parsed.args.task, vec![":compileJava"]);
+
+        let report = VerifyInputsReport {
+            task: ":compileJava".to_string(),
+            sandbox_mode_requested: SandboxMode::Auto,
+            sandbox_mode_used: SandboxMode::Bwrap,
+            manifest_source: "cache-fingerprints.json".to_string(),
+            declared_inputs: vec!["src/Main.java".to_string()],
+            symlinked_inputs: Vec::new(),
+            symlinked_scaffolding: Vec::new(),
+            passed: true,
+            exit_code: 0,
+            missing_inputs: Vec::new(),
+            suggested_fixes: Vec::new(),
+            stdout_excerpt: String::new(),
+            stderr_excerpt: String::new(),
+            summary: "ok".to_string(),
+            vm_isolation_note: Some("Executed inside read-only VM netns=offline".to_string()),
+        };
+        let next = build_verify_inputs_next_pointers(&report);
+        let mut buf = Vec::new();
+        write_verify_inputs_output(&report, &next, false, &mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("vm_isolation_note: Executed inside read-only VM netns=offline"));
+    }
+
+    #[test]
+    fn parse_audit_relocatability_vm_matrix_flags_and_format_matrix_collisions() {
+        use clap::Parser;
+        use rewind_core::build_snapshot::{
+            CaseSensitivityCollision, MatrixCellOutcome, RelocatabilityMatrixCell,
+            VmMatrixRelocatabilityReport,
+        };
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: AuditRelocatabilityArgs,
+        }
+
+        let parsed = Wrap::try_parse_from([
+            "audit-relocatability",
+            "--dir",
+            "/tmp/proj",
+            "--vm-matrix",
+            "--criu-vm",
+            "lima-ext4",
+            "--",
+            "assemble",
+        ])
+        .unwrap();
+        assert!(parsed.args.vm_matrix);
+        assert_eq!(parsed.args.criu_vm.as_deref(), Some("lima-ext4"));
+        assert_eq!(parsed.args.tasks, vec!["assemble"]);
+
+        let report = AuditRelocatabilityReport {
+            relocatable: false,
+            embedded_absolute_path: false,
+            dir_a: "/tmp/a".to_string(),
+            dir_b: "/tmp/b".to_string(),
+            exit_code_a: 0,
+            exit_code_b: 0,
+            diffs: Vec::new(),
+            categories: Vec::new(),
+            remediations: Vec::new(),
+            summary: "matrix mismatch".to_string(),
+            vm_matrix_report: Some(VmMatrixRelocatabilityReport {
+                relocatable: false,
+                embedded_absolute_path: false,
+                case_sensitivity_collisions: vec![CaseSensitivityCollision {
+                    lower_key: "src/config.properties".to_string(),
+                    variants: vec![
+                        "src/Config.properties".to_string(),
+                        "src/config.properties".to_string(),
+                    ],
+                }],
+                cells: vec![
+                    MatrixCellOutcome {
+                        cell: RelocatabilityMatrixCell {
+                            name: "host-short-utc".to_string(),
+                            os_label: "macos".to_string(),
+                            fs_case_sensitive: false,
+                            tz: "UTC".to_string(),
+                            lc_all: "C".to_string(),
+                            umask: "022".to_string(),
+                            workspace_subpath: "a".to_string(),
+                            via_vm: false,
+                        },
+                        exit_code: 0,
+                        workspace_dir: "/tmp/a".to_string(),
+                        stdout_excerpt: String::new(),
+                        stderr_excerpt: String::new(),
+                    },
+                    MatrixCellOutcome {
+                        cell: RelocatabilityMatrixCell {
+                            name: "linux-ext4-tokyo".to_string(),
+                            os_label: "linux".to_string(),
+                            fs_case_sensitive: true,
+                            tz: "Asia/Tokyo".to_string(),
+                            lc_all: "tr_TR.UTF-8".to_string(),
+                            umask: "002".to_string(),
+                            workspace_subpath: "deep/path".to_string(),
+                            via_vm: true,
+                        },
+                        exit_code: 0,
+                        workspace_dir: "/tmp/b".to_string(),
+                        stdout_excerpt: String::new(),
+                        stderr_excerpt: String::new(),
+                    },
+                ],
+                diffs: Vec::new(),
+                categories: Vec::new(),
+                remediations: Vec::new(),
+                summary: "2 cells checked".to_string(),
+            }),
+        };
+        let next = build_audit_relocatability_next_pointers(&report);
+        let mut buf = Vec::new();
+        write_audit_relocatability_output(&report, &next, false, &mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("vm_matrix: cells=2 relocatable=false case_collisions=1"));
+        assert!(text.contains(
+            "case_collision [src/config.properties]: src/Config.properties, src/config.properties"
+        ));
+    }
+
+    #[test]
+    fn parse_and_handle_audit_build_syscalls_offline_fixture() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: AuditBuildSyscallsArgs,
+        }
+
+        let dir = tempdir().unwrap();
+        let fp_path = dir.path().join("cache-fingerprints.json");
+        fs::write(
+            &fp_path,
+            r#"{
+                "tasks": [{
+                    "taskPath": ":compileJava",
+                    "hasActions": true,
+                    "outcome": "EXECUTED",
+                    "inputFiles": {
+                        "src/main/java/App.java": {"size": 12, "mtimeMillis": 100, "sha256": "aaa"}
+                    },
+                    "outputFiles": {
+                        "build/classes/App.class": {"size": 24, "mtimeMillis": 200, "sha256": "bbb"}
+                    }
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let clean_log = dir.path().join("clean.strace");
+        fs::write(
+            &clean_log,
+            format!(
+                "101 openat(AT_FDCWD, \"{proj}/src/main/java/App.java\", O_RDONLY) = 3\n\
+                 101 openat(AT_FDCWD, \"{proj}/build/classes/App.class\", O_WRONLY|O_CREAT|O_TRUNC, 0644) = 4\n",
+                proj = dir.path().display()
+            ),
+        )
+        .unwrap();
+
+        let parsed_clean = Wrap::try_parse_from([
+            "audit-build-syscalls",
+            "--dir",
+            dir.path().to_str().unwrap(),
+            "--fingerprints",
+            fp_path.to_str().unwrap(),
+            "--syscall-log",
+            clean_log.to_str().unwrap(),
+            "--vm",
+            "--criu-vm",
+            "lima-strace",
+            "--gradle-arg",
+            "--info",
+            "--",
+            ":compileJava",
+        ])
+        .unwrap();
+        assert!(parsed_clean.args.vm);
+        assert_eq!(parsed_clean.args.criu_vm.as_deref(), Some("lima-strace"));
+        assert_eq!(parsed_clean.args.gradle_arg, vec!["--info"]);
+        assert_eq!(parsed_clean.args.tasks, vec![":compileJava"]);
+        assert_eq!(handle_audit_build_syscalls(&parsed_clean.args).unwrap(), 0);
+
+        let dirty_log = dir.path().join("dirty.strace");
+        fs::write(
+            &dirty_log,
+            format!(
+                "101 openat(AT_FDCWD, \"{proj}/src/main/java/App.java\", O_RDONLY) = 3\n\
+                 101 openat(AT_FDCWD, \"{proj}/secret.env\", O_RDONLY) = 4\n\
+                 101 openat(AT_FDCWD, \"{proj}/build/untracked.txt\", O_WRONLY|O_CREAT|O_TRUNC, 0644) = 5\n",
+                proj = dir.path().display()
+            ),
+        )
+        .unwrap();
+
+        let dirty_args = AuditBuildSyscallsArgs {
+            dir: dir.path().to_path_buf(),
+            fingerprints: Some(fp_path.clone()),
+            syscall_log: Some(dirty_log.clone()),
+            vm: false,
+            criu_vm: None,
+            gradle_arg: Vec::new(),
+            json: false,
+            tasks: Vec::new(),
+        };
+        assert_eq!(handle_audit_build_syscalls(&dirty_args).unwrap(), 1);
+
+        let dirty_report = audit_build_syscalls(&AuditBuildSyscallsConfig {
+            project_dir: dir.path().to_path_buf(),
+            tasks: Vec::new(),
+            fingerprints_path: Some(fp_path),
+            syscall_log: Some(dirty_log),
+            use_vm: false,
+            criu_vm: None,
+            gradle_args: Vec::new(),
+        })
+        .unwrap();
+        let next = build_audit_build_syscalls_next_pointers(&dirty_report);
+        assert!(next.contains(&"rewind verify-inputs --vm".to_string()));
+        assert!(next.contains(&"rewind suggest-task-annotations".to_string()));
+        assert!(next.contains(&"rewind verify-cache".to_string()));
+
+        let mut text_buf = Vec::new();
+        write_audit_build_syscalls_output(&dirty_report, &next, false, &mut text_buf).unwrap();
+        let text = String::from_utf8(text_buf).unwrap();
+        assert!(text.contains(
+            "audit-build-syscalls: passed=false syscalls=3 undeclared_reads=1 undeclared_writes=1"
+        ));
+        assert!(text.contains("secret.env"));
+        assert!(text.contains("build/untracked.txt"));
+        assert!(text.contains("fix: Declare input file 'secret.env'"));
+        assert!(text.contains("fix: Declare output file 'build/untracked.txt'"));
+        assert!(text.contains("next: rewind verify-inputs --vm"));
+
+        let mut json_buf = Vec::new();
+        write_audit_build_syscalls_output(&dirty_report, &next, true, &mut json_buf).unwrap();
+        let parsed: Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(parsed["passed"], false);
+        assert_eq!(parsed["undeclaredReads"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["undeclaredWrites"].as_array().unwrap().len(), 1);
         assert!(!parsed["next"].as_array().unwrap().is_empty());
     }
 }

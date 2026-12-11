@@ -286,6 +286,16 @@ jobs:
           assert rep["run"]["eventHash"] == rp["eventHash"], rep
           PY
 
+      - name: Run benchmark unit tests & 10-probe regression suite
+        if: steps.version.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s benchmarks -p "test_*.py" -v
+          python3 benchmarks/probe_suite.py \
+            --suite all \
+            --rewind-bin "${PWD}/bazel-bin/crates/rewind-cli/rewind" \
+            --jobs 2
+
       - name: Cross-compile release binaries & package artifacts
         if: steps.version.outputs.skip != 'true'
         env:

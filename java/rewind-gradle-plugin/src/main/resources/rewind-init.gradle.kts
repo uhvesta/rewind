@@ -356,6 +356,51 @@ if (gradle.parent == null) {
                             return false
                         }
 
+                        fun addFinalizedByPredecessorsFallback(
+                            preds: MutableMap<String, MutableSet<String>>,
+                            finalizedByByTask: Map<String, Collection<String>>
+                        ) {
+                            if (finalizedByByTask.isEmpty()) return
+                            for (taskPath in finalizedByByTask.keys.sorted()) {
+                                val finalizers = finalizedByByTask[taskPath].orEmpty()
+                                for (finalizerPath in finalizers.sorted()) {
+                                    if (finalizerPath == taskPath) continue
+                                    if (!reachesTaskFallback(preds, taskPath, finalizerPath)) {
+                                        preds.getOrPut(finalizerPath) { linkedSetOf() }.add(taskPath)
+                                    }
+                                }
+                            }
+                        }
+
+                        fun synthesizeSafeMustRunAfterPairsFallback(
+                            orderedPaths: List<String>,
+                            basePreds: Map<String, Set<String>>,
+                            onAddMustRunAfter: (prevPath: String, nextPath: String) -> Unit
+                        ) {
+                            if (orderedPaths.size <= 1) return
+                            val effectivePreds = HashMap<String, MutableSet<String>>(basePreds.size + orderedPaths.size)
+                            for ((node, nodePreds) in basePreds) {
+                                effectivePreds[node] = LinkedHashSet(nodePreds)
+                            }
+                            for (p in orderedPaths) {
+                                effectivePreds.computeIfAbsent(p) { linkedSetOf() }
+                            }
+                            for (i in 0 until orderedPaths.size) {
+                                val prevPath = orderedPaths[i]
+                                for (j in (i + 1) until orderedPaths.size) {
+                                    val nextPath = orderedPaths[j]
+                                    if (prevPath == nextPath) continue
+                                    if (reachesTaskFallback(effectivePreds, prevPath, nextPath) ||
+                                        reachesTaskFallback(effectivePreds, nextPath, prevPath)
+                                    ) {
+                                        continue
+                                    }
+                                    onAddMustRunAfter(prevPath, nextPath)
+                                    effectivePreds.getOrPut(nextPath) { linkedSetOf() }.add(prevPath)
+                                }
+                            }
+                        }
+
                         fun reorderForceFallback(
                             baseOrder: List<String>,
                             forcedOrder: List<String>,
@@ -514,21 +559,19 @@ if (gradle.parent == null) {
 
                         val allTasks = root.allprojects.flatMap { proj ->
                             proj.tasks.names.toList().mapNotNull { name ->
-                                val taskPath = if (proj.path == ":") ":$name" else "${proj.path}:$name"
-                                if (skippedPrefixes.any { name.startsWith(it) } || isExcludedCli(name, taskPath)) {
-                                    null
-                                } else {
-                                    runCatching { proj.tasks.getByName(name) }.getOrNull()
-                                }
+                                runCatching { proj.tasks.getByName(name) }.getOrNull()
                             }
                         }.sortedBy { it.path }
                         if (allTasks.size <= 1) return@projectsEvaluated
 
                         val byPath = allTasks.associateBy { it.path }
-                        val forcedPaths = parsedForce.mapNotNull { resolveTaskPathFallback(it, byPath.keys) }.distinct()
+                        val orderablePaths = allTasks
+                            .filter { t -> skippedPrefixes.none { t.name.startsWith(it) } && !isExcludedCli(t.name, t.path) }
+                            .mapTo(LinkedHashSet()) { it.path }
+                        val forcedPaths = parsedForce.mapNotNull { resolveTaskPathFallback(it, orderablePaths) }.distinct()
                         val resolvedSwapPair = parsedSwap?.let { (a, b) ->
-                            val pa = resolveTaskPathFallback(a, byPath.keys)
-                            val pb = resolveTaskPathFallback(b, byPath.keys)
+                            val pa = resolveTaskPathFallback(a, orderablePaths)
+                            val pb = resolveTaskPathFallback(b, orderablePaths)
                             if (pa != null && pb != null && pa != pb) pa to pb else null
                         }
                         val explicitOverridePaths = linkedSetOf<String>()
@@ -539,12 +582,117 @@ if (gradle.parent == null) {
                         }
                         if (explicitOverridePaths.isEmpty()) return@projectsEvaluated
 
+                        fun collectRawDepEntriesFallback(
+                            owner: org.gradle.api.Task,
+                            raw: Any?,
+                            byPathMap: Map<String, org.gradle.api.Task>,
+                            out: MutableSet<String>,
+                            visited: MutableSet<Any>
+                        ) {
+                            if (raw == null || !visited.add(raw)) return
+                            when (raw) {
+                                is org.gradle.api.Task -> {
+                                    if (raw.path != owner.path && raw.path in byPathMap) {
+                                        out.add(raw.path)
+                                    }
+                                }
+                                is org.gradle.api.tasks.TaskProvider<*> -> {
+                                    val projPath = owner.project.path
+                                    val candidatePath = if (projPath == ":") ":${raw.name}" else "$projPath:${raw.name}"
+                                    if (candidatePath != owner.path && candidatePath in byPathMap) {
+                                        out.add(candidatePath)
+                                    } else {
+                                        val resolved = runCatching { raw.get() }.getOrNull()
+                                        if (resolved != null && resolved.path != owner.path && resolved.path in byPathMap) {
+                                            out.add(resolved.path)
+                                        }
+                                    }
+                                }
+                                is CharSequence -> {
+                                    val token = raw.toString().trim()
+                                    if (token.isNotEmpty()) {
+                                        val projPath = owner.project.path
+                                        val candidatePath = when {
+                                            token.startsWith(":") -> token
+                                            token.contains(':') -> ":$token"
+                                            projPath == ":" -> ":$token"
+                                            else -> "$projPath:$token"
+                                        }
+                                        if (candidatePath != owner.path && candidatePath in byPathMap) {
+                                            out.add(candidatePath)
+                                        }
+                                    }
+                                }
+                                is org.gradle.api.tasks.TaskDependency -> {
+                                    val resolved = runCatching { raw.getDependencies(owner) }.getOrNull() ?: return
+                                    for (d in resolved) {
+                                        if (d.path != owner.path && d.path in byPathMap) {
+                                            out.add(d.path)
+                                        }
+                                    }
+                                }
+                                is org.gradle.api.Buildable -> {
+                                    val resolved = runCatching { raw.buildDependencies.getDependencies(owner) }.getOrNull() ?: return
+                                    for (d in resolved) {
+                                        if (d.path != owner.path && d.path in byPathMap) {
+                                            out.add(d.path)
+                                        }
+                                    }
+                                }
+                                is org.gradle.api.provider.Provider<*> -> {
+                                    val resolved = runCatching { raw.orNull }.getOrNull()
+                                    if (resolved != null) {
+                                        collectRawDepEntriesFallback(owner, resolved, byPathMap, out, visited)
+                                    }
+                                }
+                                is java.util.concurrent.Callable<*> -> {
+                                    val resolved = runCatching { raw.call() }.getOrNull()
+                                    if (resolved != null) {
+                                        collectRawDepEntriesFallback(owner, resolved, byPathMap, out, visited)
+                                    }
+                                }
+                                is Function0<*> -> {
+                                    val resolved = runCatching { raw.invoke() }.getOrNull()
+                                    if (resolved != null) {
+                                        collectRawDepEntriesFallback(owner, resolved, byPathMap, out, visited)
+                                    }
+                                }
+                                is Iterable<*> -> {
+                                    for (elem in raw) {
+                                        collectRawDepEntriesFallback(owner, elem, byPathMap, out, visited)
+                                    }
+                                }
+                                is Array<*> -> {
+                                    for (elem in raw) {
+                                        collectRawDepEntriesFallback(owner, elem, byPathMap, out, visited)
+                                    }
+                                }
+                            }
+                        }
+
                         val predecessors = HashMap<String, MutableSet<String>>(allTasks.size)
                         for (t in allTasks) {
                             predecessors[t.path] = linkedSetOf()
                         }
+                        val finalizedByByTask = LinkedHashMap<String, List<String>>()
                         for (t in allTasks) {
-                            val deps = runCatching { t.taskDependencies.getDependencies(t) }.getOrDefault(emptySet())
+                            val preds = predecessors.getValue(t.path)
+                            val deps = runCatching { t.taskDependencies.getDependencies(t) }.getOrNull()
+                            if (deps != null) {
+                                for (d in deps) {
+                                    if (d.path != t.path && d.path in byPath) {
+                                        preds.add(d.path)
+                                    }
+                                }
+                            } else {
+                                collectRawDepEntriesFallback(
+                                    t,
+                                    t.dependsOn,
+                                    byPath,
+                                    preds,
+                                    java.util.Collections.newSetFromMap(java.util.IdentityHashMap())
+                                )
+                            }
                             val inputDeps = runCatching { t.inputs.files.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
                             val compileDeps = when (t) {
                                 is org.gradle.api.tasks.compile.AbstractCompile ->
@@ -554,21 +702,20 @@ if (gradle.parent == null) {
                                 else -> emptySet()
                             }
                             val mra = runCatching { t.mustRunAfter.getDependencies(t) }.getOrDefault(emptySet())
-                            val preds = predecessors.getValue(t.path)
-                            for (d in deps + inputDeps + compileDeps + mra) {
+                            for (d in inputDeps + compileDeps + mra) {
                                 if (d.path != t.path && d.path in byPath) {
                                     preds.add(d.path)
                                 }
                             }
-                        }
-                        for (t in allTasks) {
                             val finals = runCatching { t.finalizedBy.getDependencies(t) }.getOrDefault(emptySet())
-                            for (f in finals) {
-                                if (f.path != t.path && f.path in byPath && !reachesTaskFallback(predecessors, t.path, f.path)) {
-                                    predecessors.getValue(f.path).add(t.path)
-                                }
+                            val finalPaths = finals.mapNotNull { f ->
+                                if (f.path != t.path && f.path in byPath) f.path else null
+                            }
+                            if (finalPaths.isNotEmpty()) {
+                                finalizedByByTask[t.path] = finalPaths
                             }
                         }
+                        addFinalizedByPredecessorsFallback(predecessors, finalizedByByTask)
 
                         var rngState = seedVal
                         fun nextU64Fallback(): Long {
@@ -617,7 +764,9 @@ if (gradle.parent == null) {
                         }
 
                         val candidates = topoOrder.filter { t ->
-                            t.path in explicitOverridePaths || (t.name !in excludedNames && t.group !in excludedGroups)
+                            skippedPrefixes.none { t.name.startsWith(it) } &&
+                                !isExcludedCli(t.name, t.path) &&
+                                (t.path in explicitOverridePaths || (t.name !in excludedNames && t.group !in excludedGroups))
                         }
                         val requestedNames = gradle.startParameter.taskNames.toSet()
                         val targetTasks = candidates.filter { t ->
@@ -649,13 +798,14 @@ if (gradle.parent == null) {
                             )
                         }
                         val toOrder = orderedPaths.mapNotNull { byPath[it] }
-                        for (i in 0 until toOrder.size) {
-                            val prev = toOrder[i]
-                            for (j in (i + 1) until toOrder.size) {
-                                val next = toOrder[j]
-                                if (!reachesTaskFallback(predecessors, prev.path, next.path)) {
-                                    next.mustRunAfter(prev)
-                                }
+                        synthesizeSafeMustRunAfterPairsFallback(
+                            orderedPaths = toOrder.map { it.path },
+                            basePreds = predecessors
+                        ) { prevPath, nextPath ->
+                            val prev = byPath[prevPath]
+                            val next = byPath[nextPath]
+                            if (prev != null && next != null) {
+                                next.mustRunAfter(prev)
                             }
                         }
 

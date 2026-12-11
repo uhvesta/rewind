@@ -378,6 +378,224 @@ pub fn execute_bisect_time(
     })
 }
 
+/// Configuration for [`execute_queue_delay_bisect`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueDelayBisectConfig {
+    pub min_delay_ms: u64,
+    pub max_delay_ms: u64,
+    pub tolerance_ms: u64,
+}
+
+impl Default for QueueDelayBisectConfig {
+    fn default() -> Self {
+        Self {
+            min_delay_ms: 0,
+            max_delay_ms: 5_000,
+            tolerance_ms: 1,
+        }
+    }
+}
+
+/// Summary report returned by [`execute_queue_delay_bisect`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueDelayBisectReport {
+    pub min_delay_ms: u64,
+    pub max_delay_ms: u64,
+    pub min_status: RunStatus,
+    pub max_status: RunStatus,
+    pub transition_found: bool,
+    pub last_pass_delay_ms: Option<u64>,
+    pub first_fail_delay_ms: Option<u64>,
+    pub smallest_flip_delay_ms: Option<u64>,
+    pub first_fail_run_id: Option<String>,
+    pub flip_run_id: Option<String>,
+    pub probes_executed: usize,
+}
+
+fn probe_at_queue_delay(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    template_req: &RunRequest,
+    delay_ms: u64,
+) -> Result<RunRecord> {
+    let mut req = template_req.clone();
+    req.mode = RunMode::Check;
+    req.pass_fast = false;
+    req.no_cache = true;
+    req.perturbations.queue_delay_max_ms = Some(delay_ms);
+
+    let overlay = EnvOverlayAdapter {
+        inner: adapter,
+        env_overrides: vec![("REWIND_QUEUE_DELAY_MAX_MS".to_string(), delay_ms.to_string())],
+    };
+    execute_single_run(store, &overlay, &req)
+}
+
+/// Binary-search `[cfg.min_delay_ms, cfg.max_delay_ms]` to pinpoint the smallest queue-delay
+/// threshold where the test outcome flips within `cfg.tolerance_ms.max(1)`.
+pub fn execute_queue_delay_bisect(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    template_req: &RunRequest,
+    cfg: &QueueDelayBisectConfig,
+) -> Result<QueueDelayBisectReport> {
+    if cfg.min_delay_ms > cfg.max_delay_ms {
+        bail!(
+            "queue-delay bisect invalid range: min ({}) > max ({})",
+            cfg.min_delay_ms,
+            cfg.max_delay_ms
+        );
+    }
+
+    let tol = cfg.tolerance_ms.max(1);
+    let mut probes_executed = 0usize;
+
+    let min_rec = probe_at_queue_delay(store, adapter, template_req, cfg.min_delay_ms)?;
+    probes_executed += 1;
+    let min_status = min_rec.status;
+
+    if cfg.min_delay_ms == cfg.max_delay_ms {
+        let passed = min_status.is_pass();
+        let first_fail_run_id = if passed {
+            cleanup_run(store, &min_rec.run_id);
+            None
+        } else {
+            Some(min_rec.run_id)
+        };
+        return Ok(QueueDelayBisectReport {
+            min_delay_ms: cfg.min_delay_ms,
+            max_delay_ms: cfg.max_delay_ms,
+            min_status,
+            max_status: min_status,
+            transition_found: false,
+            last_pass_delay_ms: passed.then_some(cfg.min_delay_ms),
+            first_fail_delay_ms: (!passed).then_some(cfg.min_delay_ms),
+            smallest_flip_delay_ms: None,
+            first_fail_run_id,
+            flip_run_id: None,
+            probes_executed,
+        });
+    }
+
+    let max_rec = probe_at_queue_delay(store, adapter, template_req, cfg.max_delay_ms)?;
+    probes_executed += 1;
+    let max_status = max_rec.status;
+
+    let min_pass = min_status.is_pass();
+    let max_pass = max_status.is_pass();
+
+    if min_pass == max_pass {
+        if min_pass {
+            cleanup_run(store, &min_rec.run_id);
+            cleanup_run(store, &max_rec.run_id);
+            return Ok(QueueDelayBisectReport {
+                min_delay_ms: cfg.min_delay_ms,
+                max_delay_ms: cfg.max_delay_ms,
+                min_status,
+                max_status,
+                transition_found: false,
+                last_pass_delay_ms: Some(cfg.max_delay_ms),
+                first_fail_delay_ms: None,
+                smallest_flip_delay_ms: None,
+                first_fail_run_id: None,
+                flip_run_id: None,
+                probes_executed,
+            });
+        } else {
+            cleanup_run(store, &max_rec.run_id);
+            return Ok(QueueDelayBisectReport {
+                min_delay_ms: cfg.min_delay_ms,
+                max_delay_ms: cfg.max_delay_ms,
+                min_status,
+                max_status,
+                transition_found: false,
+                last_pass_delay_ms: None,
+                first_fail_delay_ms: Some(cfg.min_delay_ms),
+                smallest_flip_delay_ms: None,
+                first_fail_run_id: Some(min_rec.run_id),
+                flip_run_id: None,
+                probes_executed,
+            });
+        }
+    }
+
+    let mut lo = cfg.min_delay_ms;
+    let mut hi = cfg.max_delay_ms;
+
+    if min_pass && !max_pass {
+        cleanup_run(store, &min_rec.run_id);
+        let mut fail_run_id = max_rec.run_id;
+
+        while hi.saturating_sub(lo) > tol {
+            let mid = lo + (hi - lo) / 2;
+            if mid == lo || mid == hi {
+                break;
+            }
+            let mid_rec = probe_at_queue_delay(store, adapter, template_req, mid)?;
+            probes_executed += 1;
+            if mid_rec.status.is_pass() {
+                cleanup_run(store, &mid_rec.run_id);
+                lo = mid;
+            } else {
+                cleanup_run(store, &fail_run_id);
+                fail_run_id = mid_rec.run_id;
+                hi = mid;
+            }
+        }
+
+        return Ok(QueueDelayBisectReport {
+            min_delay_ms: cfg.min_delay_ms,
+            max_delay_ms: cfg.max_delay_ms,
+            min_status,
+            max_status,
+            transition_found: true,
+            last_pass_delay_ms: Some(lo),
+            first_fail_delay_ms: Some(hi),
+            smallest_flip_delay_ms: Some(hi),
+            first_fail_run_id: Some(fail_run_id.clone()),
+            flip_run_id: Some(fail_run_id),
+            probes_executed,
+        });
+    }
+
+    // Reverse transition: `min_delay_ms` fails and `max_delay_ms` passes.
+    let mut fail_run_id = min_rec.run_id;
+    let mut pass_run_id = max_rec.run_id;
+    while hi.saturating_sub(lo) > tol {
+        let mid = lo + (hi - lo) / 2;
+        if mid == lo || mid == hi {
+            break;
+        }
+        let mid_rec = probe_at_queue_delay(store, adapter, template_req, mid)?;
+        probes_executed += 1;
+        if mid_rec.status.is_pass() {
+            cleanup_run(store, &pass_run_id);
+            pass_run_id = mid_rec.run_id;
+            hi = mid;
+        } else {
+            cleanup_run(store, &fail_run_id);
+            fail_run_id = mid_rec.run_id;
+            lo = mid;
+        }
+    }
+
+    Ok(QueueDelayBisectReport {
+        min_delay_ms: cfg.min_delay_ms,
+        max_delay_ms: cfg.max_delay_ms,
+        min_status,
+        max_status,
+        transition_found: true,
+        last_pass_delay_ms: Some(hi),
+        first_fail_delay_ms: Some(lo),
+        smallest_flip_delay_ms: Some(hi),
+        first_fail_run_id: Some(fail_run_id),
+        flip_run_id: Some(pass_run_id),
+        probes_executed,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,6 +686,11 @@ fi
             forced_step: None,
             forced_tid: None,
             record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: crate::snapshot::SnapshotRunConfig::default(),
         }
     }
 
@@ -538,5 +761,108 @@ fi
         assert!(retained
             .iter()
             .any(|r| Some(&r.run_id) == report.first_fail_run_id.as_ref()));
+    }
+
+    struct QueueDelayThresholdAdapter {
+        threshold_ms: u64,
+        fail_above_threshold: bool,
+    }
+
+    impl WorkerAdapter for QueueDelayThresholdAdapter {
+        fn build_command(
+            &self,
+            _req: &RunRequest,
+            _run_dir: &Path,
+            _config_path: &Path,
+        ) -> Result<WorkerCommand> {
+            let cmp = if self.fail_above_threshold { "-ge" } else { "-lt" };
+            let script = format!(
+                r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+delay_ms="${{REWIND_QUEUE_DELAY_MAX_MS:-0}}"
+
+cat > "$run_dir/events.jsonl" <<EOF
+{{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"delay=$delay_ms"}}
+EOF
+
+if [ "$delay_ms" {cmp} "{thresh}" ]; then
+  cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{{"kind":"assertion","message":"queue delay failure at $delay_ms","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}}}
+EOF
+  exit 1
+else
+  cat > "$run_dir/.worker_result.json" <<EOF
+{{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}}
+EOF
+  exit 0
+fi
+"#,
+                cmp = cmp,
+                thresh = self.threshold_ms,
+            );
+            Ok(WorkerCommand {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), script],
+                env: Vec::new(),
+                cwd: None,
+            })
+        }
+    }
+
+    #[test]
+    fn queue_delay_bisect_pinpoints_forward_threshold_and_cleans_passing_runs() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let adapter = QueueDelayThresholdAdapter {
+            threshold_ms: 350,
+            fail_above_threshold: true,
+        };
+        let cfg = QueueDelayBisectConfig {
+            min_delay_ms: 0,
+            max_delay_ms: 1000,
+            tolerance_ms: 1,
+        };
+        let report = execute_queue_delay_bisect(&store, &adapter, &base_req(), &cfg).unwrap();
+        assert!(report.transition_found);
+        assert_eq!(report.min_status, RunStatus::Pass);
+        assert_eq!(report.max_status, RunStatus::Fail);
+        assert_eq!(report.last_pass_delay_ms, Some(349));
+        assert_eq!(report.first_fail_delay_ms, Some(350));
+        assert_eq!(report.smallest_flip_delay_ms, Some(350));
+        assert!(report.first_fail_run_id.is_some());
+        assert_eq!(report.flip_run_id, report.first_fail_run_id);
+
+        let retained = store.list_runs(None, None, 0).unwrap();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(Some(&retained[0].run_id), report.flip_run_id.as_ref());
+    }
+
+    #[test]
+    fn queue_delay_bisect_pinpoints_reverse_threshold() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let adapter = QueueDelayThresholdAdapter {
+            threshold_ms: 275,
+            fail_above_threshold: false,
+        };
+        let cfg = QueueDelayBisectConfig {
+            min_delay_ms: 0,
+            max_delay_ms: 1000,
+            tolerance_ms: 1,
+        };
+        let report = execute_queue_delay_bisect(&store, &adapter, &base_req(), &cfg).unwrap();
+        assert!(report.transition_found);
+        assert_eq!(report.min_status, RunStatus::Fail);
+        assert_eq!(report.max_status, RunStatus::Pass);
+        assert_eq!(report.first_fail_delay_ms, Some(274));
+        assert_eq!(report.last_pass_delay_ms, Some(275));
+        assert_eq!(report.smallest_flip_delay_ms, Some(275));
+        assert!(report.first_fail_run_id.is_some());
+        assert!(report.flip_run_id.is_some());
+        assert!(store.resolve_run(report.flip_run_id.as_ref().unwrap()).is_ok());
+        assert!(store
+            .resolve_run(report.first_fail_run_id.as_ref().unwrap())
+            .is_ok());
     }
 }

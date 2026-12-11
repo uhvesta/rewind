@@ -30,6 +30,7 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -126,16 +127,29 @@ final class TestNGInvoker {
 
         AtomicInteger executedOrSkipped = new AtomicInteger(0);
         AtomicReference<Throwable> firstFailure = new AtomicReference<>();
+        AtomicBoolean targetStarted = new AtomicBoolean(false);
 
-        ResultCaptureListener listener = new ResultCaptureListener(executedOrSkipped, firstFailure, checkStateLeak);
+        ResultCaptureListener listener = new ResultCaptureListener(
+                executedOrSkipped, firstFailure, checkStateLeak, targetStarted);
         testng.addListener(listener);
-        testng.run();
+        boolean ok = false;
+        try {
+            testng.run();
 
-        Throwable failure = firstFailure.get();
-        if (failure != null) {
-            throw failure;
+            Throwable failure = firstFailure.get();
+            if (failure != null) {
+                throw failure;
+            }
+            ok = true;
+            return executedOrSkipped.get() > 0;
+        } finally {
+            if (targetStarted.get()) {
+                RewindScheduler sched = RewindScheduler.current();
+                if (sched != null) {
+                    sched.markTargetEnd(sched.getTargetName(), ok);
+                }
+            }
         }
-        return executedOrSkipped.get() > 0;
     }
 
     private static void forceSequentialSuite(XmlSuite suite) {
@@ -233,15 +247,18 @@ final class TestNGInvoker {
         private final AtomicInteger executedOrSkipped;
         private final AtomicReference<Throwable> firstFailure;
         private final boolean checkStateLeak;
+        private final AtomicBoolean targetStarted;
         private final ThreadLocal<PendingLeak> pendingLeak = new ThreadLocal<>();
 
         ResultCaptureListener(
                 AtomicInteger executedOrSkipped,
                 AtomicReference<Throwable> firstFailure,
-                boolean checkStateLeak) {
+                boolean checkStateLeak,
+                AtomicBoolean targetStarted) {
             this.executedOrSkipped = executedOrSkipped;
             this.firstFailure = firstFailure;
             this.checkStateLeak = checkStateLeak;
+            this.targetStarted = targetStarted;
         }
 
         private static RewindStaticMutationTracker.Snapshot captureStaticBaseline(boolean trackStatic) {
@@ -261,10 +278,25 @@ final class TestNGInvoker {
             if (method == null || testResult == null) {
                 return;
             }
+            ITestNGMethod tm = method.getTestMethod();
+            if (method.isTestMethod()
+                    || (tm != null && (tm.isBeforeClassConfiguration() || tm.isBeforeMethodConfiguration()))) {
+                RewindScheduler sched = RewindScheduler.current();
+                if (sched != null && targetStarted.compareAndSet(false, true)) {
+                    String className = (testResult.getTestClass() != null && testResult.getTestClass().getName() != null)
+                            ? testResult.getTestClass().getName()
+                            : (tm != null && tm.getRealClass() != null ? tm.getRealClass().getName() : "");
+                    String methodName = tm != null ? tm.getMethodName() : "";
+                    String testId = (!className.isEmpty() && !methodName.isEmpty())
+                            ? (className + "#" + methodName)
+                            : className;
+                    String targetName = sched.getTargetName();
+                    sched.markTargetStart(targetName != null ? targetName : testId, "testng");
+                }
+            }
             boolean trackStatic = RewindScheduler.isCheckStaticMutationActive();
             boolean trackAny = checkStateLeak || trackStatic;
-            ITestNGMethod tm = method.getTestMethod();
-            if (tm.isBeforeMethodConfiguration()) {
+            if (tm != null && tm.isBeforeMethodConfiguration()) {
                 if (!trackAny) {
                     return;
                 }

@@ -244,3 +244,5 @@ Every layer is independently usable and communicates through stable, versioned c
 - [examples/bazel-project](examples/bazel-project) — Bazel 9 Bzlmod project
 - Run all Rust tests: `cargo test --workspace`
 - Verify plugin parity: `./scripts/sync_plugin_assets.sh --check`
+- [benchmarks/probe_suite.py](benchmarks/probe_suite.py) — 10-probe regression suite (Python, JVM & stale-jar harness): `python3 benchmarks/probe_suite.py --suite all --jobs 2`
+- [benchmarks/idoft_benchmark.py](benchmarks/idoft_benchmark.py) — External IDoFT/Luo et al./Gruber et al. corpus & clean-run benchmark: `python3 benchmarks/idoft_benchmark.py --lang all --native-runs 30 --rewind-seeds 50 --jobs 2`

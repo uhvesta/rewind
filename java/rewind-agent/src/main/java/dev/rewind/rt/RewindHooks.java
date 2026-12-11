@@ -9,6 +9,8 @@ import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.PrintStream;
+import java.io.PrintWriter;
 import java.lang.ref.Reference;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
@@ -17,6 +19,7 @@ import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.net.BindException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ProtocolFamily;
@@ -181,7 +184,7 @@ public final class RewindHooks {
     private static final ThreadLocal<RewindExecutor> CURRENT_FJ_EXECUTOR = new ThreadLocal<>();
     private static final ThreadLocal<IdentityHashMap<ThreadLocal<?>, String>> WORKER_TASK_TLS = new ThreadLocal<>();
 
-    private static boolean isMockitoMock(Object obj) {
+    static boolean isMockitoMock(Object obj) {
         if (obj == null) {
             return false;
         }
@@ -199,7 +202,7 @@ public final class RewindHooks {
         }
     }
 
-    private static Method resolveMethod(Class<?> owner, String name, Class<?>... params) {
+    static Method resolveMethod(Class<?> owner, String name, Class<?>... params) {
         try {
             return owner.getMethod(name, params);
         } catch (NoSuchMethodException e) {
@@ -363,11 +366,25 @@ public final class RewindHooks {
         if (!RewindScheduler.isActive()) return;
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null) return;
-        if (sched.liveThreadCount > 1) {
+        if (sched.liveThreadCount > 1 || Thread.currentThread() != sched.getActiveJavaThread()) {
             sched.checkStep(normalizeLoc(owner, sourceFile, line), op);
         } else if (sched.isGcChaosEnabled()) {
             sched.maybeTriggerGcChaos(normalizeLoc(owner, sourceFile, line));
         }
+    }
+
+    public static void onObservationPoint(String op, String loc) {
+        if (!RewindScheduler.isActive()) return;
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) return;
+        sched.onObservationPoint(loc != null ? loc : "", op != null ? op : "");
+    }
+
+    public static void onObservationPoint(String detail, String sourceFile, int line) {
+        if (!RewindScheduler.isActive()) return;
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) return;
+        sched.onObservationPoint(RewindLoc.fileLoc(sourceFile, line), detail != null ? detail : "");
     }
 
     public static void onFieldAccess(String owner, String name, boolean isWrite, String sourceFile, int line) {
@@ -387,6 +404,7 @@ public final class RewindHooks {
         RewindScheduler sched = RewindScheduler.current();
         if (sched == null
                 || (sched.liveThreadCount <= 1
+                        && Thread.currentThread() == sched.getActiveJavaThread()
                         && !((sched.isDetectRacesEnabled() || sched.isStaleReadsEnabled())
                                 && sched.hasSpawnedMultipleThreads()))) {
             return;
@@ -597,6 +615,231 @@ public final class RewindHooks {
             Object vh, Object target, boolean actualVal, boolean establishHb, String sourceFile, int line) {
         Object res = varHandleMaybeStaleObject(vh, target, Boolean.valueOf(actualVal), establishHb, sourceFile, line);
         return res instanceof Boolean ? (Boolean) res : actualVal;
+    }
+
+    public static void varHandleFence(String fenceName, String sourceFile, int line) {
+        if (!RewindScheduler.isActive()) {
+            return;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null) {
+            sched.onVarHandleFence(fenceName, fileLoc(sourceFile, line));
+        }
+    }
+
+    public static void enterJdkMonitorCallback() {
+        if (!RewindScheduler.isActive()) {
+            return;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null) {
+            sched.enterJdkMonitorCallback();
+        }
+    }
+
+    public static void exitJdkMonitorCallback() {
+        if (!RewindScheduler.isActive()) {
+            return;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null) {
+            sched.exitJdkMonitorCallback();
+        }
+    }
+
+    public static void printStreamPrint(PrintStream ps, Object x) {
+        enterJdkMonitorCallback();
+        try {
+            ps.print(x);
+        } finally {
+            exitJdkMonitorCallback();
+        }
+    }
+
+    public static void printStreamPrintln(PrintStream ps, Object x) {
+        enterJdkMonitorCallback();
+        try {
+            ps.println(x);
+        } finally {
+            exitJdkMonitorCallback();
+        }
+    }
+
+    public static PrintStream printStreamPrintf(PrintStream ps, String format, Object... args) {
+        enterJdkMonitorCallback();
+        try {
+            return ps.printf(format, args);
+        } finally {
+            exitJdkMonitorCallback();
+        }
+    }
+
+    public static PrintStream printStreamPrintf(
+            PrintStream ps, Locale l, String format, Object... args) {
+        enterJdkMonitorCallback();
+        try {
+            return ps.printf(l, format, args);
+        } finally {
+            exitJdkMonitorCallback();
+        }
+    }
+
+    public static PrintStream printStreamFormat(PrintStream ps, String format, Object... args) {
+        enterJdkMonitorCallback();
+        try {
+            return ps.format(format, args);
+        } finally {
+            exitJdkMonitorCallback();
+        }
+    }
+
+    public static PrintStream printStreamFormat(
+            PrintStream ps, Locale l, String format, Object... args) {
+        enterJdkMonitorCallback();
+        try {
+            return ps.format(l, format, args);
+        } finally {
+            exitJdkMonitorCallback();
+        }
+    }
+
+    public static void printWriterPrint(PrintWriter pw, Object x) {
+        enterJdkMonitorCallback();
+        try {
+            pw.print(x);
+        } finally {
+            exitJdkMonitorCallback();
+        }
+    }
+
+    public static void printWriterPrintln(PrintWriter pw, Object x) {
+        enterJdkMonitorCallback();
+        try {
+            pw.println(x);
+        } finally {
+            exitJdkMonitorCallback();
+        }
+    }
+
+    public static PrintWriter printWriterPrintf(PrintWriter pw, String format, Object... args) {
+        enterJdkMonitorCallback();
+        try {
+            return pw.printf(format, args);
+        } finally {
+            exitJdkMonitorCallback();
+        }
+    }
+
+    public static PrintWriter printWriterPrintf(
+            PrintWriter pw, Locale l, String format, Object... args) {
+        enterJdkMonitorCallback();
+        try {
+            return pw.printf(l, format, args);
+        } finally {
+            exitJdkMonitorCallback();
+        }
+    }
+
+    public static PrintWriter printWriterFormat(PrintWriter pw, String format, Object... args) {
+        enterJdkMonitorCallback();
+        try {
+            return pw.format(format, args);
+        } finally {
+            exitJdkMonitorCallback();
+        }
+    }
+
+    public static PrintWriter printWriterFormat(
+            PrintWriter pw, Locale l, String format, Object... args) {
+        enterJdkMonitorCallback();
+        try {
+            return pw.format(l, format, args);
+        } finally {
+            exitJdkMonitorCallback();
+        }
+    }
+
+    public static void arraysSort(Object[] a) {
+        enterJdkMonitorCallback();
+        try {
+            Arrays.sort(a);
+        } finally {
+            exitJdkMonitorCallback();
+        }
+    }
+
+    public static void arraysSort(Object[] a, int fromIndex, int toIndex) {
+        enterJdkMonitorCallback();
+        try {
+            Arrays.sort(a, fromIndex, toIndex);
+        } finally {
+            exitJdkMonitorCallback();
+        }
+    }
+
+    public static <T> void arraysSort(T[] a, Comparator<? super T> c) {
+        enterJdkMonitorCallback();
+        try {
+            Arrays.sort(a, c);
+        } finally {
+            exitJdkMonitorCallback();
+        }
+    }
+
+    public static <T> void arraysSort(T[] a, int fromIndex, int toIndex, Comparator<? super T> c) {
+        enterJdkMonitorCallback();
+        try {
+            Arrays.sort(a, fromIndex, toIndex, c);
+        } finally {
+            exitJdkMonitorCallback();
+        }
+    }
+
+    public static <T> void arraysParallelSort(T[] a, Comparator<? super T> c) {
+        enterJdkMonitorCallback();
+        try {
+            if (RewindScheduler.isActive()) {
+                Arrays.sort(a, c);
+            } else {
+                Arrays.parallelSort(a, c);
+            }
+        } finally {
+            exitJdkMonitorCallback();
+        }
+    }
+
+    public static <T> void arraysParallelSort(
+            T[] a, int fromIndex, int toIndex, Comparator<? super T> c) {
+        enterJdkMonitorCallback();
+        try {
+            if (RewindScheduler.isActive()) {
+                Arrays.sort(a, fromIndex, toIndex, c);
+            } else {
+                Arrays.parallelSort(a, fromIndex, toIndex, c);
+            }
+        } finally {
+            exitJdkMonitorCallback();
+        }
+    }
+
+    public static <T extends Comparable<? super T>> void collectionsSort(
+            List<T> list, String sourceFile, int line) {
+        enterJdkMonitorCallback();
+        try {
+            RewindCollectionHooks.listSort(list, null, sourceFile, line);
+        } finally {
+            exitJdkMonitorCallback();
+        }
+    }
+
+    public static <T> void collectionsSort(
+            List<T> list, Comparator<? super T> c, String sourceFile, int line) {
+        enterJdkMonitorCallback();
+        try {
+            RewindCollectionHooks.listSort(list, c, sourceFile, line);
+        } finally {
+            exitJdkMonitorCallback();
+        }
     }
 
     public static void monitorEnter(Object obj, String sourceFile, int line) {
@@ -1969,7 +2212,7 @@ public final class RewindHooks {
             return task.join();
         }
         RewindScheduler sched = RewindScheduler.current();
-        if (sched == null || sched.liveThreadCount <= 1 || task.isDone()) {
+        if (sched == null || (sched.liveThreadCount <= 1 && !sched.hasPendingAsyncWork()) || task.isDone()) {
             return task.join();
         }
         try {
@@ -2020,14 +2263,23 @@ public final class RewindHooks {
     }
 
     public static CompletableFuture<Void> cfRunAsync(Runnable runnable) {
+        return cfRunAsync(runnable, "", 0);
+    }
+
+    public static CompletableFuture<Void> cfRunAsync(Runnable runnable, String sourceFile, int line) {
         RewindExecutor pool = commonPool();
         if (pool == null) {
             return CompletableFuture.runAsync(runnable);
         }
-        return cfRunAsync(runnable, pool);
+        return cfRunAsync(runnable, pool, sourceFile, line);
     }
 
     public static CompletableFuture<Void> cfRunAsync(Runnable runnable, Executor executor) {
+        return cfRunAsync(runnable, executor, "", 0);
+    }
+
+    public static CompletableFuture<Void> cfRunAsync(
+            Runnable runnable, Executor executor, String sourceFile, int line) {
         if (!RewindScheduler.isActive()) {
             return CompletableFuture.runAsync(runnable, executor);
         }
@@ -2035,7 +2287,8 @@ public final class RewindHooks {
             throw new NullPointerException();
         }
         RewindCompletableFuture<Void> cf = new RewindCompletableFuture<>();
-        executor.execute(() -> {
+        String loc = resolveCallerLoc(sourceFile, line);
+        Runnable rawTask = () -> {
             try {
                 runnable.run();
                 cf.complete(null);
@@ -2045,19 +2298,34 @@ public final class RewindHooks {
             } catch (Throwable t) {
                 cf.completeExceptionally(t instanceof CompletionException ? t : new CompletionException(t));
             }
-        });
+        };
+        Runnable wrapped = RewindAsyncBoundary.wrapInternalAsyncTask(executor, rawTask, "cf.async", loc);
+        try {
+            executor.execute(wrapped);
+        } catch (Throwable t) {
+            throw t;
+        }
         return cf;
     }
 
     public static <U> CompletableFuture<U> cfSupplyAsync(Supplier<U> supplier) {
+        return cfSupplyAsync(supplier, "", 0);
+    }
+
+    public static <U> CompletableFuture<U> cfSupplyAsync(Supplier<U> supplier, String sourceFile, int line) {
         RewindExecutor pool = commonPool();
         if (pool == null) {
             return CompletableFuture.supplyAsync(supplier);
         }
-        return cfSupplyAsync(supplier, pool);
+        return cfSupplyAsync(supplier, pool, sourceFile, line);
     }
 
     public static <U> CompletableFuture<U> cfSupplyAsync(Supplier<U> supplier, Executor executor) {
+        return cfSupplyAsync(supplier, executor, "", 0);
+    }
+
+    public static <U> CompletableFuture<U> cfSupplyAsync(
+            Supplier<U> supplier, Executor executor, String sourceFile, int line) {
         if (!RewindScheduler.isActive()) {
             return CompletableFuture.supplyAsync(supplier, executor);
         }
@@ -2065,7 +2333,8 @@ public final class RewindHooks {
             throw new NullPointerException();
         }
         RewindCompletableFuture<U> cf = new RewindCompletableFuture<>();
-        executor.execute(() -> {
+        String loc = resolveCallerLoc(sourceFile, line);
+        Runnable rawTask = () -> {
             try {
                 cf.complete(supplier.get());
             } catch (RewindAbortError err) {
@@ -2074,7 +2343,49 @@ public final class RewindHooks {
             } catch (Throwable t) {
                 cf.completeExceptionally(t instanceof CompletionException ? t : new CompletionException(t));
             }
-        });
+        };
+        Runnable wrapped = RewindAsyncBoundary.wrapInternalAsyncTask(executor, rawTask, "cf.async", loc);
+        try {
+            executor.execute(wrapped);
+        } catch (Throwable t) {
+            throw t;
+        }
+        return cf;
+    }
+
+    public static <U> CompletableFuture<U> cfCompletedFuture(U value) {
+        if (!RewindScheduler.isActive()) {
+            return CompletableFuture.completedFuture(value);
+        }
+        RewindCompletableFuture<U> cf = new RewindCompletableFuture<>();
+        cf.complete(value);
+        return cf;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static <U> CompletableFuture<U> cfFailedFuture(Throwable ex) {
+        Objects.requireNonNull(ex);
+        if (!RewindScheduler.isActive()) {
+            try {
+                Method m = CompletableFuture.class.getMethod("failedFuture", Throwable.class);
+                return (CompletableFuture<U>) m.invoke(null, ex);
+            } catch (InvocationTargetException ite) {
+                Throwable cause = ite.getCause();
+                if (cause instanceof RuntimeException) {
+                    throw (RuntimeException) cause;
+                }
+                if (cause instanceof Error) {
+                    throw (Error) cause;
+                }
+                throw new RuntimeException(cause);
+            } catch (Throwable ignored) {
+                CompletableFuture<U> fallback = new CompletableFuture<>();
+                fallback.completeExceptionally(ex);
+                return fallback;
+            }
+        }
+        RewindCompletableFuture<U> cf = new RewindCompletableFuture<>();
+        cf.completeExceptionally(ex);
         return cf;
     }
 
@@ -2102,7 +2413,7 @@ public final class RewindHooks {
             return cf.get();
         }
         RewindScheduler sched = RewindScheduler.current();
-        if (sched == null || sched.liveThreadCount <= 1) {
+        if (sched == null || (sched.liveThreadCount <= 1 && !sched.hasPendingAsyncWork())) {
             return cf.get();
         }
         if (Thread.interrupted()) {
@@ -2128,7 +2439,8 @@ public final class RewindHooks {
             return cf.get(timeout, unit);
         }
         RewindScheduler sched = RewindScheduler.current();
-        if (sched == null || (sched.liveThreadCount <= 1 && !sched.isTimeoutChaosEnabled())) {
+        if (sched == null
+                || (sched.liveThreadCount <= 1 && !sched.hasPendingAsyncWork() && !sched.isTimeoutChaosEnabled())) {
             return cf.get(timeout, unit);
         }
         if (Thread.interrupted()) {
@@ -2159,7 +2471,7 @@ public final class RewindHooks {
             return cf.join();
         }
         RewindScheduler sched = RewindScheduler.current();
-        if (sched == null || sched.liveThreadCount <= 1) {
+        if (sched == null || (sched.liveThreadCount <= 1 && !sched.hasPendingAsyncWork())) {
             return cf.join();
         }
         if (cf.isDone()) {
@@ -2232,7 +2544,7 @@ public final class RewindHooks {
             return future.get();
         }
         RewindScheduler sched = RewindScheduler.current();
-        if (sched == null || sched.liveThreadCount <= 1) {
+        if (sched == null || (sched.liveThreadCount <= 1 && !sched.hasPendingAsyncWork())) {
             return future.get();
         }
         if (Thread.interrupted()) {
@@ -2263,7 +2575,8 @@ public final class RewindHooks {
             return future.get(timeout, unit);
         }
         RewindScheduler sched = RewindScheduler.current();
-        if (sched == null || (sched.liveThreadCount <= 1 && !sched.isTimeoutChaosEnabled())) {
+        if (sched == null
+                || (sched.liveThreadCount <= 1 && !sched.hasPendingAsyncWork() && !sched.isTimeoutChaosEnabled())) {
             return future.get(timeout, unit);
         }
         if (Thread.interrupted()) {
@@ -2368,7 +2681,13 @@ public final class RewindHooks {
         return phaser.getPhase();
     }
 
-    private static void auditSocketConnect(SocketAddress endpoint, String sourceFile, int line) throws IOException {
+    private static RewindNetworkBoundary currentNetBoundary() {
+        RewindScheduler sched = RewindScheduler.current();
+        return sched != null ? sched.getNetworkBoundary() : RewindNetworkBoundary.current();
+    }
+
+    private static void auditSocketConnect(
+            SocketAddress endpoint, String loc, RewindNetworkBoundary net) throws IOException {
         if (!RewindScheduler.isActive()) {
             return;
         }
@@ -2376,23 +2695,47 @@ public final class RewindHooks {
         if (sched == null) {
             return;
         }
-        String loc = resolveCallerLoc(sourceFile, line);
+        SocketAddress logicalEndpoint = net != null ? net.toLogicalEndpoint(endpoint) : endpoint;
         if (RewindScheduler.isExternalBoundaryActive()) {
-            sched.onNetworkIo("socket.connect", loc, String.valueOf(endpoint));
+            String detail = net != null
+                    ? net.formatLogicalSocketAddress(logicalEndpoint)
+                    : String.valueOf(logicalEndpoint);
+            sched.onNetworkIo("socket.connect", loc, detail);
         }
-        sched.onSocketConnectAudit(endpoint, loc);
+        sched.onSocketConnectAudit(logicalEndpoint, loc);
+    }
+
+    private static SocketAddress prepareSocketConnect(
+            Socket socket, SocketAddress endpoint, String sourceFile, int line) throws IOException {
+        String loc = resolveCallerLoc(sourceFile, line);
+        RewindNetworkBoundary net = currentNetBoundary();
+        auditSocketConnect(endpoint, loc, net);
+        if (net != null && endpoint instanceof InetSocketAddress) {
+            InetSocketAddress isa = (InetSocketAddress) endpoint;
+            int logicalPort = net.toLogicalPort(isa.getPort());
+            String auth = net.authorityOf(isa.getHostString(), logicalPort, "socket");
+            net.checkAndInjectFault("socket", auth, "", loc);
+        }
+        SocketAddress target = net != null ? net.translateConnectEndpoint(endpoint) : endpoint;
+        if (socket instanceof RewindSocket
+                && target instanceof InetSocketAddress
+                && endpoint instanceof InetSocketAddress
+                && ((InetSocketAddress) target).getPort() != ((InetSocketAddress) endpoint).getPort()) {
+            ((RewindSocket) socket).setMappedLogicalRemotePort(((InetSocketAddress) endpoint).getPort());
+        }
+        return target;
     }
 
     public static void socketConnect(java.net.Socket socket, java.net.SocketAddress endpoint, String sourceFile, int line)
             throws java.io.IOException {
-        auditSocketConnect(endpoint, sourceFile, line);
-        socket.connect(endpoint);
+        SocketAddress target = prepareSocketConnect(socket, endpoint, sourceFile, line);
+        socket.connect(target);
     }
 
     public static void socketConnect(java.net.Socket socket, java.net.SocketAddress endpoint, int timeout, String sourceFile, int line)
             throws java.io.IOException {
-        auditSocketConnect(endpoint, sourceFile, line);
-        socket.connect(endpoint, timeout);
+        SocketAddress target = prepareSocketConnect(socket, endpoint, sourceFile, line);
+        socket.connect(target, timeout);
     }
 
     public static boolean socketChannelConnect(
@@ -2400,8 +2743,8 @@ public final class RewindHooks {
             java.net.SocketAddress endpoint,
             String sourceFile,
             int line) throws java.io.IOException {
-        auditSocketConnect(endpoint, sourceFile, line);
-        return channel.connect(endpoint);
+        SocketAddress target = prepareSocketConnect(null, endpoint, sourceFile, line);
+        return channel.connect(target);
     }
 
     public static java.nio.channels.SocketChannel serverSocketChannelAccept(
@@ -2477,33 +2820,42 @@ public final class RewindHooks {
         return server.accept();
     }
 
-    public static java.net.URLConnection urlOpenConnection(java.net.URL url, String sourceFile, int line)
+    private static java.net.URLConnection urlOpenConnectionInternal(
+            java.net.URL url, java.net.Proxy proxy, boolean hasProxy, String sourceFile, int line)
             throws java.io.IOException {
+        RewindNetworkBoundary net = currentNetBoundary();
         if (RewindScheduler.isExternalBoundaryActive()) {
             RewindScheduler sched = RewindScheduler.current();
             if (sched != null) {
-                sched.onNetworkIo("url.open", fileLoc(sourceFile, line), String.valueOf(url));
+                String detail = net != null ? net.formatLogicalUrl(url) : String.valueOf(url);
+                sched.onNetworkIo("url.open", fileLoc(sourceFile, line), detail);
             }
         }
-        return url.openConnection();
+        java.net.URL targetUrl = net != null ? net.translateConnectUrl(url) : url;
+        java.net.URLConnection conn = hasProxy ? targetUrl.openConnection(proxy) : targetUrl.openConnection();
+        if (net != null) {
+            net.registerUrlConnection(conn, url);
+        }
+        return conn;
+    }
+
+    public static java.net.URLConnection urlOpenConnection(java.net.URL url, String sourceFile, int line)
+            throws java.io.IOException {
+        return urlOpenConnectionInternal(url, null, false, sourceFile, line);
     }
 
     public static java.net.URLConnection urlOpenConnection(java.net.URL url, java.net.Proxy proxy, String sourceFile, int line)
             throws java.io.IOException {
-        if (RewindScheduler.isExternalBoundaryActive()) {
-            RewindScheduler sched = RewindScheduler.current();
-            if (sched != null) {
-                sched.onNetworkIo("url.open", fileLoc(sourceFile, line), String.valueOf(url));
-            }
-        }
-        return url.openConnection(proxy);
+        return urlOpenConnectionInternal(url, proxy, true, sourceFile, line);
     }
 
     public static void onHttpSend(Object request, String sourceFile, int line) throws java.io.IOException {
         if (!RewindScheduler.isExternalBoundaryActive()) return;
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null) {
-            sched.onNetworkIo("http.send", fileLoc(sourceFile, line), String.valueOf(request));
+            RewindNetworkBoundary net = currentNetBoundary();
+            String detail = net != null ? net.formatLogicalHttpRequest(request) : String.valueOf(request);
+            sched.onNetworkIo("http.send", fileLoc(sourceFile, line), detail);
         }
     }
 
@@ -2565,10 +2917,50 @@ public final class RewindHooks {
                 if (loc == null || loc.isEmpty()) {
                     loc = walkUserCallerLoc();
                 }
-                sched.onHardcodedPortBind(loc, new InetSocketAddress(bindAddr, port), port);
+                RewindNetworkBoundary net = currentNetBoundary();
+                int logicalPort = net != null ? net.toLogicalPort(port) : port;
+                sched.onHardcodedPortBind(loc, new InetSocketAddress(bindAddr, logicalPort), logicalPort);
             }
         }
         return port;
+    }
+
+    public static void serverSocketCtorBind(
+            RewindServerSocket ss, InetAddress bindAddr, int port, int backlog) throws IOException {
+        auditServerSocketCtorPort(port, bindAddr);
+        RewindNetworkBoundary net = currentNetBoundary();
+        if (net != null && net.isPortIsolationActive()) {
+            List<Integer> candidates = net.candidateBindPorts(port);
+            for (int i = 0; i < candidates.size(); i++) {
+                int cand = candidates.get(i).intValue();
+                try {
+                    ss.bind(new InetSocketAddress(bindAddr, cand), backlog);
+                    break;
+                } catch (BindException be) {
+                    if (i == candidates.size() - 1) {
+                        throw be;
+                    }
+                }
+            }
+            int boundPhys = ss.getPhysicalLocalPort();
+            net.recordBindSuccess(port, boundPhys);
+            if (port > 0 && boundPhys != port) {
+                ss.setMappedLogicalLocalPort(port);
+            }
+        } else {
+            ss.bind(new InetSocketAddress(bindAddr, port), backlog);
+            if (net != null) {
+                net.recordBindSuccess(port, ss.getPhysicalLocalPort());
+            }
+        }
+        onServerSocketCreated(ss, port);
+    }
+
+    public static void onServerSocketClosed(int physicalPort) {
+        RewindNetworkBoundary net = currentNetBoundary();
+        if (net != null && physicalPort > 0) {
+            net.releaseBoundPort(physicalPort);
+        }
     }
 
     private static void recordPortBind(Object sockOrChannel, SocketAddress addr, String sourceFile, int line) {
@@ -2598,11 +2990,34 @@ public final class RewindHooks {
     }
 
     public static void serverSocketClose(ServerSocket sock) throws IOException {
-        sock.close();
+        int phys = (sock instanceof RewindServerSocket)
+                ? ((RewindServerSocket) sock).getPhysicalLocalPort()
+                : sock.getLocalPort();
+        try {
+            sock.close();
+        } finally {
+            onServerSocketClosed(phys);
+        }
     }
 
     public static void channelClose(Channel ch) throws IOException {
-        ch.close();
+        int phys = -1;
+        if (ch instanceof ServerSocketChannel) {
+            try {
+                SocketAddress local = ((ServerSocketChannel) ch).getLocalAddress();
+                if (local instanceof InetSocketAddress) {
+                    phys = ((InetSocketAddress) local).getPort();
+                }
+            } catch (IOException ignored) {
+            }
+        }
+        try {
+            ch.close();
+        } finally {
+            if (phys > 0) {
+                onServerSocketClosed(phys);
+            }
+        }
     }
 
     public static void socketBind(Socket socket, SocketAddress bindpoint, String sourceFile, int line)
@@ -2615,11 +3030,58 @@ public final class RewindHooks {
         socketBind(socket, bindpoint, "", 0);
     }
 
-    public static void serverSocketBind(ServerSocket server, SocketAddress endpoint, String sourceFile, int line)
+    private static void bindServerSocketWithIsolation(
+            ServerSocket server, SocketAddress endpoint, int backlog, boolean hasBacklog, String sourceFile, int line)
             throws IOException {
         auditHardcodedBind(endpoint, sourceFile, line);
-        server.bind(endpoint);
+        RewindNetworkBoundary net = currentNetBoundary();
+        if (net != null && net.isPortIsolationActive() && endpoint instanceof InetSocketAddress) {
+            int logicalPort = ((InetSocketAddress) endpoint).getPort();
+            List<Integer> candidates = net.candidateBindPorts(logicalPort);
+            for (int i = 0; i < candidates.size(); i++) {
+                SocketAddress target = net.translateBindEndpoint(endpoint, candidates.get(i).intValue());
+                try {
+                    if (hasBacklog) {
+                        server.bind(target, backlog);
+                    } else {
+                        server.bind(target);
+                    }
+                    break;
+                } catch (BindException be) {
+                    if (i == candidates.size() - 1) {
+                        throw be;
+                    }
+                }
+            }
+            int physPort = (server instanceof RewindServerSocket)
+                    ? ((RewindServerSocket) server).getPhysicalLocalPort()
+                    : server.getLocalPort();
+            net.recordBindSuccess(logicalPort, physPort);
+            if (server instanceof RewindServerSocket && logicalPort > 0 && physPort != logicalPort) {
+                ((RewindServerSocket) server).setMappedLogicalLocalPort(logicalPort);
+            }
+        } else {
+            if (hasBacklog) {
+                server.bind(endpoint, backlog);
+            } else {
+                server.bind(endpoint);
+            }
+            if (net != null) {
+                int logicalPort = (endpoint instanceof InetSocketAddress)
+                        ? ((InetSocketAddress) endpoint).getPort()
+                        : 0;
+                int physPort = (server instanceof RewindServerSocket)
+                        ? ((RewindServerSocket) server).getPhysicalLocalPort()
+                        : server.getLocalPort();
+                net.recordBindSuccess(logicalPort, physPort);
+            }
+        }
         recordPortBind(server, endpoint, sourceFile, line);
+    }
+
+    public static void serverSocketBind(ServerSocket server, SocketAddress endpoint, String sourceFile, int line)
+            throws IOException {
+        bindServerSocketWithIsolation(server, endpoint, 0, false, sourceFile, line);
     }
 
     public static void serverSocketBind(ServerSocket server, SocketAddress endpoint) throws IOException {
@@ -2629,21 +3091,58 @@ public final class RewindHooks {
     public static void serverSocketBind(
             ServerSocket server, SocketAddress endpoint, int backlog, String sourceFile, int line)
             throws IOException {
-        auditHardcodedBind(endpoint, sourceFile, line);
-        server.bind(endpoint, backlog);
-        recordPortBind(server, endpoint, sourceFile, line);
+        bindServerSocketWithIsolation(server, endpoint, backlog, true, sourceFile, line);
     }
 
     public static void serverSocketBind(ServerSocket server, SocketAddress endpoint, int backlog) throws IOException {
         serverSocketBind(server, endpoint, backlog, "", 0);
     }
 
-    public static ServerSocketChannel serverSocketChannelBind(
-            ServerSocketChannel channel, SocketAddress local, String sourceFile, int line) throws IOException {
+    private static ServerSocketChannel bindServerSocketChannelWithIsolation(
+            ServerSocketChannel channel, SocketAddress local, int backlog, boolean hasBacklog, String sourceFile, int line)
+            throws IOException {
         auditHardcodedBind(local, sourceFile, line);
-        ServerSocketChannel bound = channel.bind(local);
+        RewindNetworkBoundary net = currentNetBoundary();
+        ServerSocketChannel bound = null;
+        if (net != null && net.isPortIsolationActive() && local instanceof InetSocketAddress) {
+            int logicalPort = ((InetSocketAddress) local).getPort();
+            List<Integer> candidates = net.candidateBindPorts(logicalPort);
+            for (int i = 0; i < candidates.size(); i++) {
+                SocketAddress target = net.translateBindEndpoint(local, candidates.get(i).intValue());
+                try {
+                    bound = hasBacklog ? channel.bind(target, backlog) : channel.bind(target);
+                    break;
+                } catch (BindException be) {
+                    if (i == candidates.size() - 1) {
+                        throw be;
+                    }
+                }
+            }
+            SocketAddress boundAddr = (bound != null ? bound : channel).getLocalAddress();
+            int physPort = (boundAddr instanceof InetSocketAddress)
+                    ? ((InetSocketAddress) boundAddr).getPort()
+                    : 0;
+            net.recordBindSuccess(logicalPort, physPort);
+        } else {
+            bound = hasBacklog ? channel.bind(local, backlog) : channel.bind(local);
+            if (net != null) {
+                int logicalPort = (local instanceof InetSocketAddress)
+                        ? ((InetSocketAddress) local).getPort()
+                        : 0;
+                SocketAddress boundAddr = (bound != null ? bound : channel).getLocalAddress();
+                int physPort = (boundAddr instanceof InetSocketAddress)
+                        ? ((InetSocketAddress) boundAddr).getPort()
+                        : 0;
+                net.recordBindSuccess(logicalPort, physPort);
+            }
+        }
         recordPortBind(channel, local, sourceFile, line);
         return bound;
+    }
+
+    public static ServerSocketChannel serverSocketChannelBind(
+            ServerSocketChannel channel, SocketAddress local, String sourceFile, int line) throws IOException {
+        return bindServerSocketChannelWithIsolation(channel, local, 0, false, sourceFile, line);
     }
 
     public static ServerSocketChannel serverSocketChannelBind(ServerSocketChannel channel, SocketAddress local)
@@ -2654,10 +3153,7 @@ public final class RewindHooks {
     public static ServerSocketChannel serverSocketChannelBind(
             ServerSocketChannel channel, SocketAddress local, int backlog, String sourceFile, int line)
             throws IOException {
-        auditHardcodedBind(local, sourceFile, line);
-        ServerSocketChannel bound = channel.bind(local, backlog);
-        recordPortBind(channel, local, sourceFile, line);
-        return bound;
+        return bindServerSocketChannelWithIsolation(channel, local, backlog, true, sourceFile, line);
     }
 
     public static ServerSocketChannel serverSocketChannelBind(
@@ -3705,6 +4201,13 @@ public final class RewindHooks {
         return Files.move(source, target, options);
     }
 
+    public static boolean shouldInterceptMethodInvoke(Method method) {
+        return RewindScheduler.isActive()
+                && method != null
+                && method.getDeclaringClass() == Executors.class
+                && isInterceptedExecutorsFactory(method.getName(), method.getParameterTypes());
+    }
+
     public static Object methodInvoke(Method method, Object target, Object[] args)
             throws IllegalAccessException, IllegalArgumentException, InvocationTargetException {
         if (RewindScheduler.isActive() && method != null && method.getDeclaringClass() == Executors.class) {
@@ -3894,7 +4397,7 @@ public final class RewindHooks {
 
     // ---- Map check-then-act hooks ----
 
-    private static void recordMapCta(Map<?, ?> map, Object key, boolean isWrite, String sourceFile, int line) {
+    static void recordMapCta(Map<?, ?> map, Object key, boolean isWrite, String sourceFile, int line) {
         if (map != null && RewindScheduler.isDetectCheckThenActEnabled()) {
             RewindScheduler sched = RewindScheduler.current();
             if (sched != null) {
@@ -3904,44 +4407,37 @@ public final class RewindHooks {
     }
 
     public static <V> V mapGet(Map<?, V> map, Object key, String sourceFile, int line) {
-        recordMapCta(map, key, false, sourceFile, line);
-        return map.get(key);
+        return RewindCollectionHooks.mapGet(map, key, sourceFile, line);
     }
 
     public static boolean mapContainsKey(Map<?, ?> map, Object key, String sourceFile, int line) {
-        recordMapCta(map, key, false, sourceFile, line);
-        return map.containsKey(key);
+        return RewindCollectionHooks.mapContainsKey(map, key, sourceFile, line);
     }
 
     public static <K, V> V mapPut(Map<K, V> map, K key, V value, String sourceFile, int line) {
-        recordMapCta(map, key, true, sourceFile, line);
-        return map.put(key, value);
+        return RewindCollectionHooks.mapPut(map, key, value, sourceFile, line);
     }
 
     public static Object mapRemove(Map<?, ?> map, Object key, String sourceFile, int line) {
-        recordMapCta(map, key, true, sourceFile, line);
-        return map.remove(key);
+        return RewindCollectionHooks.mapRemove(map, key, sourceFile, line);
     }
 
     public static boolean mapRemove(Map<?, ?> map, Object key, Object value, String sourceFile, int line) {
-        recordMapCta(map, key, true, sourceFile, line);
-        return map.remove(key, value);
+        return RewindCollectionHooks.mapRemove(map, key, value, sourceFile, line);
     }
 
     public static <K, V> V mapReplace(Map<K, V> map, K key, V value, String sourceFile, int line) {
-        recordMapCta(map, key, true, sourceFile, line);
-        return map.replace(key, value);
+        return RewindCollectionHooks.mapReplace(map, key, value, sourceFile, line);
     }
 
     public static <K, V> boolean mapReplace(
             Map<K, V> map, K key, V oldValue, V newValue, String sourceFile, int line) {
-        recordMapCta(map, key, true, sourceFile, line);
-        return map.replace(key, oldValue, newValue);
+        return RewindCollectionHooks.mapReplace(map, key, oldValue, newValue, sourceFile, line);
     }
 
     // ---- Collection shuffle hooks ----
 
-    private static boolean isUnorderedMap(Map<?, ?> map) {
+    static boolean isUnorderedMap(Map<?, ?> map) {
         if (map == null) {
             return false;
         }
@@ -4002,7 +4498,7 @@ public final class RewindHooks {
     private static final Comparator<Object> CANONICAL_COMPARATOR =
             (a, b) -> canonicalSortKey(a).compareTo(canonicalSortKey(b));
 
-    private static <T> List<T> canonicalShuffledList(Collection<T> src, String typeName) {
+    static <T> List<T> canonicalShuffledList(Collection<T> src, String typeName) {
         ArrayList<T> list = new ArrayList<>(src);
         if (list.size() > 1) {
             list.sort(CANONICAL_COMPARATOR);
@@ -4249,31 +4745,29 @@ public final class RewindHooks {
         }
     }
 
-    public static <K, V> Set<Map.Entry<K, V>> mapEntrySet(Map<K, V> map) {
-        Set<Map.Entry<K, V>> set = map.entrySet();
+    static <K, V> Set<Map.Entry<K, V>> wrapMapEntrySetIfShuffle(
+            Map<K, V> map, Set<Map.Entry<K, V>> set) {
         if (!RewindScheduler.isCollectionShuffleActive() || !isUnorderedMap(map)) {
             return set;
         }
         return new ShuffledSetView<>(set, map.getClass().getSimpleName() + ".entrySet");
     }
 
-    public static <K, V> Set<K> mapKeySet(Map<K, V> map) {
-        Set<K> set = map.keySet();
+    static <K, V> Set<K> wrapMapKeySetIfShuffle(Map<K, V> map, Set<K> set) {
         if (!RewindScheduler.isCollectionShuffleActive() || !isUnorderedMap(map)) {
             return set;
         }
         return new ShuffledSetView<>(set, map.getClass().getSimpleName() + ".keySet");
     }
 
-    public static <K, V> Collection<V> mapValues(Map<K, V> map) {
-        Collection<V> values = map.values();
+    static <K, V> Collection<V> wrapMapValuesIfShuffle(Map<K, V> map, Collection<V> values) {
         if (!RewindScheduler.isCollectionShuffleActive() || !isUnorderedMap(map)) {
             return values;
         }
         return new ShuffledCollectionView<>(values, map.getClass().getSimpleName() + ".values");
     }
 
-    public static <K, V> void mapForEach(Map<K, V> map, BiConsumer<? super K, ? super V> action) {
+    static <K, V> void runMapForEachBody(Map<K, V> map, BiConsumer<? super K, ? super V> action) {
         Objects.requireNonNull(action);
         if (!RewindScheduler.isCollectionShuffleActive() || !isUnorderedMap(map)) {
             map.forEach(action);
@@ -4285,6 +4779,22 @@ public final class RewindHooks {
             Map.Entry<K, V> e = entries.get(i);
             action.accept(e.getKey(), e.getValue());
         }
+    }
+
+    public static <K, V> Set<Map.Entry<K, V>> mapEntrySet(Map<K, V> map) {
+        return RewindCollectionHooks.mapEntrySet(map, "", 0);
+    }
+
+    public static <K, V> Set<K> mapKeySet(Map<K, V> map) {
+        return RewindCollectionHooks.mapKeySet(map, "", 0);
+    }
+
+    public static <K, V> Collection<V> mapValues(Map<K, V> map) {
+        return RewindCollectionHooks.mapValues(map, "", 0);
+    }
+
+    public static <K, V> void mapForEach(Map<K, V> map, BiConsumer<? super K, ? super V> action) {
+        RewindCollectionHooks.mapForEach(map, action, "", 0);
     }
 
     public static <T> Iterator<T> iterableIterator(Iterable<T> iterable) {
@@ -4358,6 +4868,22 @@ public final class RewindHooks {
             sched.shuffleCollection(Arrays.asList(fields), kind, RewindLoc.consume());
         }
         return fields;
+    }
+
+    public static Method[] afterClassGetDeclaredMethods(Method[] methods) {
+        return maybeShuffleMethods(methods, "Class.getDeclaredMethods");
+    }
+
+    public static Field[] afterClassGetDeclaredFields(Field[] fields) {
+        return maybeShuffleFields(fields, "Class.getDeclaredFields");
+    }
+
+    public static Method[] afterClassGetMethods(Method[] methods) {
+        return maybeShuffleMethods(methods, "Class.getMethods");
+    }
+
+    public static Field[] afterClassGetFields(Field[] fields) {
+        return maybeShuffleFields(fields, "Class.getFields");
     }
 
     public static Method[] classGetDeclaredMethods(Class<?> cls) {

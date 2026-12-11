@@ -3,45 +3,55 @@ mod bisect_parallel;
 mod build_cmds;
 mod commands;
 mod diff_minimize;
+mod fault_spec_cmd;
 mod pointers;
 mod prove_cmds;
+mod repro_cmd;
 mod search_cmds;
 mod skills;
+mod snapshot_cmd;
+mod toolchain_cmd;
+mod triage_cmd;
 
 use bisect_diff::{
     handle_bisect_order, handle_diff_artifacts, BisectOrderArgs, DiffArtifactsArgs,
 };
 use bisect_parallel::{handle_bisect_parallel, BisectParallelArgs};
 use build_cmds::{
-    handle_audit_classpath, handle_audit_relocatability, handle_bisect_change,
-    handle_bisect_tasks, handle_check_history, handle_diff_build_inputs, handle_fuzz_inputs,
-    handle_suggest_task_annotations, handle_verify_cache, handle_verify_inputs,
-    handle_verify_normalizers, handle_why_failed, AuditClasspathArgs, AuditRelocatabilityArgs,
-    BisectChangeArgs, BisectTasksArgs, CheckHistoryArgs, DiffBuildInputsArgs, FuzzInputsArgs,
-    SuggestTaskAnnotationsArgs, VerifyCacheArgs, VerifyInputsArgs, VerifyNormalizersArgs,
-    WhyFailedArgs,
+    handle_audit_build_syscalls, handle_audit_classpath, handle_audit_relocatability,
+    handle_bisect_change, handle_bisect_tasks, handle_check_history, handle_diff_build_inputs,
+    handle_fuzz_inputs, handle_suggest_task_annotations, handle_verify_cache,
+    handle_verify_inputs, handle_verify_normalizers, handle_why_failed, AuditBuildSyscallsArgs,
+    AuditClasspathArgs, AuditRelocatabilityArgs, BisectChangeArgs, BisectTasksArgs,
+    CheckHistoryArgs, DiffBuildInputsArgs, FuzzInputsArgs, SuggestTaskAnnotationsArgs,
+    VerifyCacheArgs, VerifyInputsArgs, VerifyNormalizersArgs, WhyFailedArgs,
 };
 use clap::{Parser, Subcommand};
 use commands::{
     handle_check_build, handle_check_unified, handle_diagnose, handle_events_unified,
     handle_fork_sweep_unified, handle_fork_unified, handle_jvm_namespace, handle_ls_unified,
-    handle_py_namespace, handle_replay_unified, handle_where, CheckBuildArgs, DiagnoseArgs,
-    JvmNamespaceArgs, PyNamespaceArgs, UnifiedCheckArgs, UnifiedForkArgs, UnifiedForkSweepArgs,
-    UnifiedReplayArgs, WhereArgs,
+    handle_py_namespace, handle_replay_unified, handle_where, handle_why_no_repro,
+    CheckBuildArgs, DiagnoseArgs, JvmNamespaceArgs, PyNamespaceArgs, UnifiedCheckArgs,
+    UnifiedForkArgs, UnifiedForkSweepArgs, UnifiedReplayArgs, WhereArgs, WhyNoReproArgs,
 };
 use diff_minimize::{handle_diff_runs, handle_minimize, DiffRunsArgs, MinimizeArgs};
+use fault_spec_cmd::{handle_fault_spec, FaultSpecArgs};
 use prove_cmds::{handle_prove, handle_prove_build, ProveArgs, ProveBuildArgs};
+use repro_cmd::{handle_repro, ReproArgs};
 use rewind_cli_common::cli::{EventsArgs, LsArgs};
 use search_cmds::{
     handle_audit_blindspots, handle_bisect_time, handle_cluster, handle_confirm,
-    handle_replay_fork, handle_scan, handle_sleep_sweep, handle_sweep_env, AuditBlindspotsArgs,
-    BisectTimeArgs, ClusterArgs, ConfirmArgs, ReplayForkArgs, ScanArgs, SleepSweepArgs,
-    SweepEnvArgs,
+    handle_queue_delay_sweep, handle_replay_fork, handle_scan, handle_sleep_sweep,
+    handle_sweep_env, AuditBlindspotsArgs, BisectTimeArgs, ClusterArgs, ConfirmArgs,
+    QueueDelaySweepArgs, ReplayForkArgs, ScanArgs, SleepSweepArgs, SweepEnvArgs,
 };
 use skills::{
     handle_install_gradle, handle_install_skills, handle_uninstall_skills, InstallGradleArgs,
     InstallSkillsArgs, UninstallSkillsArgs,
 };
+use snapshot_cmd::{handle_snapshot_doctor, SnapshotDoctorArgs};
+use toolchain_cmd::{handle_jdk_fetch, JdkFetchArgs};
+use triage_cmd::{handle_triage, TriageArgs};
 
 const TOP_LEVEL_LONG_ABOUT: &str = "\
 Unified deterministic concurrency debugger for JVM, Gradle, and Python.
@@ -71,9 +81,12 @@ How It Works:
 const TOP_LEVEL_AFTER_HELP: &str = "\
 Investigation Workflow (follow `next:` pointers emitted by every command):
   1. diagnose      Triage failed Gradle builds, logs, or JUnit XMLs (`rewind diagnose --dir .`)
-  2. check         Search deterministic schedules for a bug        (`rewind check -- <target>`)
-  3. where         Inspect threads/locks/sleep at decidingStep      (`rewind where <run_id>`)
-  4. replay/fork   Verify SHA-256 eventHash or branch schedule      (`rewind replay` / `rewind fork`)
+  2. repro         Reproduce & prove failures from a `capsule-v1.json`  (`rewind repro --last`)
+  3. triage        Classify root cause (order/infra/harness/boundary/timing) (`rewind triage -- <target>`)
+  3. check         Search deterministic schedules for a bug        (`rewind check -- <target>`)
+  4. where         Inspect threads/locks/sleep at decidingStep      (`rewind where <run_id>`)
+  5. why-no-repro  Diagnose why a flaky bug did not reproduce         (`rewind why-no-repro [run_id]`)
+  6. replay/fork   Verify SHA-256 eventHash or branch schedule      (`rewind replay` / `rewind fork`)
      fork-sweep    Sweep fork points across `[from, to]`           (`rewind fork-sweep <run_id> --from A --to B`)
 
 Explicit Runtime Namespaces:
@@ -83,8 +96,10 @@ Explicit Runtime Namespaces:
 Concurrency Search, Sweeps, Confirmation & Clustering:
   rewind confirm <run_id>                     Actively confirm/refute candidate races & lock cycles
   rewind sleep-sweep -- <target>              Discover sleep/timed-wait sites and sweep 0x/2x/never
-  rewind bisect-time -- <target>              Binary-search virtual clock epochs for time bombs
+  rewind bisect-time -- <target>              Binary-search virtual clock epochs (or `--queue-delay`)
+  rewind sweep-queue-delay -- <target>        Binary-search artificial executor/queue delays `[min, max]`
   rewind sweep-env -- <target>                Sweep manifest-guided TZ, locale, CPU, & listdir factors
+  rewind fault-spec --from-trace <path>       Extract deterministic `rewind-fault-spec/v1` rules from trace/capsule
   rewind replay-fork --junit-xml-dir <dir>    Reconstruct CI JVM fork class order from JUnit XMLs
   rewind cluster                              Cluster failing seeds & score ordering predicates
   rewind scan [--dir .]                       Statically scan Java/Kotlin/Python for flakiness smells
@@ -116,9 +131,14 @@ Gradle Root-Cause, Classpath, Hermeticity & History:
   rewind suggest-task-annotations             Emit Kotlin/Groovy task annotation & ordering fixes
   rewind bisect-change --good <rev> -- <cmd>  Binary-search git history in clean archive snapshots
   rewind check-history                        Walk commits checking incremental vs clean build parity
+  rewind audit-build-syscalls                 Trace build syscalls against declared task inputs/outputs
+
+Snapshots, VMs & Hermetic Toolchains:
+  rewind snapshot-doctor [--criu-vm NAME]     Probe host CoW, CRIU, Lima/vfkit/Colima & Linux JDKs
+  rewind jdk-fetch --vendor V --version N     Fetch or list cached hermetic GPLv2+CE OpenJDK builds
 
 Installers:
-  rewind install-gradle                       Extract Gradle plugin JARs & init scripts to ~/.rewind
+  rewind install-gradle [--always-on]         Extract Gradle JARs & optionally enable always-on init.d profiling
   rewind install-skills [--target all|...]    Interactive terminal-only plugin & skill installer
   rewind uninstall-plugin [--target all|...]  Interactive terminal-only plugin uninstaller
 
@@ -164,6 +184,56 @@ Examples:
   rewind diagnose --report build/reports/rewind/failure-report.json --max-stack-frames 25 --json"
     )]
     Diagnose(DiagnoseArgs),
+
+    /// Reproduce, triage, prove, and localize failures from a `capsule-v1.json` snapshot.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Reproduce a failed Gradle build or test from a captured `capsule-v1.json`
+  (`rewind-capsule/v1`) across environment validation, infrastructure signature
+  classification, uninstrumented reruns, test-order probes, sketch-guided schedule
+  search, counterfactual causal proof (`rewind-proof/v1`), and ranked source-range
+  localization (`culpritRanges`) with `next:` pointers.
+
+How It Works:
+  Loads `<CAPSULE_PATH>` (or discovers the newest `build/reports/rewind/capsule-v1.json`
+  under `--dir` with `--last`), compares OS/JDK/CPU/classpath hashes against the
+  local environment, classifies infrastructure/environment signatures, reruns the
+  exact JVM launch uninstrumented (`ConsoleLauncher`, `JUnitCore`, or `./gradlew`),
+  probes order sensitivity via `triage`, executes `SyncSketchV1`-guided schedule
+  search up to `--seeds`, and drives `prove_auto` to separate `[PROVEN]` from
+  `[candidate]` culprit ranges.",
+        after_help = "\
+Examples:
+  rewind repro --last
+  rewind repro build/reports/rewind/capsule-v1.json --seeds 200 --json
+  rewind repro --last --dir examples/jvm-gradle-project --jobs 4"
+    )]
+    Repro(ReproArgs),
+
+    /// Classify a flaky/failing test, run ID, or log into an actionable root-cause bucket.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Quickly classify why a test or run failed (`order_dependency`, `infrastructure`,
+  `harness_error`, `outside_managed_boundary`, `concurrency_or_timing`, or
+  `deterministic_failure`) and emit concrete `next:` commands without wasting
+  dozens of schedule seeds on the wrong layer.
+
+How It Works:
+  Inspects an existing stored run (`--run-id`), parses an offline build/test log
+  (`--log`), or executes bounded live probes (isolated baseline, optional `--suite`
+  comparison, and `--order-seeds` probes) under Rewind's cooperative scheduler,
+  checking harness health, managed boundary coverage (`steps == 0` /
+  `unmanaged_threads_observed`), log signatures, and prior run history.",
+        after_help = "\
+Examples:
+  rewind triage -- tests/test_counter.py::test_counter_buggy
+  rewind triage --suite tests/test_suite.py -- tests/test_suite.py::test_victim
+  rewind triage --run-id a1b2c3d4 --json
+  rewind triage --log build.log --json"
+    )]
+    Triage(TriageArgs),
 
     /// Search deterministic schedules (`pct`/`pct-sync`/`wakeup`/`conflict`/`starve`/`exhaustive`/`guided`/`random`/`all`) and localize decidingStep.
     #[command(
@@ -220,6 +290,29 @@ Examples:
   rewind where a1b2c3d4 --step 14 --json"
     )]
     Where(WhereArgs),
+
+    /// Explain why a flaky bug did not reproduce across 7 control-plane diagnostics.
+    #[command(
+        long_about = "\
+Intent & Outcome:
+  Explain why a flaky bug failed to reproduce across 7 control-plane diagnostics
+  (`target_executed`, `threads`, `callbacks`, `external_boundaries`, `clock`,
+  `environment`, and `schedule_diversity`), optionally comparing against a
+  captured `--capsule` JSON snapshot and emitting concrete `next:` commands.
+
+How It Works:
+  Inspects a single stored run (`[RUN_ID]`) or batch of runs filtered by
+  `--target` in the resolved store, checking whether the target ran, whether
+  threads/callbacks/I/O or virtual clocks escaped Rewind's managed boundary,
+  whether capsule OS/JDK/classpath/CPU metadata matches, and how many valid
+  distinct schedules were explored.",
+        after_help = "\
+Examples:
+  rewind why-no-repro
+  rewind why-no-repro a1b2c3d4 --capsule ci-capsule.json --json
+  rewind why-no-repro --target tests/test_app.py::test_fn"
+    )]
+    WhyNoRepro(WhyNoReproArgs),
 
     /// Query canonical execution events recorded for a run.
     #[command(
@@ -539,15 +632,23 @@ Examples (must be run interactively in a human terminal):
 Intent & Outcome:
   Extract Rewind's embedded Gradle plugin JARs (`rewind-agent-all.jar`,
   `rewind-gradle-plugin.jar`, `rewind-diagnose-plugin.jar`) and init scripts into
-  `~/.rewind` (or `--dir`) for local or external Gradle builds.
+  `~/.rewind` (or `--dir`) for local or external Gradle builds, and optionally
+  install or uninstall the always-on failure-capsule profiler under
+  `<GRADLE_USER_HOME>/init.d/`.
 
 How It Works:
-  Unpacks compile-time-embedded JAR artifacts and `rewind-init.gradle.kts` /
-  `rewind-diagnose-init.gradle.kts` from the `rewind` binary into `<dir>/lib/` and
-  `<dir>/gradle/`.",
+  Unpacks compile-time-embedded JAR artifacts and `rewind-init.gradle.kts`,
+  `rewind-profile-init.gradle.kts`, and `rewind-diagnose-init.gradle.kts` into
+  `<dir>/lib/` and `<dir>/gradle/`. With `--always-on`, writes
+  `<gradle-user-home>/init.d/rewind-profile-init.gradle.kts` configured for
+  `--profile-tier` (`tier0`, `tier1`, `tier2`; override per build with
+  `-Prewind.profile=off` or `REWIND_PROFILE=off`). With `--uninstall`, cleanly
+  removes only Rewind's `init.d` script while leaving user scripts untouched.",
         after_help = "\
 Examples:
   rewind install-gradle
+  rewind install-gradle --always-on --profile-tier tier1
+  rewind install-gradle --uninstall
   rewind install-gradle --dir /opt/rewind
   ./gradlew rewindCheck -I ~/.rewind/gradle/rewind-init.gradle.kts"
     )]
@@ -567,12 +668,27 @@ Examples:
     )]
     SleepSweep(SleepSweepArgs),
 
-    /// Binary-search virtual-clock timestamps across `[from-epoch, to-epoch]` for time bombs.
+    /// Binary-search virtual-clock timestamps `[from-epoch, to-epoch]` or `--queue-delay` thresholds.
     #[command(
-        long_about = "\nIntent & Outcome:\n  Pinpoint exact UTC timestamp boundaries where date/clock-dependent tests flip\n  between passing and failing (such as certificate expiry, DST transitions, leap\n  days, or Y2038), emitting `last_pass`, `first_fail`, and `next:` pointers.\n\nHow It Works:\n  Evaluates the target under controlled virtual epochs at `--from-epoch` and\n  `--to-epoch`, optionally probes canonical edge-case presets (`--probe-presets`:\n  `midnight`, `leap_day`, `y2038`, `dst`), and binary-searches the transition\n  interval down to `--tolerance-ms` while cleaning up passing runs.",
-        after_help = "\nExamples:\n  rewind bisect-time --from-epoch 2024-01-01 --to-epoch 2030-01-01 -- tests/test_cert.py::test_expiry\n  rewind bisect-time --probe-presets --json -- com.example.ClockTest#testMidnight\n  rewind bisect-time --from-epoch 1704067200s --to-epoch 1767225600s --tolerance-ms 500 -- tests/test_time.py"
+        long_about = "\nIntent & Outcome:\n  Pinpoint exact UTC timestamp boundaries where date/clock-dependent tests flip\n  between passing and failing (such as certificate expiry, DST transitions, leap\n  days, or Y2038), or pass `--queue-delay` to binary-search artificial\n  executor/queue dispatch delays, emitting `last_pass`, `first_fail`, and `next:` pointers.\n\nHow It Works:\n  Evaluates the target under controlled virtual epochs at `--from-epoch` and\n  `--to-epoch`, optionally probes canonical edge-case presets (`--probe-presets`:\n  `midnight`, `leap_day`, `y2038`, `dst`), and binary-searches the transition\n  interval down to `--tolerance-ms` while cleaning up passing runs. With\n  `--queue-delay` (or `--queue-delay-min-ms` / `--queue-delay-max-ms`), delegates\n  to queue-delay binary search.",
+        after_help = "\nExamples:\n  rewind bisect-time --from-epoch 2024-01-01 --to-epoch 2030-01-01 -- tests/test_cert.py::test_expiry\n  rewind bisect-time --probe-presets --json -- com.example.ClockTest#testMidnight\n  rewind bisect-time --queue-delay --queue-delay-max-ms 2000 -- com.example.AsyncTest#race"
     )]
     BisectTime(BisectTimeArgs),
+
+    /// Binary-search artificial executor/queue dispatch delays `[min_ms, max_ms]` to expose async timing races.
+    #[command(
+        visible_alias = "queue-delay-sweep",
+        long_about = "\nIntent & Outcome:\n  Pinpoint the smallest artificial executor/queue dispatch delay threshold in\n  milliseconds where an async/callback test flips between passing and failing,\n  retaining the failing run and emitting `next:` pointers to `rewind where` and\n  `rewind check --queue-delay-max-ms`.\n\nHow It Works:\n  Probes `--queue-delay-min-ms` (default 0) and `--queue-delay-max-ms` (default\n  5000) via `REWIND_QUEUE_DELAY_MAX_MS`, then binary-searches the transition\n  interval down to `--tolerance-ms` (default 1ms) while cleaning up passing runs.",
+        after_help = "\nExamples:\n  rewind sweep-queue-delay -- tests/test_async.py::test_race\n  rewind sweep-queue-delay --queue-delay-min-ms 0 --queue-delay-max-ms 2000 --json -- com.example.AsyncTest#race\n  rewind queue-delay-sweep --tolerance-ms 5 -- com.example.AsyncTest#race"
+    )]
+    SweepQueueDelay(QueueDelaySweepArgs),
+
+    /// Extract deterministic `rewind-fault-spec/v1` network/RPC fault rules from traces or capsules.
+    #[command(
+        long_about = "\nIntent & Outcome:\n  Turn raw stack traces/logs (`--from-trace`) or Gradle failure capsules\n  (`--from-capsule`) into deterministic `rewind-fault-spec/v1` rules (`http`,\n  `grpc`, `socket`) ready to replay with `rewind check --fault-spec`.\n\nHow It Works:\n  Parses exception chains, HTTP/gRPC status codes, stream resets, timeouts, and\n  URL/authority/method targets from `--from-trace` (file or `-` for stdin) and/or\n  `--from-capsule`, deduplicates rules, optionally writes JSON to `--out`, and\n  emits `next:` pointers to `rewind check --fault-spec`.",
+        after_help = "\nExamples:\n  rewind fault-spec --from-trace failure.log --out fault-spec.json\n  rewind fault-spec --from-capsule build/reports/rewind/capsule-v1.json --json\n  cat failure.log | rewind fault-spec --from-trace -"
+    )]
+    FaultSpec(FaultSpecArgs),
 
     /// Sweep environment factors (`TZ`, `LC_ALL`, virtual CPUs, empty HOME/PATH, listdir order).
     #[command(
@@ -706,13 +822,37 @@ Examples:
         after_help = "\nExamples:\n  rewind prove-build --dir . --passing-order :a,:b,:c --failing-order :c,:b,:a --json\n  rewind prove-build --dir examples/jvm-gradle-project --seeds 10 -- :sub-a:gen :sub-b:use\n  rewind prove-build --dir . --output-file build/libs/app.jar --out proof.json -- assemble"
     )]
     ProveBuild(ProveBuildArgs),
+
+    /// Audit Gradle build filesystem syscalls against declared task inputs and outputs.
+    #[command(
+        long_about = "\nIntent & Outcome:\n  Detect undeclared file reads (`openat` read-only) and undeclared writes/\n  mutations (`openat` write, `rename`, `unlink`) performed during a Gradle build\n  that invalidate incremental builds or cache keys, returning exit code 1 with\n  concrete `@InputFile` / `@OutputFile` fix suggestions and `next:` pointers.\n\nHow It Works:\n  Loads declared task inputs and outputs from `cache-fingerprints.json` or\n  `task-io-manifest.json` (or `--fingerprints`) and compares them against\n  either an offline `--syscall-log` (`strace`, `dtruss`, or JSON trace) or a live\n  `strace` run executed natively on Linux or inside a bridged Linux `--vm`.",
+        after_help = "\nExamples:\n  rewind audit-build-syscalls --dir . --syscall-log strace.log --json\n  rewind audit-build-syscalls --dir . --vm --criu-vm rewind-linux -- :compileJava\n  rewind audit-build-syscalls --dir . --fingerprints build/reports/rewind/cache-fingerprints.json -- build"
+    )]
+    AuditBuildSyscalls(AuditBuildSyscallsArgs),
+
+    /// Probe host CoW filesystem, CRIU, open-source VM runtimes, and cached Linux JDKs.
+    #[command(
+        long_about = "\nIntent & Outcome:\n  Diagnose host readiness for keypoint snapshotting (`turbo`, `criu`, `vm`),\n  verify that zero proprietary runtimes are required, report copy-on-write FS\n  and Linux JDK availability, and emit recommended flags and `next:` commands.\n\nHow It Works:\n  Probes host OS/arch, APFS/reflink CoW support, `criu`, `limactl`, Apple\n  `container`, `vfkit`, `firecracker`, and `colima`, inspects Lima instances\n  (preferring `--criu-vm` when provided), and scans `REWIND_TOOLCHAINS_DIR` for\n  cached Linux JDK toolchains.",
+        after_help = "\nExamples:\n  rewind snapshot-doctor\n  rewind snapshot-doctor --criu-vm rewind-criu --json\n  rewind snapshot-doctor --json"
+    )]
+    SnapshotDoctor(SnapshotDoctorArgs),
+
+    /// Fetch or list cached hermetic GPLv2+CE OpenJDK toolchains (`temurin`, `zulu`, `zulu-crac`, `microsoft`, `corretto`, `openjdk`).
+    #[command(
+        long_about = "\nIntent & Outcome:\n  Download, SHA-256 verify, and cache hermetic GPLv2+CE OpenJDK toolchains\n  across major versions (`8`, `11`, `17`, `19`, `21`, `25`), macOS/Linux, and\n  arm64/x64—or list cached toolchains and the full compatibility matrix with\n  `--list`—so `--jdk-vendor` and `--jdk-version` run deterministically offline.\n\nHow It Works:\n  With `--list`, scans `REWIND_TOOLCHAINS_DIR` (or `~/.rewind/toolchains`) and\n  renders cached entries plus the vendor/version/OS/arch matrix. Otherwise\n  validates `--vendor` and `--version`, fetches and verifies the archive into\n  the toolchain cache, writes its manifest, and emits `next:` pointers.",
+        after_help = "\nExamples:\n  rewind jdk-fetch --list --json\n  rewind jdk-fetch --vendor temurin --version 21\n  rewind jdk-fetch --vendor zulu-crac --version 21 --os linux --arch arm64 --json"
+    )]
+    JdkFetch(JdkFetchArgs),
 }
 
 fn dispatch(cli: RewindUnifiedCli) -> anyhow::Result<i32> {
     match cli.command {
         RewindCommand::Diagnose(args) => handle_diagnose(&args),
+        RewindCommand::Repro(args) => handle_repro(&args),
+        RewindCommand::Triage(args) => handle_triage(&args),
         RewindCommand::Check(args) => handle_check_unified(&args),
         RewindCommand::Where(args) => handle_where(&args),
+        RewindCommand::WhyNoRepro(args) => handle_why_no_repro(&args),
         RewindCommand::Events(args) => handle_events_unified(&args),
         RewindCommand::Replay(args) => handle_replay_unified(&args),
         RewindCommand::Fork(args) => handle_fork_unified(&args),
@@ -732,6 +872,8 @@ fn dispatch(cli: RewindUnifiedCli) -> anyhow::Result<i32> {
         RewindCommand::Confirm(args) => handle_confirm(&args),
         RewindCommand::SleepSweep(args) => handle_sleep_sweep(&args),
         RewindCommand::BisectTime(args) => handle_bisect_time(&args),
+        RewindCommand::SweepQueueDelay(args) => handle_queue_delay_sweep(&args),
+        RewindCommand::FaultSpec(args) => handle_fault_spec(&args),
         RewindCommand::SweepEnv(args) => handle_sweep_env(&args),
         RewindCommand::ReplayFork(args) => handle_replay_fork(&args),
         RewindCommand::Cluster(args) => handle_cluster(&args),
@@ -751,6 +893,9 @@ fn dispatch(cli: RewindUnifiedCli) -> anyhow::Result<i32> {
         RewindCommand::CheckHistory(args) => handle_check_history(&args),
         RewindCommand::Prove(args) => handle_prove(&args),
         RewindCommand::ProveBuild(args) => handle_prove_build(&args),
+        RewindCommand::AuditBuildSyscalls(args) => handle_audit_build_syscalls(&args),
+        RewindCommand::SnapshotDoctor(args) => handle_snapshot_doctor(&args),
+        RewindCommand::JdkFetch(args) => handle_jdk_fetch(&args),
     }
 }
 
@@ -1051,11 +1196,14 @@ mod tests {
             _ => panic!("expected fork-sweep"),
         }
 
-        // Verify all 39 subcommands and key flags parse cleanly.
+        // Verify all 49 subcommands and key flags parse cleanly.
         let parse_cases: &[(&[&str], fn(&RewindCommand) -> bool)] = &[
             (&["rewind", "diagnose", "--dir", ".", "--log", "build.log"], |c| matches!(c, RewindCommand::Diagnose(_))),
+            (&["rewind", "repro", "--last", "--dir", ".", "--seeds", "50", "--json"], |c| matches!(c, RewindCommand::Repro(_))),
+            (&["rewind", "triage", "--log", "build.log", "--json"], |c| matches!(c, RewindCommand::Triage(_))),
             (&["rewind", "check", "--strategy", "exhaustive", "--max-preemptions", "2", "--", "t.py"], |c| matches!(c, RewindCommand::Check(_))),
             (&["rewind", "where", "abcd1234"], |c| matches!(c, RewindCommand::Where(_))),
+            (&["rewind", "why-no-repro", "abcd1234", "--capsule", "c.json", "--json"], |c| matches!(c, RewindCommand::WhyNoRepro(_))),
             (&["rewind", "events", "abcd1234"], |c| matches!(c, RewindCommand::Events(_))),
             (&["rewind", "replay", "abcd1234"], |c| matches!(c, RewindCommand::Replay(_))),
             (&["rewind", "fork", "abcd1234", "5"], |c| matches!(c, RewindCommand::Fork(_))),
@@ -1075,6 +1223,8 @@ mod tests {
             (&["rewind", "confirm", "abcd1234", "--attempts", "4", "--json"], |c| matches!(c, RewindCommand::Confirm(_))),
             (&["rewind", "sleep-sweep", "--", "tests/test_sleep.py::test_a"], |c| matches!(c, RewindCommand::SleepSweep(_))),
             (&["rewind", "bisect-time", "--from-epoch", "2024-01-01", "--to-epoch", "2026-01-01", "--probe-presets", "--", "t.py"], |c| matches!(c, RewindCommand::BisectTime(_))),
+            (&["rewind", "sweep-queue-delay", "--queue-delay-min-ms", "0", "--queue-delay-max-ms", "1000", "--", "t.py"], |c| matches!(c, RewindCommand::SweepQueueDelay(_))),
+            (&["rewind", "fault-spec", "--from-trace", "trace.log", "--json"], |c| matches!(c, RewindCommand::FaultSpec(_))),
             (&["rewind", "sweep-env", "--all-factors", "--", "tests/test_env.py::test_a"], |c| matches!(c, RewindCommand::SweepEnv(_))),
             (&["rewind", "replay-fork", "--junit-xml-dir", "xml", "--dry-run", "--json"], |c| matches!(c, RewindCommand::ReplayFork(_))),
             (&["rewind", "cluster", "--limit", "50", "--json"], |c| matches!(c, RewindCommand::Cluster(_))),
@@ -1094,13 +1244,307 @@ mod tests {
             (&["rewind", "check-history", "--dir", ".", "--commits", "3", "--", "assemble"], |c| matches!(c, RewindCommand::CheckHistory(_))),
             (&["rewind", "prove", "abcd1234", "--mode", "schedule", "--json"], |c| matches!(c, RewindCommand::Prove(_))),
             (&["rewind", "prove-build", "--dir", ".", "--passing-order", ":a,:b", "--failing-order", ":b,:a", "--json"], |c| matches!(c, RewindCommand::ProveBuild(_))),
+            (&["rewind", "audit-build-syscalls", "--dir", ".", "--syscall-log", "strace.log", "--json"], |c| matches!(c, RewindCommand::AuditBuildSyscalls(_))),
+            (&["rewind", "snapshot-doctor", "--criu-vm", "rewind-criu", "--json"], |c| matches!(c, RewindCommand::SnapshotDoctor(_))),
+            (&["rewind", "jdk-fetch", "--list", "--json"], |c| matches!(c, RewindCommand::JdkFetch(_))),
         ];
-        assert_eq!(parse_cases.len(), 41);
+        assert_eq!(parse_cases.len(), 49);
         for (argv, pred) in parse_cases {
             let parsed = RewindUnifiedCli::try_parse_from(*argv)
                 .unwrap_or_else(|e| panic!("failed parsing {argv:?}: {e}"));
             assert!(pred(&parsed.command), "unexpected variant for {argv:?}");
         }
+
+        // Verify snapshot, VM, and hermetic JDK flags parse across all enabled subcommands.
+        match RewindUnifiedCli::try_parse_from([
+            "rewind",
+            "prove",
+            "abcd1234",
+            "--snapshot-mode",
+            "criu",
+            "--criu-vm",
+            "rewind-criu",
+            "--snapshot-threshold-steps",
+            "150",
+        ])
+        .unwrap()
+        .command
+        {
+            RewindCommand::Prove(p) => {
+                assert_eq!(
+                    p.snapshot.snapshot_mode,
+                    rewind_cli_common::cli::CliSnapshotMode::Criu
+                );
+                assert_eq!(p.snapshot.criu_vm.as_deref(), Some("rewind-criu"));
+                assert_eq!(p.snapshot.snapshot_threshold_steps, Some(150));
+            }
+            _ => panic!("expected prove"),
+        }
+
+        match RewindUnifiedCli::try_parse_from([
+            "rewind",
+            "fork",
+            "abcd1234",
+            "12",
+            "--snapshot-mode",
+            "turbo",
+            "--criu-vm",
+            "rewind-vm",
+            "--snapshot-threshold-steps",
+            "64",
+            "--jdk-vendor",
+            "temurin",
+            "--jdk-version",
+            "21",
+        ])
+        .unwrap()
+        .command
+        {
+            RewindCommand::Fork(f) => {
+                assert_eq!(
+                    f.fork.snapshot.snapshot_mode,
+                    rewind_cli_common::cli::CliSnapshotMode::Turbo
+                );
+                assert_eq!(f.fork.snapshot.criu_vm.as_deref(), Some("rewind-vm"));
+                assert_eq!(f.fork.snapshot.snapshot_threshold_steps, Some(64));
+                assert_eq!(f.jvm.jdk_vendor, Some(rewindjvm_cli::CliJdkVendor::Temurin));
+                assert_eq!(f.jvm.jdk_version, Some(21));
+            }
+            _ => panic!("expected fork"),
+        }
+
+        match RewindUnifiedCli::try_parse_from([
+            "rewind",
+            "fork-sweep",
+            "abcd1234",
+            "--from",
+            "0",
+            "--to",
+            "10",
+            "--snapshot-mode",
+            "vm",
+            "--criu-vm",
+            "rewind-vm",
+            "--snapshot-threshold-steps",
+            "80",
+            "--jdk-vendor",
+            "zulu-crac",
+            "--jdk-version",
+            "21",
+        ])
+        .unwrap()
+        .command
+        {
+            RewindCommand::ForkSweep(fs) => {
+                assert_eq!(
+                    fs.sweep.snapshot.snapshot_mode,
+                    rewind_cli_common::cli::CliSnapshotMode::Vm
+                );
+                assert_eq!(fs.sweep.snapshot.criu_vm.as_deref(), Some("rewind-vm"));
+                assert_eq!(fs.sweep.snapshot.snapshot_threshold_steps, Some(80));
+                assert_eq!(
+                    fs.jvm.jdk_vendor,
+                    Some(rewindjvm_cli::CliJdkVendor::ZuluCrac)
+                );
+                assert_eq!(fs.jvm.jdk_version, Some(21));
+            }
+            _ => panic!("expected fork-sweep"),
+        }
+
+        match RewindUnifiedCli::try_parse_from([
+            "rewind",
+            "minimize",
+            "abcd1234",
+            "--snapshot-mode",
+            "turbo",
+            "--criu-vm",
+            "rewind-criu",
+            "--snapshot-threshold-steps",
+            "32",
+            "--jdk-vendor",
+            "corretto",
+            "--jdk-version",
+            "17",
+        ])
+        .unwrap()
+        .command
+        {
+            RewindCommand::Minimize(m) => {
+                assert_eq!(
+                    m.snapshot.snapshot_mode,
+                    rewind_cli_common::cli::CliSnapshotMode::Turbo
+                );
+                assert_eq!(m.snapshot.criu_vm.as_deref(), Some("rewind-criu"));
+                assert_eq!(m.snapshot.snapshot_threshold_steps, Some(32));
+                assert_eq!(
+                    m.jvm.jdk_vendor,
+                    Some(rewindjvm_cli::CliJdkVendor::Corretto)
+                );
+                assert_eq!(m.jvm.jdk_version, Some(17));
+            }
+            _ => panic!("expected minimize"),
+        }
+
+        match RewindUnifiedCli::try_parse_from([
+            "rewind",
+            "check-build",
+            "--snapshot-mode",
+            "vm",
+            "--criu-vm",
+            "rewind-linux",
+            "--snapshot-threshold-steps",
+            "200",
+            "--vm-offline",
+            "--jdk-vendor",
+            "zulu-crac",
+            "--jdk-version",
+            "21",
+            "--",
+            "check",
+        ])
+        .unwrap()
+        .command
+        {
+            RewindCommand::CheckBuild(cb) => {
+                assert_eq!(
+                    cb.snapshot.snapshot_mode,
+                    rewind_cli_common::cli::CliSnapshotMode::Vm
+                );
+                assert_eq!(cb.snapshot.criu_vm.as_deref(), Some("rewind-linux"));
+                assert_eq!(cb.snapshot.snapshot_threshold_steps, Some(200));
+                assert!(cb.vm_offline);
+                assert_eq!(
+                    cb.jdk_vendor,
+                    Some(rewindjvm_cli::CliJdkVendor::ZuluCrac)
+                );
+                assert_eq!(cb.jdk_version, Some(21));
+            }
+            _ => panic!("expected check-build"),
+        }
+
+        match RewindUnifiedCli::try_parse_from([
+            "rewind",
+            "verify-inputs",
+            "--vm",
+            "--vm-offline",
+            "--criu-vm",
+            "lima-sandbox",
+            "--",
+            ":compileJava",
+        ])
+        .unwrap()
+        .command
+        {
+            RewindCommand::VerifyInputs(vi) => {
+                assert!(vi.vm);
+                assert!(vi.vm_offline);
+                assert_eq!(vi.criu_vm.as_deref(), Some("lima-sandbox"));
+            }
+            _ => panic!("expected verify-inputs"),
+        }
+
+        match RewindUnifiedCli::try_parse_from([
+            "rewind",
+            "audit-relocatability",
+            "--vm-matrix",
+            "--criu-vm",
+            "lima-ext4",
+            "--",
+            "build",
+        ])
+        .unwrap()
+        .command
+        {
+            RewindCommand::AuditRelocatability(ar) => {
+                assert!(ar.vm_matrix);
+                assert_eq!(ar.criu_vm.as_deref(), Some("lima-ext4"));
+            }
+            _ => panic!("expected audit-relocatability"),
+        }
+
+        match RewindUnifiedCli::try_parse_from([
+            "rewind",
+            "audit-build-syscalls",
+            "--vm",
+            "--criu-vm",
+            "lima-strace",
+            "--",
+            ":compileJava",
+        ])
+        .unwrap()
+        .command
+        {
+            RewindCommand::AuditBuildSyscalls(ab) => {
+                assert!(ab.vm);
+                assert_eq!(ab.criu_vm.as_deref(), Some("lima-strace"));
+            }
+            _ => panic!("expected audit-build-syscalls"),
+        }
+
+        match RewindUnifiedCli::try_parse_from([
+            "rewind",
+            "check",
+            "--runtime",
+            "jvm",
+            "--jdk-vendor",
+            "microsoft",
+            "--jdk-version",
+            "25",
+            "--",
+            "com.example.MyTest#test",
+        ])
+        .unwrap()
+        .command
+        {
+            RewindCommand::Check(c) => {
+                assert_eq!(
+                    c.jvm.jdk_vendor,
+                    Some(rewindjvm_cli::CliJdkVendor::Microsoft)
+                );
+                assert_eq!(c.jvm.jdk_version, Some(25));
+            }
+            _ => panic!("expected check"),
+        }
+
+        // Verify queue-delay aliases and prove network/async flags parse cleanly.
+        assert!(matches!(
+            RewindUnifiedCli::try_parse_from(["rewind", "queue-delay-sweep", "--", "t.py"])
+                .unwrap()
+                .command,
+            RewindCommand::SweepQueueDelay(_)
+        ));
+        assert!(matches!(
+            RewindUnifiedCli::try_parse_from([
+                "rewind",
+                "bisect-time",
+                "--queue-delay",
+                "--queue-delay-max-ms",
+                "500",
+                "--",
+                "t.py",
+            ])
+            .unwrap()
+            .command,
+            RewindCommand::BisectTime(_)
+        ));
+        assert!(matches!(
+            RewindUnifiedCli::try_parse_from([
+                "rewind",
+                "prove",
+                "abcd1234",
+                "--unmanaged",
+                "adopt",
+                "--executor-descriptors",
+                "exec.json",
+                "--queue-delay-max-ms",
+                "100",
+                "--fault-spec",
+                "http:api.example.com=503",
+            ])
+            .unwrap()
+            .command,
+            RewindCommand::Prove(_)
+        ));
     }
 
     #[test]
@@ -1114,6 +1558,9 @@ mod tests {
             "top-level --help missing required sections:\n{top_help}"
         );
         for needle in [
+            "repro",
+            "triage",
+            "why-no-repro",
             "starve",
             "--spurious-wakeups",
             "--stale-reads",
@@ -1124,6 +1571,8 @@ mod tests {
             "confirm",
             "sleep-sweep",
             "bisect-time",
+            "sweep-queue-delay",
+            "fault-spec",
             "sweep-env",
             "replay-fork",
             "cluster",
@@ -1143,6 +1592,9 @@ mod tests {
             "check-history",
             "prove",
             "prove-build",
+            "audit-build-syscalls",
+            "snapshot-doctor",
+            "jdk-fetch",
         ] {
             assert!(
                 top_help.contains(needle),
@@ -1152,8 +1604,11 @@ mod tests {
 
         let expected_subcommands = [
             "diagnose",
+            "repro",
+            "triage",
             "check",
             "where",
+            "why-no-repro",
             "events",
             "replay",
             "fork",
@@ -1173,6 +1628,8 @@ mod tests {
             "confirm",
             "sleep-sweep",
             "bisect-time",
+            "sweep-queue-delay",
+            "fault-spec",
             "sweep-env",
             "replay-fork",
             "cluster",
@@ -1192,8 +1649,11 @@ mod tests {
             "check-history",
             "prove",
             "prove-build",
+            "audit-build-syscalls",
+            "snapshot-doctor",
+            "jdk-fetch",
         ];
-        assert_eq!(expected_subcommands.len(), 41);
+        assert_eq!(expected_subcommands.len(), 49);
 
         for name in expected_subcommands {
             let sub = root
@@ -1231,6 +1691,14 @@ mod tests {
                     assert!(
                         help.contains(needle),
                         "`rewind diagnose --help` missing `{needle}`:\n{help}"
+                    );
+                }
+            }
+            if name == "triage" {
+                for needle in ["--run-id", "--log", "--suite", "--order-seeds"] {
+                    assert!(
+                        help.contains(needle),
+                        "`rewind triage --help` missing `{needle}`:\n{help}"
                     );
                 }
             }

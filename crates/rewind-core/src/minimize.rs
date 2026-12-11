@@ -40,6 +40,8 @@ pub struct MinimizeConfig {
     pub debug: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jobs: Option<usize>,
+    #[serde(default)]
+    pub snapshot: crate::snapshot::SnapshotRunConfig,
 }
 
 impl Default for MinimizeConfig {
@@ -51,6 +53,7 @@ impl Default for MinimizeConfig {
             unmanaged_block_ms: 2000,
             debug: false,
             jobs: None,
+            snapshot: crate::snapshot::SnapshotRunConfig::default(),
         }
     }
 }
@@ -303,6 +306,11 @@ impl<'a> MinimizeEvaluator<'a> {
             forced_step: None,
             forced_tid: None,
             record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: self.cfg.snapshot.clone(),
         }
     }
 
@@ -1023,6 +1031,10 @@ mod tests {
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
             replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
             perturbations: PerturbationConfig::default(),
         };
         store.write_run_record(&dir, &record).unwrap();
@@ -1071,6 +1083,10 @@ mod tests {
             had_unmanaged: false,
             had_external_io: false,
             replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
         };
         fs::write(
             run_dir.join(".worker_result.json"),
@@ -1642,5 +1658,47 @@ mod tests {
         assert_eq!(report.runs_executed, 9);
         assert!(report.runs_executed <= cfg.max_runs);
         assert_eq!(worker_calls.load(Ordering::SeqCst), 9);
+    }
+
+    #[test]
+    fn minimize_config_snapshot_serde_compat_and_forwarding() {
+        let legacy_json = r#"{
+            "maxRuns": 10,
+            "targetKind": "pytest",
+            "preemptOn": "line",
+            "unmanagedBlockMs": 2000,
+            "debug": false
+        }"#;
+        let decoded: MinimizeConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(decoded.snapshot, crate::snapshot::SnapshotRunConfig::default());
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let steps = vec![step(0, DecisionKind::Run), step(1, DecisionKind::Run)];
+        let (orig_rec, orig_dir) =
+            seed_initial_run(&store, "snapmin1", 3, RunStatus::Fail, &steps);
+
+        let seen_turbo = std::sync::atomic::AtomicBool::new(false);
+        let adapter = MockWorker {
+            sim: |wcfg, prefix| {
+                if wcfg.turbo_prefix_until_step.is_some() {
+                    seen_turbo.store(true, Ordering::SeqCst);
+                }
+                (prefix, RunStatus::Pass)
+            },
+        };
+        let cfg = MinimizeConfig {
+            max_runs: 5,
+            snapshot: crate::snapshot::SnapshotRunConfig {
+                mode: crate::snapshot::SnapshotMode::Turbo,
+                ..Default::default()
+            },
+            ..MinimizeConfig::default()
+        };
+        let _report = minimize_run(&store, &adapter, &orig_rec, &orig_dir, &cfg).unwrap();
+        assert!(
+            seen_turbo.load(Ordering::SeqCst),
+            "expected MinimizeConfig.snapshot Turbo mode to forward turboPrefixUntilStep"
+        );
     }
 }

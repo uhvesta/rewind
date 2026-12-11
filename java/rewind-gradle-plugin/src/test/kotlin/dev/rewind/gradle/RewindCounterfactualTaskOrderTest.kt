@@ -317,4 +317,159 @@ class RewindCounterfactualTaskOrderTest {
         assertTrue(forced.indexOf(":tB") < forced.indexOf(":tA"), "Fallback forced: $forced")
         assertTrue(forced.indexOf(":tA") < forced.indexOf(":t0"), "Fallback forced: $forced")
     }
+
+    @Test
+    fun `addFinalizedByPredecessors and synthesizeSafeMustRunAfterPairs prevent cycles and redundant finalizedBy edges`() {
+        val predecessors = mutableMapOf<String, MutableSet<String>>(
+            ":compileJava" to linkedSetOf(),
+            ":jar" to linkedSetOf(":compileJava"),
+            ":shadowJar" to linkedSetOf(),
+            ":preDoc" to linkedSetOf(),
+            ":javadoc" to linkedSetOf(":preDoc"),
+            ":postDoc" to linkedSetOf(":javadoc"),
+            ":other" to linkedSetOf()
+        )
+        RewindTaskOrderService.addFinalizedByPredecessors(
+            predecessors = predecessors,
+            finalizedByByTask = mapOf(":jar" to listOf(":shadowJar"))
+        )
+        assertTrue(":jar" in predecessors.getValue(":shadowJar"))
+
+        // Ordered list puts :jar, :other, :shadowJar; :jar -> :shadowJar is already enforced via finalizedBy.
+        val emitted = mutableListOf<Pair<String, String>>()
+        RewindTaskOrderService.synthesizeSafeMustRunAfterPairs(
+            orderedPaths = listOf(":jar", ":other", ":shadowJar"),
+            basePredecessors = predecessors
+        ) { prev, next ->
+            emitted.add(prev to next)
+        }
+        assertFalse((":jar" to ":shadowJar") in emitted, "Must not emit redundant finalizedBy mustRunAfter: $emitted")
+        assertTrue((":jar" to ":other") in emitted, "Expected :jar -> :other in $emitted")
+        assertTrue((":other" to ":shadowJar") in emitted, "Expected :other -> :shadowJar in $emitted")
+
+        // Suppose :postDoc appears before :preDoc in a faulty input list while :preDoc -> :javadoc -> :postDoc exists.
+        // Adding :postDoc -> :other and then checking (:other, :preDoc) must detect the transitive cycle via :postDoc!
+        val cycleSafeEmitted = mutableListOf<Pair<String, String>>()
+        RewindTaskOrderService.synthesizeSafeMustRunAfterPairs(
+            orderedPaths = listOf(":postDoc", ":other", ":preDoc"),
+            basePredecessors = predecessors
+        ) { prev, next ->
+            cycleSafeEmitted.add(prev to next)
+        }
+        assertTrue((":postDoc" to ":other") in cycleSafeEmitted)
+        assertFalse((":postDoc" to ":preDoc") in cycleSafeEmitted, "Must block direct reversal: $cycleSafeEmitted")
+        assertFalse(
+            (":other" to ":preDoc") in cycleSafeEmitted,
+            "Must track :postDoc -> :other in effectivePredecessors to block transitive cycle :preDoc -> :javadoc -> :postDoc -> :other -> :preDoc: $cycleSafeEmitted"
+        )
+    }
+
+    @Test
+    fun `finalizedBy and transitive skipped tasks do not cause Gradle cycles under swapTaskPair and forceTaskOrder`(@TempDir tempDir: File) {
+        fun setupProject(dir: File, withPlugin: Boolean) {
+            dir.mkdirs()
+            File(dir, "settings.gradle.kts").writeText("rootProject.name = \"finalized-by-cycle-test\"\n")
+            val pluginDecl = if (withPlugin) """id("dev.rewind.jvm")""" else ""
+            File(dir, "build.gradle.kts").writeText(
+                """
+                plugins {
+                    java
+                    $pluginDecl
+                }
+
+                tasks.register("shadowJar") {
+                    doLast { println("RAN :shadowJar") }
+                }
+                tasks.named("jar") {
+                    finalizedBy("shadowJar")
+                }
+
+                tasks.register("preDoc") {
+                    doLast { println("RAN :preDoc") }
+                }
+                tasks.named("javadoc") {
+                    dependsOn("preDoc")
+                }
+                tasks.register("postDoc") {
+                    dependsOn("javadoc")
+                    doLast { println("RAN :postDoc") }
+                }
+
+                tasks.register("tA") {
+                    doLast { println("RAN :tA") }
+                }
+                tasks.register("tB") {
+                    doLast { println("RAN :tB") }
+                }
+                """.trimIndent()
+            )
+            File(dir, "src/main/java/demo/Sample.java").apply {
+                parentFile.mkdirs()
+                writeText("package demo; public class Sample { public int x() { return 1; } }\n")
+            }
+        }
+
+        // 1. Plugin path
+        val pluginProjectDir = File(tempDir, "plugin-proj")
+        setupProject(pluginProjectDir, withPlugin = true)
+
+        val swapResult = GradleRunner.create()
+            .withProjectDir(pluginProjectDir)
+            .withPluginClasspath()
+            .withArguments("jar", "postDoc", "tA", "tB", "--max-workers=2", "-Prewind.swapTaskPair=:tA,:tB")
+            .build()
+        assertTrue(swapResult.output.contains("RAN :shadowJar"), swapResult.output)
+        assertTrue(swapResult.output.contains("RAN :postDoc"), swapResult.output)
+
+        // Force conflicting order against jar.finalizedBy(shadowJar) and preDoc -> javadoc -> postDoc
+        val forceResult = GradleRunner.create()
+            .withProjectDir(pluginProjectDir)
+            .withPluginClasspath()
+            .withArguments(
+                "jar", "postDoc", "tA", "tB",
+                "--max-workers=2",
+                "-Prewind.forceTaskOrder=:shadowJar,:jar,:postDoc,:preDoc"
+            )
+            .build()
+        assertTrue(forceResult.output.contains("RAN :shadowJar"), forceResult.output)
+        assertTrue(forceResult.output.contains("RAN :postDoc"), forceResult.output)
+        val orderFile = File(pluginProjectDir, "build/reports/rewind/task-order.txt")
+        val executed = parseTaskOrderFile(orderFile)
+        assertTrue(executed.indexOf(":jar") < executed.indexOf(":shadowJar"), "jar must precede shadowJar: $executed")
+        assertTrue(executed.indexOf(":preDoc") < executed.indexOf(":postDoc"), "preDoc must precede postDoc via javadoc: $executed")
+
+        // 2. Init-script fallback path (no plugin jar)
+        val fallbackProjectDir = File(tempDir, "fallback-proj")
+        setupProject(fallbackProjectDir, withPlugin = false)
+        val initScriptText = checkNotNull(
+            javaClass.classLoader.getResource("rewind-init.gradle.kts")
+        ) { "rewind-init.gradle.kts resource missing" }.readText()
+        val initScriptFile = File(tempDir, "init/rewind-init.gradle.kts").apply {
+            parentFile.mkdirs()
+            writeText(initScriptText)
+        }
+        val isolatedHome = File(tempDir, "empty-rewind-home").apply { mkdirs() }
+        val env = System.getenv().toMutableMap().apply {
+            put("REWIND_HOME", isolatedHome.absolutePath)
+            remove("REWIND_PLUGIN_JAR")
+        }
+
+        val fallbackForceResult = GradleRunner.create()
+            .withProjectDir(fallbackProjectDir)
+            .withEnvironment(env)
+            .withArguments(
+                "-I", initScriptFile.absolutePath,
+                "jar", "postDoc", "tA", "tB",
+                "--max-workers=2",
+                "-Prewind.forceTaskOrder=:shadowJar,:jar,:postDoc,:preDoc"
+            )
+            .build()
+        assertTrue(fallbackForceResult.output.contains("RAN :shadowJar"), fallbackForceResult.output)
+        assertTrue(fallbackForceResult.output.contains("RAN :postDoc"), fallbackForceResult.output)
+        val fallbackExecuted = parseTaskOrderFile(File(fallbackProjectDir, "build/reports/rewind/task-order.txt"))
+        assertTrue(
+            fallbackExecuted.indexOf(":preDoc") < fallbackExecuted.indexOf(":postDoc"),
+            "Fallback must preserve transitive preDoc -> javadoc -> postDoc: $fallbackExecuted"
+        )
+    }
 }

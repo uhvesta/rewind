@@ -874,10 +874,11 @@ class CoreRtTest {
             assertEquals("pass", res.status);
         }
 
-        // Non-internal raw thread must still fail with unmanaged_thread
+        // Non-internal raw thread must fail with unmanaged_thread when policy is FAIL
         RewindScheduler.SessionConfig badCfg = new RewindScheduler.SessionConfig();
         badCfg.runDir = dir.resolve("unmanaged-thread");
         badCfg.seed = 202L;
+        badCfg.unmanagedPolicy = RewindScheduler.UnmanagedThreadPolicy.FAIL;
         RewindScheduler badSched = RewindScheduler.startSession(badCfg);
         AtomicBoolean sawAbort = new AtomicBoolean(false);
         Thread rawUserThread = new Thread(() -> {
@@ -896,6 +897,70 @@ class CoreRtTest {
         RewindScheduler.SessionResult badRes = badSched.endSession(null);
         assertTrue(sawAbort.get());
         assertEquals("unmanaged_error", badRes.status);
+
+        // Default policy is ADOPT: raw thread is dynamically registered & scheduled cleanly
+        RewindScheduler.SessionConfig adoptCfg = new RewindScheduler.SessionConfig();
+        adoptCfg.runDir = dir.resolve("adopt-thread");
+        adoptCfg.seed = 203L;
+        assertEquals(RewindScheduler.UnmanagedThreadPolicy.ADOPT, adoptCfg.unmanagedPolicy);
+        RewindScheduler adoptSched = RewindScheduler.startSession(adoptCfg);
+        AtomicBoolean rawMonitorChecked = new AtomicBoolean(false);
+        Thread adoptWorker = new Thread(() -> {
+            try {
+                final Object rawLock = new Object();
+                synchronized (rawLock) {
+                    RewindHooks.onStep("CoreRtTest", "CoreRtTest.java", 910, "line");
+                }
+                RewindHooks.onStep("CoreRtTest", "CoreRtTest.java", 912, "line");
+                rawMonitorChecked.set(true);
+            } finally {
+                RewindHooks.onThreadBodyExit();
+            }
+        }, "adopt-raw-worker");
+        Throwable adoptErr = null;
+        RewindScheduler.SessionResult adoptRes;
+        try {
+            adoptWorker.start();
+            for (int i = 0; i < 200 && !rawMonitorChecked.get(); i++) {
+                RewindHooks.onStep("CoreRtTest", "CoreRtTest.java", 920, "line");
+                RewindHooks.threadSleep(5L, "CoreRtTest.java", 926);
+            }
+            adoptWorker.join(2000);
+        } catch (Throwable t) {
+            adoptErr = t;
+        } finally {
+            adoptRes = adoptSched.endSession(adoptErr);
+        }
+        assertTrue(rawMonitorChecked.get());
+        assertEquals("pass", adoptRes.status);
+        assertEquals(1, adoptRes.adoptedThreadsCount);
+        assertTrue(adoptRes.partiallyControlled, "Holding raw JVM monitor during adoption should mark partiallyControlled");
+
+        // IGNORE policy: raw thread is skipped without aborting or adopting
+        RewindScheduler.SessionConfig ignoreCfg = new RewindScheduler.SessionConfig();
+        ignoreCfg.runDir = dir.resolve("ignore-thread");
+        ignoreCfg.seed = 204L;
+        ignoreCfg.unmanagedPolicy = RewindScheduler.UnmanagedThreadPolicy.IGNORE;
+        RewindScheduler ignoreSched = RewindScheduler.startSession(ignoreCfg);
+        Thread ignoredWorker = new Thread(() -> {
+            Object mon = new Object();
+            RewindHooks.monitorEnter(mon, "CoreRtTest.java", 930);
+            RewindHooks.monitorExit(mon, "CoreRtTest.java", 931);
+        }, "ignore-raw-worker");
+        Throwable ignoreErr = null;
+        RewindScheduler.SessionResult ignoreRes;
+        try {
+            ignoredWorker.start();
+            ignoredWorker.join(2000);
+        } catch (Throwable t) {
+            ignoreErr = t;
+        } finally {
+            ignoreRes = ignoreSched.endSession(ignoreErr);
+        }
+        assertEquals("pass", ignoreRes.status);
+        assertEquals(0, ignoreRes.adoptedThreadsCount);
+        assertTrue(ignoreRes.ignoredThreadsCount >= 1);
+        assertTrue(ignoreRes.unmanagedThreadsObserved >= 1);
     }
 
     @Test

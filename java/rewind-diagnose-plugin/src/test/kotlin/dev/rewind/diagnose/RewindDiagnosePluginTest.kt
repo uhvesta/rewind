@@ -1400,6 +1400,62 @@ class RewindDiagnosePluginTest {
     }
 
     @Test
+    fun `auditConfigLeaks ignores worker tmpdir and Rewind DefaultFileSystemProvider while catching custom provider and real leaks`(@TempDir projectDir: File) {
+        val pbProject = ProjectBuilder.builder().withProjectDir(projectDir).build()
+        val workerTmpDir = File(projectDir, "build/tmp/test/work").apply { mkdirs() }
+        val rewindProvider = "dev.rewind.gradle.tracer.RewindTaskIoFileSystemProvider"
+
+        val testTask = pbProject.tasks.register("integrationTest", GradleTestTask::class.java) {
+            jvmArgs(
+                "-Dorg.gradle.internal.worker.tmpdir=${workerTmpDir.absolutePath}",
+                "-Djava.nio.file.spi.DefaultFileSystemProvider=$rewindProvider"
+            )
+            systemProperty("org.gradle.internal.worker.tmpdir", workerTmpDir)
+            systemProperty("java.nio.file.spi.DefaultFileSystemProvider", rewindProvider)
+            inputs.property("org.gradle.internal.worker.tmpdir", workerTmpDir)
+            inputs.property("systemProperties.org.gradle.internal.worker.tmpdir", workerTmpDir.absolutePath)
+        }.get()
+
+        val cleanPropsFindings = RewindDiagnoseConfigLeakAnalyzer.inspectTaskInputProperties(testTask, projectDir)
+        val cleanNormalizerFindings = RewindDiagnoseConfigLeakAnalyzer.inspectTaskInputNormalizersAndValues(testTask, projectDir)
+        assertTrue(cleanPropsFindings.isEmpty(), "Expected no property leak findings: $cleanPropsFindings")
+        assertTrue(cleanNormalizerFindings.isEmpty(), "Expected no normalizer/value leak findings: $cleanNormalizerFindings")
+
+        assertTrue(RewindCacheExplainAnalyzer.isRewindInternalPropertyKey("org.gradle.internal.worker.tmpdir"))
+        assertTrue(RewindCacheExplainAnalyzer.isRewindInternalPropertyKey("systemProperties.org.gradle.internal.worker.tmpdir"))
+        assertTrue(RewindCacheExplainAnalyzer.isRewindInternalMapEntry("java.nio.file.spi.DefaultFileSystemProvider", rewindProvider))
+        assertFalse(RewindCacheExplainAnalyzer.isRewindInternalMapEntry("java.nio.file.spi.DefaultFileSystemProvider", "com.example.CustomFsProvider"))
+
+        val sanitized = RewindCacheExplainAnalyzer.sanitizeForLeakCheck(
+            "[-Dorg.gradle.internal.worker.tmpdir=${workerTmpDir.absolutePath}, -Djava.nio.file.spi.DefaultFileSystemProvider=$rewindProvider, {org.gradle.internal.worker.tmpdir=${workerTmpDir.absolutePath}, java.nio.file.spi.DefaultFileSystemProvider=$rewindProvider}]",
+            isTestTask = true
+        )
+        assertFalse(sanitized.contains(projectDir.absolutePath.replace('\\', '/')), "sanitized=$sanitized")
+        assertFalse(sanitized.contains("dev.rewind."), "sanitized=$sanitized")
+
+        val customPreserved = RewindCacheExplainAnalyzer.sanitizeForLeakCheck(
+            "[-Djava.nio.file.spi.DefaultFileSystemProvider=com.example.CustomFsProvider, -Duser.bad=/tmp/real-leak]",
+            isTestTask = true
+        )
+        assertTrue(customPreserved.contains("com.example.CustomFsProvider"), "customPreserved=$customPreserved")
+        assertTrue(customPreserved.contains("/tmp/real-leak"), "customPreserved=$customPreserved")
+
+        // Real leak / custom non-Rewind provider alongside Rewind properties must still be caught
+        testTask.systemProperty("java.nio.file.spi.DefaultFileSystemProvider", "com.example.CustomFsProvider")
+        testTask.systemProperty("customLeak", workerTmpDir)
+        val realPropFindings = RewindDiagnoseConfigLeakAnalyzer.inspectTaskInputProperties(testTask, projectDir)
+        val realNormalizerFindings = RewindDiagnoseConfigLeakAnalyzer.inspectTaskInputNormalizersAndValues(testTask, projectDir)
+        assertTrue(
+            realPropFindings.any { it.kind == "absolute_path_input_property" && it.propertyKey == "systemProperties" },
+            "Expected systemProperties leak in $realPropFindings"
+        )
+        assertTrue(
+            realNormalizerFindings.any { it.kind == "file_declared_as_value_input" && it.propertyKey == "systemProperties" },
+            "Expected file_declared_as_value_input for customLeak in $realNormalizerFindings"
+        )
+    }
+
+    @Test
     fun `compiled plugin classes target Java 11 bytecode`() {
         val classes = listOf(
             RewindDiagnosePlugin::class.java,

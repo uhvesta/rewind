@@ -4,17 +4,23 @@ use crate::commands::RuntimeChoice;
 use crate::pointers::{attach_next_json, print_next_pointers, shell_quote_arg, store_flag};
 use anyhow::{bail, Context, Result};
 use clap::{Args, ValueEnum};
+use rewind_cli_common::cli::{CliUnmanagedPolicy, SnapshotCliArgs};
 use rewind_cli_common::commands::{
     flush_ignoring_broken_pipe, write_line_ignoring_broken_pipe, CliBackend,
 };
+use rewind_core::analysis::recommended_verify_seeds;
+use rewind_core::fault_spec::parse_fault_spec_args;
 use rewind_core::prove::{
     prove_auto, prove_build_causation, prove_env_causation, prove_perturbation_causation,
     prove_schedule_causation, verify_proof, CausalProof, ProofVerdict, ProveBuildConfig,
     ProveConfig,
 };
-use rewind_core::runner::WorkerAdapter;
-use rewind_core::schema::{RunRecord, RuntimeKind};
-use rewind_core::store::resolve_store_for_run;
+use rewind_core::runner::{wall_timeout_ms_from_env, RunMode, RunRequest, WorkerAdapter};
+use rewind_core::schema::{
+    OutcomeBreakdown, PerturbationConfig, RunRecord, RuntimeKind, StrategyKind, DEFAULT_LOCALE,
+    DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+};
+use rewind_core::store::{resolve_store_dir, resolve_store_for_run, RunStore};
 use rewindjvm_cli::{JvmBackend, JvmCliExtra};
 use rewindpy_cli::{PythonBackend, PythonCliExtra};
 use serde_json::Value;
@@ -58,6 +64,26 @@ pub struct ProveArgs {
     #[arg(long, default_value_t = 64, value_name = "N")]
     pub max_probes: usize,
 
+    /// Optional explicit deciding step hint to prioritize during schedule causation search.
+    #[arg(long, value_name = "STEP")]
+    pub deciding_step: Option<u64>,
+
+    /// Policy for handling unmanaged threads (`adopt`, `ignore`, `fail`).
+    #[arg(long, value_enum, value_name = "POLICY")]
+    pub unmanaged: Option<CliUnmanagedPolicy>,
+
+    /// Path to JSON executor descriptor definitions for virtualizing thread pools.
+    #[arg(long, value_name = "PATH")]
+    pub executor_descriptors: Option<PathBuf>,
+
+    /// Maximum artificial queue dispatch delay in milliseconds for executor/queue tasks.
+    #[arg(long, value_name = "MS")]
+    pub queue_delay_max_ms: Option<u64>,
+
+    /// Deterministic fault-injection specification (JSON file path, inline JSON, or inline rule).
+    #[arg(long = "fault-spec", value_name = "PATH_OR_INLINE")]
+    pub fault_spec: Vec<String>,
+
     /// Target runtime override (`auto`, `jvm`, or `python`).
     #[arg(long, value_enum, default_value_t = RuntimeChoice::Auto)]
     pub runtime: RuntimeChoice,
@@ -77,6 +103,10 @@ pub struct ProveArgs {
     /// Python runtime options when proving or verifying a Python run.
     #[command(flatten)]
     pub python: PythonCliExtra,
+
+    /// Keypoint snapshot acceleration options.
+    #[command(flatten)]
+    pub snapshot: SnapshotCliArgs,
 }
 
 /// CLI arguments for `rewind prove-build`.
@@ -122,6 +152,10 @@ pub struct ProveBuildArgs {
     #[arg(long)]
     pub json: bool,
 
+    /// Keypoint snapshot acceleration options.
+    #[command(flatten)]
+    pub snapshot: SnapshotCliArgs,
+
     /// Gradle tasks to prove (`:sub-a:gen :sub-b:use` or `check`).
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "TASKS")]
     pub tasks: Vec<String>,
@@ -132,20 +166,110 @@ fn resolve_adapter(
     rec: &RunRecord,
     jvm: &JvmCliExtra,
     python: &PythonCliExtra,
-) -> Result<Box<dyn WorkerAdapter>> {
+) -> Result<(Box<dyn WorkerAdapter>, String, String)> {
     let runtime = match choice {
         RuntimeChoice::Auto => rec.runtime,
         RuntimeChoice::Jvm => RuntimeKind::Jvm,
         RuntimeChoice::Python => RuntimeKind::Python,
     };
-    let (adapter, _, _) = match runtime {
-        RuntimeKind::Jvm => JvmBackend { extra: jvm.clone() }.resolve_for_existing(rec)?,
+    match runtime {
+        RuntimeKind::Jvm => JvmBackend { extra: jvm.clone() }.resolve_for_existing(rec),
         RuntimeKind::Python => PythonBackend {
             extra: python.clone(),
         }
-        .resolve_for_existing(rec)?,
+        .resolve_for_existing(rec),
+    }
+}
+
+fn build_prove_template_req(
+    args: &ProveArgs,
+    rec: &RunRecord,
+    target_kind: String,
+    preempt_on: String,
+) -> Result<Option<RunRequest>> {
+    if args.unmanaged.is_none()
+        && args.executor_descriptors.is_none()
+        && args.queue_delay_max_ms.is_none()
+        && args.fault_spec.is_empty()
+    {
+        return Ok(None);
+    }
+
+    let fault_specs = parse_fault_spec_args(&args.fault_spec)?;
+    let executor_descriptors = args.executor_descriptors.as_ref().map(|path| {
+        if path.exists() {
+            std::fs::canonicalize(path)
+                .unwrap_or_else(|_| path.clone())
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            path.to_string_lossy().into_owned()
+        }
+    });
+
+    let perturbations = PerturbationConfig {
+        unmanaged_policy: args.unmanaged.map(Into::into),
+        executor_descriptors,
+        queue_delay_max_ms: args.queue_delay_max_ms,
+        fault_specs,
+        ..PerturbationConfig::default()
     };
-    Ok(adapter)
+
+    Ok(Some(RunRequest {
+        runtime: rec.runtime,
+        target: rec.target.clone(),
+        mode: RunMode::Check,
+        strategy: rec.strategy,
+        seed: rec.seed,
+        depth: rec.depth,
+        max_steps: rec.max_steps.max(1),
+        timeout_virtual_ns: rec.timeout_virtual_ns,
+        debug: false,
+        inputs_hash: rec.inputs_hash.clone(),
+        runtime_version: rec.runtime_version.clone(),
+        unmanaged_block_ms: 2000,
+        target_kind,
+        preempt_on,
+        detect_external_io: rec.detect_external_io,
+        fail_on_external_io: rec.fail_on_external_io,
+        fault_inject: rec.fault_inject.clone(),
+        granularity: if rec.granularity.is_empty() {
+            "full".to_string()
+        } else {
+            rec.granularity.clone()
+        },
+        virtual_cpus: if rec.virtual_cpus == 0 {
+            DEFAULT_VIRTUAL_CPUS
+        } else {
+            rec.virtual_cpus
+        },
+        timezone: if rec.timezone.is_empty() {
+            DEFAULT_TIMEZONE.to_string()
+        } else {
+            rec.timezone.clone()
+        },
+        locale: if rec.locale.is_empty() {
+            DEFAULT_LOCALE.to_string()
+        } else {
+            rec.locale.clone()
+        },
+        perturbations,
+        pct_horizon: None,
+        conflict_sites: Vec::new(),
+        first_concurrent_step: None,
+        last_concurrent_step: None,
+        pass_fast: false,
+        no_cache: true,
+        wall_timeout_ms: wall_timeout_ms_from_env(),
+        forced_step: None,
+        forced_tid: None,
+        record_branch_points: false,
+        port_isolation: false,
+        port_range_base: None,
+        port_range_size: None,
+        netns: false,
+        snapshot: args.snapshot.to_run_config(),
+    }))
 }
 
 fn normalize_task_order(order: &Option<Vec<String>>) -> Option<Vec<String>> {
@@ -250,6 +374,53 @@ pub fn build_prove_next_pointers(
     }
 
     next
+}
+
+fn build_prove_next_pointers_with_recommended(
+    proof: &CausalProof,
+    proof_path: Option<&Path>,
+    store: Option<&Path>,
+    recommended_seeds: Option<u64>,
+) -> Vec<String> {
+    let mut next = build_prove_next_pointers(proof, proof_path, store);
+    if proof.verdict == ProofVerdict::Fixed && proof.build_evidence.is_none() {
+        if let Some(seeds) = recommended_seeds {
+            if let Some(target) = proof.target.as_deref().filter(|t| !t.trim().is_empty()) {
+                let target_cmd = format!(
+                    "rewind check --seeds {seeds} -- {}",
+                    shell_quote_arg(target)
+                );
+                let default_cmd = format!(
+                    "rewind check --seeds 200 -- {}",
+                    shell_quote_arg(target)
+                );
+                for cmd in &mut next {
+                    if *cmd == default_cmd {
+                        *cmd = target_cmd.clone();
+                    }
+                }
+            }
+        }
+    }
+    next
+}
+
+fn compute_verify_recommended_seeds(store: &RunStore, target: Option<&str>) -> Option<u64> {
+    let target = target?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let runs = store.list_runs(None, Some(target), 0).ok()?;
+    let matching: Vec<RunRecord> = runs
+        .into_iter()
+        .filter(|r| {
+            r.target == target && !matches!(r.strategy, StrategyKind::Replay | StrategyKind::Fork)
+        })
+        .collect();
+    let breakdown = OutcomeBreakdown::from_records(&matching);
+    let total = breakdown.valid_runs();
+    let hits = breakdown.target_failure;
+    Some(recommended_verify_seeds(hits, total, 0.95))
 }
 
 fn build_prove_build_next_pointers(
@@ -407,6 +578,20 @@ pub fn render_proof_human(proof: &CausalProof, proof_path: Option<&Path>) -> Str
         }
     }
 
+    if proof.outcome_breakdown.total_runs() > 0 {
+        let bd = &proof.outcome_breakdown;
+        lines.push(format!(
+            "outcomeBreakdown: targetPass={} targetFailure={} instrumentationAbort={} environmentFailure={} harnessError={} targetNotReached={} validRuns={}",
+            bd.target_pass,
+            bd.target_failure,
+            bd.instrumentation_abort,
+            bd.environment_failure,
+            bd.harness_error,
+            bd.target_not_reached,
+            bd.valid_runs()
+        ));
+    }
+
     lines.push(format!("explanation: {}", proof.explanation));
     if let Some(path) = proof_path {
         lines.push(format!("proofPath: {}", path.display()));
@@ -422,13 +607,30 @@ fn emit_proof_output(
     json_mode: bool,
     out: &mut impl Write,
 ) -> Result<()> {
+    emit_proof_output_with_recommended(proof, proof_path, next, None, json_mode, out)
+}
+
+fn emit_proof_output_with_recommended(
+    proof: &CausalProof,
+    proof_path: Option<&Path>,
+    next: &[String],
+    recommended_verify_seeds_val: Option<u64>,
+    json_mode: bool,
+    out: &mut impl Write,
+) -> Result<()> {
     if json_mode {
         let mut val = attach_next_json(serde_json::to_value(proof)?, next.to_vec());
-        if let Some(path) = proof_path {
-            if let Value::Object(ref mut map) = val {
+        if let Value::Object(ref mut map) = val {
+            if let Some(path) = proof_path {
                 map.insert(
                     "proofPath".to_string(),
                     Value::String(path.to_string_lossy().into_owned()),
+                );
+            }
+            if let Some(rec_seeds) = recommended_verify_seeds_val {
+                map.insert(
+                    "recommendedVerifySeeds".to_string(),
+                    Value::Number(rec_seeds.into()),
                 );
             }
         }
@@ -442,6 +644,14 @@ fn emit_proof_output(
     let rendered = render_proof_human(proof, proof_path);
     for line in rendered.lines() {
         if !write_line_ignoring_broken_pipe(out, format_args!("{line}"))? {
+            return flush_ignoring_broken_pipe(out);
+        }
+    }
+    if let Some(rec_seeds) = recommended_verify_seeds_val {
+        if !write_line_ignoring_broken_pipe(
+            out,
+            format_args!("recommendedVerifySeeds: {rec_seeds}"),
+        )? {
             return flush_ignoring_broken_pipe(out);
         }
     }
@@ -460,6 +670,7 @@ pub fn handle_prove(args: &ProveArgs) -> Result<i32> {
 
     if let Some(verify_path) = args.verify.as_deref() {
         let input_proof = CausalProof::read_proof_file(verify_path)?;
+        let mut resolved_store: Option<RunStore> = None;
         let verified = if matches!(
             input_proof.verdict,
             ProofVerdict::Fixed | ProofVerdict::Inconclusive | ProofVerdict::ProvenBuildCausal
@@ -475,18 +686,54 @@ pub fn handle_prove(args: &ProveArgs) -> Result<i32> {
                 .or_else(|| input_proof.pass_twin.as_ref().map(|t| t.run_id.as_str()))
                 .context("proof has no run ID to resolve store; pass RUN_ID explicitly")?;
             let (store, rec, _, _) = resolve_store_for_run(ref_id, args.store.as_deref(), None)?;
-            let adapter = resolve_adapter(args.runtime, &rec, &args.jvm, &args.python)?;
-            verify_proof(Some(&store), Some(adapter.as_ref()), &input_proof, None)?
+            let (adapter, _, _) = resolve_adapter(args.runtime, &rec, &args.jvm, &args.python)?;
+            let res = verify_proof(Some(&store), Some(adapter.as_ref()), &input_proof, None)?;
+            resolved_store = Some(store);
+            res
         };
 
         if let Some(out_path) = args.out.as_deref() {
             verified.write_proof_file(out_path)?;
         }
 
+        let rec_verify_seeds = if verified.verdict == ProofVerdict::Fixed
+            && verified.build_evidence.is_none()
+        {
+            let store_for_stats = resolved_store.or_else(|| {
+                let ref_id = args
+                    .run_id
+                    .as_deref()
+                    .or(verified.original_run_id.as_deref())
+                    .or_else(|| verified.fail_twin.as_ref().map(|t| t.run_id.as_str()))
+                    .or_else(|| verified.pass_twin.as_ref().map(|t| t.run_id.as_str()));
+                ref_id
+                    .and_then(|id| resolve_store_for_run(id, args.store.as_deref(), None).ok())
+                    .map(|(s, ..)| s)
+                    .or_else(|| Some(RunStore::new(resolve_store_dir(args.store.as_deref()))))
+            });
+            store_for_stats
+                .as_ref()
+                .and_then(|s| compute_verify_recommended_seeds(s, verified.target.as_deref()))
+        } else {
+            None
+        };
+
         let saved_path = args.out.as_deref();
         let next_proof_path = saved_path.or(Some(verify_path));
-        let next = build_prove_next_pointers(&verified, next_proof_path, args.store.as_deref());
-        emit_proof_output(&verified, saved_path, &next, args.json, &mut out)?;
+        let next = build_prove_next_pointers_with_recommended(
+            &verified,
+            next_proof_path,
+            args.store.as_deref(),
+            rec_verify_seeds,
+        );
+        emit_proof_output_with_recommended(
+            &verified,
+            saved_path,
+            &next,
+            rec_verify_seeds,
+            args.json,
+            &mut out,
+        )?;
         return Ok(if verified.verdict == ProofVerdict::Fixed {
             0
         } else {
@@ -499,12 +746,16 @@ pub fn handle_prove(args: &ProveArgs) -> Result<i32> {
         .as_deref()
         .context("RUN_ID is required unless --verify is provided")?;
     let (store, rec, run_dir, _) = resolve_store_for_run(run_id, args.store.as_deref(), None)?;
-    let adapter = resolve_adapter(args.runtime, &rec, &args.jvm, &args.python)?;
+    let (adapter, target_kind, preempt_on) =
+        resolve_adapter(args.runtime, &rec, &args.jvm, &args.python)?;
+    let template_req = build_prove_template_req(args, &rec, target_kind, preempt_on)?;
     let cfg = ProveConfig {
         max_probes: args.max_probes,
         out_path: args.out.clone(),
         record_branch_points: true,
-        template_req: None,
+        template_req,
+        deciding_step: args.deciding_step,
+        snapshot: args.snapshot.to_run_config(),
     };
 
     let proof = match args.mode {
@@ -554,6 +805,7 @@ pub fn handle_prove_build(args: &ProveBuildArgs) -> Result<i32> {
         check_seeds: args.seeds,
         max_probes: args.max_probes,
         out_path: args.out.clone(),
+        snapshot: args.snapshot.to_run_config(),
     };
 
     let proof = prove_build_causation(&cfg)?;
@@ -640,6 +892,7 @@ mod tests {
             factor: None,
             build_evidence: None,
             probes_executed: 4,
+            outcome_breakdown: Default::default(),
         }
     }
 
@@ -704,6 +957,7 @@ mod tests {
                 failure_excerpt: Some("missing output".into()),
             }),
             probes_executed: 3,
+            outcome_breakdown: Default::default(),
         };
         let build_text = render_proof_human(&build_proof, None);
         for expected in [
@@ -781,5 +1035,375 @@ mod tests {
         );
         assert_eq!(normalize_task_order(&Some(vec!["  ".into()])), None);
         assert_eq!(normalize_task_order(&None), None);
+    }
+
+    #[test]
+    fn verify_fixed_computes_adaptive_recommended_verify_seeds_and_outputs() {
+        use clap::Parser;
+        use rewind_core::schema::{
+            PerturbationConfig, RuntimeKind, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE,
+            DEFAULT_VIRTUAL_CPUS,
+        };
+        use tempfile::tempdir;
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: ProveArgs,
+        }
+
+        let parsed = Wrap::try_parse_from([
+            "prove",
+            "orig0001",
+            "--deciding-step",
+            "14",
+        ])
+        .unwrap();
+        assert_eq!(parsed.args.deciding_step, Some(14));
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let make_rec = |id: &str, status: RunStatus, strategy: StrategyKind| {
+            let (_id, run_dir) = store.allocate_run_dir(id).unwrap();
+            let rec = RunRecord {
+                format_version: 1,
+                run_id: id.to_string(),
+                runtime: RuntimeKind::Python,
+                runtime_version: "3.12".to_string(),
+                target: "race.py::test_race".to_string(),
+                command: vec!["python".to_string()],
+                inputs_hash: "sha256:00".to_string(),
+                strategy,
+                seed: 0,
+                depth: 3,
+                max_steps: 100,
+                timeout_virtual_ns: 1_000_000,
+                parent_run_id: None,
+                fork_from_step: None,
+                status,
+                exit_code: if status.is_pass() { 0 } else { 1 },
+                steps: 4,
+                virtual_time_ns: 0,
+                event_count: 1,
+                event_hash: "sha256:ev".to_string(),
+                failure: None,
+                started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+                duration_ms: 1,
+                detect_external_io: false,
+                fail_on_external_io: false,
+                fault_inject: Vec::new(),
+                granularity: "full".to_string(),
+                virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                timezone: DEFAULT_TIMEZONE.to_string(),
+                locale: DEFAULT_LOCALE.to_string(),
+                replayable: Some(true),
+                unmanaged_threads_observed: None,
+                unmanaged_thread_names: None,
+                target_reached: None,
+                target_name: None,
+                perturbations: PerturbationConfig::default(),
+            };
+            store.write_run_record(&run_dir, &rec).unwrap();
+        };
+
+        // 1 failure out of 100 matching check runs -> p_hat=0.01 -> recommended=299.
+        // Also add HarnessError, Replay, and Fork runs that must be excluded.
+        make_rec("fail0000", RunStatus::Fail, StrategyKind::Pct);
+        for i in 1..100 {
+            make_rec(&format!("pass{i:04}"), RunStatus::Pass, StrategyKind::Pct);
+        }
+        make_rec("harn0001", RunStatus::HarnessError, StrategyKind::Pct);
+        make_rec("repl0001", RunStatus::Fail, StrategyKind::Replay);
+        make_rec("fork0001", RunStatus::Fail, StrategyKind::Fork);
+
+        let rec_seeds = compute_verify_recommended_seeds(&store, Some("race.py::test_race"));
+        assert_eq!(rec_seeds, Some(299));
+
+        let mut proof = sample_schedule_proof();
+        proof.verdict = ProofVerdict::Fixed;
+        let next = build_prove_next_pointers_with_recommended(&proof, None, None, rec_seeds);
+        assert_eq!(
+            next,
+            vec!["rewind check --seeds 299 -- race.py::test_race"]
+        );
+
+        let mut txt_buf = Vec::new();
+        emit_proof_output_with_recommended(&proof, None, &next, rec_seeds, false, &mut txt_buf)
+            .unwrap();
+        let txt = String::from_utf8(txt_buf).unwrap();
+        assert!(txt.contains("recommendedVerifySeeds: 299"));
+        assert!(txt.contains("next: rewind check --seeds 299 -- race.py::test_race"));
+
+        let mut json_buf = Vec::new();
+        emit_proof_output_with_recommended(&proof, None, &next, rec_seeds, true, &mut json_buf)
+            .unwrap();
+        let val: Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(val["recommendedVerifySeeds"], 299);
+        assert_eq!(
+            val["next"][0],
+            "rewind check --seeds 299 -- race.py::test_race"
+        );
+
+        // Verify render_proof_human renders outcomeBreakdown when total_runs() > 0,
+        // and compute_verify_recommended_seeds excludes TargetNotReached/EnvironmentFailure.
+        let mut tnr_rec = store.read_run_record("pass0001").unwrap().0;
+        tnr_rec.run_id = "tnr00001".to_string();
+        tnr_rec.target_reached = Some(false);
+        let (_, tnr_dir) = store.allocate_run_dir("tnr00001").unwrap();
+        store.write_run_record(&tnr_dir, &tnr_rec).unwrap();
+        assert_eq!(
+            compute_verify_recommended_seeds(&store, Some("race.py::test_race")),
+            Some(299)
+        );
+
+        let mut proof_with_bd = sample_schedule_proof();
+        proof_with_bd.outcome_breakdown = OutcomeBreakdown {
+            target_pass: 3,
+            target_failure: 1,
+            instrumentation_abort: 1,
+            environment_failure: 2,
+            harness_error: 1,
+            target_not_reached: 4,
+        };
+        let bd_text = render_proof_human(&proof_with_bd, None);
+        assert!(
+            bd_text.contains("outcomeBreakdown: targetPass=3 targetFailure=1 instrumentationAbort=1 environmentFailure=2 harnessError=1 targetNotReached=4 validRuns=4"),
+            "bd_text={bd_text}"
+        );
+    }
+
+    #[test]
+    fn prove_args_parse_network_async_flags_and_build_template_req() {
+        use clap::Parser;
+        use rewind_core::fault_spec::{FaultAction, FaultBoundary};
+        use rewind_core::schema::UnmanagedPolicy;
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: ProveArgs,
+        }
+
+        let parsed = Wrap::try_parse_from([
+            "prove",
+            "orig0001",
+            "--unmanaged",
+            "adopt",
+            "--executor-descriptors",
+            "executors.json",
+            "--queue-delay-max-ms",
+            "250",
+            "--fault-spec",
+            "http:api.example.com:/v1/orders:1=stream_reset",
+            "--fault-spec",
+            "grpc:/pkg.Svc/Call=status_code:UNAVAILABLE",
+        ])
+        .unwrap();
+
+        assert_eq!(parsed.args.unmanaged, Some(CliUnmanagedPolicy::Adopt));
+        assert_eq!(
+            parsed.args.executor_descriptors,
+            Some(PathBuf::from("executors.json"))
+        );
+        assert_eq!(parsed.args.queue_delay_max_ms, Some(250));
+        assert_eq!(parsed.args.fault_spec.len(), 2);
+
+        let rec = RunRecord {
+            format_version: 1,
+            run_id: "orig0001".to_string(),
+            runtime: RuntimeKind::Jvm,
+            runtime_version: "21".to_string(),
+            target: "com.example.NetTest#testRetry".to_string(),
+            command: vec!["java".to_string()],
+            inputs_hash: "sha256:00".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 5,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 30_000_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Fail,
+            exit_code: 1,
+            steps: 10,
+            virtual_time_ns: 0,
+            event_count: 2,
+            event_hash: "sha256:ev".to_string(),
+            failure: None,
+            started_at_utc: "2026-12-11T00:00:00Z".to_string(),
+            duration_ms: 10,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: Some(true),
+            target_name: None,
+            perturbations: PerturbationConfig::default(),
+        };
+
+        let tmpl = build_prove_template_req(
+            &parsed.args,
+            &rec,
+            "junit".to_string(),
+            "line".to_string(),
+        )
+        .unwrap()
+        .expect("template_req expected when flags are set");
+        assert_eq!(
+            tmpl.perturbations.unmanaged_policy,
+            Some(UnmanagedPolicy::Adopt)
+        );
+        assert_eq!(
+            tmpl.perturbations.executor_descriptors.as_deref(),
+            Some("executors.json")
+        );
+        assert_eq!(tmpl.perturbations.queue_delay_max_ms, Some(250));
+        assert_eq!(tmpl.perturbations.fault_specs.len(), 2);
+        assert_eq!(tmpl.perturbations.fault_specs[0].boundary, FaultBoundary::Http);
+        assert_eq!(
+            tmpl.perturbations.fault_specs[0].action,
+            FaultAction::StreamReset
+        );
+        assert_eq!(tmpl.target_kind, "junit");
+        assert_eq!(tmpl.preempt_on, "line");
+
+        let default_parsed = Wrap::try_parse_from(["prove", "orig0001"]).unwrap();
+        assert!(
+            build_prove_template_req(
+                &default_parsed.args,
+                &rec,
+                "junit".to_string(),
+                "line".to_string()
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn prove_args_and_prove_build_args_parse_snapshot_flags() {
+        use clap::Parser;
+        use rewind_core::snapshot::SnapshotMode;
+
+        #[derive(Parser)]
+        struct ProveWrap {
+            #[command(flatten)]
+            args: ProveArgs,
+        }
+
+        #[derive(Parser)]
+        struct ProveBuildWrap {
+            #[command(flatten)]
+            args: ProveBuildArgs,
+        }
+
+        for (flag, expected) in [
+            ("turbo", SnapshotMode::Turbo),
+            ("criu", SnapshotMode::Criu),
+            ("vm", SnapshotMode::Vm),
+        ] {
+            let parsed = ProveWrap::try_parse_from([
+                "prove",
+                "orig0001",
+                "--snapshot-mode",
+                flag,
+                "--criu-vm",
+                "rewind-criu",
+                "--snapshot-threshold-steps",
+                "128",
+            ])
+            .unwrap();
+            let snap = parsed.args.snapshot.to_run_config();
+            assert_eq!(snap.mode, expected);
+            assert_eq!(snap.criu_vm.as_deref(), Some("rewind-criu"));
+            assert_eq!(snap.threshold_steps, Some(128));
+
+            let build_parsed = ProveBuildWrap::try_parse_from([
+                "prove-build",
+                "--snapshot-mode",
+                flag,
+                "--criu-vm",
+                "rewind-criu",
+                "--snapshot-threshold-steps",
+                "128",
+                "--",
+                "check",
+            ])
+            .unwrap();
+            let build_snap = build_parsed.args.snapshot.to_run_config();
+            assert_eq!(build_snap.mode, expected);
+            assert_eq!(build_snap.criu_vm.as_deref(), Some("rewind-criu"));
+            assert_eq!(build_snap.threshold_steps, Some(128));
+        }
+
+        // Also verify ProveArgs forwards snapshot into build_prove_template_req when built.
+        let with_tmpl = ProveWrap::try_parse_from([
+            "prove",
+            "orig0001",
+            "--unmanaged",
+            "adopt",
+            "--snapshot-mode",
+            "turbo",
+            "--criu-vm",
+            "custom-vm",
+            "--snapshot-threshold-steps",
+            "64",
+        ])
+        .unwrap();
+        let rec = RunRecord {
+            format_version: 1,
+            run_id: "orig0001".to_string(),
+            runtime: RuntimeKind::Jvm,
+            runtime_version: "21".to_string(),
+            target: "com.example.NetTest#testRetry".to_string(),
+            command: vec!["java".to_string()],
+            inputs_hash: "sha256:00".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 5,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 30_000_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Fail,
+            exit_code: 1,
+            steps: 10,
+            virtual_time_ns: 0,
+            event_count: 2,
+            event_hash: "sha256:ev".to_string(),
+            failure: None,
+            started_at_utc: "2026-12-11T00:00:00Z".to_string(),
+            duration_ms: 10,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: Some(true),
+            target_name: None,
+            perturbations: PerturbationConfig::default(),
+        };
+        let tmpl = build_prove_template_req(
+            &with_tmpl.args,
+            &rec,
+            "junit".to_string(),
+            "line".to_string(),
+        )
+        .unwrap()
+        .expect("template_req expected");
+        assert_eq!(tmpl.snapshot.mode, SnapshotMode::Turbo);
+        assert_eq!(tmpl.snapshot.criu_vm.as_deref(), Some("custom-vm"));
+        assert_eq!(tmpl.snapshot.threshold_steps, Some(64));
     }
 }

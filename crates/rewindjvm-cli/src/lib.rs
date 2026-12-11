@@ -1,19 +1,47 @@
 pub mod agent;
 pub mod worker;
 
-use agent::{discover_jvm_env, find_agent_jar, find_java_executable, resolve_classpath};
+use agent::{
+    discover_jvm_env_with_toolchain, find_agent_jar, find_java_executable,
+    resolve_cached_java_executable, resolve_classpath,
+};
 use anyhow::{bail, Result};
-use clap::Args;
+use clap::{Args, ValueEnum};
 use rewind_cli_common::cli::CheckArgs;
 use rewind_cli_common::commands::{CliBackend, ResolvedRunContext};
 use rewind_core::classpath_audit::{detect_classpath_duplicates, ClasspathDuplicate};
 use rewind_core::hash::hash_jvm_inputs_with_config;
+use rewind_core::jdk_toolchain::{validate_jdk_version, JdkVendor};
 use rewind_core::runner::WorkerAdapter;
 use rewind_core::schema::{
     RunRecord, RuntimeKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
 };
 use std::path::PathBuf;
 use worker::JvmWorker;
+
+/// Hermetic GPLv2+CE JDK vendor choices accepted on `--jdk-vendor` / `--vendor`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum CliJdkVendor {
+    Temurin,
+    Zulu,
+    ZuluCrac,
+    Microsoft,
+    Corretto,
+    Openjdk,
+}
+
+impl From<CliJdkVendor> for JdkVendor {
+    fn from(value: CliJdkVendor) -> Self {
+        match value {
+            CliJdkVendor::Temurin => JdkVendor::Temurin,
+            CliJdkVendor::Zulu => JdkVendor::Zulu,
+            CliJdkVendor::ZuluCrac => JdkVendor::ZuluCrac,
+            CliJdkVendor::Microsoft => JdkVendor::Microsoft,
+            CliJdkVendor::Corretto => JdkVendor::Corretto,
+            CliJdkVendor::Openjdk => JdkVendor::Openjdk,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, Args)]
 pub struct JvmCliExtra {
@@ -28,6 +56,14 @@ pub struct JvmCliExtra {
 
     #[arg(long = "jvm-arg", global = true, value_name = "ARG")]
     pub jvm_args: Vec<String>,
+
+    /// Hermetic GPLv2+CE JDK vendor cached via `rewind jdk-fetch`.
+    #[arg(long, global = true, value_enum, value_name = "VENDOR")]
+    pub jdk_vendor: Option<CliJdkVendor>,
+
+    /// Hermetic JDK major version (`8`, `11`, `17`, `19`, `21`, `25`) cached via `rewind jdk-fetch`.
+    #[arg(long, global = true, value_name = "VER")]
+    pub jdk_version: Option<u16>,
 }
 
 pub struct JvmBackend {
@@ -89,10 +125,19 @@ impl CliBackend for JvmBackend {
         if args.target.is_empty() {
             bail!("rewindjvm check requires a <TARGET> (e.g. dev.rewind.examples.CounterTest#testBuggy)");
         }
+        let jdk_vendor = self.extra.jdk_vendor.map(Into::into);
+        if let Some(version) = self.extra.jdk_version {
+            validate_jdk_version(version)?;
+        }
         let target = args.target.join(" ");
-        let env_info = discover_jvm_env(self.extra.cp.as_deref(), self.extra.agent_jar.as_deref())?;
+        let env_info = discover_jvm_env_with_toolchain(
+            self.extra.cp.as_deref(),
+            self.extra.agent_jar.as_deref(),
+            jdk_vendor,
+            self.extra.jdk_version,
+        )?;
 
-        let perturbations = args.resolved_perturbations();
+        let perturbations = args.try_resolved_perturbations()?;
         if perturbations.shuffle_classpath {
             warn_on_differing_classpath_duplicates(&env_info.classpath_entries);
         }
@@ -153,13 +198,22 @@ impl CliBackend for JvmBackend {
         let rec_junit = recorded.junit;
         let rec_jvm_args = recorded.jvm_args;
 
-        let java_exe = record
-            .command
-            .first()
-            .map(PathBuf::from)
-            .filter(|p| p.is_file())
-            .map(Ok)
-            .unwrap_or_else(find_java_executable)?;
+        let jdk_vendor = self.extra.jdk_vendor.map(Into::into);
+        let jdk_version = self.extra.jdk_version;
+        if let Some(version) = jdk_version {
+            validate_jdk_version(version)?;
+        }
+        let java_exe = if jdk_vendor.is_some() || jdk_version.is_some() {
+            resolve_cached_java_executable(jdk_vendor, jdk_version)?
+        } else {
+            record
+                .command
+                .first()
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .map(Ok)
+                .unwrap_or_else(find_java_executable)?
+        };
 
         let agent_jar = if let Some(ref cli_jar) = self.extra.agent_jar {
             find_agent_jar(Some(cli_jar), &work_dir)?
@@ -336,5 +390,265 @@ mod tests {
         assert!(format_duplicate_classpath_warning(&same_only).is_none());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn dummy_run_request(target: &str) -> rewind_core::runner::RunRequest {
+        rewind_core::runner::RunRequest {
+            runtime: RuntimeKind::Jvm,
+            target: target.to_string(),
+            mode: rewind_core::runner::RunMode::Check,
+            strategy: rewind_core::schema::StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 1_000_000,
+            debug: false,
+            inputs_hash: "h".to_string(),
+            runtime_version: "21".to_string(),
+            unmanaged_block_ms: 2000,
+            target_kind: "method".to_string(),
+            preempt_on: "line".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: Default::default(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: false,
+            wall_timeout_ms: 10_000,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
+        }
+    }
+
+    fn dummy_run_record(java_exe: &std::path::Path, agent_jar: &std::path::Path) -> RunRecord {
+        RunRecord {
+            format_version: 1,
+            run_id: "run-1".to_string(),
+            runtime: RuntimeKind::Jvm,
+            runtime_version: "17.0.99".to_string(),
+            target: "dev.rewind.Example#test".to_string(),
+            command: vec![
+                java_exe.to_string_lossy().into_owned(),
+                format!("-javaagent:{}", agent_jar.display()),
+                "-cp".to_string(),
+                ".".to_string(),
+                "dev.rewind.agent.RewindRunner".to_string(),
+            ],
+            inputs_hash: "h".to_string(),
+            strategy: rewind_core::schema::StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 1_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: rewind_core::schema::RunStatus::Pass,
+            exit_code: 0,
+            steps: 10,
+            virtual_time_ns: 100,
+            event_count: 10,
+            event_hash: "eh".to_string(),
+            failure: None,
+            started_at_utc: "2026-01-01T00:00:00Z".to_string(),
+            duration_ms: 1,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: Some(true),
+            target_name: None,
+            perturbations: Default::default(),
+        }
+    }
+
+    #[test]
+    fn cli_jdk_vendor_parses_all_variants_and_converts_to_core_vendor() {
+        let cases = [
+            ("temurin", CliJdkVendor::Temurin, JdkVendor::Temurin),
+            ("zulu", CliJdkVendor::Zulu, JdkVendor::Zulu),
+            ("zulu-crac", CliJdkVendor::ZuluCrac, JdkVendor::ZuluCrac),
+            ("microsoft", CliJdkVendor::Microsoft, JdkVendor::Microsoft),
+            ("corretto", CliJdkVendor::Corretto, JdkVendor::Corretto),
+            ("openjdk", CliJdkVendor::Openjdk, JdkVendor::Openjdk),
+        ];
+        for (cli_name, cli_val, core_val) in cases {
+            let parsed = CliJdkVendor::from_str(cli_name, true).unwrap();
+            assert_eq!(parsed, cli_val);
+            assert_eq!(JdkVendor::from(parsed), core_val);
+        }
+    }
+
+    #[test]
+    fn jvm_cli_extra_parses_jdk_vendor_and_version_flags() {
+        use clap::Parser;
+        use rewind_cli_common::cli::{CliCommand, RewindCli};
+
+        let default_cli =
+            RewindCli::<JvmCliExtra>::try_parse_from(["rewindjvm", "check", "Example#test"])
+                .unwrap();
+        assert_eq!(default_cli.extra.jdk_vendor, None);
+        assert_eq!(default_cli.extra.jdk_version, None);
+
+        let custom_cli = RewindCli::<JvmCliExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--jdk-vendor",
+            "zulu-crac",
+            "--jdk-version",
+            "21",
+            "Example#test",
+        ])
+        .unwrap();
+        assert_eq!(custom_cli.extra.jdk_vendor, Some(CliJdkVendor::ZuluCrac));
+        assert_eq!(custom_cli.extra.jdk_version, Some(21));
+        assert!(matches!(custom_cli.command, CliCommand::Check(_)));
+    }
+
+    #[test]
+    fn jvm_backend_resolve_for_check_and_existing_handle_toolchain_selection() {
+        use crate::agent::tests::{
+            write_cached_jdk_stub, write_executable_java_stub, write_fake_file, EnvVarGuard,
+            TestTempDir,
+        };
+        use clap::Parser;
+        use rewind_cli_common::cli::{CliCommand, RewindCli};
+
+        let env_guard = EnvVarGuard::acquire(&[
+            "REWIND_TOOLCHAINS_DIR",
+            "REWIND_HOME",
+            "REWIND_AGENT_JAR",
+            "JAVA_HOME",
+        ]);
+        let root = TestTempDir::new("backend-toolchain");
+
+        let default_java_home = root.path().join("system_jdk");
+        let default_java = default_java_home.join("bin/java");
+        write_executable_java_stub(&default_java, "17.0.99");
+
+        let toolchains_dir = root.path().join("toolchains");
+        let cached_temurin21 =
+            write_cached_jdk_stub(&toolchains_dir, JdkVendor::Temurin, 21, false, "21.0.55");
+
+        let fake_agent = root.path().join("agent.jar");
+        write_fake_file(&fake_agent, b"PK\x03\x04agent");
+
+        env_guard.set("JAVA_HOME", &default_java_home);
+        env_guard.set("REWIND_TOOLCHAINS_DIR", &toolchains_dir);
+        env_guard.remove("REWIND_AGENT_JAR");
+
+        let parse_check = |extra: &[&str]| {
+            let mut argv = vec!["rewindjvm", "check"];
+            argv.extend_from_slice(extra);
+            argv.push("dev.rewind.Example#test");
+            let cli = RewindCli::<JvmCliExtra>::try_parse_from(argv).unwrap();
+            let CliCommand::Check(check_args) = cli.command else {
+                unreachable!();
+            };
+            (cli.extra, check_args)
+        };
+
+        let dummy_req = dummy_run_request("dev.rewind.Example#test");
+
+        // 1. Default resolve_for_check uses JAVA_HOME when jdk flags are omitted.
+        let (mut extra_default, check_default) = parse_check(&[]);
+        extra_default.cp = Some(".".to_string());
+        extra_default.agent_jar = Some(fake_agent.clone());
+        let ctx_default = JvmBackend {
+            extra: extra_default.clone(),
+        }
+        .resolve_for_check(&check_default, 1_000_000)
+        .unwrap();
+        assert_eq!(ctx_default.runtime_version, "17.0.99");
+        let cmd_default = ctx_default
+            .adapter
+            .build_command(&dummy_req, root.path(), &root.path().join("cfg.json"))
+            .unwrap();
+        assert_eq!(cmd_default.program, default_java.to_string_lossy());
+
+        // 2. resolve_for_check with --jdk-vendor/--jdk-version uses cached toolchain.
+        let (mut extra_cached, check_cached) =
+            parse_check(&["--jdk-vendor", "temurin", "--jdk-version", "21"]);
+        extra_cached.cp = Some(".".to_string());
+        extra_cached.agent_jar = Some(fake_agent.clone());
+        let ctx_cached = JvmBackend {
+            extra: extra_cached.clone(),
+        }
+        .resolve_for_check(&check_cached, 1_000_000)
+        .unwrap();
+        assert_eq!(ctx_cached.runtime_version, "21.0.55");
+        let cmd_cached = ctx_cached
+            .adapter
+            .build_command(&dummy_req, root.path(), &root.path().join("cfg.json"))
+            .unwrap();
+        assert_eq!(cmd_cached.program, cached_temurin21.to_string_lossy());
+
+        // 3. resolve_for_check rejects unsupported JDK major version.
+        let (mut extra_bad_ver, check_bad_ver) = parse_check(&["--jdk-version", "16"]);
+        extra_bad_ver.cp = Some(".".to_string());
+        extra_bad_ver.agent_jar = Some(fake_agent.clone());
+        let bad_ver_err = JvmBackend {
+            extra: extra_bad_ver,
+        }
+        .resolve_for_check(&check_bad_ver, 1_000_000)
+        .err()
+        .expect("unsupported version must error")
+        .to_string();
+        assert!(bad_ver_err.contains("unsupported JDK version 16"));
+
+        // 4. resolve_for_check gives actionable rewind jdk-fetch error when cached JDK is absent.
+        let (mut extra_missing, check_missing) =
+            parse_check(&["--jdk-vendor", "microsoft", "--jdk-version", "21"]);
+        extra_missing.cp = Some(".".to_string());
+        extra_missing.agent_jar = Some(fake_agent.clone());
+        let missing_err = JvmBackend {
+            extra: extra_missing,
+        }
+        .resolve_for_check(&check_missing, 1_000_000)
+        .err()
+        .expect("missing cached toolchain must error")
+        .to_string();
+        assert!(missing_err.contains("rewind jdk-fetch --vendor microsoft --version 21"));
+
+        // 5. resolve_for_existing preserves recorded java_exe by default and overrides with flags.
+        let record = dummy_run_record(&default_java, &fake_agent);
+        let (adapter_rec, _, _) = JvmBackend {
+            extra: extra_default,
+        }
+        .resolve_for_existing(&record)
+        .unwrap();
+        let cmd_rec = adapter_rec
+            .build_command(&dummy_req, root.path(), &root.path().join("cfg.json"))
+            .unwrap();
+        assert_eq!(cmd_rec.program, default_java.to_string_lossy());
+
+        let (adapter_overridden, _, _) = JvmBackend {
+            extra: extra_cached,
+        }
+        .resolve_for_existing(&record)
+        .unwrap();
+        let cmd_overridden = adapter_overridden
+            .build_command(&dummy_req, root.path(), &root.path().join("cfg.json"))
+            .unwrap();
+        assert_eq!(cmd_overridden.program, cached_temurin21.to_string_lossy());
     }
 }

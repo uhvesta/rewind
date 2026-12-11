@@ -35,6 +35,47 @@ public final class RewindStackWalker {
                 .orElse(""));
     }
 
+    /**
+     * Returns {@code true} if the current thread is executing user code called from an un-shadowed
+     * JDK frame ({@code java.}, {@code javax.}, {@code jdk.}, {@code sun.}), ignoring thread/reflection/executor trampolines.
+     */
+    public static boolean isInsideUnshadowedJdkCallback() {
+        return STACK_WALKER.walk(frames -> {
+            final boolean[] seenUser = {false};
+            return frames.anyMatch(f -> {
+                String cls = f.getClassName();
+                if (cls == null || (cls.startsWith("dev.rewind.rt.") && !cls.endsWith("Test") && !cls.contains("Test$"))) {
+                    return false;
+                }
+                if (isJdkPackage(cls)) {
+                    return seenUser[0] && !isIgnoredJdkFrame(cls, f.getMethodName());
+                }
+                if (!cls.startsWith("dev.rewind.")) {
+                    seenUser[0] = true;
+                }
+                return false;
+            });
+        });
+    }
+
+    private static boolean isJdkPackage(String cls) {
+        return cls.startsWith("java.")
+                || cls.startsWith("javax.")
+                || cls.startsWith("jdk.")
+                || cls.startsWith("sun.");
+    }
+
+    private static boolean isIgnoredJdkFrame(String cls, String method) {
+        return ("java.lang.Thread".equals(cls) && "run".equals(method))
+                || ("java.lang.reflect.Method".equals(cls) && "invoke".equals(method))
+                || cls.startsWith("jdk.internal.reflect.")
+                || cls.startsWith("sun.reflect.")
+                || "java.util.concurrent.CompletableFuture".equals(cls)
+                || cls.startsWith("java.util.concurrent.CompletableFuture$")
+                || "java.util.concurrent.Executors".equals(cls)
+                || cls.startsWith("java.util.concurrent.Executors$");
+    }
+
     private static String formatFrame(String file, String className, int line) {
         if (file != null && !file.isEmpty()) {
             return line > 0 ? file + ":" + line : file;

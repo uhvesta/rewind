@@ -30,6 +30,7 @@ import java.util.Optional;
 import java.util.ServiceLoader;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -188,12 +189,22 @@ final class JUnitPlatformInvoker {
 
         AtomicInteger executedOrSkipped = new AtomicInteger(0);
         AtomicReference<Throwable> firstFailure = new AtomicReference<>();
+        AtomicBoolean targetStarted = new AtomicBoolean(false);
         Map<UniqueId, StateSnapshot> snapshots = checkStateLeak ? new ConcurrentHashMap<>() : null;
         Map<UniqueId, RewindStaticMutationTracker.Snapshot> staticSnapshots = new ConcurrentHashMap<>();
 
         EngineExecutionListener listener = new EngineExecutionListener() {
             @Override
             public void executionStarted(TestDescriptor testDescriptor) {
+                if (testDescriptor.isTest()
+                        || (testDescriptor.isContainer() && testDescriptor.getSource().isPresent())) {
+                    String testId = resolveTestId(testDescriptor);
+                    RewindScheduler sched = RewindScheduler.current();
+                    if (sched != null && targetStarted.compareAndSet(false, true)) {
+                        String targetName = sched.getTargetName();
+                        sched.markTargetStart(targetName != null ? targetName : testId, "junit5");
+                    }
+                }
                 if (testDescriptor.isTest()) {
                     String testId = resolveTestId(testDescriptor);
                     RewindScheduler sched = RewindScheduler.current();
@@ -268,18 +279,29 @@ final class JUnitPlatformInvoker {
             }
         };
 
-        for (TestEngine engine : engines) {
-            TestDescriptor root = engine.discover(discoveryRequest, UniqueId.forEngine(engine.getId()));
-            if (TestDescriptor.containsTests(root)) {
-                engine.execute(new ExecutionRequest(root, listener, configParams));
+        boolean ok = false;
+        try {
+            for (TestEngine engine : engines) {
+                TestDescriptor root = engine.discover(discoveryRequest, UniqueId.forEngine(engine.getId()));
+                if (TestDescriptor.containsTests(root)) {
+                    engine.execute(new ExecutionRequest(root, listener, configParams));
+                }
+            }
+
+            Throwable failure = firstFailure.get();
+            if (failure != null) {
+                throw failure;
+            }
+            ok = true;
+            return executedOrSkipped.get() > 0;
+        } finally {
+            if (targetStarted.get()) {
+                RewindScheduler sched = RewindScheduler.current();
+                if (sched != null) {
+                    sched.markTargetEnd(sched.getTargetName(), ok);
+                }
             }
         }
-
-        Throwable failure = firstFailure.get();
-        if (failure != null) {
-            throw failure;
-        }
-        return executedOrSkipped.get() > 0;
     }
 
     private static final class LauncherBridge {
@@ -313,13 +335,25 @@ final class JUnitPlatformInvoker {
 
             AtomicInteger executedOrSkipped = new AtomicInteger(0);
             AtomicReference<Throwable> firstFailure = new AtomicReference<>();
+            AtomicBoolean targetStarted = new AtomicBoolean(false);
             Map<String, StateSnapshot> snapshots = checkStateLeak ? new ConcurrentHashMap<>() : null;
             Map<String, RewindStaticMutationTracker.Snapshot> staticSnapshots = new ConcurrentHashMap<>();
 
-            launcher.execute(plan, new org.junit.platform.launcher.TestExecutionListener() {
-                @Override
-                public void executionStarted(org.junit.platform.launcher.TestIdentifier testIdentifier) {
-                    if (testIdentifier.isTest()) {
+            boolean ok = false;
+            try {
+                launcher.execute(plan, new org.junit.platform.launcher.TestExecutionListener() {
+                    @Override
+                    public void executionStarted(org.junit.platform.launcher.TestIdentifier testIdentifier) {
+                        if (testIdentifier.isTest()
+                                || (testIdentifier.isContainer() && testIdentifier.getSource().isPresent())) {
+                            String testId = resolveTestId(testIdentifier);
+                            RewindScheduler sched = RewindScheduler.current();
+                            if (sched != null && targetStarted.compareAndSet(false, true)) {
+                                String targetName = sched.getTargetName();
+                                sched.markTargetStart(targetName != null ? targetName : testId, "junit5");
+                            }
+                        }
+                        if (testIdentifier.isTest()) {
                         String testId = resolveTestId(testIdentifier);
                         RewindScheduler sched = RewindScheduler.current();
                         if (sched != null) {
@@ -393,13 +427,22 @@ final class JUnitPlatformInvoker {
                         }
                     }
                 }
-            });
+                });
 
-            Throwable failure = firstFailure.get();
-            if (failure != null) {
-                throw failure;
+                Throwable failure = firstFailure.get();
+                if (failure != null) {
+                    throw failure;
+                }
+                ok = true;
+                return executedOrSkipped.get() > 0;
+            } finally {
+                if (targetStarted.get()) {
+                    RewindScheduler sched = RewindScheduler.current();
+                    if (sched != null) {
+                        sched.markTargetEnd(sched.getTargetName(), ok);
+                    }
+                }
             }
-            return executedOrSkipped.get() > 0;
         }
 
         private static String resolveTestId(org.junit.platform.launcher.TestIdentifier testIdentifier) {

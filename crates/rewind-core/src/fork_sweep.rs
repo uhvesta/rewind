@@ -1,6 +1,7 @@
 use crate::runner::{execute_single_run, RunMode, RunRequest, WorkerAdapter};
 use crate::schema::{
-    RunRecord, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+    classify_outcome, OutcomeBreakdown, OutcomeClass, RunRecord, StrategyKind, DEFAULT_LOCALE,
+    DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
 };
 use crate::store::RunStore;
 use anyhow::{bail, Result};
@@ -30,6 +31,7 @@ pub struct ForkSweepConfig {
     pub debug: bool,
     pub unmanaged_block_ms: u64,
     pub wall_timeout_ms: u64,
+    pub snapshot: crate::snapshot::SnapshotRunConfig,
 }
 
 impl Default for ForkSweepConfig {
@@ -53,6 +55,7 @@ impl Default for ForkSweepConfig {
             debug: false,
             unmanaged_block_ms: 2000,
             wall_timeout_ms: crate::schema::DEFAULT_WALL_TIMEOUT_MS,
+            snapshot: crate::snapshot::SnapshotRunConfig::default(),
         }
     }
 }
@@ -69,6 +72,8 @@ pub struct ForkSweepResult {
     pub passed: usize,
     pub failed_runs: Vec<RunRecord>,
     pub first_failure: Option<RunRecord>,
+    #[serde(default)]
+    pub outcome_breakdown: OutcomeBreakdown,
 }
 
 /// Sweep `(fork_step, seed)` across `from_step, from_step + stride, ..., min(to_step, parent.steps)`
@@ -192,6 +197,11 @@ pub fn execute_fork_sweep(
         forced_step: None,
         forced_tid: None,
         record_branch_points: false,
+        port_isolation: false,
+        port_range_base: None,
+        port_range_size: None,
+        netns: false,
+        snapshot: cfg.snapshot.clone(),
     };
 
     let stop_flag = AtomicBool::new(false);
@@ -207,7 +217,7 @@ pub fn execute_fork_sweep(
                 return Err(err);
             }
         };
-        if cfg.stop_on_fail && !rec.status.is_pass() {
+        if cfg.stop_on_fail && classify_outcome(&rec) == OutcomeClass::TargetFailure {
             stop_flag.store(true, Ordering::Release);
         }
         Ok(Some((fork_step, seed, rec)))
@@ -238,20 +248,29 @@ pub fn execute_fork_sweep(
     executed.sort_by_key(|(fork_step, seed, _)| (*fork_step, *seed));
 
     let total_executed = executed.len();
-    let mut passed = 0usize;
+    let mut outcome_breakdown = OutcomeBreakdown::default();
     let mut failed_runs = Vec::new();
 
     for (_, _, rec) in executed {
-        if rec.status.is_pass() {
-            passed += 1;
-            if !cfg.keep_passing {
-                let _ = store.delete_run(&rec.run_id);
+        let outcome = classify_outcome(&rec);
+        outcome_breakdown.add_outcome(outcome);
+        match outcome {
+            OutcomeClass::TargetPass => {
+                if !cfg.keep_passing {
+                    let _ = store.delete_run(&rec.run_id);
+                }
             }
-        } else {
-            failed_runs.push(rec);
+            OutcomeClass::TargetFailure => {
+                failed_runs.push(rec);
+            }
+            OutcomeClass::HarnessError
+            | OutcomeClass::EnvironmentFailure
+            | OutcomeClass::InstrumentationAbort
+            | OutcomeClass::TargetNotReached => {}
         }
     }
 
+    let passed = outcome_breakdown.target_pass;
     let first_failure = failed_runs.first().cloned();
 
     Ok(ForkSweepResult {
@@ -263,6 +282,7 @@ pub fn execute_fork_sweep(
         passed,
         failed_runs,
         first_failure,
+        outcome_breakdown,
     })
 }
 
@@ -317,7 +337,7 @@ done
 
 if [ "$should_fail" = "1" ]; then
   cat > "$run_dir/.worker_result.json" <<EOF
-{{"status":"fail","exitCode":1,"steps":2,"virtualTimeNs":0,"failure":{{"kind":"assertion","message":"boom at fork $fork_step","step":2,"thread":"T0","location":"x.py:2","deadlock":null,"divergence":null}}}}
+{{"status":"fail","exitCode":1,"steps":2,"virtualTimeNs":0,"failure":{{"kind":"assertion","message":"boom at fork $fork_step","step":2,"thread":"T0","location":{{"file":"x.py","line":2,"function":null}},"deadlock":null,"divergence":null}}}}
 EOF
   exit 1
 else
@@ -400,6 +420,10 @@ fi
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
             replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
             perturbations: PerturbationConfig::default(),
         };
         store.write_run_record(&run_dir, &rec).unwrap();
@@ -515,5 +539,165 @@ fi
             ..Default::default()
         };
         assert!(execute_fork_sweep(&store, &adapter, &parent, &parent_dir, &zero_stride).is_err());
+    }
+
+    #[test]
+    fn fork_sweep_excludes_non_target_outcomes_from_passed_and_failed_runs() {
+        struct MixedForkAdapter;
+        impl WorkerAdapter for MixedForkAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+fork_step=$(sed -n 's/.*"forkFromStep": *\([0-9]*\).*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}
+EOF
+i=1
+while [ "$i" -le "$fork_step" ]; do
+  echo "{\"step\":$i,\"t\":0,\"tid\":\"T0\",\"kind\":\"STEP\",\"op\":\"line\",\"loc\":\"x.py:$i\",\"res\":\"\",\"detail\":\"\"}" >> "$run_dir/events.jsonl"
+  i=$((i + 1))
+done
+case "$fork_step" in
+  1)
+    cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"unmanaged_error","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{"kind":"unmanaged_error","message":"raw thread","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+    exit 1
+    ;;
+  2)
+    cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{"kind":"bind_collision","message":"Address already in use","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+    exit 1
+    ;;
+  3)
+    cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"harness_error","exitCode":2,"steps":0,"virtualTimeNs":0,"failure":{"kind":"missing_agent_jar","message":"missing jar","step":null,"thread":null,"location":null,"deadlock":null,"divergence":null}}
+EOF
+    exit 2
+    ;;
+  4)
+    cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":0,"virtualTimeNs":0,"targetReached":false,"failure":null}
+EOF
+    exit 0
+    ;;
+  5)
+    cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}
+EOF
+    exit 0
+    ;;
+  *)
+    cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{"kind":"assertion","message":"real bug","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+    exit 1
+    ;;
+esac
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let (parent, parent_dir) = seed_parent_run(&store, 6);
+        let cfg = ForkSweepConfig {
+            from_step: 1,
+            to_step: 6,
+            stride: 1,
+            seeds_per_step: 1,
+            stop_on_fail: true,
+            keep_passing: false,
+            jobs: Some(1),
+            ..Default::default()
+        };
+        let res = execute_fork_sweep(&store, &MixedForkAdapter, &parent, &parent_dir, &cfg).unwrap();
+        assert_eq!(res.total_executed, 6);
+        assert_eq!(res.passed, 1);
+        assert_eq!(res.failed_runs.len(), 1);
+        assert_eq!(res.failed_runs[0].fork_from_step, Some(6));
+        assert_eq!(res.outcome_breakdown.target_pass, 1);
+        assert_eq!(res.outcome_breakdown.target_failure, 1);
+        assert_eq!(res.outcome_breakdown.instrumentation_abort, 1);
+        assert_eq!(res.outcome_breakdown.environment_failure, 1);
+        assert_eq!(res.outcome_breakdown.harness_error, 1);
+        assert_eq!(res.outcome_breakdown.target_not_reached, 1);
+    }
+
+    #[test]
+    fn fork_sweep_forwards_snapshot_turbo_into_run_requests() {
+        use std::sync::Mutex;
+
+        struct CaptureSnapshotAdapter {
+            seen_modes: Mutex<Vec<crate::snapshot::SnapshotMode>>,
+        }
+        impl WorkerAdapter for CaptureSnapshotAdapter {
+            fn build_command(
+                &self,
+                req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                self.seen_modes.lock().unwrap().push(req.snapshot.mode);
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+grep -q '"turboPrefixUntilStep": 4' "$cfg" || { echo "missing turboPrefixUntilStep" >&2; exit 2; }
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":0,"tid":"T0","kind":"STEP","op":"line","loc":"x.py:1","res":"","detail":""}
+{"step":2,"t":0,"tid":"T0","kind":"STEP","op":"line","loc":"x.py:2","res":"","detail":""}
+{"step":3,"t":0,"tid":"T0","kind":"STEP","op":"line","loc":"x.py:3","res":"","detail":""}
+{"step":4,"t":0,"tid":"T0","kind":"STEP","op":"line","loc":"x.py:4","res":"","detail":""}
+EOF
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":4,"virtualTimeNs":0,"failure":null}
+EOF
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let (parent, parent_dir) = seed_parent_run(&store, 5);
+        let adapter = CaptureSnapshotAdapter {
+            seen_modes: Mutex::new(Vec::new()),
+        };
+        let cfg = ForkSweepConfig {
+            from_step: 4,
+            to_step: 4,
+            stride: 1,
+            seeds_per_step: 1,
+            snapshot: crate::snapshot::SnapshotRunConfig {
+                mode: crate::snapshot::SnapshotMode::Turbo,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let res = execute_fork_sweep(&store, &adapter, &parent, &parent_dir, &cfg).unwrap();
+        assert_eq!(res.passed, 1);
+        assert_eq!(
+            *adapter.seen_modes.lock().unwrap(),
+            vec![crate::snapshot::SnapshotMode::Turbo]
+        );
     }
 }

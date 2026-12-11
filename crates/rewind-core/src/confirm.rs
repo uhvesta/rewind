@@ -794,6 +794,11 @@ fn build_fork_request(
         forced_step: None,
         forced_tid: None,
         record_branch_points: false,
+        port_isolation: false,
+        port_range_base: None,
+        port_range_size: None,
+        netns: false,
+        snapshot: crate::snapshot::SnapshotRunConfig::default(),
     }
 }
 
@@ -997,6 +1002,10 @@ mod tests {
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
             replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
             perturbations: PerturbationConfig::default(),
         }
     }

@@ -1,8 +1,9 @@
 use crate::cache::{is_replayable_deterministic_pass, CachedPassResult, CACHE_FORMAT_VERSION};
 use crate::runner::{
-    build_worker_env_map, check_result_cache, effective_wall_timeout_ms,
-    execute_single_run_detailed, finalize_worker_run, prepare_run, wall_timeout_ms_from_env,
-    ChildKillGuard, RunRequest, SingleRunOutcome, WorkerAdapter, WorkerCommand,
+    build_worker_env_map_for_config, check_result_cache, effective_wall_timeout_ms,
+    execute_single_run_with_options, finalize_worker_run, prepare_run_with_port_range,
+    wall_timeout_ms_from_env, ChildKillGuard, PortRange, RunRequest, SingleRunOutcome,
+    WorkerAdapter, WorkerCommand,
 };
 use crate::schema::{
     FailureInfo, RunStatus, WorkerConfig, WorkerResult, DEFAULT_WALL_TIMEOUT_MS,
@@ -457,6 +458,18 @@ impl WarmWorkerPool {
         req: &RunRequest,
         run_index: usize,
     ) -> Result<SingleRunOutcome> {
+        self.execute_run_with_port_range(store, adapter, req, run_index, None)
+    }
+
+    /// Execute a single run via the warm worker pool using an optional pre-allocated [`PortRange`].
+    pub fn execute_run_with_port_range(
+        &self,
+        store: &RunStore,
+        adapter: &dyn WorkerAdapter,
+        req: &RunRequest,
+        run_index: usize,
+        allocated_range: Option<PortRange>,
+    ) -> Result<SingleRunOutcome> {
         let (cache_info, cached_hit) = check_result_cache(store, req)?;
         if let Some(outcome) = cached_hit {
             return Ok(outcome);
@@ -466,11 +479,17 @@ impl WarmWorkerPool {
             CheckoutOutcome::Client(c) => c,
             CheckoutOutcome::Fallback => {
                 self.fallback_runs.fetch_add(1, Ordering::Relaxed);
-                return execute_single_run_detailed(store, adapter, req);
+                return execute_single_run_with_options(
+                    store,
+                    adapter,
+                    req,
+                    allocated_range,
+                    false,
+                );
             }
         };
 
-        let prepared = match prepare_run(store, req) {
+        let prepared = match prepare_run_with_port_range(store, req, allocated_range) {
             Ok(p) => p,
             Err(e) => {
                 self.release_slot(Some(client));
@@ -478,7 +497,11 @@ impl WarmWorkerPool {
             }
         };
 
-        let env = build_worker_env_map(req, &self.server_cmd.env);
+        let env = build_worker_env_map_for_config(
+            req,
+            &prepared.worker_config,
+            &self.server_cmd.env,
+        );
         let started_at_utc = Utc::now().to_rfc3339();
         let timer = Instant::now();
         let wall_timeout_ms = effective_wall_timeout_ms(self.config.wall_timeout_ms);
@@ -517,6 +540,10 @@ impl WarmWorkerPool {
                     had_unmanaged: false,
                     had_external_io: false,
                     replayable: Some(true),
+                    unmanaged_threads_observed: None,
+                    unmanaged_thread_names: None,
+                    target_reached: None,
+                    target_name: None,
                 };
                 return finalize_worker_run(
                     store,
@@ -534,7 +561,13 @@ impl WarmWorkerPool {
                 self.release_slot(None);
                 let _ = store.delete_run(&prepared.run_id);
                 self.fallback_runs.fetch_add(1, Ordering::Relaxed);
-                return execute_single_run_detailed(store, adapter, req);
+                return execute_single_run_with_options(
+                    store,
+                    adapter,
+                    req,
+                    allocated_range,
+                    false,
+                );
             }
         };
         let duration_ms = timer.elapsed().as_millis() as u64;
@@ -572,7 +605,13 @@ impl WarmWorkerPool {
         let mut verify_req = req.clone();
         verify_req.pass_fast = false;
         verify_req.no_cache = true;
-        let fresh_outcome = execute_single_run_detailed(store, adapter, &verify_req)?;
+        let fresh_outcome = execute_single_run_with_options(
+            store,
+            adapter,
+            &verify_req,
+            allocated_range,
+            false,
+        )?;
 
         if fresh_outcome.record.status == warm_outcome.record.status
             && fresh_outcome.record.event_hash == warm_outcome.record.event_hash
@@ -581,15 +620,17 @@ impl WarmWorkerPool {
             let _ = store.delete_run(&fresh_outcome.record.run_id);
 
             if let Some((cache, cache_key)) = cache_info {
-                if is_replayable_deterministic_pass(
-                    warm_outcome.record.status,
-                    warm_outcome.record.failure.is_some(),
-                    &warm_outcome.record.event_hash,
-                    None,
-                    had_unmanaged_flag,
-                    had_external_io_flag,
-                    warm_outcome.record.replayable,
-                ) {
+                if warm_outcome.record.target_reached != Some(false)
+                    && is_replayable_deterministic_pass(
+                        warm_outcome.record.status,
+                        warm_outcome.record.failure.is_some(),
+                        &warm_outcome.record.event_hash,
+                        None,
+                        had_unmanaged_flag,
+                        had_external_io_flag,
+                        warm_outcome.record.replayable,
+                    )
+                {
                     let entry = CachedPassResult {
                         format_version: CACHE_FORMAT_VERSION,
                         cache_key,
@@ -608,6 +649,8 @@ impl WarmWorkerPool {
                         } else {
                             warm_outcome.conflict_sites.clone()
                         },
+                        target_reached: warm_outcome.record.target_reached,
+                        target_name: warm_outcome.record.target_name.clone(),
                         cached_at_utc: Utc::now().to_rfc3339(),
                     };
                     let _ = cache.put(&entry);
@@ -670,6 +713,11 @@ mod tests {
             forced_step: None,
             forced_tid: None,
             record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: crate::snapshot::SnapshotRunConfig::default(),
         }
     }
 
@@ -805,6 +853,13 @@ h = "sha256:" + hashlib.sha256(ev.encode("utf-8")).hexdigest()
             step_cost_ns: None,
             sleep_jitter_pct: None,
             fail_on_unmanaged: false,
+            unmanaged_policy: None,
+            executor_descriptors: None,
+            queue_delay_max_ms: None,
+            fault_specs: Vec::new(),
+            port_isolation: false,
+            port_range_start: None,
+            port_range_end: None,
             pass_fast: true,
             first_concurrent_step: Some(2),
             last_concurrent_step: Some(8),
@@ -813,6 +868,8 @@ h = "sha256:" + hashlib.sha256(ev.encode("utf-8")).hexdigest()
             forced_step: None,
             forced_tid: None,
             record_branch_points: false,
+            turbo_prefix_until_step: None,
+            protocol_version: Some(crate::schema::CLI_PROTOCOL_VERSION),
         };
         let run_req = WarmWorkerRequest::Run { config: cfg, env };
         let val = serde_json::to_value(&run_req).unwrap();

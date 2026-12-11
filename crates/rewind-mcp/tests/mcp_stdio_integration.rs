@@ -180,7 +180,7 @@ fn mcp_stdio_end_to_end_py_uv_project() {
         }),
     );
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 11);
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for expected in [
         "rewind_check",
@@ -192,6 +192,8 @@ fn mcp_stdio_end_to_end_py_uv_project() {
         "rewind_gradle_check_build",
         "rewind_gradle_diagnose",
         "rewind_prove",
+        "rewind_why_no_repro",
+        "rewind_repro",
     ] {
         assert!(
             tool_names.contains(&expected),
@@ -373,6 +375,120 @@ fn mcp_stdio_end_to_end_py_uv_project() {
     let fork_json = parse_tool_json(&fork_resp);
     assert_eq!(fork_json["parentRunId"], new_fail_id);
     assert_eq!(fork_json["forkFromStep"], fork_step);
+
+    // 9. tools/call(rewind_why_no_repro) using an existing or seeded passing run in tmp_store
+    let pass_ls_resp = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "rewind_ls",
+                "arguments": {
+                    "store": tmp_store_str,
+                    "status": "pass",
+                    "limit": 1
+                }
+            }
+        }),
+    );
+    let pass_ls_json = parse_tool_json(&pass_ls_resp);
+    let pass_run_id = if let Some(existing_id) = pass_ls_json["runs"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|r| r["runId"].as_str())
+    {
+        existing_id.to_string()
+    } else {
+        let store = RunStore::new(tmp_store.path().to_path_buf());
+        let seeded_id = "pass_why_01";
+        let (_id, pass_dir) = store.allocate_run_dir(seeded_id).unwrap();
+        let evs = vec![CanonicalEvent {
+            step: 0,
+            t: 0,
+            tid: "T0".to_string(),
+            kind: EventKind::RunStart,
+            op: "start".to_string(),
+            loc: String::new(),
+            res: String::new(),
+            detail: "seed=0".to_string(),
+        }];
+        let ev_bytes = serialize_events(&evs).unwrap();
+        std::fs::write(pass_dir.join("events.jsonl"), &ev_bytes).unwrap();
+        let rec = RunRecord {
+            format_version: 1,
+            run_id: seeded_id.to_string(),
+            runtime: RuntimeKind::Python,
+            runtime_version: "3.12.0".to_string(),
+            target: "tests/test_counter.py::test_counter_buggy".to_string(),
+            command: vec!["python3".to_string()],
+            inputs_hash: "sha256:00".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 30_000_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Pass,
+            exit_code: 0,
+            steps: 1,
+            virtual_time_ns: 1000,
+            event_count: evs.len() as u64,
+            event_hash: compute_event_hash(&ev_bytes),
+            failure: None,
+            started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+            duration_ms: 1,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: Some(true),
+            target_name: Some("test_counter_buggy".to_string()),
+            perturbations: PerturbationConfig::default(),
+        };
+        store.write_run_record(&pass_dir, &rec).unwrap();
+        seeded_id.to_string()
+    };
+
+    let why_resp = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "rewind_why_no_repro",
+                "arguments": {
+                    "store": tmp_store_str,
+                    "run_id": pass_run_id
+                }
+            }
+        }),
+    );
+    let why_json = parse_tool_json(&why_resp);
+    assert!(why_json["targetExecuted"].is_object(), "{why_json}");
+    assert!(why_json["threads"].is_object(), "{why_json}");
+    assert!(why_json["callbacks"].is_object(), "{why_json}");
+    assert!(why_json["externalBoundaries"].is_object(), "{why_json}");
+    assert!(why_json["clock"].is_object(), "{why_json}");
+    assert!(why_json["environment"].is_object(), "{why_json}");
+    assert!(why_json["scheduleDiversity"].is_object(), "{why_json}");
+    assert_eq!(
+        why_json["diagnostics"].as_array().unwrap().len(),
+        7,
+        "{why_json}"
+    );
+    assert!(why_json["nextCommands"].is_array(), "{why_json}");
 
     // Close stdin and ensure clean exit with zero stderr noise
     drop(stdin);
@@ -660,6 +776,10 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
         timezone: DEFAULT_TIMEZONE.to_string(),
         locale: DEFAULT_LOCALE.to_string(),
         replayable: Some(true),
+        unmanaged_threads_observed: None,
+        unmanaged_thread_names: None,
+        target_reached: None,
+        target_name: None,
         perturbations: PerturbationConfig::default(),
     };
     store.write_run_record(&fail_dir, &rec).unwrap();
@@ -709,8 +829,10 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
         }),
     );
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 11);
     assert!(tools.iter().any(|t| t["name"] == "rewind_prove"));
+    assert!(tools.iter().any(|t| t["name"] == "rewind_why_no_repro"));
+    assert!(tools.iter().any(|t| t["name"] == "rewind_repro"));
 
     // 4. Build proof via MCP stdio -> PROVEN_BUILD_CAUSAL, then fix & verify -> FIXED
     let gradle_wd = gradle_proj.path().to_string_lossy().into_owned();

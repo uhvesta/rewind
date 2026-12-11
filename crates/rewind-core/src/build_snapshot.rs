@@ -1,0 +1,3281 @@
+//! CoW workspace/build-dir prefix snapshot engine, opt-in VM allowlist &
+//! network-isolated `--vm-offline` execution, cross-OS relocatability matrix
+//! auditing, and BuildFS-style syscall trace auditing.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use walkdir::WalkDir;
+
+use crate::artifact_diff::{
+    diff_artifacts, remediation_for_category, ArtifactDiffKind, ArtifactDiffReport, DiffCategory,
+};
+use crate::bisect_tasks::TaskOrderEval;
+use crate::gradle::{build_error_excerpt, hash_output_files, resolve_gradlew};
+use crate::jdk_toolchain::JdkArch;
+use crate::snapshot::{
+    build_vm_bridge_command, select_linux_jdk_for_vm, select_macos_vm_runtime_from_probe,
+    CapabilityProber, CapabilitySnapshot, HostCapabilityProber, MacosVmRuntime,
+    SnapshotCommandSpec, SnapshotMode, SnapshotRunConfig, DEFAULT_CRIU_VM_NAME,
+    DEFAULT_VM_TOOLCHAINS_ROOT, DEFAULT_VM_WORKSPACE,
+};
+use crate::verify_cache::{
+    copy_project_for_build, GradleInvocation, GradleInvocationOutput, TempDirGuard,
+};
+
+// ---------------------------------------------------------------------------
+// 1. CoW Workspace / Build-Dir Prefix Snapshot Engine
+// ---------------------------------------------------------------------------
+
+/// Copy-on-Write directory cloning strategy actually used by [`clone_dir_cow`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CowBuildStrategy {
+    ApfsClonefile,
+    LinuxReflink,
+    StandardCopy,
+}
+
+impl CowBuildStrategy {
+    /// Canonical `snake_case` name for this CoW directory clone strategy.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ApfsClonefile => "apfs_clonefile",
+            Self::LinuxReflink => "linux_reflink",
+            Self::StandardCopy => "standard_copy",
+        }
+    }
+}
+
+impl fmt::Display for CowBuildStrategy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Outcome of cloning a build or `.gradle` directory via [`clone_dir_cow`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CowCloneOutcome {
+    pub strategy: CowBuildStrategy,
+    pub duration_ms: u64,
+}
+
+fn remove_existing_path(dst: &Path) -> Result<()> {
+    let Ok(meta) = fs::symlink_metadata(dst) else {
+        return Ok(());
+    };
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        fs::remove_dir_all(dst)
+            .with_context(|| format!("failed to remove existing directory '{}'", dst.display()))?;
+    } else {
+        fs::remove_file(dst)
+            .with_context(|| format!("failed to remove existing path '{}'", dst.display()))?;
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive_fallback(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)
+        .with_context(|| format!("failed to create directory '{}'", dst.display()))?;
+    let mut entries: Vec<fs::DirEntry> = fs::read_dir(src)
+        .with_context(|| format!("failed to read directory '{}'", src.display()))?
+        .collect::<std::io::Result<Vec<_>>>()
+        .with_context(|| format!("failed to iterate directory '{}'", src.display()))?;
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let ftype = entry
+            .file_type()
+            .with_context(|| format!("failed to stat '{}'", src_path.display()))?;
+        if ftype.is_dir() {
+            copy_dir_recursive_fallback(&src_path, &dst_path)?;
+        } else if ftype.is_symlink() {
+            let target = fs::read_link(&src_path)
+                .with_context(|| format!("failed to read symlink '{}'", src_path.display()))?;
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&target, &dst_path).with_context(|| {
+                    format!(
+                        "failed to create symlink '{}' -> '{}'",
+                        dst_path.display(),
+                        target.display()
+                    )
+                })?;
+            }
+            #[cfg(not(unix))]
+            {
+                if src_path.is_dir() {
+                    copy_dir_recursive_fallback(&src_path, &dst_path)?;
+                } else if src_path.is_file() {
+                    fs::copy(&src_path, &dst_path)?;
+                }
+            }
+        } else if ftype.is_file() {
+            fs::copy(&src_path, &dst_path).with_context(|| {
+                format!(
+                    "failed to copy '{}' to '{}'",
+                    src_path.display(),
+                    dst_path.display()
+                )
+            })?;
+            if let Ok(meta) = fs::metadata(&src_path) {
+                let _ = fs::set_permissions(&dst_path, meta.permissions());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Clone directory `src` to `dst` using Copy-on-Write (`cp -c -R` on macOS APFS,
+/// `cp --reflink=auto -R` on Linux) with an automatic `cp -R` / recursive copy
+/// fallback so non-CoW filesystems never fail.
+pub fn clone_dir_cow(src: &Path, dst: &Path) -> Result<CowCloneOutcome> {
+    if !src.is_dir() {
+        bail!("source directory '{}' does not exist", src.display());
+    }
+    let src_clean: PathBuf = src.components().collect();
+    let dst_clean: PathBuf = dst.components().collect();
+    if src_clean == dst_clean {
+        bail!(
+            "source and destination directories must differ ('{}')",
+            src.display()
+        );
+    }
+
+    let started = Instant::now();
+    remove_existing_path(&dst_clean)?;
+    if let Some(parent) = dst_clean.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create parent directory '{}'", parent.display())
+            })?;
+        }
+    }
+
+    let mut strategy = CowBuildStrategy::StandardCopy;
+    let mut cloned = false;
+
+    if cfg!(target_os = "macos") {
+        if let Ok(status) = Command::new("cp")
+            .args(["-c", "-R"])
+            .arg(&src_clean)
+            .arg(&dst_clean)
+            .status()
+        {
+            if status.success() {
+                strategy = CowBuildStrategy::ApfsClonefile;
+                cloned = true;
+            }
+        }
+        if !cloned {
+            let _ = remove_existing_path(&dst_clean);
+        }
+    } else if cfg!(target_os = "linux") {
+        if let Ok(status) = Command::new("cp")
+            .args(["--reflink=auto", "-R"])
+            .arg(&src_clean)
+            .arg(&dst_clean)
+            .status()
+        {
+            if status.success() {
+                strategy = CowBuildStrategy::LinuxReflink;
+                cloned = true;
+            }
+        }
+        if !cloned {
+            let _ = remove_existing_path(&dst_clean);
+        }
+    }
+
+    if !cloned {
+        let cp_ok = Command::new("cp")
+            .arg("-R")
+            .arg(&src_clean)
+            .arg(&dst_clean)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !cp_ok {
+            let _ = remove_existing_path(&dst_clean);
+            copy_dir_recursive_fallback(&src_clean, &dst_clean)?;
+        }
+        strategy = CowBuildStrategy::StandardCopy;
+    }
+
+    Ok(CowCloneOutcome {
+        strategy,
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// Captured CoW snapshot of `build/` (and optional `.gradle/`) after executing a
+/// prefix of Gradle tasks.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildPrefixSnapshot {
+    pub prefix_tasks: Vec<String>,
+    pub build_snapshot_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gradle_snapshot_dir: Option<PathBuf>,
+    pub created_duration_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+struct CachedPrefixEntry {
+    snapshot: BuildPrefixSnapshot,
+    cached_eval: Option<TaskOrderEval>,
+}
+
+/// In-memory + on-disk CoW snapshot cache keyed by executed Gradle task prefixes.
+pub struct BuildPrefixSnapshotCache {
+    root_dir: PathBuf,
+    owned_root: bool,
+    next_seq: u64,
+    entries: Vec<CachedPrefixEntry>,
+}
+
+impl BuildPrefixSnapshotCache {
+    /// Create a prefix snapshot cache backed by `root_dir` (non-owning).
+    pub fn new(root_dir: PathBuf) -> Self {
+        Self {
+            root_dir,
+            owned_root: false,
+            next_seq: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    /// Create an owned prefix snapshot cache that removes `root_dir` on [`Drop`].
+    pub fn new_owned(root_dir: PathBuf) -> Self {
+        Self {
+            root_dir,
+            owned_root: true,
+            next_seq: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    /// Create an owned temporary prefix snapshot cache under `std::env::temp_dir()`.
+    pub fn new_temp(prefix: &str) -> Result<Self> {
+        let guard = TempDirGuard::new(prefix)?;
+        let path = guard.path().to_path_buf();
+        // Transfer ownership from TempDirGuard to self without deleting on guard drop.
+        std::mem::forget(guard);
+        Ok(Self::new_owned(path))
+    }
+
+    /// Backing root directory where captured prefix snapshots are stored.
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    /// Find the longest cached prefix `P = order[0..k]` with
+    /// `min_prefix_len <= k <= order.len()`.
+    pub fn longest_prefix_match(
+        &self,
+        order: &[String],
+        min_prefix_len: usize,
+    ) -> Option<(BuildPrefixSnapshot, usize)> {
+        self.find_longest_entry(order, min_prefix_len)
+            .map(|(entry, k)| (entry.snapshot.clone(), k))
+    }
+
+    fn find_longest_entry(
+        &self,
+        order: &[String],
+        min_prefix_len: usize,
+    ) -> Option<(&CachedPrefixEntry, usize)> {
+        let min_len = min_prefix_len.max(1);
+        let mut best: Option<(&CachedPrefixEntry, usize)> = None;
+        for entry in &self.entries {
+            let k = entry.snapshot.prefix_tasks.len();
+            if k < min_len || k > order.len() {
+                continue;
+            }
+            if order[..k] == entry.snapshot.prefix_tasks[..]
+                && best.as_ref().is_none_or(|(_, best_k)| k > *best_k)
+            {
+                best = Some((entry, k));
+            }
+        }
+        best
+    }
+
+    /// Capture a CoW snapshot of `build_dir` (and optional `gradle_dir`) for `prefix_tasks`.
+    pub fn capture_prefix_snapshot(
+        &mut self,
+        prefix_tasks: &[String],
+        build_dir: &Path,
+        gradle_dir: Option<&Path>,
+    ) -> Result<BuildPrefixSnapshot> {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let slot_dir = self.root_dir.join(format!("prefix-{seq}"));
+        fs::create_dir_all(&slot_dir).with_context(|| {
+            format!(
+                "failed to create prefix snapshot slot '{}'",
+                slot_dir.display()
+            )
+        })?;
+
+        let build_snap_dir = slot_dir.join("build");
+        let mut total_ms = 0u64;
+        if build_dir.is_dir() {
+            let outcome = clone_dir_cow(build_dir, &build_snap_dir)?;
+            total_ms += outcome.duration_ms;
+        } else {
+            fs::create_dir_all(&build_snap_dir)?;
+        }
+
+        let gradle_snap_dir = match gradle_dir {
+            Some(g) if g.is_dir() => {
+                let dst = slot_dir.join(".gradle");
+                let outcome = clone_dir_cow(g, &dst)?;
+                total_ms += outcome.duration_ms;
+                Some(dst)
+            }
+            _ => None,
+        };
+
+        let snap = BuildPrefixSnapshot {
+            prefix_tasks: prefix_tasks.to_vec(),
+            build_snapshot_dir: build_snap_dir,
+            gradle_snapshot_dir: gradle_snap_dir,
+            created_duration_ms: total_ms,
+        };
+        self.insert_entry(snap.clone(), None);
+        Ok(snap)
+    }
+
+    fn insert_entry(&mut self, snapshot: BuildPrefixSnapshot, cached_eval: Option<TaskOrderEval>) {
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.snapshot.prefix_tasks == snapshot.prefix_tasks)
+        {
+            existing.snapshot = snapshot;
+            if cached_eval.is_some() {
+                existing.cached_eval = cached_eval;
+            }
+        } else {
+            self.entries.push(CachedPrefixEntry {
+                snapshot,
+                cached_eval,
+            });
+        }
+    }
+
+    /// Restore a previously captured `BuildPrefixSnapshot` into `target_project_dir`.
+    pub fn restore_prefix_snapshot(
+        &self,
+        snap: &BuildPrefixSnapshot,
+        target_project_dir: &Path,
+    ) -> Result<CowCloneOutcome> {
+        let target_build = target_project_dir.join("build");
+        let build_outcome = clone_dir_cow(&snap.build_snapshot_dir, &target_build)?;
+        let mut total_ms = build_outcome.duration_ms;
+
+        if let Some(gradle_snap) = &snap.gradle_snapshot_dir {
+            if gradle_snap.is_dir() {
+                let target_gradle = target_project_dir.join(".gradle");
+                let gradle_outcome = clone_dir_cow(gradle_snap, &target_gradle)?;
+                total_ms += gradle_outcome.duration_ms;
+            }
+        }
+
+        Ok(CowCloneOutcome {
+            strategy: build_outcome.strategy,
+            duration_ms: total_ms,
+        })
+    }
+}
+
+impl Drop for BuildPrefixSnapshotCache {
+    fn drop(&mut self) {
+        if self.owned_root {
+            let _ = fs::remove_dir_all(&self.root_dir);
+        }
+    }
+}
+
+/// Cumulative CoW prefix snapshot acceleration metrics.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildSnapshotStats {
+    pub cow_clones: usize,
+    pub prefix_hits: usize,
+    pub suffix_only_runs: usize,
+    pub full_runs: usize,
+    pub total_clone_ms: u64,
+}
+
+/// Request parameters for evaluating one candidate task ordering with prefix
+/// snapshot acceleration.
+#[derive(Clone, Debug)]
+pub struct AcceleratedEvalRequest<'a> {
+    pub project_dir: &'a Path,
+    pub tasks: &'a [String],
+    pub gradle_args: &'a [String],
+    pub output_files: &'a [String],
+    pub order: &'a [String],
+    pub snapshot: &'a SnapshotRunConfig,
+}
+
+/// Build extra Gradle CLI arguments required by `snapshot.mode`.
+///
+/// - `Criu` / `Vm`: `["--no-daemon"]`
+/// - `Turbo`: `["-Prewind.turboPrefixUntilStep=<k>"]` when `prefix_k` (or
+///   `snapshot.turbo_prefix_until_step`) is set.
+/// - `None`: empty vector.
+pub fn build_gradle_snapshot_args(
+    snapshot: &SnapshotRunConfig,
+    prefix_k: Option<usize>,
+) -> Vec<String> {
+    match snapshot.mode {
+        SnapshotMode::None => Vec::new(),
+        SnapshotMode::Turbo => {
+            let step = prefix_k.or_else(|| snapshot.turbo_prefix_until_step.map(|v| v as usize));
+            step.map(|k| vec![format!("-Prewind.turboPrefixUntilStep={k}")])
+                .unwrap_or_default()
+        }
+        SnapshotMode::Criu | SnapshotMode::Vm => vec!["--no-daemon".to_string()],
+    }
+}
+
+/// Evaluate `req.order` using [`BuildPrefixSnapshotCache`] acceleration.
+///
+/// `runner(tasks_to_run, reset_clean_before_run)` executes either the full task
+/// list cleanly (`reset_clean_before_run = true`) or only a suffix after a CoW
+/// prefix restore (`reset_clean_before_run = false`).
+pub fn evaluate_task_order_with_snapshot_cache<F>(
+    cache: &mut BuildPrefixSnapshotCache,
+    stats: &mut BuildSnapshotStats,
+    req: &AcceleratedEvalRequest<'_>,
+    mut runner: F,
+) -> Result<TaskOrderEval>
+where
+    F: FnMut(&[String], bool) -> Result<TaskOrderEval>,
+{
+    if req.snapshot.mode == SnapshotMode::None {
+        stats.full_runs += 1;
+        return runner(req.order, true);
+    }
+
+    let min_prefix_len = req.snapshot.threshold_steps.unwrap_or(1).max(1) as usize;
+
+    if let Some((entry, k)) = cache.find_longest_entry(req.order, min_prefix_len) {
+        let snap = entry.snapshot.clone();
+        let cached_eval = entry.cached_eval.clone();
+        let outcome = cache.restore_prefix_snapshot(&snap, req.project_dir)?;
+        stats.prefix_hits += 1;
+        stats.cow_clones += 1;
+        stats.suffix_only_runs += 1;
+        stats.total_clone_ms += outcome.duration_ms;
+
+        if k == req.order.len() {
+            let output_hashes = if !req.output_files.is_empty() {
+                hash_output_files(req.project_dir, req.output_files)?
+            } else {
+                cached_eval
+                    .as_ref()
+                    .map(|e| e.output_hashes.clone())
+                    .unwrap_or_default()
+            };
+            return Ok(TaskOrderEval {
+                passed: cached_eval.as_ref().is_none_or(|e| e.passed),
+                output_hashes,
+                excerpt: String::new(),
+            });
+        }
+
+        return runner(&req.order[k..], false);
+    }
+
+    if req.order.len() >= 2 {
+        let k = (req.order.len() / 2).max(1);
+        if k >= min_prefix_len {
+            let prefix = &req.order[0..k];
+            stats.full_runs += 1;
+            let prefix_eval = runner(prefix, true)?;
+            if !prefix_eval.passed {
+                return Ok(prefix_eval);
+            }
+
+            let build_dir = req.project_dir.join("build");
+            let gradle_dir = req.project_dir.join(".gradle");
+            let gradle_opt = if gradle_dir.is_dir() {
+                Some(gradle_dir.as_path())
+            } else {
+                None
+            };
+            let snap = cache.capture_prefix_snapshot(prefix, &build_dir, gradle_opt)?;
+            cache.insert_entry(snap.clone(), Some(prefix_eval));
+            stats.cow_clones += 1;
+            stats.total_clone_ms += snap.created_duration_ms;
+
+            return runner(&req.order[k..], false);
+        }
+    }
+
+    stats.full_runs += 1;
+    runner(req.order, true)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Opt-In VM Allowlist (`verify-inputs --vm`) & `--vm-offline` Isolation
+// ---------------------------------------------------------------------------
+
+/// Host-to-VM allowlist mount specification for VM-isolated `verify-inputs`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VmAllowlistMountSpec {
+    pub host_path: PathBuf,
+    pub vm_path: PathBuf,
+    pub read_only: bool,
+}
+
+/// Execution plan produced by [`build_vm_verify_inputs_plan`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VmVerifyInputsPlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_runtime: Option<MacosVmRuntime>,
+    pub vm_name: String,
+    pub mounts: Vec<VmAllowlistMountSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_jdk_home: Option<PathBuf>,
+    pub command: SnapshotCommandSpec,
+}
+
+const GRADLE_SCAFFOLD_ALLOWLIST: &[&str] = &[
+    "gradlew",
+    "gradlew.bat",
+    "gradle",
+    "settings.gradle",
+    "settings.gradle.kts",
+    "build.gradle",
+    "build.gradle.kts",
+    "gradle.properties",
+];
+
+fn host_os_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        std::env::consts::OS
+    }
+}
+
+fn is_macos_label(host_os: &str) -> bool {
+    matches!(
+        host_os.trim().to_ascii_lowercase().as_str(),
+        "macos" | "darwin" | "mac"
+    )
+}
+
+fn probe_capability_snapshot(prober: &dyn CapabilityProber, host_os: &str, host_arch: JdkArch) -> CapabilitySnapshot {
+    CapabilitySnapshot {
+        host_os: host_os.to_string(),
+        host_arch,
+        criu_available: prober.probe_tool("criu").available,
+        limactl_available: prober.probe_tool("limactl").available,
+        apple_container_available: prober.probe_tool("container").available,
+        vfkit_available: prober.probe_tool("vfkit").available,
+        colima_available: prober.probe_tool("colima").available,
+        firecracker_available: prober.probe_tool("firecracker").available,
+        cow_fs_supported: false,
+        lima_instances: prober.list_lima_instances(),
+    }
+}
+
+fn normalize_slash(raw: &str) -> String {
+    raw.trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string()
+}
+
+fn collect_allowlist_mounts(
+    project_dir: &Path,
+    declared_inputs: &[String],
+    vm_workspace: &Path,
+) -> Vec<VmAllowlistMountSpec> {
+    let mut seen_ro = BTreeSet::new();
+    let mut mounts = Vec::new();
+
+    for scaffold in GRADLE_SCAFFOLD_ALLOWLIST {
+        let host_path = project_dir.join(scaffold);
+        if host_path.exists() && seen_ro.insert((*scaffold).to_string()) {
+            mounts.push(VmAllowlistMountSpec {
+                host_path,
+                vm_path: vm_workspace.join(scaffold),
+                read_only: true,
+            });
+        }
+    }
+
+    for raw in declared_inputs {
+        let raw_path = Path::new(raw);
+        let (host_path, rel_key) = if raw_path.is_absolute() {
+            if let Ok(rel) = raw_path.strip_prefix(project_dir) {
+                let rel_s = normalize_slash(&rel.to_string_lossy());
+                (raw_path.to_path_buf(), rel_s)
+            } else {
+                (raw_path.to_path_buf(), normalize_slash(raw))
+            }
+        } else {
+            let rel_s = normalize_slash(raw);
+            (project_dir.join(&rel_s), rel_s)
+        };
+        if !rel_key.is_empty() && seen_ro.insert(rel_key.clone()) {
+            let vm_path = if Path::new(&rel_key).is_absolute() {
+                PathBuf::from(&rel_key)
+            } else {
+                vm_workspace.join(&rel_key)
+            };
+            mounts.push(VmAllowlistMountSpec {
+                host_path,
+                vm_path,
+                read_only: true,
+            });
+        }
+    }
+
+    if mounts.is_empty() {
+        mounts.push(VmAllowlistMountSpec {
+            host_path: project_dir.to_path_buf(),
+            vm_path: vm_workspace.to_path_buf(),
+            read_only: true,
+        });
+    }
+
+    mounts.push(VmAllowlistMountSpec {
+        host_path: project_dir.join("build"),
+        vm_path: vm_workspace.join("build"),
+        read_only: false,
+    });
+
+    mounts
+}
+
+fn gradlew_command_args(task: &str, gradle_args: &[String]) -> Vec<String> {
+    let mut args = vec![
+        task.to_string(),
+        "--no-daemon".to_string(),
+        "--max-workers=2".to_string(),
+    ];
+    args.extend(gradle_args.iter().cloned());
+    args
+}
+
+/// Build an allowlist-mounted VM execution plan for `verify-inputs --vm` using
+/// the current host OS and architecture.
+pub fn build_vm_verify_inputs_plan(
+    project_dir: &Path,
+    task: &str,
+    declared_inputs: &[String],
+    gradle_args: &[String],
+    criu_vm: Option<&str>,
+    prober: &dyn CapabilityProber,
+    toolchains_root: &Path,
+) -> Result<VmVerifyInputsPlan> {
+    build_vm_verify_inputs_plan_for_host(
+        project_dir,
+        task,
+        declared_inputs,
+        gradle_args,
+        criu_vm,
+        prober,
+        toolchains_root,
+        host_os_label(),
+        JdkArch::host_default(),
+    )
+}
+
+/// Deterministic cross-platform builder for [`build_vm_verify_inputs_plan`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_vm_verify_inputs_plan_for_host(
+    project_dir: &Path,
+    task: &str,
+    declared_inputs: &[String],
+    gradle_args: &[String],
+    criu_vm: Option<&str>,
+    prober: &dyn CapabilityProber,
+    toolchains_root: &Path,
+    host_os: &str,
+    host_arch: JdkArch,
+) -> Result<VmVerifyInputsPlan> {
+    if !project_dir.is_dir() {
+        bail!("project_dir '{}' is not a directory", project_dir.display());
+    }
+    if task.trim().is_empty() {
+        bail!("verify-inputs --vm requires a non-empty task name");
+    }
+
+    let vm_name = criu_vm
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_CRIU_VM_NAME)
+        .to_string();
+    let vm_workspace = Path::new(DEFAULT_VM_WORKSPACE);
+    let mut mounts = collect_allowlist_mounts(project_dir, declared_inputs, vm_workspace);
+    let inner_args = gradlew_command_args(task, gradle_args);
+
+    if is_macos_label(host_os) {
+        let cap = probe_capability_snapshot(prober, host_os, host_arch);
+        let runtime = select_macos_vm_runtime_from_probe(&cap).ok_or_else(|| {
+            anyhow!(
+                "no macOS Linux-VM runtime found (checked limactl, container, vfkit, colima); install Lima (`brew install lima`)"
+            )
+        })?;
+        let linux_jdk = select_linux_jdk_for_vm(toolchains_root, host_arch, None, None)?;
+        mounts.push(VmAllowlistMountSpec {
+            host_path: toolchains_root.to_path_buf(),
+            vm_path: PathBuf::from(DEFAULT_VM_TOOLCHAINS_ROOT),
+            read_only: true,
+        });
+
+        let inner_cmd = SnapshotCommandSpec {
+            program: vm_workspace.join("gradlew").display().to_string(),
+            args: inner_args,
+            env: Vec::new(),
+            cwd: Some(project_dir.to_path_buf()),
+        };
+        let command = build_vm_bridge_command(
+            runtime,
+            &vm_name,
+            &inner_cmd,
+            project_dir,
+            vm_workspace,
+            &linux_jdk,
+        );
+        Ok(VmVerifyInputsPlan {
+            vm_runtime: Some(runtime),
+            vm_name,
+            mounts,
+            linux_jdk_home: Some(linux_jdk.java_home),
+            command,
+        })
+    } else {
+        let gradlew = project_dir.join("gradlew");
+        let command = if prober.probe_tool("bwrap").available {
+            let mut args = vec![
+                "--ro-bind".to_string(),
+                "/".to_string(),
+                "/".to_string(),
+                "--dev".to_string(),
+                "/dev".to_string(),
+                "--proc".to_string(),
+                "/proc".to_string(),
+                "--tmpfs".to_string(),
+                project_dir.display().to_string(),
+            ];
+            for m in &mounts {
+                let flag = if m.read_only { "--ro-bind" } else { "--bind" };
+                if m.host_path.exists() || !m.read_only {
+                    args.push(flag.to_string());
+                    args.push(m.host_path.display().to_string());
+                    args.push(m.host_path.display().to_string());
+                }
+            }
+            args.push(gradlew.display().to_string());
+            args.extend(inner_args);
+            SnapshotCommandSpec {
+                program: "bwrap".to_string(),
+                args,
+                env: Vec::new(),
+                cwd: Some(project_dir.to_path_buf()),
+            }
+        } else {
+            SnapshotCommandSpec {
+                program: gradlew.display().to_string(),
+                args: inner_args,
+                env: Vec::new(),
+                cwd: Some(project_dir.to_path_buf()),
+            }
+        };
+
+        Ok(VmVerifyInputsPlan {
+            vm_runtime: None,
+            vm_name,
+            mounts,
+            linux_jdk_home: None,
+            command,
+        })
+    }
+}
+
+fn run_snapshot_command(spec: &SnapshotCommandSpec) -> Result<GradleInvocationOutput> {
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args);
+    for (k, v) in &spec.env {
+        cmd.env(k, v);
+    }
+    if let Some(cwd) = &spec.cwd {
+        cmd.current_dir(cwd);
+    }
+    let output = cmd.output().with_context(|| {
+        format!(
+            "failed to execute '{}' with args {:?}",
+            spec.program, spec.args
+        )
+    })?;
+    Ok(GradleInvocationOutput {
+        exit_code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
+/// Build the VM allowlist plan for `verify-inputs --vm` and execute it using
+/// `runner` (enables deterministic unit testing without spawning a real VM).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_vm_verify_inputs_with<F>(
+    project_dir: &Path,
+    task: &str,
+    declared_inputs: &[String],
+    gradle_args: &[String],
+    criu_vm: Option<&str>,
+    prober: &dyn CapabilityProber,
+    toolchains_root: &Path,
+    mut runner: F,
+) -> Result<GradleInvocationOutput>
+where
+    F: FnMut(&VmVerifyInputsPlan) -> Result<GradleInvocationOutput>,
+{
+    let plan = build_vm_verify_inputs_plan(
+        project_dir,
+        task,
+        declared_inputs,
+        gradle_args,
+        criu_vm,
+        prober,
+        toolchains_root,
+    )?;
+    runner(&plan)
+}
+
+/// Execute `verify-inputs --vm` against the live host / VM runtime.
+pub fn execute_vm_verify_inputs(
+    project_dir: &Path,
+    task: &str,
+    declared_inputs: &[String],
+    gradle_args: &[String],
+    criu_vm: Option<&str>,
+    toolchains_root: &Path,
+) -> Result<GradleInvocationOutput> {
+    execute_vm_verify_inputs_with(
+        project_dir,
+        task,
+        declared_inputs,
+        gradle_args,
+        criu_vm,
+        &HostCapabilityProber,
+        toolchains_root,
+        |plan| run_snapshot_command(&plan.command),
+    )
+}
+
+/// Single phase command within a two-phase `--vm-offline` build plan.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflinePhaseCommand {
+    pub phase: &'static str,
+    pub command: SnapshotCommandSpec,
+}
+
+/// Build the two-phase `--vm-offline` execution plan:
+/// 1. `"warmup"`: dependency resolution / `--dry-run` with network enabled.
+/// 2. `"offline_isolated"`: network-namespace isolation (`unshare -rn` keeping
+///    `lo` up, bridged via `limactl shell <vm>` on macOS) + `--offline --no-daemon --max-workers=2`.
+pub fn build_vm_offline_plan(
+    project_dir: &Path,
+    gradlew_name: &str,
+    gradle_args: &[String],
+    use_vm: bool,
+    criu_vm: Option<&str>,
+    prober: &dyn CapabilityProber,
+    toolchains_root: &Path,
+) -> Result<(OfflinePhaseCommand, OfflinePhaseCommand)> {
+    build_vm_offline_plan_for_host(
+        project_dir,
+        gradlew_name,
+        gradle_args,
+        use_vm,
+        criu_vm,
+        prober,
+        toolchains_root,
+        host_os_label(),
+        JdkArch::host_default(),
+    )
+}
+
+/// Deterministic cross-platform builder for [`build_vm_offline_plan`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_vm_offline_plan_for_host(
+    project_dir: &Path,
+    gradlew_name: &str,
+    gradle_args: &[String],
+    use_vm: bool,
+    criu_vm: Option<&str>,
+    prober: &dyn CapabilityProber,
+    toolchains_root: &Path,
+    host_os: &str,
+    host_arch: JdkArch,
+) -> Result<(OfflinePhaseCommand, OfflinePhaseCommand)> {
+    if !project_dir.is_dir() {
+        bail!("project_dir '{}' is not a directory", project_dir.display());
+    }
+    let gw_name = if gradlew_name.trim().is_empty() {
+        "gradlew"
+    } else {
+        gradlew_name.trim()
+    };
+
+    let mut warmup_args = gradle_args.to_vec();
+    if !warmup_args.iter().any(|a| a == "--dry-run") {
+        warmup_args.push("--dry-run".to_string());
+    }
+    if !warmup_args.iter().any(|a| a == "--no-daemon") {
+        warmup_args.push("--no-daemon".to_string());
+    }
+    if !warmup_args.iter().any(|a| a.starts_with("--max-workers")) {
+        warmup_args.push("--max-workers=2".to_string());
+    }
+
+    let mut offline_gradle_args = gradle_args.to_vec();
+    for flag in ["--offline", "--no-daemon", "--max-workers=2"] {
+        if !offline_gradle_args.iter().any(|a| a == flag) {
+            offline_gradle_args.push(flag.to_string());
+        }
+    }
+
+    let vm_name = criu_vm
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_CRIU_VM_NAME);
+    let vm_workspace = Path::new(DEFAULT_VM_WORKSPACE);
+
+    if use_vm && is_macos_label(host_os) {
+        let cap = probe_capability_snapshot(prober, host_os, host_arch);
+        let runtime = select_macos_vm_runtime_from_probe(&cap).ok_or_else(|| {
+            anyhow!(
+                "no macOS Linux-VM runtime found for --vm-offline; install Lima (`brew install lima`)"
+            )
+        })?;
+        let linux_jdk = select_linux_jdk_for_vm(toolchains_root, host_arch, None, None)?;
+        let vm_gradlew = vm_workspace.join(gw_name).display().to_string();
+
+        let warmup_inner = SnapshotCommandSpec {
+            program: vm_gradlew.clone(),
+            args: warmup_args,
+            env: Vec::new(),
+            cwd: Some(project_dir.to_path_buf()),
+        };
+        let warmup_cmd = build_vm_bridge_command(
+            runtime,
+            vm_name,
+            &warmup_inner,
+            project_dir,
+            vm_workspace,
+            &linux_jdk,
+        );
+
+        let mut unshare_args = vec![
+            "-rn".to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            "ip link set lo up 2>/dev/null || true; exec \"$@\"".to_string(),
+            "_".to_string(),
+            vm_gradlew,
+        ];
+        unshare_args.extend(offline_gradle_args);
+        let offline_inner = SnapshotCommandSpec {
+            program: "unshare".to_string(),
+            args: unshare_args,
+            env: Vec::new(),
+            cwd: Some(project_dir.to_path_buf()),
+        };
+        let offline_cmd = build_vm_bridge_command(
+            runtime,
+            vm_name,
+            &offline_inner,
+            project_dir,
+            vm_workspace,
+            &linux_jdk,
+        );
+
+        return Ok((
+            OfflinePhaseCommand {
+                phase: "warmup",
+                command: warmup_cmd,
+            },
+            OfflinePhaseCommand {
+                phase: "offline_isolated",
+                command: offline_cmd,
+            },
+        ));
+    }
+
+    if is_macos_label(host_os) && !use_vm && !prober.probe_tool("unshare").available {
+        bail!(
+            "--vm-offline network isolation on macOS requires `--vm` (Lima Linux VM with `unshare -rn`)"
+        );
+    }
+
+    let host_gradlew = project_dir.join(gw_name).display().to_string();
+    let warmup_cmd = SnapshotCommandSpec {
+        program: host_gradlew.clone(),
+        args: warmup_args,
+        env: Vec::new(),
+        cwd: Some(project_dir.to_path_buf()),
+    };
+
+    let mut unshare_args = vec![
+        "-rn".to_string(),
+        "sh".to_string(),
+        "-c".to_string(),
+        "ip link set lo up 2>/dev/null || true; exec \"$@\"".to_string(),
+        "_".to_string(),
+        host_gradlew,
+    ];
+    unshare_args.extend(offline_gradle_args);
+    let offline_cmd = SnapshotCommandSpec {
+        program: "unshare".to_string(),
+        args: unshare_args,
+        env: Vec::new(),
+        cwd: Some(project_dir.to_path_buf()),
+    };
+
+    Ok((
+        OfflinePhaseCommand {
+            phase: "warmup",
+            command: warmup_cmd,
+        },
+        OfflinePhaseCommand {
+            phase: "offline_isolated",
+            command: offline_cmd,
+        },
+    ))
+}
+
+fn looks_like_network_access_error(stdout: &str, stderr: &str) -> bool {
+    let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "network is unreachable",
+        "no route to host",
+        "unknownhostexception",
+        "temporary failure in name resolution",
+        "no cached version",
+        "available for offline mode",
+        "could not resolve",
+        "connection refused",
+        "connectexception",
+    ];
+    PATTERNS.iter().any(|p| combined.contains(p))
+}
+
+/// Execute the two-phase `--vm-offline` build plan (`warmup` then `offline_isolated`)
+/// via `runner`, failing explicitly if warmup fails or if the isolated offline
+/// build fails / attempts network access.
+pub fn execute_offline_build_with<F>(
+    warmup: &OfflinePhaseCommand,
+    offline: &OfflinePhaseCommand,
+    mut runner: F,
+) -> Result<GradleInvocationOutput>
+where
+    F: FnMut(&OfflinePhaseCommand) -> Result<GradleInvocationOutput>,
+{
+    let warm_out = runner(warmup)?;
+    if warm_out.exit_code != 0 {
+        bail!(
+            "offline-build warmup phase '{}' failed with exit code {}: {}",
+            warmup.phase,
+            warm_out.exit_code,
+            build_error_excerpt(warm_out.stdout.as_bytes(), warm_out.stderr.as_bytes())
+        );
+    }
+
+    let offline_out = runner(offline)?;
+    let net_err = looks_like_network_access_error(&offline_out.stdout, &offline_out.stderr);
+    if offline_out.exit_code != 0 || net_err {
+        let reason = if net_err {
+            "build attempted network access in isolated offline namespace"
+        } else {
+            "isolated offline build returned non-zero exit code"
+        };
+        bail!(
+            "offline-build isolated phase '{}' failed ({}, exit code {}): {}",
+            offline.phase,
+            reason,
+            offline_out.exit_code,
+            build_error_excerpt(offline_out.stdout.as_bytes(), offline_out.stderr.as_bytes())
+        );
+    }
+
+    Ok(offline_out)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Cross-OS Relocatability Matrix (`audit-relocatability --vm-matrix`)
+// ---------------------------------------------------------------------------
+
+/// Single environment/OS/filesystem cell in the relocatability matrix.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelocatabilityMatrixCell {
+    pub name: String,
+    pub os_label: String,
+    pub fs_case_sensitive: bool,
+    pub tz: String,
+    pub lc_all: String,
+    pub umask: String,
+    pub workspace_subpath: String,
+    pub via_vm: bool,
+}
+
+/// Default 3-cell cross-OS relocatability matrix covering short/UTC,
+/// long/PST/`tr_TR.UTF-8`/umask-002, and Linux ext4/Asia-Tokyo/deep-path via VM.
+pub fn default_vm_relocatability_matrix() -> Vec<RelocatabilityMatrixCell> {
+    let host_os = host_os_label().to_string();
+    let host_case_sensitive = !cfg!(any(target_os = "macos", target_os = "windows"));
+    vec![
+        RelocatabilityMatrixCell {
+            name: "host-short-utc".to_string(),
+            os_label: host_os.clone(),
+            fs_case_sensitive: host_case_sensitive,
+            tz: "UTC".to_string(),
+            lc_all: "C".to_string(),
+            umask: "022".to_string(),
+            workspace_subpath: "a".to_string(),
+            via_vm: false,
+        },
+        RelocatabilityMatrixCell {
+            name: "host-long-tr-umask".to_string(),
+            os_label: host_os,
+            fs_case_sensitive: host_case_sensitive,
+            tz: "America/Los_Angeles".to_string(),
+            lc_all: "tr_TR.UTF-8".to_string(),
+            umask: "002".to_string(),
+            workspace_subpath: "b-relocatability-longer-path".to_string(),
+            via_vm: false,
+        },
+        RelocatabilityMatrixCell {
+            name: "linux-ext4-tokyo-deep".to_string(),
+            os_label: "linux-ext4".to_string(),
+            fs_case_sensitive: true,
+            tz: "Asia/Tokyo".to_string(),
+            lc_all: "C.UTF-8".to_string(),
+            umask: "022".to_string(),
+            workspace_subpath: "linux-ext4/deep/reloc/workspace".to_string(),
+            via_vm: true,
+        },
+    ]
+}
+
+/// Relative paths that differ only by ASCII letter case across project or output trees.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaseSensitivityCollision {
+    pub lower_key: String,
+    pub variants: Vec<String>,
+}
+
+/// Detect paths in `paths` that collide under ASCII case-folding (e.g. macOS APFS
+/// vs Linux ext4).
+pub fn detect_case_sensitivity_collisions(paths: &[String]) -> Vec<CaseSensitivityCollision> {
+    let mut grouped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for raw in paths {
+        let norm = normalize_slash(raw);
+        if norm.is_empty() {
+            continue;
+        }
+        let lower = norm.to_ascii_lowercase();
+        grouped.entry(lower).or_default().insert(norm);
+    }
+
+    grouped
+        .into_iter()
+        .filter(|(_, variants)| variants.len() > 1)
+        .map(|(lower_key, variants)| CaseSensitivityCollision {
+            lower_key,
+            variants: variants.into_iter().collect(),
+        })
+        .collect()
+}
+
+/// Execution outcome for a single matrix cell.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatrixCellOutcome {
+    pub cell: RelocatabilityMatrixCell,
+    pub exit_code: i32,
+    pub workspace_dir: String,
+    pub stdout_excerpt: String,
+    pub stderr_excerpt: String,
+}
+
+/// Pairwise artifact comparison between two matrix cells.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatrixArtifactPairDiff {
+    pub cell_a: String,
+    pub cell_b: String,
+    pub artifact_path: String,
+    pub identical: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_report: Option<ArtifactDiffReport>,
+}
+
+/// Full report produced by cross-OS relocatability matrix auditing.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VmMatrixRelocatabilityReport {
+    pub relocatable: bool,
+    pub embedded_absolute_path: bool,
+    pub case_sensitivity_collisions: Vec<CaseSensitivityCollision>,
+    pub cells: Vec<MatrixCellOutcome>,
+    pub diffs: Vec<MatrixArtifactPairDiff>,
+    pub categories: Vec<DiffCategory>,
+    pub remediations: Vec<String>,
+    pub summary: String,
+}
+
+fn is_reloc_output_rel_path(rel: &Path) -> bool {
+    let comps: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    let Some(build_idx) = comps.iter().position(|c| c == "build") else {
+        return false;
+    };
+    let after_build = &comps[build_idx + 1..];
+    if after_build.is_empty() {
+        return false;
+    }
+    if matches!(after_build[0].as_str(), "tmp" | "kotlin") {
+        return false;
+    }
+    if after_build.len() >= 2 && after_build[0] == "reports" && after_build[1] == "rewind" {
+        return false;
+    }
+    !comps
+        .iter()
+        .any(|c| c == ".git" || c == ".gradle" || c.starts_with(".rewind"))
+}
+
+fn collect_workspace_relative_paths(root: &Path, all_files: &mut Vec<String>, build_outputs: &mut BTreeSet<String>) -> Result<()> {
+    if !root.is_dir() {
+        return Ok(());
+    }
+    for entry in WalkDir::new(root).follow_links(false) {
+        let entry = entry.with_context(|| format!("failed to walk '{}'", root.display()))?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(root) else {
+            continue;
+        };
+        let norm = normalize_slash(&rel.to_string_lossy());
+        if norm.is_empty()
+            || norm.starts_with(".git/")
+            || norm.starts_with(".gradle/")
+            || norm.starts_with(".rewind")
+        {
+            continue;
+        }
+        all_files.push(norm.clone());
+        if is_reloc_output_rel_path(rel) {
+            build_outputs.insert(norm);
+        }
+    }
+    Ok(())
+}
+
+/// Audit build relocatability across a matrix of OS/locale/timezone/umask/path
+/// cells using a custom runner `(cell, GradleInvocation) -> GradleInvocationOutput`.
+pub fn audit_relocatability_vm_matrix_with_runner<F>(
+    project_dir: &Path,
+    tasks: &[String],
+    output_paths: &[String],
+    gradle_args: &[String],
+    cells: &[RelocatabilityMatrixCell],
+    max_diff_entries: usize,
+    mut runner: F,
+) -> Result<VmMatrixRelocatabilityReport>
+where
+    F: FnMut(&RelocatabilityMatrixCell, &GradleInvocation) -> Result<GradleInvocationOutput>,
+{
+    if tasks.is_empty() {
+        bail!("audit-relocatability --vm-matrix requires at least one Gradle task");
+    }
+    if !project_dir.is_dir() {
+        bail!("project_dir '{}' is not a directory", project_dir.display());
+    }
+
+    let active_cells = if cells.is_empty() {
+        default_vm_relocatability_matrix()
+    } else {
+        cells.to_vec()
+    };
+    let max_entries = if max_diff_entries == 0 {
+        64
+    } else {
+        max_diff_entries
+    };
+
+    let temp = TempDirGuard::new("audit-vm-matrix")?;
+    let mut cell_workspaces: Vec<PathBuf> = Vec::with_capacity(active_cells.len());
+    let mut outcomes: Vec<MatrixCellOutcome> = Vec::with_capacity(active_cells.len());
+
+    let mut base_args = tasks.to_vec();
+    base_args.extend([
+        "--no-build-cache".to_string(),
+        "--rerun-tasks".to_string(),
+        "--no-daemon".to_string(),
+        "--max-workers=2".to_string(),
+    ]);
+    base_args.extend(gradle_args.iter().cloned());
+
+    for cell in &active_cells {
+        let ws = temp.path().join(&cell.workspace_subpath);
+        copy_project_for_build(project_dir, &ws)?;
+        let inv = GradleInvocation {
+            work_dir: ws.clone(),
+            args: base_args.clone(),
+        };
+        let out = runner(cell, &inv)?;
+        let outcome = MatrixCellOutcome {
+            cell: cell.clone(),
+            exit_code: out.exit_code,
+            workspace_dir: ws.to_string_lossy().into_owned(),
+            stdout_excerpt: build_error_excerpt(&[], out.stdout.as_bytes()),
+            stderr_excerpt: build_error_excerpt(&[], out.stderr.as_bytes()),
+        };
+        if out.exit_code != 0 {
+            bail!(
+                "relocatability matrix cell '{}' failed in '{}' with exit code {}: {}",
+                cell.name,
+                ws.display(),
+                out.exit_code,
+                build_error_excerpt(out.stdout.as_bytes(), out.stderr.as_bytes())
+            );
+        }
+        cell_workspaces.push(ws);
+        outcomes.push(outcome);
+    }
+
+    let mut all_rel_paths = Vec::new();
+    let mut cell_outputs: Vec<BTreeSet<String>> = Vec::with_capacity(active_cells.len());
+    for ws in &cell_workspaces {
+        let mut outs = BTreeSet::new();
+        collect_workspace_relative_paths(ws, &mut all_rel_paths, &mut outs)?;
+        cell_outputs.push(outs);
+    }
+    let case_sensitivity_collisions = detect_case_sensitivity_collisions(&all_rel_paths);
+
+    let mut diffs = Vec::new();
+    let mut category_set = BTreeSet::new();
+
+    for i in 0..active_cells.len() {
+        for j in (i + 1)..active_cells.len() {
+            let mut pair_outputs = BTreeSet::new();
+            if output_paths.is_empty() {
+                pair_outputs.extend(cell_outputs[i].iter().cloned());
+                pair_outputs.extend(cell_outputs[j].iter().cloned());
+            } else {
+                for p in output_paths {
+                    let norm = normalize_slash(p);
+                    if !norm.is_empty() {
+                        pair_outputs.insert(norm);
+                    }
+                }
+            }
+
+            for rel in pair_outputs {
+                let pa = cell_workspaces[i].join(&rel);
+                let pb = cell_workspaces[j].join(&rel);
+                match (pa.exists(), pb.exists()) {
+                    (true, true) => {
+                        let report = diff_artifacts(&pa, &pb, max_entries)?;
+                        let identical =
+                            report.bytes_identical || report.kind == ArtifactDiffKind::Identical;
+                        for cat in &report.categories {
+                            category_set.insert(*cat);
+                        }
+                        diffs.push(MatrixArtifactPairDiff {
+                            cell_a: active_cells[i].name.clone(),
+                            cell_b: active_cells[j].name.clone(),
+                            artifact_path: rel,
+                            identical,
+                            diff_report: Some(report),
+                        });
+                    }
+                    _ => {
+                        diffs.push(MatrixArtifactPairDiff {
+                            cell_a: active_cells[i].name.clone(),
+                            cell_b: active_cells[j].name.clone(),
+                            artifact_path: rel,
+                            identical: false,
+                            diff_report: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let categories: Vec<DiffCategory> = category_set.into_iter().collect();
+    let mut remediations: Vec<String> = categories
+        .iter()
+        .map(|&c| remediation_for_category(c).to_string())
+        .collect();
+    if !case_sensitivity_collisions.is_empty() {
+        remediations.push(
+            "Eliminate paths differing only by ASCII case across sources and generated outputs so macOS APFS and Linux ext4 builds resolve identical files.".to_string(),
+        );
+    }
+
+    let embedded_absolute_path = categories.contains(&DiffCategory::EmbeddedAbsolutePath);
+    let differing_pairs = diffs.iter().filter(|d| !d.identical).count();
+    let relocatable = differing_pairs == 0 && case_sensitivity_collisions.is_empty();
+
+    let summary = if relocatable {
+        format!(
+            "Cross-OS VM relocatability matrix passed ({} cell(s), {} artifact comparison(s) identical).",
+            outcomes.len(),
+            diffs.len()
+        )
+    } else {
+        format!(
+            "Cross-OS VM relocatability matrix found {differing_pairs} differing artifact comparison(s) and {} case-sensitivity collision(s) across {} cell(s).",
+            case_sensitivity_collisions.len(),
+            outcomes.len()
+        )
+    };
+
+    Ok(VmMatrixRelocatabilityReport {
+        relocatable,
+        embedded_absolute_path,
+        case_sensitivity_collisions,
+        cells: outcomes,
+        diffs,
+        categories,
+        remediations,
+        summary,
+    })
+}
+
+/// Audit build relocatability across [`default_vm_relocatability_matrix`] (or
+/// custom `cells`) executing real `gradlew` / bridged VM builds.
+pub fn audit_relocatability_vm_matrix(
+    project_dir: &Path,
+    tasks: &[String],
+    output_paths: &[String],
+    gradle_args: &[String],
+    cells: &[RelocatabilityMatrixCell],
+    criu_vm: Option<&str>,
+    toolchains_root: &Path,
+    max_diff_entries: usize,
+) -> Result<VmMatrixRelocatabilityReport> {
+    let prober = HostCapabilityProber;
+    let vm_name = criu_vm
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_CRIU_VM_NAME);
+
+    audit_relocatability_vm_matrix_with_runner(
+        project_dir,
+        tasks,
+        output_paths,
+        gradle_args,
+        cells,
+        max_diff_entries,
+        |cell, inv| {
+            let gradlew = resolve_gradlew(&inv.work_dir)?;
+            let mut inner_args = vec![
+                "-c".to_string(),
+                format!("umask {} && exec \"$@\"", cell.umask),
+                "_".to_string(),
+                gradlew.display().to_string(),
+            ];
+            inner_args.extend(inv.args.iter().cloned());
+
+            let inner_spec = SnapshotCommandSpec {
+                program: "sh".to_string(),
+                args: inner_args,
+                env: vec![
+                    ("TZ".to_string(), cell.tz.clone()),
+                    ("LC_ALL".to_string(), cell.lc_all.clone()),
+                ],
+                cwd: Some(inv.work_dir.clone()),
+            };
+
+            let spec = if cell.via_vm && cfg!(target_os = "macos") {
+                let cap =
+                    probe_capability_snapshot(&prober, host_os_label(), JdkArch::host_default());
+                let runtime = select_macos_vm_runtime_from_probe(&cap).ok_or_else(|| {
+                    anyhow!(
+                        "matrix cell '{}' requires a macOS Linux-VM runtime (limactl/container/vfkit/colima)",
+                        cell.name
+                    )
+                })?;
+                let linux_jdk = select_linux_jdk_for_vm(
+                    toolchains_root,
+                    JdkArch::host_default(),
+                    None,
+                    None,
+                )?;
+                let mut vm_inner = inner_spec.clone();
+                // Inside VM, invoke `/workspace/gradlew` rather than host gradlew path.
+                if let Some(last) = vm_inner.args.get_mut(3) {
+                    *last = Path::new(DEFAULT_VM_WORKSPACE)
+                        .join("gradlew")
+                        .display()
+                        .to_string();
+                }
+                build_vm_bridge_command(
+                    runtime,
+                    vm_name,
+                    &vm_inner,
+                    &inv.work_dir,
+                    Path::new(DEFAULT_VM_WORKSPACE),
+                    &linux_jdk,
+                )
+            } else {
+                inner_spec
+            };
+
+            run_snapshot_command(&spec)
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 4. BuildFS-Style Syscall Trace Auditor (`audit-build-syscalls`)
+// ---------------------------------------------------------------------------
+
+/// Filesystem syscall operation observed during a traced build.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildSyscallOp {
+    OpenRead,
+    OpenWrite,
+    Rename,
+    Unlink,
+}
+
+/// Single parsed filesystem syscall event from `strace`, `dtruss`, or JSON logs.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildSyscallEvent {
+    pub op: BuildSyscallOp,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_path: Option<String>,
+    pub raw_line: String,
+}
+
+fn unescape_trace_path(raw: &str) -> String {
+    let stripped = raw.strip_suffix("\\0").unwrap_or(raw);
+    stripped.replace("\\\\", "\\").replace("\\\"", "\"")
+}
+
+fn extract_quoted_strings(arg_slice: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = arg_slice.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i += 1;
+            let start = i;
+            let mut buf = String::new();
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    if bytes[i + 1] == b'0' {
+                        // Skip embedded NUL escape used by dtruss.
+                        i += 2;
+                        continue;
+                    }
+                    buf.push(bytes[i] as char);
+                    buf.push(bytes[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    break;
+                }
+                buf.push(bytes[i] as char);
+                i += 1;
+            }
+            let _ = start;
+            out.push(unescape_trace_path(&buf));
+        }
+        i += 1;
+    }
+    out
+}
+
+fn is_write_open_flags(flags_str: &str) -> bool {
+    let upper = flags_str.to_ascii_uppercase();
+    if upper.contains("O_WRONLY")
+        || upper.contains("O_RDWR")
+        || upper.contains("O_CREAT")
+        || upper.contains("O_TRUNC")
+        || upper.contains("O_APPEND")
+    {
+        return true;
+    }
+    // Support numeric dtruss/hex/octal flags (low 2 bits: 1 = O_WRONLY, 2 = O_RDWR).
+    for token in flags_str.split(|c: char| !c.is_ascii_alphanumeric() && c != 'x' && c != 'X') {
+        let t = token.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let parsed = if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+            u64::from_str_radix(hex, 16).ok()
+        } else if t.chars().all(|c| c.is_ascii_digit()) {
+            t.parse::<u64>().ok()
+        } else {
+            None
+        };
+        if let Some(val) = parsed {
+            if (val & 0x3) != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_negative_return(after_paren: &str) -> bool {
+    let trimmed = after_paren.trim();
+    if let Some(rest) = trimmed.strip_prefix('=') {
+        return rest.trim_start().starts_with("-1");
+    }
+    false
+}
+
+fn split_top_level_args(args_str: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escape = false;
+    for ch in args_str.chars() {
+        if escape {
+            cur.push(ch);
+            escape = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            cur.push(ch);
+            escape = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            cur.push(ch);
+            continue;
+        }
+        if ch == ',' && !in_quotes {
+            parts.push(cur.trim().to_string());
+            cur.clear();
+            continue;
+        }
+        cur.push(ch);
+    }
+    if !cur.trim().is_empty() {
+        parts.push(cur.trim().to_string());
+    }
+    parts
+}
+
+fn find_matching_close_paren(s: &str, open_idx: usize) -> Option<usize> {
+    let mut in_quotes = false;
+    let mut escape = false;
+    let mut depth = 0usize;
+    for (offset, ch) in s[open_idx..].char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escape = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if !in_quotes {
+            if ch == '(' {
+                depth += 1;
+            } else if ch == ')' {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open_idx + offset);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_json_trace_array(raw: &str) -> Option<Vec<BuildSyscallEvent>> {
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let arr = val.as_array()?;
+    let mut events = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let raw_op = obj
+            .get("op")
+            .or_else(|| obj.get("syscall"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let flags = obj.get("flags").and_then(|v| v.as_str()).unwrap_or("");
+        let op = match raw_op.to_ascii_lowercase().as_str() {
+            "open_read" | "openread" | "read" => BuildSyscallOp::OpenRead,
+            "open_write" | "openwrite" | "write" => BuildSyscallOp::OpenWrite,
+            "rename" | "renameat" | "renameat2" => BuildSyscallOp::Rename,
+            "unlink" | "unlinkat" => BuildSyscallOp::Unlink,
+            "open" | "openat" | "open_nocancel" => {
+                if is_write_open_flags(flags) {
+                    BuildSyscallOp::OpenWrite
+                } else {
+                    BuildSyscallOp::OpenRead
+                }
+            }
+            _ => continue,
+        };
+        let Some(path) = obj
+            .get("path")
+            .or_else(|| obj.get("src"))
+            .or_else(|| obj.get("srcPath"))
+            .and_then(|v| v.as_str())
+        else {
+            continue;
+        };
+        let dst_path = obj
+            .get("dstPath")
+            .or_else(|| obj.get("dst_path"))
+            .or_else(|| obj.get("dst"))
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        events.push(BuildSyscallEvent {
+            op,
+            path: path.to_string(),
+            dst_path,
+            raw_line: serde_json::to_string(item).unwrap_or_default(),
+        });
+    }
+    Some(events)
+}
+
+fn parse_trace_line(line: &str) -> Option<BuildSyscallEvent> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    const SYSCALLS: &[&str] = &[
+        "openat(",
+        "open_nocancel(",
+        "open(",
+        "renameat2(",
+        "renameat(",
+        "rename(",
+        "unlinkat(",
+        "unlink(",
+    ];
+
+    let mut matched: Option<(&str, usize)> = None;
+    for &sc in SYSCALLS {
+        if let Some(pos) = trimmed.find(sc) {
+            let valid_boundary = pos == 0
+                || !trimmed.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                    && trimmed.as_bytes()[pos - 1] != b'_';
+            if valid_boundary && matched.is_none_or(|(_, best_pos)| pos < best_pos) {
+                matched = Some((sc, pos));
+            }
+        }
+    }
+    let (sc_with_paren, pos) = matched?;
+    let open_idx = pos + sc_with_paren.len() - 1;
+    let close_idx = find_matching_close_paren(trimmed, open_idx)?;
+    let after = &trimmed[close_idx + 1..];
+    if has_negative_return(after) {
+        return None;
+    }
+
+    let args_str = &trimmed[open_idx + 1..close_idx];
+    let quoted = extract_quoted_strings(args_str);
+    let parts = split_top_level_args(args_str);
+    let sc_name = sc_with_paren.trim_end_matches('(');
+
+    match sc_name {
+        "open" | "open_nocancel" => {
+            let path = quoted.first()?.clone();
+            let flags = parts.get(1).map(String::as_str).unwrap_or("");
+            let op = if is_write_open_flags(flags) {
+                BuildSyscallOp::OpenWrite
+            } else {
+                BuildSyscallOp::OpenRead
+            };
+            Some(BuildSyscallEvent {
+                op,
+                path,
+                dst_path: None,
+                raw_line: trimmed.to_string(),
+            })
+        }
+        "openat" => {
+            let path = quoted.first()?.clone();
+            let flags = parts.get(2).map(String::as_str).unwrap_or("");
+            let op = if is_write_open_flags(flags) {
+                BuildSyscallOp::OpenWrite
+            } else {
+                BuildSyscallOp::OpenRead
+            };
+            Some(BuildSyscallEvent {
+                op,
+                path,
+                dst_path: None,
+                raw_line: trimmed.to_string(),
+            })
+        }
+        "rename" | "renameat" | "renameat2" => {
+            if quoted.len() < 2 {
+                return None;
+            }
+            Some(BuildSyscallEvent {
+                op: BuildSyscallOp::Rename,
+                path: quoted[0].clone(),
+                dst_path: Some(quoted[1].clone()),
+                raw_line: trimmed.to_string(),
+            })
+        }
+        "unlink" | "unlinkat" => {
+            let path = quoted.first()?.clone();
+            Some(BuildSyscallEvent {
+                op: BuildSyscallOp::Unlink,
+                path,
+                dst_path: None,
+                raw_line: trimmed.to_string(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Parse `strace` (`openat`, `open`, `rename`, `renameat`, `renameat2`, `unlink`,
+/// `unlinkat`), `dtruss`, or JSON syscall trace arrays into [`BuildSyscallEvent`]s.
+pub fn parse_build_syscall_trace(raw: &str) -> Vec<BuildSyscallEvent> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') {
+        if let Some(events) = parse_json_trace_array(trimmed) {
+            return events;
+        }
+    }
+
+    let mut events = Vec::new();
+    for line in raw.lines() {
+        let line_trim = line.trim();
+        if line_trim.starts_with('{') {
+            if let Ok(item) = serde_json::from_str::<Value>(line_trim) {
+                if let Some(mut arr) =
+                    parse_json_trace_array(&serde_json::to_string(&[item]).unwrap_or_default())
+                {
+                    events.append(&mut arr);
+                    continue;
+                }
+            }
+        }
+        if let Some(ev) = parse_trace_line(line) {
+            events.push(ev);
+        }
+    }
+    events
+}
+
+/// Configuration for [`audit_build_syscalls`] and [`audit_build_syscalls_from_trace`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditBuildSyscallsConfig {
+    pub project_dir: PathBuf,
+    #[serde(default)]
+    pub tasks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprints_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syscall_log: Option<PathBuf>,
+    #[serde(default)]
+    pub use_vm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub criu_vm: Option<String>,
+    #[serde(default)]
+    pub gradle_args: Vec<String>,
+}
+
+/// Undeclared file read or write discovered by syscall trace auditing.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildSyscallFinding {
+    pub kind: String,
+    pub path: String,
+    pub op: BuildSyscallOp,
+    pub suggested_fix: String,
+}
+
+/// Audit report summarizing declared vs observed filesystem syscalls.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditBuildSyscallsReport {
+    pub project_dir: String,
+    pub manifest_source: String,
+    pub tracer_mode: String,
+    pub total_syscalls_parsed: usize,
+    pub declared_inputs_count: usize,
+    pub declared_outputs_count: usize,
+    pub undeclared_reads: Vec<BuildSyscallFinding>,
+    pub undeclared_writes: Vec<BuildSyscallFinding>,
+    pub passed: bool,
+    pub summary: String,
+}
+
+fn normalize_manifest_rel_path(project_dir: &Path, canonical_project: &Path, raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    let p = Path::new(&replaced);
+    if p.is_absolute() {
+        if let Ok(rel) = p.strip_prefix(project_dir) {
+            return normalize_slash(&rel.to_string_lossy());
+        }
+        if let Ok(rel) = p.strip_prefix(canonical_project) {
+            return normalize_slash(&rel.to_string_lossy());
+        }
+        if let Ok(rel) = p.strip_prefix(DEFAULT_VM_WORKSPACE) {
+            return normalize_slash(&rel.to_string_lossy());
+        }
+    }
+    normalize_slash(&replaced)
+}
+
+fn collect_io_paths_from_value(
+    val: Option<&Value>,
+    project_dir: &Path,
+    canonical_project: &Path,
+    out: &mut BTreeSet<String>,
+) {
+    let Some(val) = val else {
+        return;
+    };
+    match val {
+        Value::Array(items) => {
+            for item in items {
+                match item {
+                    Value::String(s) => {
+                        let norm = normalize_manifest_rel_path(project_dir, canonical_project, s);
+                        if !norm.is_empty() {
+                            out.insert(norm);
+                        }
+                    }
+                    Value::Object(obj) => {
+                        if let Some(p) = obj.get("path").and_then(|v| v.as_str()) {
+                            let norm =
+                                normalize_manifest_rel_path(project_dir, canonical_project, p);
+                            if !norm.is_empty() {
+                                out.insert(norm);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Value::Object(obj) => {
+            for k in obj.keys() {
+                let norm = normalize_manifest_rel_path(project_dir, canonical_project, k);
+                if !norm.is_empty() {
+                    out.insert(norm);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Load declared inputs and outputs from `cache-fingerprints.json` or
+/// `task-io-manifest.json` under `project_dir` (or explicit `fingerprints_path`).
+///
+/// Returns `(manifest_source_path, declared_inputs, declared_outputs)`.
+pub fn load_declared_io_from_project(
+    project_dir: &Path,
+    fingerprints_path: Option<&Path>,
+) -> Result<(String, BTreeSet<String>, BTreeSet<String>)> {
+    let manifest_path = if let Some(explicit) = fingerprints_path {
+        if !explicit.is_file() {
+            bail!("manifest file not found: '{}'", explicit.display());
+        }
+        explicit.to_path_buf()
+    } else {
+        let candidates = [
+            project_dir.join("build/reports/rewind/cache-fingerprints.json"),
+            project_dir.join("build/reports/rewind/task-io-manifest.json"),
+            project_dir.join(".rewind/task-io-manifest.json"),
+        ];
+        candidates
+            .into_iter()
+            .find(|c| c.is_file())
+            .ok_or_else(|| {
+                anyhow!(
+                    "no cache-fingerprints.json or task-io-manifest.json found in '{}'",
+                    project_dir.display()
+                )
+            })?
+    };
+
+    let raw = fs::read_to_string(&manifest_path)
+        .with_context(|| format!("failed to read '{}'", manifest_path.display()))?;
+    let root: Value = serde_json::from_str(&raw)
+        .with_context(|| format!("failed to parse JSON '{}'", manifest_path.display()))?;
+
+    let canonical_project =
+        fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+    let mut inputs = BTreeSet::new();
+    let mut outputs = BTreeSet::new();
+
+    for key in ["inputs", "inputFiles", "declaredInputs"] {
+        collect_io_paths_from_value(root.get(key), project_dir, &canonical_project, &mut inputs);
+    }
+    for key in ["outputs", "outputFiles", "outputDirs", "declaredOutputs"] {
+        collect_io_paths_from_value(root.get(key), project_dir, &canonical_project, &mut outputs);
+    }
+
+    if let Some(tasks_arr) = root.get("tasks").and_then(|v| v.as_array()) {
+        for task in tasks_arr {
+            let Some(obj) = task.as_object() else {
+                continue;
+            };
+            for key in ["inputFiles", "inputs", "declaredInputs"] {
+                collect_io_paths_from_value(
+                    obj.get(key),
+                    project_dir,
+                    &canonical_project,
+                    &mut inputs,
+                );
+            }
+            for key in ["outputFiles", "outputDirs", "outputs", "declaredOutputs"] {
+                collect_io_paths_from_value(
+                    obj.get(key),
+                    project_dir,
+                    &canonical_project,
+                    &mut outputs,
+                );
+            }
+        }
+    }
+
+    Ok((manifest_path.display().to_string(), inputs, outputs))
+}
+
+fn lexically_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(out.components().next_back(), Some(Component::RootDir) | None) {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_trace_path_in_project(
+    raw_path: &str,
+    project_dir: &Path,
+    canonical_project: &Path,
+) -> Option<String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    let rel_str = if p.is_absolute() {
+        let norm_p = lexically_normalize(p);
+        let norm_proj = lexically_normalize(project_dir);
+        let vm_ws = Path::new(DEFAULT_VM_WORKSPACE);
+        if let Ok(rel) = norm_p.strip_prefix(&norm_proj) {
+            normalize_slash(&rel.to_string_lossy())
+        } else if let Ok(rel) = norm_p.strip_prefix(canonical_project) {
+            normalize_slash(&rel.to_string_lossy())
+        } else if let Ok(rel) = norm_p.strip_prefix(vm_ws) {
+            normalize_slash(&rel.to_string_lossy())
+        } else {
+            return None;
+        }
+    } else {
+        normalize_slash(&lexically_normalize(p).to_string_lossy())
+    };
+
+    if rel_str.is_empty() || rel_str == "." || rel_str.starts_with("..") {
+        return None;
+    }
+    Some(rel_str)
+}
+
+fn is_gradle_scaffolding_path(rel: &str) -> bool {
+    matches!(
+        rel,
+        "gradlew"
+            | "gradlew.bat"
+            | "settings.gradle"
+            | "settings.gradle.kts"
+            | "build.gradle"
+            | "build.gradle.kts"
+            | "gradle.properties"
+            | "gradle/libs.versions.toml"
+    ) || rel.starts_with(".gradle/")
+        || rel == ".gradle"
+        || rel.starts_with(".git/")
+        || rel == ".git"
+        || rel.starts_with(".rewind")
+        || rel.starts_with("gradle/wrapper/")
+        || rel.starts_with("build/reports/rewind/")
+}
+
+fn matches_declared_path(declared: &BTreeSet<String>, rel: &str) -> bool {
+    if declared.contains(rel) {
+        return true;
+    }
+    declared
+        .iter()
+        .any(|d| rel == d || rel.starts_with(&format!("{d}/")))
+}
+
+/// Audit parsed filesystem syscalls from `trace_raw` against declared task I/O
+/// in `cfg.project_dir` (loaded via [`load_declared_io_from_project`]).
+pub fn audit_build_syscalls_from_trace(
+    cfg: &AuditBuildSyscallsConfig,
+    trace_raw: &str,
+    tracer_mode: &str,
+) -> Result<AuditBuildSyscallsReport> {
+    if !cfg.project_dir.is_dir() {
+        bail!(
+            "project_dir '{}' is not a directory",
+            cfg.project_dir.display()
+        );
+    }
+
+    let (manifest_source, declared_inputs, declared_outputs) =
+        load_declared_io_from_project(&cfg.project_dir, cfg.fingerprints_path.as_deref())?;
+    let events = parse_build_syscall_trace(trace_raw);
+    let canonical_project =
+        fs::canonicalize(&cfg.project_dir).unwrap_or_else(|_| cfg.project_dir.clone());
+
+    let mut seen_reads: BTreeSet<(String, BuildSyscallOp)> = BTreeSet::new();
+    let mut seen_writes: BTreeSet<(String, BuildSyscallOp)> = BTreeSet::new();
+    let mut undeclared_reads = Vec::new();
+    let mut undeclared_writes = Vec::new();
+
+    for ev in &events {
+        match ev.op {
+            BuildSyscallOp::OpenRead => {
+                if let Some(rel) =
+                    resolve_trace_path_in_project(&ev.path, &cfg.project_dir, &canonical_project)
+                {
+                    if is_gradle_scaffolding_path(&rel) {
+                        continue;
+                    }
+                    if !matches_declared_path(&declared_inputs, &rel)
+                        && !matches_declared_path(&declared_outputs, &rel)
+                        && seen_reads.insert((rel.clone(), ev.op))
+                    {
+                        undeclared_reads.push(BuildSyscallFinding {
+                            kind: "undeclared_read".to_string(),
+                            path: rel.clone(),
+                            op: ev.op,
+                            suggested_fix: format!(
+                                "Declare input file '{rel}' with @InputFile / @PathSensitive(PathSensitivity.RELATIVE) (e.g., inputs.file(\"{rel}\").withPathSensitivity(PathSensitivity.RELATIVE))."
+                            ),
+                        });
+                    }
+                }
+            }
+            BuildSyscallOp::OpenWrite | BuildSyscallOp::Unlink => {
+                if let Some(rel) =
+                    resolve_trace_path_in_project(&ev.path, &cfg.project_dir, &canonical_project)
+                {
+                    if is_gradle_scaffolding_path(&rel) {
+                        continue;
+                    }
+                    if !matches_declared_path(&declared_outputs, &rel)
+                        && seen_writes.insert((rel.clone(), ev.op))
+                    {
+                        undeclared_writes.push(BuildSyscallFinding {
+                            kind: "undeclared_write".to_string(),
+                            path: rel.clone(),
+                            op: ev.op,
+                            suggested_fix: format!(
+                                "Declare output file '{rel}' with @OutputFile (e.g., outputs.file(\"{rel}\"))."
+                            ),
+                        });
+                    }
+                }
+            }
+            BuildSyscallOp::Rename => {
+                let target_raw = ev.dst_path.as_deref().unwrap_or(&ev.path);
+                if let Some(rel) =
+                    resolve_trace_path_in_project(target_raw, &cfg.project_dir, &canonical_project)
+                {
+                    if !is_gradle_scaffolding_path(&rel)
+                        && !matches_declared_path(&declared_outputs, &rel)
+                        && seen_writes.insert((rel.clone(), ev.op))
+                    {
+                        undeclared_writes.push(BuildSyscallFinding {
+                            kind: "undeclared_write".to_string(),
+                            path: rel.clone(),
+                            op: ev.op,
+                            suggested_fix: format!(
+                                "Declare output file '{rel}' with @OutputFile (e.g., outputs.file(\"{rel}\"))."
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let passed = undeclared_reads.is_empty() && undeclared_writes.is_empty();
+    let summary = if passed {
+        format!(
+            "Build syscall audit passed ({} syscall(s) inspected via {}; all project reads/writes declared).",
+            events.len(),
+            tracer_mode
+        )
+    } else {
+        format!(
+            "Build syscall audit found {} undeclared read(s) and {} undeclared write(s) across {} parsed syscall(s) ({}).",
+            undeclared_reads.len(),
+            undeclared_writes.len(),
+            events.len(),
+            tracer_mode
+        )
+    };
+
+    Ok(AuditBuildSyscallsReport {
+        project_dir: cfg.project_dir.display().to_string(),
+        manifest_source,
+        tracer_mode: tracer_mode.to_string(),
+        total_syscalls_parsed: events.len(),
+        declared_inputs_count: declared_inputs.len(),
+        declared_outputs_count: declared_outputs.len(),
+        undeclared_reads,
+        undeclared_writes,
+        passed,
+        summary,
+    })
+}
+
+/// Run `audit-build-syscalls`: reads `cfg.syscall_log` if provided, otherwise
+/// invokes `strace -f -e trace=openat,open,rename,renameat,renameat2,unlink,unlinkat`
+/// natively on Linux or inside a bridged Linux VM on macOS.
+pub fn audit_build_syscalls(cfg: &AuditBuildSyscallsConfig) -> Result<AuditBuildSyscallsReport> {
+    if let Some(log_path) = &cfg.syscall_log {
+        let raw = fs::read_to_string(log_path).with_context(|| {
+            format!("failed to read syscall log '{}'", log_path.display())
+        })?;
+        return audit_build_syscalls_from_trace(cfg, &raw, "syscall_log");
+    }
+
+    if !cfg.project_dir.is_dir() {
+        bail!(
+            "project_dir '{}' is not a directory",
+            cfg.project_dir.display()
+        );
+    }
+    if cfg.tasks.is_empty() {
+        bail!("audit-build-syscalls requires at least one Gradle task when syscall_log is omitted");
+    }
+
+    let gradlew = resolve_gradlew(&cfg.project_dir)?;
+    let trace_filter = "trace=openat,open,rename,renameat,renameat2,unlink,unlinkat";
+    let prober = HostCapabilityProber;
+
+    let mut gradle_cmd_args = cfg.tasks.clone();
+    gradle_cmd_args.extend(["--no-daemon".to_string(), "--max-workers=2".to_string()]);
+    gradle_cmd_args.extend(cfg.gradle_args.iter().cloned());
+
+    if cfg!(target_os = "macos") {
+        let cap = probe_capability_snapshot(&prober, "macos", JdkArch::host_default());
+        let runtime = select_macos_vm_runtime_from_probe(&cap).ok_or_else(|| {
+            anyhow!(
+                "live syscall tracing on macOS requires a Linux VM runtime (Lima); pass `--syscall-log` or install Lima (`brew install lima`)"
+            )
+        })?;
+        let toolchains_root = crate::jdk_toolchain::default_toolchains_root();
+        let linux_jdk =
+            select_linux_jdk_for_vm(&toolchains_root, JdkArch::host_default(), None, None)?;
+        let vm_name = cfg
+            .criu_vm
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(DEFAULT_CRIU_VM_NAME);
+
+        let trace_rel = format!(".rewind-syscalls-{}.strace", std::process::id());
+        let host_trace = cfg.project_dir.join(&trace_rel);
+        struct TraceCleanup(PathBuf);
+        impl Drop for TraceCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = TraceCleanup(host_trace.clone());
+
+        let vm_trace = Path::new(DEFAULT_VM_WORKSPACE).join(&trace_rel);
+        let vm_gradlew = Path::new(DEFAULT_VM_WORKSPACE).join("gradlew");
+        let mut strace_args = vec![
+            "-f".to_string(),
+            "-e".to_string(),
+            trace_filter.to_string(),
+            "-o".to_string(),
+            vm_trace.display().to_string(),
+            vm_gradlew.display().to_string(),
+        ];
+        strace_args.extend(gradle_cmd_args);
+
+        let inner = SnapshotCommandSpec {
+            program: "strace".to_string(),
+            args: strace_args,
+            env: Vec::new(),
+            cwd: Some(cfg.project_dir.clone()),
+        };
+        let bridged = build_vm_bridge_command(
+            runtime,
+            vm_name,
+            &inner,
+            &cfg.project_dir,
+            Path::new(DEFAULT_VM_WORKSPACE),
+            &linux_jdk,
+        );
+        let out = run_snapshot_command(&bridged)?;
+        if !host_trace.is_file() {
+            bail!(
+                "VM strace did not produce trace file '{}' (exit code {}): {}",
+                host_trace.display(),
+                out.exit_code,
+                build_error_excerpt(out.stdout.as_bytes(), out.stderr.as_bytes())
+            );
+        }
+        let raw = fs::read_to_string(&host_trace)?;
+        return audit_build_syscalls_from_trace(cfg, &raw, "vm_strace");
+    }
+
+    if !prober.probe_tool("strace").available {
+        bail!("`strace` binary not found on Linux host; install `strace` or pass `--syscall-log`");
+    }
+
+    let temp = TempDirGuard::new("syscall-trace")?;
+    let trace_file = temp.path().join("build.strace");
+    let mut strace_args = vec![
+        "-f".to_string(),
+        "-e".to_string(),
+        trace_filter.to_string(),
+        "-o".to_string(),
+        trace_file.display().to_string(),
+        gradlew.display().to_string(),
+    ];
+    strace_args.extend(gradle_cmd_args);
+
+    let spec = SnapshotCommandSpec {
+        program: "strace".to_string(),
+        args: strace_args,
+        env: Vec::new(),
+        cwd: Some(cfg.project_dir.clone()),
+    };
+    let out = run_snapshot_command(&spec)?;
+    if !trace_file.is_file() {
+        bail!(
+            "strace did not produce trace file '{}' (exit code {}): {}",
+            trace_file.display(),
+            out.exit_code,
+            build_error_excerpt(out.stdout.as_bytes(), out.stderr.as_bytes())
+        );
+    }
+    let raw = fs::read_to_string(&trace_file)?;
+    audit_build_syscalls_from_trace(cfg, &raw, "strace")
+}
+
+// ---------------------------------------------------------------------------
+// 5. Unit Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::artifact_diff::crc32_ieee;
+    use crate::jdk_toolchain::{JdkManifest, JdkOs, JdkSpec, JdkVendor, JDK_MANIFEST_FILENAME};
+    use crate::snapshot::ToolProbeStatus;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::tempdir;
+
+    struct MockProber {
+        tools: HashMap<String, ToolProbeStatus>,
+        lima_instances: Vec<String>,
+    }
+
+    impl MockProber {
+        fn empty() -> Self {
+            Self {
+                tools: HashMap::new(),
+                lima_instances: Vec::new(),
+            }
+        }
+
+        fn with_tool(mut self, name: &str) -> Self {
+            self.tools.insert(
+                name.to_string(),
+                ToolProbeStatus {
+                    name: name.to_string(),
+                    available: true,
+                    path: Some(format!("/usr/local/bin/{name}")),
+                    version: Some("1.0.0".to_string()),
+                    license: None,
+                    note: None,
+                },
+            );
+            self
+        }
+
+        fn with_lima_instances(mut self, instances: Vec<&str>) -> Self {
+            self.lima_instances = instances.into_iter().map(str::to_string).collect();
+            self
+        }
+    }
+
+    impl CapabilityProber for MockProber {
+        fn probe_tool(&self, binary: &str) -> ToolProbeStatus {
+            self.tools.get(binary).cloned().unwrap_or(ToolProbeStatus {
+                name: binary.to_string(),
+                available: false,
+                path: None,
+                version: None,
+                license: None,
+                note: None,
+            })
+        }
+
+        fn list_lima_instances(&self) -> Vec<String> {
+            self.lima_instances.clone()
+        }
+
+        fn probe_cow_fs(&self, _path: &Path) -> bool {
+            false
+        }
+    }
+
+    fn create_mock_cached_jdk(
+        toolchains_root: &Path,
+        vendor: JdkVendor,
+        version: u16,
+        os: JdkOs,
+        arch: JdkArch,
+    ) {
+        let spec = JdkSpec::new(vendor, version, os, arch);
+        let cache_key = spec.cache_key();
+        let root_dir = toolchains_root.join(&cache_key);
+        let bin_dir = root_dir.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(bin_dir.join("java"), "#!/bin/sh\necho mock\n").unwrap();
+        let manifest = JdkManifest {
+            vendor,
+            version,
+            os,
+            arch,
+            sha256: "0".repeat(64),
+            source_url: format!("https://example.invalid/{cache_key}.tar.gz"),
+            fetched_at_utc: "2026-01-01T00:00:00Z".to_string(),
+        };
+        fs::write(
+            root_dir.join(JDK_MANIFEST_FILENAME),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn build_minimal_stored_zip(entries: &[(&str, &[u8], u32, u16, u16)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (name, data, ext_attr, dos_time, dos_date) in entries {
+            let lfh_offset = out.len() as u32;
+            let crc = crc32_ieee(data);
+            let len = data.len() as u32;
+            let name_bytes = name.as_bytes();
+            let name_len = name_bytes.len() as u16;
+
+            // Local file header
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // stored
+            out.extend_from_slice(&dos_time.to_le_bytes());
+            out.extend_from_slice(&dos_date.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            // Central directory header
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes()); // UNIX creator
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&dos_time.to_le_bytes());
+            cd.extend_from_slice(&dos_date.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&len.to_le_bytes());
+            cd.extend_from_slice(&len.to_le_bytes());
+            cd.extend_from_slice(&name_len.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&ext_attr.to_le_bytes());
+            cd.extend_from_slice(&lfh_offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&cd);
+
+        // End of central directory
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn clone_dir_cow_and_prefix_snapshot_cache_skip_prefix_and_restore_build() {
+        let src_tmp = tempdir().unwrap();
+        let dst_tmp = tempdir().unwrap();
+        fs::create_dir_all(src_tmp.path().join("nested/sub")).unwrap();
+        fs::write(src_tmp.path().join("nested/a.txt"), "hello-cow").unwrap();
+        fs::write(src_tmp.path().join("nested/sub/b.bin"), [1u8, 2, 3, 4]).unwrap();
+
+        let dst_dir = dst_tmp.path().join("cloned/target");
+        // Pre-populate stale file at dst to ensure clone_dir_cow replaces cleanly.
+        fs::create_dir_all(&dst_dir).unwrap();
+        fs::write(dst_dir.join("stale.txt"), "stale").unwrap();
+
+        let outcome = clone_dir_cow(&src_tmp.path().join("nested"), &dst_dir).unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(outcome.strategy, CowBuildStrategy::ApfsClonefile);
+        } else if cfg!(target_os = "linux") {
+            assert_eq!(outcome.strategy, CowBuildStrategy::LinuxReflink);
+        }
+        assert!(!dst_dir.join("stale.txt").exists());
+        assert_eq!(fs::read_to_string(dst_dir.join("a.txt")).unwrap(), "hello-cow");
+        assert_eq!(fs::read(dst_dir.join("sub/b.bin")).unwrap(), vec![1, 2, 3, 4]);
+
+        // Test BuildPrefixSnapshotCache + evaluate_task_order_with_snapshot_cache.
+        let proj = tempdir().unwrap();
+        let cache_dir = tempdir().unwrap();
+        let mut cache = BuildPrefixSnapshotCache::new(cache_dir.path().to_path_buf());
+        let mut stats = BuildSnapshotStats::default();
+
+        let order_1 = vec![
+            ":compileJava".to_string(),
+            ":processResources".to_string(),
+            ":jar".to_string(),
+            ":test".to_string(),
+        ];
+        let output_files = vec!["build/out.txt".to_string()];
+        let snap_cfg = SnapshotRunConfig {
+            mode: SnapshotMode::Vm,
+            threshold_steps: Some(1),
+            ..Default::default()
+        };
+
+        let mut recorded_calls: Vec<(Vec<String>, bool)> = Vec::new();
+        let eval_1 = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &order_1,
+                gradle_args: &[],
+                output_files: &output_files,
+                order: &order_1,
+                snapshot: &snap_cfg,
+            },
+            |tasks, clean| {
+                recorded_calls.push((tasks.to_vec(), clean));
+                if clean {
+                    let _ = fs::remove_dir_all(proj.path().join("build"));
+                }
+                fs::create_dir_all(proj.path().join("build")).unwrap();
+                for t in tasks {
+                    if t == ":compileJava" {
+                        fs::write(proj.path().join("build/compiled.marker"), "ok").unwrap();
+                    }
+                    if t == ":test" {
+                        // Suffix relies on prefix artifact existing!
+                        assert!(proj.path().join("build/compiled.marker").is_file());
+                        fs::write(proj.path().join("build/out.txt"), "passed").unwrap();
+                    }
+                }
+                Ok(TaskOrderEval {
+                    passed: true,
+                    output_hashes: hash_output_files(proj.path(), &output_files)?,
+                    excerpt: String::new(),
+                })
+            },
+        )
+        .unwrap();
+
+        assert!(eval_1.passed);
+        assert_eq!(recorded_calls.len(), 2);
+        assert_eq!(recorded_calls[0], (vec![":compileJava".into(), ":processResources".into()], true));
+        assert_eq!(recorded_calls[1], (vec![":jar".into(), ":test".into()], false));
+        assert_eq!(stats.full_runs, 1);
+        assert_eq!(stats.cow_clones, 1);
+        assert_eq!(stats.prefix_hits, 0);
+
+        // Corrupt project build/ before second evaluation with shared prefix!
+        fs::remove_dir_all(proj.path().join("build")).unwrap();
+        let order_2 = vec![
+            ":compileJava".to_string(),
+            ":processResources".to_string(),
+            ":test".to_string(),
+            ":jar".to_string(),
+        ];
+        recorded_calls.clear();
+        let eval_2 = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &order_2,
+                gradle_args: &[],
+                output_files: &output_files,
+                order: &order_2,
+                snapshot: &snap_cfg,
+            },
+            |tasks, clean| {
+                recorded_calls.push((tasks.to_vec(), clean));
+                // Must only execute suffix after restoring build/ via CoW!
+                assert!(!clean);
+                assert!(proj.path().join("build/compiled.marker").is_file());
+                fs::write(proj.path().join("build/out.txt"), "suffix-passed").unwrap();
+                Ok(TaskOrderEval {
+                    passed: true,
+                    output_hashes: hash_output_files(proj.path(), &output_files)?,
+                    excerpt: String::new(),
+                })
+            },
+        )
+        .unwrap();
+
+        assert!(eval_2.passed);
+        assert_eq!(recorded_calls, vec![(vec![":test".into(), ":jar".into()], false)]);
+        assert_eq!(stats.prefix_hits, 1);
+        assert_eq!(stats.suffix_only_runs, 1);
+        assert_eq!(stats.cow_clones, 2);
+
+        // Exact full prefix hit (k == order.len()) returns without running tasks.
+        fs::remove_dir_all(proj.path().join("build")).unwrap();
+        let exact_prefix = vec![":compileJava".to_string(), ":processResources".to_string()];
+        let exact_eval = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &exact_prefix,
+                gradle_args: &[],
+                output_files: &[],
+                order: &exact_prefix,
+                snapshot: &snap_cfg,
+            },
+            |_tasks, _clean| panic!("exact prefix hit should not invoke runner"),
+        )
+        .unwrap();
+        assert!(exact_eval.passed);
+        assert!(proj.path().join("build/compiled.marker").is_file());
+        assert_eq!(stats.prefix_hits, 2);
+
+        // Mode None bypasses snapshot cache completely.
+        let none_cfg = SnapshotRunConfig {
+            mode: SnapshotMode::None,
+            ..Default::default()
+        };
+        let mut mode_none_called = false;
+        let _ = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &order_1,
+                gradle_args: &[],
+                output_files: &[],
+                order: &order_1,
+                snapshot: &none_cfg,
+            },
+            |tasks, clean| {
+                mode_none_called = true;
+                assert!(clean);
+                assert_eq!(tasks, order_1.as_slice());
+                Ok(TaskOrderEval {
+                    passed: true,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: String::new(),
+                })
+            },
+        )
+        .unwrap();
+        assert!(mode_none_called);
+
+        // Check build_gradle_snapshot_args helper.
+        assert_eq!(
+            build_gradle_snapshot_args(
+                &SnapshotRunConfig {
+                    mode: SnapshotMode::Criu,
+                    ..Default::default()
+                },
+                Some(2)
+            ),
+            vec!["--no-daemon"]
+        );
+        assert_eq!(
+            build_gradle_snapshot_args(
+                &SnapshotRunConfig {
+                    mode: SnapshotMode::Turbo,
+                    ..Default::default()
+                },
+                Some(3)
+            ),
+            vec!["-Prewind.turboPrefixUntilStep=3"]
+        );
+
+        // Prefix failure returns immediately without executing suffix or capturing snapshot.
+        let fail_order = vec![":broken".to_string(), ":after".to_string()];
+        let mut fail_calls = Vec::new();
+        let fail_eval = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &fail_order,
+                gradle_args: &[],
+                output_files: &[],
+                order: &fail_order,
+                snapshot: &snap_cfg,
+            },
+            |tasks, clean| {
+                fail_calls.push((tasks.to_vec(), clean));
+                Ok(TaskOrderEval {
+                    passed: false,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: "compile failed".to_string(),
+                })
+            },
+        )
+        .unwrap();
+        assert!(!fail_eval.passed);
+        assert_eq!(fail_eval.excerpt, "compile failed");
+        assert_eq!(fail_calls, vec![(vec![":broken".into()], true)]);
+
+        // Owned cache drops its backing directory cleanly on Drop.
+        let owned_cache = BuildPrefixSnapshotCache::new_temp("owned-prefix-test").unwrap();
+        let owned_path = owned_cache.root_dir().to_path_buf();
+        assert!(owned_path.is_dir());
+        drop(owned_cache);
+        assert!(!owned_path.exists());
+    }
+
+    #[test]
+    fn vm_verify_inputs_plan_and_vm_offline_plan_with_error_paths() {
+        let proj = tempdir().unwrap();
+        let tc_root = tempdir().unwrap();
+        fs::write(proj.path().join("gradlew"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(proj.path().join("settings.gradle"), "").unwrap();
+        fs::create_dir_all(proj.path().join("src/main/java")).unwrap();
+        fs::write(proj.path().join("src/main/java/App.java"), "class App {}").unwrap();
+
+        create_mock_cached_jdk(
+            tc_root.path(),
+            JdkVendor::ZuluCrac,
+            21,
+            JdkOs::Linux,
+            JdkArch::Arm64,
+        );
+
+        let prober = MockProber::empty()
+            .with_tool("limactl")
+            .with_lima_instances(vec!["rewind-criu"]);
+
+        let plan = build_vm_verify_inputs_plan_for_host(
+            proj.path(),
+            ":compileJava",
+            &["src/main/java/App.java".to_string()],
+            &["--info".to_string()],
+            None,
+            &prober,
+            tc_root.path(),
+            "macos",
+            JdkArch::Arm64,
+        )
+        .unwrap();
+
+        assert_eq!(plan.vm_runtime, Some(MacosVmRuntime::Lima));
+        assert_eq!(plan.vm_name, DEFAULT_CRIU_VM_NAME);
+        assert!(plan.linux_jdk_home.is_some());
+        assert_eq!(plan.command.program, "limactl");
+        assert!(plan.mounts.iter().any(|m| {
+            m.read_only && m.vm_path == Path::new("/workspace/src/main/java/App.java")
+        }));
+        assert!(plan
+            .mounts
+            .iter()
+            .any(|m| !m.read_only && m.vm_path == Path::new("/workspace/build")));
+
+        // Verify execute_vm_verify_inputs_with builds plan and invokes runner.
+        let seen_program = AtomicUsize::new(0);
+        let res = execute_vm_verify_inputs_with(
+            proj.path(),
+            ":compileJava",
+            &["src/main/java/App.java".to_string()],
+            &[],
+            None,
+            &prober,
+            tc_root.path(),
+            |p| {
+                if p.mounts.iter().any(|m| !m.read_only) {
+                    seen_program.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "BUILD SUCCESSFUL".into(),
+                    stderr: String::new(),
+                })
+            },
+        );
+        // On macOS or Linux with mock prober: on macOS succeeds with Lima; on Linux succeeds natively.
+        assert!(res.is_ok());
+        assert_eq!(seen_program.load(Ordering::Relaxed), 1);
+
+        // Two-phase --vm-offline plan (macOS Lima + Linux native).
+        let (warm_mac, off_mac) = build_vm_offline_plan_for_host(
+            proj.path(),
+            "gradlew",
+            &["test".to_string()],
+            true,
+            Some("custom-vm"),
+            &prober,
+            tc_root.path(),
+            "macos",
+            JdkArch::Arm64,
+        )
+        .unwrap();
+        assert_eq!(warm_mac.phase, "warmup");
+        assert_eq!(off_mac.phase, "offline_isolated");
+        assert_eq!(warm_mac.command.program, "limactl");
+        assert!(warm_mac.command.args.contains(&"--dry-run".to_string()));
+        assert!(!warm_mac.command.args.contains(&"--offline".to_string()));
+        assert_eq!(off_mac.command.program, "limactl");
+        assert!(off_mac.command.args.contains(&"unshare".to_string()));
+        assert!(off_mac.command.args.contains(&"-rn".to_string()));
+        assert!(off_mac.command.args.contains(&"--offline".to_string()));
+        assert!(off_mac.command.args.contains(&"--no-daemon".to_string()));
+        assert!(off_mac.command.args.contains(&"--max-workers=2".to_string()));
+
+        let (warm_lin, off_lin) = build_vm_offline_plan_for_host(
+            proj.path(),
+            "gradlew",
+            &["build".to_string()],
+            false,
+            None,
+            &prober,
+            tc_root.path(),
+            "linux",
+            JdkArch::X64,
+        )
+        .unwrap();
+        assert_eq!(off_lin.command.program, "unshare");
+        assert!(off_lin.command.args.contains(&"-rn".to_string()));
+        assert!(off_lin.command.args.contains(&"--offline".to_string()));
+        assert!(warm_lin.command.args.contains(&"--dry-run".to_string()));
+
+        // Execute warmup -> offline order successfully.
+        let mut phases = Vec::new();
+        let ok_out = execute_offline_build_with(&warm_lin, &off_lin, |p| {
+            phases.push(p.phase);
+            Ok(GradleInvocationOutput {
+                exit_code: 0,
+                stdout: format!("ok:{}", p.phase),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(phases, vec!["warmup", "offline_isolated"]);
+        assert_eq!(ok_out.stdout, "ok:offline_isolated");
+
+        // Warmup failure must abort before running offline phase.
+        let mut phases_fail = Vec::new();
+        let warm_err = execute_offline_build_with(&warm_lin, &off_lin, |p| {
+            phases_fail.push(p.phase);
+            Ok(GradleInvocationOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "Could not resolve dependency".into(),
+            })
+        })
+        .unwrap_err()
+        .to_string();
+        assert_eq!(phases_fail, vec!["warmup"]);
+        assert!(warm_err.contains("warmup"));
+
+        // Offline network error must fail explicitly even if exit_code == 0.
+        let net_err = execute_offline_build_with(&warm_lin, &off_lin, |p| {
+            if p.phase == "warmup" {
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "warmed".into(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(GradleInvocationOutput {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: "java.net.UnknownHostException: repo.maven.apache.org".into(),
+                })
+            }
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(net_err.contains("isolated"));
+    }
+
+    #[test]
+    fn vm_matrix_relocatability_detects_collisions_umask_tz_path_leaks_and_clean_pass() {
+        let proj = tempdir().unwrap();
+        fs::write(proj.path().join("settings.gradle"), "rootProject.name='demo'\n").unwrap();
+        fs::write(proj.path().join("gradlew"), "#!/bin/sh\nexit 0\n").unwrap();
+
+        let tasks = vec!["build".to_string()];
+        let outputs = vec![
+            "build/libs/app.jar".to_string(),
+            "build/generated/info.properties".to_string(),
+        ];
+
+        // 1. Clean identical pass across all 3 default matrix cells.
+        let jar_clean = build_minimal_stored_zip(&[(
+            "META-INF/MANIFEST.MF",
+            b"Manifest-Version: 1.0\n",
+            0o100644 << 16,
+            0x0000,
+            0x5821,
+        )]);
+        let clean_report = audit_relocatability_vm_matrix_with_runner(
+            proj.path(),
+            &tasks,
+            &outputs,
+            &[],
+            &[],
+            64,
+            |_cell, inv| {
+                fs::create_dir_all(inv.work_dir.join("build/libs")).unwrap();
+                fs::create_dir_all(inv.work_dir.join("build/generated")).unwrap();
+                fs::write(inv.work_dir.join("build/libs/app.jar"), &jar_clean).unwrap();
+                fs::write(
+                    inv.work_dir.join("build/generated/info.properties"),
+                    "version=1.0\n",
+                )
+                .unwrap();
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "BUILD SUCCESSFUL".into(),
+                    stderr: String::new(),
+                })
+            },
+        )
+        .unwrap();
+        assert!(clean_report.relocatable);
+        assert!(!clean_report.embedded_absolute_path);
+        assert!(clean_report.case_sensitivity_collisions.is_empty());
+        assert!(clean_report.categories.is_empty());
+        assert_eq!(clean_report.cells.len(), 3);
+
+        // 2. Catch case collisions, umask permissions diff, TZ/LC_ALL timestamp & line diffs, and embedded path leaks!
+        let dirty_report = audit_relocatability_vm_matrix_with_runner(
+            proj.path(),
+            &tasks,
+            &outputs,
+            &[],
+            &[],
+            64,
+            |cell, inv| {
+                fs::create_dir_all(inv.work_dir.join("build/libs")).unwrap();
+                fs::create_dir_all(inv.work_dir.join("build/generated")).unwrap();
+                match cell.name.as_str() {
+                    "host-short-utc" => {
+                        let jar = build_minimal_stored_zip(&[(
+                            "bin/run.sh",
+                            b"echo ok\n",
+                            0o100755 << 16,
+                            0x0000,
+                            0x5821,
+                        )]);
+                        fs::write(inv.work_dir.join("build/libs/app.jar"), jar).unwrap();
+                        fs::write(
+                            inv.work_dir.join("build/generated/info.properties"),
+                            format!(
+                                "#Mon Jan 01 00:00:00 UTC 2024\nhome={}\n",
+                                inv.work_dir.display()
+                            ),
+                        )
+                        .unwrap();
+                        fs::write(inv.work_dir.join("build/generated/CaseFile.txt"), "a").unwrap();
+                    }
+                    "host-long-tr-umask" => {
+                        let jar = build_minimal_stored_zip(&[(
+                            "bin/run.sh",
+                            b"echo ok\n",
+                            0o100775 << 16, // umask 002 group-writable diff
+                            0x0000,
+                            0x5821,
+                        )]);
+                        fs::write(inv.work_dir.join("build/libs/app.jar"), jar).unwrap();
+                        fs::write(
+                            inv.work_dir.join("build/generated/info.properties"),
+                            format!(
+                                "#Sun Dec 31 16:00:00 PST 2023\nhome={}\n",
+                                inv.work_dir.display()
+                            ),
+                        )
+                        .unwrap();
+                    }
+                    _ => {
+                        let jar = build_minimal_stored_zip(&[(
+                            "bin/run.sh",
+                            b"echo ok\n",
+                            0o100755 << 16,
+                            0x0800, // different DOS timestamp in Tokyo TZ
+                            0x5821,
+                        )]);
+                        fs::write(inv.work_dir.join("build/libs/app.jar"), jar).unwrap();
+                        fs::write(
+                            inv.work_dir.join("build/generated/info.properties"),
+                            format!(
+                                "#Mon Jan 01 09:00:00 JST 2024\nhome={}\n",
+                                inv.work_dir.display()
+                            ),
+                        )
+                        .unwrap();
+                        fs::write(inv.work_dir.join("build/generated/casefile.txt"), "b").unwrap();
+                    }
+                }
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "BUILD SUCCESSFUL".into(),
+                    stderr: String::new(),
+                })
+            },
+        )
+        .unwrap();
+
+        assert!(!dirty_report.relocatable);
+        assert!(dirty_report.embedded_absolute_path);
+        assert_eq!(dirty_report.case_sensitivity_collisions.len(), 1);
+        assert_eq!(
+            dirty_report.case_sensitivity_collisions[0].lower_key,
+            "build/generated/casefile.txt"
+        );
+        assert!(dirty_report.categories.contains(&DiffCategory::Permissions));
+        assert!(dirty_report.categories.contains(&DiffCategory::Timestamp));
+        assert!(dirty_report
+            .categories
+            .contains(&DiffCategory::EmbeddedAbsolutePath));
+        assert!(!dirty_report.remediations.is_empty());
+
+        // Also test ReorderedLines classification via diff_artifacts inside matrix.
+        let reorder_report = audit_relocatability_vm_matrix_with_runner(
+            proj.path(),
+            &tasks,
+            &["build/generated/lines.txt".to_string()],
+            &[],
+            &default_vm_relocatability_matrix()[..2],
+            64,
+            |cell, inv| {
+                fs::create_dir_all(inv.work_dir.join("build/generated")).unwrap();
+                let content = if cell.lc_all == "C" {
+                    "alpha\nbeta\ngamma\n"
+                } else {
+                    "gamma\nalpha\nbeta\n"
+                };
+                fs::write(inv.work_dir.join("build/generated/lines.txt"), content).unwrap();
+                Ok(GradleInvocationOutput {
+                    exit_code: 0,
+                    stdout: "BUILD SUCCESSFUL".into(),
+                    stderr: String::new(),
+                })
+            },
+        )
+        .unwrap();
+        assert!(!reorder_report.relocatable);
+        assert!(reorder_report
+            .categories
+            .contains(&DiffCategory::ReorderedLines));
+    }
+
+    #[test]
+    fn build_syscall_trace_parser_and_auditor_detect_undeclared_reads_and_writes() {
+        let proj = tempdir().unwrap();
+        let reports_dir = proj.path().join("build/reports/rewind");
+        fs::create_dir_all(&reports_dir).unwrap();
+        fs::write(
+            reports_dir.join("cache-fingerprints.json"),
+            serde_json::json!({
+                "schemaVersion": "rewind-cache-fingerprints/v1",
+                "tasks": [
+                    {
+                        "taskPath": ":compileJava",
+                        "inputFiles": {
+                            "src/main/java/App.java": { "sha256": "abc" }
+                        },
+                        "outputFiles": [
+                            "build/classes/App.class"
+                        ]
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let cfg = AuditBuildSyscallsConfig {
+            project_dir: proj.path().to_path_buf(),
+            tasks: vec![":compileJava".to_string()],
+            fingerprints_path: None,
+            syscall_log: None,
+            use_vm: false,
+            criu_vm: None,
+            gradle_args: Vec::new(),
+        };
+
+        // 1. All I/O declared -> passes!
+        let clean_trace = format!(
+            "101 openat(AT_FDCWD, \"{proj}/src/main/java/App.java\", O_RDONLY) = 3\n\
+             101 openat(AT_FDCWD, \"{proj}/build/classes/App.class\", O_WRONLY|O_CREAT|O_TRUNC, 0644) = 4\n\
+             101 openat(AT_FDCWD, \"/usr/lib/libc.so.6\", O_RDONLY) = 5\n\
+             101 openat(AT_FDCWD, \"{proj}/missing.txt\", O_RDONLY) = -1 ENOENT (No such file)\n",
+            proj = proj.path().display()
+        );
+        let clean_report =
+            audit_build_syscalls_from_trace(&cfg, &clean_trace, "strace").unwrap();
+        assert!(clean_report.passed);
+        assert!(clean_report.undeclared_reads.is_empty());
+        assert!(clean_report.undeclared_writes.is_empty());
+        assert_eq!(clean_report.total_syscalls_parsed, 3);
+
+        // 2. Undeclared read + openat write + rename + unlink -> all flagged!
+        let dirty_trace = format!(
+            "102 openat(AT_FDCWD, \"{proj}/src/main/resources/secret.txt\", O_RDONLY) = 3\n\
+             102 openat(AT_FDCWD, \"{proj}/build/generated/extra.txt\", O_WRONLY|O_CREAT|O_TRUNC, 0644) = 4\n\
+             102 rename(\"{proj}/build/tmp/stage.bin\", \"{proj}/build/dist/renamed.bin\") = 0\n\
+             102 unlinkat(AT_FDCWD, \"{proj}/build/stale/deleted.txt\", 0) = 0\n",
+            proj = proj.path().display()
+        );
+        let dirty_report =
+            audit_build_syscalls_from_trace(&cfg, &dirty_trace, "strace").unwrap();
+        assert!(!dirty_report.passed);
+        assert_eq!(dirty_report.undeclared_reads.len(), 1);
+        assert_eq!(
+            dirty_report.undeclared_reads[0].path,
+            "src/main/resources/secret.txt"
+        );
+        assert!(dirty_report.undeclared_reads[0]
+            .suggested_fix
+            .contains("@InputFile"));
+
+        assert_eq!(dirty_report.undeclared_writes.len(), 3);
+        let write_paths: Vec<&str> = dirty_report
+            .undeclared_writes
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert!(write_paths.contains(&"build/generated/extra.txt"));
+        assert!(write_paths.contains(&"build/dist/renamed.bin"));
+        assert!(write_paths.contains(&"build/stale/deleted.txt"));
+        assert!(dirty_report
+            .undeclared_writes
+            .iter()
+            .all(|f| f.suggested_fix.contains("@OutputFile")));
+
+        // 3. Also verify dtruss & JSON array trace parsing.
+        let dtruss_and_rename = r#"
+            open("/workspace/src/main/java/App.java\0", 0x0, 0x1B6) = 3 0
+            open_nocancel("/workspace/build/dtruss-out.txt\0", 0x601, 0x1B6) = 4 0
+            renameat2(AT_FDCWD, "/workspace/a.tmp", AT_FDCWD, "/workspace/b.out", RENAME_NOREPLACE) = 0
+        "#;
+        let parsed_dtruss = parse_build_syscall_trace(dtruss_and_rename);
+        assert_eq!(parsed_dtruss.len(), 3);
+        assert_eq!(parsed_dtruss[0].op, BuildSyscallOp::OpenRead);
+        assert_eq!(parsed_dtruss[0].path, "/workspace/src/main/java/App.java");
+        assert_eq!(parsed_dtruss[1].op, BuildSyscallOp::OpenWrite);
+        assert_eq!(parsed_dtruss[1].path, "/workspace/build/dtruss-out.txt");
+        assert_eq!(parsed_dtruss[2].op, BuildSyscallOp::Rename);
+        assert_eq!(parsed_dtruss[2].dst_path.as_deref(), Some("/workspace/b.out"));
+
+        let json_trace = serde_json::json!([
+            { "op": "open_read", "path": "src/main/java/App.java" },
+            { "op": "openat", "path": "build/classes/App.class", "flags": "O_WRONLY|O_CREAT" }
+        ])
+        .to_string();
+        let parsed_json = parse_build_syscall_trace(&json_trace);
+        assert_eq!(parsed_json.len(), 2);
+        let json_report = audit_build_syscalls_from_trace(&cfg, &json_trace, "json").unwrap();
+        assert!(json_report.passed);
+
+        // 4. Verify audit_build_syscalls reads from syscall_log file when provided.
+        let log_path = proj.path().join("trace.log");
+        fs::write(&log_path, &dirty_trace).unwrap();
+        let mut cfg_with_log = cfg.clone();
+        cfg_with_log.syscall_log = Some(log_path);
+        let log_report = audit_build_syscalls(&cfg_with_log).unwrap();
+        assert!(!log_report.passed);
+        assert_eq!(log_report.tracer_mode, "syscall_log");
+        assert_eq!(log_report.undeclared_reads.len(), 1);
+        assert_eq!(log_report.undeclared_writes.len(), 3);
+    }
+}

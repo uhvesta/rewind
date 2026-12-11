@@ -32,6 +32,10 @@ pub struct GradleCheckBuildParams {
     pub parallel_clones: bool,
     #[serde(default)]
     pub jobs: Option<usize>,
+    #[serde(default)]
+    pub snapshot: crate::snapshot::SnapshotRunConfig,
+    #[serde(default)]
+    pub vm_offline: bool,
 }
 
 impl Default for GradleCheckBuildParams {
@@ -47,6 +51,8 @@ impl Default for GradleCheckBuildParams {
             pairwise: false,
             parallel_clones: false,
             jobs: None,
+            snapshot: crate::snapshot::SnapshotRunConfig::default(),
+            vm_offline: false,
         }
     }
 }
@@ -197,67 +203,7 @@ impl Drop for TempCloneGuard {
 }
 
 fn clone_workspace_cow(src: &Path, dst: &Path) -> Result<()> {
-    if dst.exists() {
-        fs::remove_dir_all(dst).with_context(|| {
-            format!(
-                "failed to remove existing clone directory '{}'",
-                dst.display()
-            )
-        })?;
-    }
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "failed to create clone parent directory '{}'",
-                parent.display()
-            )
-        })?;
-    }
-
-    let cow_flag: Option<&str> = if cfg!(target_os = "macos") {
-        Some("-c")
-    } else if cfg!(target_os = "linux") {
-        Some("--reflink=auto")
-    } else {
-        None
-    };
-
-    if let Some(flag) = cow_flag {
-        if let Ok(out) = Command::new("cp")
-            .arg(flag)
-            .arg("-R")
-            .arg(src)
-            .arg(dst)
-            .output()
-        {
-            if out.status.success() {
-                return Ok(());
-            }
-        }
-        let _ = fs::remove_dir_all(dst);
-    }
-
-    let out = Command::new("cp")
-        .arg("-R")
-        .arg(src)
-        .arg(dst)
-        .output()
-        .with_context(|| {
-            format!(
-                "failed to invoke `cp -R` from '{}' to '{}'",
-                src.display(),
-                dst.display()
-            )
-        })?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!(
-            "failed to clone workspace '{}' to '{}': {}",
-            src.display(),
-            dst.display(),
-            stderr.trim()
-        );
-    }
+    crate::build_snapshot::clone_dir_cow(src, dst)?;
     Ok(())
 }
 
@@ -624,6 +570,100 @@ struct BuildRunSpec {
     explicit_task_order: Option<Vec<String>>,
 }
 
+fn prepend_path_env(existing_path: Option<&str>, bin_dir: &Path) -> String {
+    let bin_str = bin_dir.to_string_lossy();
+    match existing_path {
+        Some(p) if !p.is_empty() => {
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            format!("{bin_str}{sep}{p}")
+        }
+        _ => bin_str.into_owned(),
+    }
+}
+
+/// Resolve `JAVA_HOME` + `PATH` overrides from `toolchains_root` when
+/// `snapshot.jdk_vendor` or `snapshot.jdk_version` is specified.
+pub(crate) fn resolve_jdk_env_for_snapshot(
+    snapshot: &crate::snapshot::SnapshotRunConfig,
+    toolchains_root: &Path,
+) -> Result<Vec<(String, String)>> {
+    if snapshot.jdk_vendor.is_none() && snapshot.jdk_version.is_none() {
+        return Ok(Vec::new());
+    }
+    let vendor = snapshot
+        .jdk_vendor
+        .as_deref()
+        .map(str::parse::<crate::jdk_toolchain::JdkVendor>)
+        .transpose()?;
+    if let Some(ver) = snapshot.jdk_version {
+        crate::jdk_toolchain::validate_jdk_version(ver)?;
+    }
+    let os = crate::jdk_toolchain::JdkOs::host_default();
+    let arch = crate::jdk_toolchain::JdkArch::host_default();
+    let tc = crate::jdk_toolchain::resolve_java_executable_from_cache(
+        toolchains_root,
+        vendor,
+        snapshot.jdk_version,
+        os,
+        arch,
+    )?
+    .ok_or_else(|| {
+        let vendor_hint = vendor.map_or_else(|| "temurin".to_string(), |v| v.as_str().to_string());
+        let ver_hint = snapshot
+            .jdk_version
+            .map_or_else(|| "21".to_string(), |v| v.to_string());
+        anyhow::anyhow!(
+            "cached JDK not found in '{}' for vendor={}, version={}, os={}, arch={}; run `rewind jdk-fetch --vendor {} --version {}` first",
+            toolchains_root.display(),
+            snapshot.jdk_vendor.as_deref().unwrap_or("any"),
+            snapshot
+                .jdk_version
+                .map_or_else(|| "any".to_string(), |v| v.to_string()),
+            os,
+            arch,
+            vendor_hint,
+            ver_hint
+        )
+    })?;
+    let java_home = tc.java_home.display().to_string();
+    let path_val = prepend_path_env(std::env::var("PATH").ok().as_deref(), &tc.java_home.join("bin"));
+    Ok(vec![
+        ("JAVA_HOME".to_string(), java_home),
+        ("PATH".to_string(), path_val),
+    ])
+}
+
+pub(crate) fn apply_snapshot_command_spec(
+    cmd: &mut Command,
+    spec: &crate::snapshot::SnapshotCommandSpec,
+) {
+    cmd.args(&spec.args);
+    for (k, v) in &spec.env {
+        cmd.env(k, v);
+    }
+    if let Some(cwd) = &spec.cwd {
+        cmd.current_dir(cwd);
+    }
+}
+
+fn execute_snapshot_command_output(
+    spec: &crate::snapshot::SnapshotCommandSpec,
+) -> Result<(i32, Vec<u8>, Vec<u8>)> {
+    let mut cmd = Command::new(&spec.program);
+    apply_snapshot_command_spec(&mut cmd, spec);
+    let output = cmd.output().with_context(|| {
+        format!(
+            "failed to execute '{}' with args {:?}",
+            spec.program, spec.args
+        )
+    })?;
+    Ok((
+        output.status.code().unwrap_or(-1),
+        output.stdout,
+        output.stderr,
+    ))
+}
+
 fn execute_single_gradle_run(
     work_dir: &Path,
     gradlew: &Path,
@@ -635,29 +675,102 @@ fn execute_single_gradle_run(
         let _ = fs::remove_file(&task_order_path);
     }
 
-    let mut cmd = Command::new(gradlew);
-    cmd.current_dir(work_dir);
-    cmd.args(&params.tasks);
-    cmd.arg("--rerun-tasks");
-    cmd.arg("--no-build-cache");
-    cmd.arg(format!("-Prewind.taskOrderSeed={}", spec.seed));
+    let mut args = params.tasks.clone();
+    args.push("--rerun-tasks".to_string());
+    args.push("--no-build-cache".to_string());
+    args.push(format!("-Prewind.taskOrderSeed={}", spec.seed));
     if let Some(order) = &spec.explicit_task_order {
         if !order.is_empty() {
-            cmd.arg(format!("-Prewind.taskOrder={}", order.join(",")));
+            args.push(format!("-Prewind.taskOrder={}", order.join(",")));
         }
     }
-    cmd.args(&params.gradle_args);
+    args.extend(params.gradle_args.iter().cloned());
+    for extra in crate::build_snapshot::build_gradle_snapshot_args(&params.snapshot, None) {
+        if !args.contains(&extra) {
+            args.push(extra);
+        }
+    }
+
+    let toolchains_root = crate::jdk_toolchain::default_toolchains_root();
+    let vm_bridges_linux_jdk = cfg!(target_os = "macos")
+        && (params.snapshot.mode == crate::snapshot::SnapshotMode::Criu
+            || (params.vm_offline
+                && (params.snapshot.mode == crate::snapshot::SnapshotMode::Vm
+                    || params.snapshot.criu_vm.is_some())));
+    let jdk_env = if !vm_bridges_linux_jdk {
+        resolve_jdk_env_for_snapshot(&params.snapshot, &toolchains_root)?
+    } else {
+        Vec::new()
+    };
 
     let started = Instant::now();
-    let output = cmd.output().with_context(|| {
-        format!(
-            "failed to execute {} for seed {}",
-            gradlew.display(),
-            spec.seed
+    let (exit_code, stdout_bytes, stderr_bytes) = if params.vm_offline {
+        let use_vm = matches!(
+            params.snapshot.mode,
+            crate::snapshot::SnapshotMode::Vm | crate::snapshot::SnapshotMode::Criu
+        ) || params.snapshot.criu_vm.is_some();
+        let gradlew_name = gradlew
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("gradlew");
+        let (mut warmup, mut offline) = crate::build_snapshot::build_vm_offline_plan(
+            work_dir,
+            gradlew_name,
+            &args,
+            use_vm,
+            params.snapshot.criu_vm.as_deref(),
+            &crate::snapshot::HostCapabilityProber,
+            &toolchains_root,
+        )?;
+        if !vm_bridges_linux_jdk {
+            warmup.command.env.extend(jdk_env.iter().cloned());
+            offline.command.env.extend(jdk_env);
+        }
+        let offline_out = crate::build_snapshot::execute_offline_build_with(
+            &warmup,
+            &offline,
+            |phase| {
+                let (code, stdout, stderr) = execute_snapshot_command_output(&phase.command)?;
+                Ok(crate::verify_cache::GradleInvocationOutput {
+                    exit_code: code,
+                    stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                })
+            },
+        )?;
+        (
+            offline_out.exit_code,
+            offline_out.stdout.into_bytes(),
+            offline_out.stderr.into_bytes(),
         )
-    })?;
+    } else {
+        let mut cmd_spec = crate::snapshot::SnapshotCommandSpec {
+            program: gradlew.display().to_string(),
+            args,
+            env: jdk_env,
+            cwd: Some(work_dir.to_path_buf()),
+        };
+        if matches!(
+            params.snapshot.mode,
+            crate::snapshot::SnapshotMode::Criu | crate::snapshot::SnapshotMode::Vm
+        ) {
+            let backend = crate::snapshot::backend_for_mode(params.snapshot.mode);
+            cmd_spec = backend.prepare_command(
+                &cmd_spec,
+                work_dir,
+                &params.snapshot,
+                &toolchains_root,
+            )?;
+        }
+        execute_snapshot_command_output(&cmd_spec).with_context(|| {
+            format!(
+                "failed to execute {} for seed {}",
+                gradlew.display(),
+                spec.seed
+            )
+        })?
+    };
     let duration_ms = started.elapsed().as_millis() as u64;
-    let exit_code = output.status.code().unwrap_or(-1);
 
     let task_order = if task_order_path.is_file() {
         let raw = fs::read_to_string(&task_order_path)
@@ -669,7 +782,7 @@ fn execute_single_gradle_run(
 
     let output_hashes = hash_output_files(work_dir, &params.output_files)?;
     let error_excerpt = if exit_code != 0 {
-        build_error_excerpt(&output.stdout, &output.stderr)
+        build_error_excerpt(&stdout_bytes, &stderr_bytes)
     } else {
         String::new()
     };
@@ -842,7 +955,9 @@ pub fn run_gradle_check_build(params: &GradleCheckBuildParams) -> Result<GradleC
     };
 
     let use_parallel_clones = params.parallel_clones && effective_jobs > 1 && params.seeds > 1;
-    let (_clones_root_guard, clones_root, pool) = if use_parallel_clones {
+    let use_cow_clones =
+        use_parallel_clones || params.snapshot.mode == crate::snapshot::SnapshotMode::Turbo;
+    let (_clones_root_guard, clones_root, pool) = if use_cow_clones {
         let seq = CLONE_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir()
             .join(format!("rewind-gradle-clones-{}-{seq}", std::process::id()));
@@ -850,11 +965,17 @@ pub fn run_gradle_check_build(params: &GradleCheckBuildParams) -> Result<GradleC
             format!("failed to create temp clones root '{}'", root.display())
         })?;
         let guard = TempCloneGuard::new(root.clone());
-        let thread_pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(effective_jobs)
-            .build()
-            .context("failed to build rayon thread pool for parallel clones")?;
-        (Some(guard), Some(root), Some(thread_pool))
+        let thread_pool = if use_parallel_clones {
+            Some(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(effective_jobs)
+                    .build()
+                    .context("failed to build rayon thread pool for parallel clones")?,
+            )
+        } else {
+            None
+        };
+        (Some(guard), Some(root), thread_pool)
     } else {
         (None, None, None)
     };
@@ -2592,6 +2713,7 @@ fi
             pairwise: false,
             parallel_clones: false,
             jobs: None,
+            ..Default::default()
         };
 
         let report = run_gradle_check_build(&params).unwrap();
@@ -2667,6 +2789,7 @@ fi
             pairwise: false,
             parallel_clones: false,
             jobs: None,
+            ..Default::default()
         };
 
         let report = run_gradle_check_build(&params).unwrap();
@@ -2731,6 +2854,7 @@ exit 0
             pairwise: false,
             parallel_clones: false,
             jobs: None,
+            ..Default::default()
         };
 
         let report = run_gradle_check_build(&params).unwrap();
@@ -3333,6 +3457,7 @@ exit 0
             pairwise: true,
             parallel_clones: false,
             jobs: None,
+            ..Default::default()
         };
 
         let report = run_gradle_check_build(&params).unwrap();
@@ -3434,6 +3559,7 @@ exit 0
             pairwise: true,
             parallel_clones: true,
             jobs: Some(2),
+            ..Default::default()
         };
 
         let report = run_gradle_check_build(&params).unwrap();
@@ -3500,6 +3626,7 @@ fi
             pairwise: false,
             parallel_clones: true,
             jobs: Some(2),
+            ..Default::default()
         };
 
         let report = run_gradle_check_build(&params).unwrap();
@@ -3640,5 +3767,140 @@ fi
         );
         assert_eq!(report.next_actions.len(), 1);
         assert_eq!(report.next_actions[0].tool, "gradle_cli");
+    }
+
+    #[test]
+    fn gradle_check_build_params_snapshot_and_vm_offline_compat_and_error_guidance() {
+        use crate::jdk_toolchain::{JdkArch, JdkManifest, JdkOs, JdkSpec, JdkVendor, JDK_MANIFEST_FILENAME};
+        use crate::snapshot::{SnapshotMode, SnapshotRunConfig};
+        use tempfile::tempdir;
+
+        // 1. Legacy JSON omits snapshot + vm_offline and deserializes with defaults.
+        let legacy_json = r#"{"project_dir": "/tmp/proj", "tasks": ["check"]}"#;
+        let legacy: GradleCheckBuildParams = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.snapshot, SnapshotRunConfig::default());
+        assert!(!legacy.vm_offline);
+
+        // 2. Explicit snapshot + vm_offline JSON deserializes cleanly.
+        let full_json = r#"{
+            "project_dir": "/tmp/proj",
+            "tasks": ["build"],
+            "snapshot": {
+                "mode": "turbo",
+                "criuVm": "my-vm",
+                "thresholdSteps": 2,
+                "turboPrefixUntilStep": 5,
+                "jdkVendor": "temurin",
+                "jdkVersion": 21
+            },
+            "vm_offline": true
+        }"#;
+        let parsed: GradleCheckBuildParams = serde_json::from_str(full_json).unwrap();
+        assert_eq!(parsed.snapshot.mode, SnapshotMode::Turbo);
+        assert_eq!(parsed.snapshot.criu_vm.as_deref(), Some("my-vm"));
+        assert_eq!(parsed.snapshot.threshold_steps, Some(2));
+        assert_eq!(parsed.snapshot.turbo_prefix_until_step, Some(5));
+        assert_eq!(parsed.snapshot.jdk_vendor.as_deref(), Some("temurin"));
+        assert_eq!(parsed.snapshot.jdk_version, Some(21));
+        assert!(parsed.vm_offline);
+
+        // 3. Missing cached JDK yields explicit `rewind jdk-fetch` guidance.
+        let tc_root = tempdir().unwrap();
+        let missing_err = resolve_jdk_env_for_snapshot(&parsed.snapshot, tc_root.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing_err.contains("rewind jdk-fetch"),
+            "expected rewind jdk-fetch hint, got: {missing_err}"
+        );
+
+        // 4. Present cached JDK injects JAVA_HOME + prepends bin to PATH.
+        let spec = JdkSpec::new(
+            JdkVendor::Temurin,
+            21,
+            JdkOs::host_default(),
+            JdkArch::host_default(),
+        );
+        let root_dir = tc_root.path().join(spec.cache_key());
+        let bin_dir = root_dir.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let exe_name = if cfg!(windows) { "java.exe" } else { "java" };
+        fs::write(bin_dir.join(exe_name), b"").unwrap();
+        let manifest = JdkManifest {
+            vendor: spec.vendor,
+            version: spec.version,
+            os: spec.os,
+            arch: spec.arch,
+            sha256: "0".repeat(64),
+            source_url: "https://example.invalid/jdk.tar.gz".to_string(),
+            fetched_at_utc: "2026-01-01T00:00:00Z".to_string(),
+        };
+        fs::write(
+            root_dir.join(JDK_MANIFEST_FILENAME),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let env = resolve_jdk_env_for_snapshot(&parsed.snapshot, tc_root.path()).unwrap();
+        assert_eq!(env[0].0, "JAVA_HOME");
+        assert_eq!(PathBuf::from(&env[0].1), root_dir);
+        assert_eq!(env[1].0, "PATH");
+        assert!(env[1].1.starts_with(&bin_dir.display().to_string()));
+
+        // 5. Offline VM/netns setup error guidance when unavailable on host.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let proj = tempdir().unwrap();
+            let gw = proj.path().join("gradlew");
+            fs::write(&gw, "#!/bin/sh\nexit 0\n").unwrap();
+            let mut perms = fs::metadata(&gw).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&gw, perms).unwrap();
+
+            let offline_params = GradleCheckBuildParams {
+                project_dir: proj.path().to_string_lossy().into_owned(),
+                tasks: vec!["build".to_string()],
+                seeds: 1,
+                vm_offline: true,
+                ..Default::default()
+            };
+            if cfg!(target_os = "macos") {
+                let err = run_gradle_check_build(&offline_params)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains("--vm") || err.contains("unshare"),
+                    "unexpected macOS offline error: {err}"
+                );
+            }
+
+            // 6. Turbo snapshot mode enables CoW baseline cloning even without parallel_clones.
+            let turbo_proj = tempdir().unwrap();
+            let tgw = turbo_proj.path().join("gradlew");
+            fs::write(
+                &tgw,
+                "#!/bin/sh\nmkdir -p build/reports/rewind\nprintf \":a\\n:b\\n\" > build/reports/rewind/task-order.txt\nexit 0\n",
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&tgw).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&tgw, perms).unwrap();
+
+            let turbo_params = GradleCheckBuildParams {
+                project_dir: turbo_proj.path().to_string_lossy().into_owned(),
+                tasks: vec!["build".to_string()],
+                seeds: 2,
+                parallel_clones: false,
+                snapshot: SnapshotRunConfig {
+                    mode: SnapshotMode::Turbo,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let report = run_gradle_check_build(&turbo_params).unwrap();
+            assert_eq!(report.passed, 2);
+            assert!(!turbo_proj.path().join("build").exists());
+        }
     }
 }

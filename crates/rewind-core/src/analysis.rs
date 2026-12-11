@@ -9,9 +9,43 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 
-const SEARCH_SAMPLES: usize = 8;
+const SEARCH_SAMPLES: usize = 24;
 const CONFIRM_LO_SAMPLES: usize = 24;
-const CONFIRM_HI_SAMPLES: usize = 16;
+const CONFIRM_HI_SAMPLES: usize = 24;
+
+/// Upper bound on failure probability given `n` consecutive zero-failure runs at confidence level `confidence` in `(0, 1)`.
+pub fn zero_failure_confidence_upper_bound(n: usize, confidence: f64) -> Option<f64> {
+    if n == 0 || !confidence.is_finite() || confidence <= 0.0 || confidence >= 1.0 {
+        return None;
+    }
+    Some(1.0 - (1.0 - confidence).powf(1.0 / n as f64))
+}
+
+/// Recommended verification seed count to observe at least one failure at `confidence` given
+/// an observed pre-fix failure rate `pre_fix_hits / pre_fix_total`, floored at `200`.
+pub fn recommended_verify_seeds(
+    pre_fix_hits: usize,
+    pre_fix_total: usize,
+    confidence: f64,
+) -> u64 {
+    if pre_fix_hits == 0
+        || pre_fix_total == 0
+        || !confidence.is_finite()
+        || confidence <= 0.0
+        || confidence >= 1.0
+    {
+        return 200;
+    }
+    if pre_fix_hits >= pre_fix_total {
+        return 200;
+    }
+    let p_hat = pre_fix_hits as f64 / pre_fix_total as f64;
+    let raw = (1.0 - confidence).ln() / (1.0 - p_hat).ln();
+    if !raw.is_finite() || raw <= 0.0 {
+        return 200;
+    }
+    (raw.ceil().min(u64::MAX as f64) as u64).max(200)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +67,58 @@ pub struct AnalysisResult {
     pub passing_fork_step: Option<u64>,
     pub first_divergence: Option<FirstDivergenceReport>,
     pub samples_executed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence_warning: Option<String>,
+}
+
+fn compute_confidence_warning(
+    failing_run: &RunRecord,
+    has_events: bool,
+    failing_events: &[CanonicalEvent],
+    deciding_step: Option<u64>,
+    deciding_range: Option<(u64, u64)>,
+) -> Option<String> {
+    if !failing_run.is_replayable() || failing_run.unmanaged_threads_observed.unwrap_or(0) > 0 {
+        return Some(format!(
+            "Run '{}' is non-replayable or observed {} unmanaged thread(s); schedule attribution may be incomplete.",
+            failing_run.run_id,
+            failing_run.unmanaged_threads_observed.unwrap_or(0)
+        ));
+    }
+    if !has_events {
+        return Some(format!(
+            "Run '{}' did not record events.jsonl; no schedule points available for bisection.",
+            failing_run.run_id
+        ));
+    }
+    if failing_run.steps == 0 {
+        return Some(format!(
+            "Run '{}' recorded 0 steps; no schedule points available for bisection.",
+            failing_run.run_id
+        ));
+    }
+    if deciding_step == Some(0)
+        && crate::runner::infer_concurrent_step_window(failing_events)
+            .0
+            .is_some()
+    {
+        return Some(
+            "24/24 forks at step 0 failed despite multi-thread activity; bug may be deterministic or passing schedule rate < 12%."
+                .to_string(),
+        );
+    }
+    if deciding_step.is_none() {
+        if let Some((lo, hi)) = deciding_range {
+            return Some(format!(
+                "Fork probes were non-monotonic around steps {lo}..={hi}; decidingRange is approximate."
+            ));
+        }
+        return Some(
+            "No passing schedule was observed across fork probes; bug may be deterministic or passing rate too low to isolate decidingStep."
+                .to_string(),
+        );
+    }
+    None
 }
 
 #[derive(Clone, Debug)]
@@ -53,6 +139,8 @@ pub fn analyze_failure(
     jobs: Option<usize>,
 ) -> Result<AnalysisResult> {
     if !failing_dir.join("events.jsonl").is_file() {
+        let confidence_warning =
+            compute_confidence_warning(failing_run, false, &[], None, None);
         return Ok(AnalysisResult {
             failing_run_id: failing_run.run_id.clone(),
             deciding_step: None,
@@ -62,6 +150,7 @@ pub fn analyze_failure(
             passing_fork_step: None,
             first_divergence: None,
             samples_executed: 0,
+            confidence_warning,
         });
     }
     let (failing_events, _) = store.read_run_events(failing_dir)?;
@@ -143,14 +232,19 @@ pub fn analyze_failure(
                 forced_step: None,
                 forced_tid: None,
                 record_branch_points: false,
+                port_isolation: false,
+                port_range_base: None,
+                port_range_size: None,
+                netns: false,
+                snapshot: template_req.snapshot.clone(),
             }
         };
 
         let mut cursor = already;
         while cursor < target_samples {
             // Stop early as soon as any sample passes:
-            // - SEARCH_SAMPLES (8) & CONFIRM_LO_SAMPLES (24) only need >= 1 passing run.
-            // - CONFIRM_HI_SAMPLES (16) only succeeds when ALL 16 fail.
+            // - SEARCH_SAMPLES (24) & CONFIRM_LO_SAMPLES (24) only need >= 1 passing run.
+            // - CONFIRM_HI_SAMPLES (24) only succeeds when ALL 24 fail.
             if !passing_runs.is_empty() {
                 break;
             }
@@ -353,6 +447,14 @@ pub fn analyze_failure(
         }
     }
 
+    let confidence_warning = compute_confidence_warning(
+        failing_run,
+        true,
+        &failing_events,
+        deciding_step,
+        deciding_range,
+    );
+
     Ok(AnalysisResult {
         failing_run_id: failing_run.run_id.clone(),
         deciding_step,
@@ -362,6 +464,7 @@ pub fn analyze_failure(
         passing_fork_step: passing_fork.as_ref().map(|(s, _)| *s),
         first_divergence: best_div.map(|(_, d)| d),
         samples_executed,
+        confidence_warning,
     })
 }
 
@@ -496,6 +599,11 @@ fi
             forced_step: None,
             forced_tid: None,
             record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: crate::snapshot::SnapshotRunConfig::default(),
         };
 
         let mut pass_req = base_req.clone();
@@ -570,6 +678,11 @@ fi
             forced_step: None,
             forced_tid: None,
             record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: crate::snapshot::SnapshotRunConfig::default(),
         };
 
         let run_with_jobs = |jobs: Option<usize>| -> AnalysisResult {
@@ -732,6 +845,10 @@ fi
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
             replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
             perturbations: PerturbationConfig::default(),
         };
         store.write_run_record(&run_dir, &fail_rec).unwrap();
@@ -769,6 +886,11 @@ fi
             forced_step: None,
             forced_tid: None,
             record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: crate::snapshot::SnapshotRunConfig::default(),
         };
 
         let analysis = analyze_failure(
@@ -867,6 +989,10 @@ fi
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
             replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
             perturbations: PerturbationConfig::default(),
         };
         store.write_run_record(&pass_sync_dir, &pass_sync_rec).unwrap();
@@ -958,6 +1084,11 @@ fi
             forced_step: None,
             forced_tid: None,
             record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: crate::snapshot::SnapshotRunConfig::default(),
         };
 
         // Even when passed via store AND extra_passing_runs, "sync" baseline must be ignored for "full" fail
@@ -978,5 +1109,196 @@ fi
             analysis.first_divergence
         );
         assert_eq!(analysis.first_divergence.as_ref().map(|d| d.step), Some(1));
+    }
+
+    #[test]
+    fn confidence_helpers_compute_expected_bounds_and_seed_counts() {
+        assert_eq!(zero_failure_confidence_upper_bound(0, 0.95), None);
+        assert_eq!(zero_failure_confidence_upper_bound(24, 0.0), None);
+        assert_eq!(zero_failure_confidence_upper_bound(24, 1.0), None);
+        assert_eq!(zero_failure_confidence_upper_bound(24, f64::NAN), None);
+
+        let ub24 = zero_failure_confidence_upper_bound(24, 0.95).unwrap();
+        assert!((ub24 - 0.117347).abs() < 1e-4, "ub24={ub24}");
+        let ub200 = zero_failure_confidence_upper_bound(200, 0.95).unwrap();
+        assert!((ub200 - 0.014867).abs() < 1e-4, "ub200={ub200}");
+
+        assert_eq!(recommended_verify_seeds(0, 100, 0.95), 200);
+        assert_eq!(recommended_verify_seeds(10, 0, 0.95), 200);
+        assert_eq!(recommended_verify_seeds(50, 100, 0.95), 200);
+        assert_eq!(recommended_verify_seeds(100, 100, 0.95), 200);
+        // p_hat = 1/100 = 0.01 -> ceil(ln(0.05)/ln(0.99)) = 299
+        assert_eq!(recommended_verify_seeds(1, 100, 0.95), 299);
+    }
+
+    #[test]
+    fn adaptive_24_samples_detects_rare_passing_schedule_and_populates_confidence_warning() {
+        // Rare passing schedule (~12.5% = 3 in 24 seeds, specifically only indices 18, 21, 23)
+        // for fork_from_step < 5, and always fails for fork_from_step >= 5.
+        let mut passing_seeds = std::collections::BTreeSet::new();
+        for step in 0..5u64 {
+            for idx in [18usize, 21, 23] {
+                passing_seeds.insert(derive_seed(42, step, idx));
+            }
+        }
+        let passing_seeds_json = serde_json::to_string(&passing_seeds).unwrap();
+
+        struct RarePassAdapter {
+            passing_seeds_json: String,
+        }
+        impl WorkerAdapter for RarePassAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = format!(
+                    r#"
+import json, os, sys
+PASSING_SEEDS = set({passing_seeds_json})
+with open(sys.argv[1]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+mode = cfg["mode"]
+seed = int(cfg["seed"])
+fork_step = cfg.get("forkFromStep")
+events = [
+    {{"step": 0, "t": 0, "tid": "T0", "kind": "RUN_START", "op": "start", "loc": "", "res": "", "detail": ""}},
+    {{"step": 1, "t": 100, "tid": "T0", "kind": "THREAD_CREATE", "op": "start", "loc": "app.py:1", "res": "T1", "detail": ""}},
+    {{"step": 2, "t": 200, "tid": "T0", "kind": "STEP", "op": "line", "loc": "app.py:2", "res": "", "detail": ""}},
+    {{"step": 3, "t": 300, "tid": "T1", "kind": "STEP", "op": "line", "loc": "app.py:3", "res": "", "detail": ""}},
+    {{"step": 4, "t": 400, "tid": "T0", "kind": "STEP", "op": "line", "loc": "app.py:4", "res": "", "detail": ""}},
+    {{"step": 5, "t": 500, "tid": "T1", "kind": "STEP", "op": "line", "loc": "app.py:5", "res": "", "detail": ""}},
+]
+with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+    for ev in events:
+        out.write(json.dumps(ev, separators=(",", ":")) + "\n")
+passed = (mode == "fork" and fork_step is not None and fork_step < 5 and seed in PASSING_SEEDS)
+res = {{
+    "status": "pass" if passed else "fail",
+    "exitCode": 0 if passed else 1,
+    "steps": 5,
+    "virtualTimeNs": 500,
+    "failure": None if passed else {{"kind": "assertion", "message": "boom", "step": 5, "thread": "T1", "location": None, "deadlock": None, "divergence": None}}
+}}
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump(res, out)
+"#,
+                    passing_seeds_json = self.passing_seeds_json
+                );
+                Ok(WorkerCommand {
+                    program: "python3".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script,
+                        config_path.to_string_lossy().into_owned(),
+                    ],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+        let adapter = RarePassAdapter { passing_seeds_json };
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let base_req = RunRequest {
+            runtime: RuntimeKind::Python,
+            target: "app.py::test_rare".to_string(),
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 42,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 1_000_000_000,
+            debug: false,
+            inputs_hash: "sha256:rare".to_string(),
+            runtime_version: "3.12.0".to_string(),
+            unmanaged_block_ms: 2000,
+            target_kind: "pytest".to_string(),
+            preempt_on: "line".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: false,
+            wall_timeout_ms: crate::schema::DEFAULT_WALL_TIMEOUT_MS,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: crate::snapshot::SnapshotRunConfig::default(),
+        };
+
+        let fail_rec = execute_single_run(&store, &adapter, &base_req).unwrap();
+        let (_, fail_dir) = store.resolve_run(&fail_rec.run_id).unwrap();
+        let res = analyze_failure(&store, &adapter, &base_req, &fail_rec, &fail_dir, &[], Some(2)).unwrap();
+        assert_eq!(res.deciding_step, Some(5));
+        assert_eq!(res.passing_fork_step, Some(4));
+        assert_eq!(res.confidence_warning, None);
+
+        // Now verify confidence_warning when deciding_step == Some(0) despite multi-thread events:
+        struct AlwaysFailAdapter;
+        impl WorkerAdapter for AlwaysFailAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+import json, os, sys
+with open(sys.argv[1]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+events = [
+    {"step": 0, "t": 0, "tid": "T0", "kind": "RUN_START", "op": "start", "loc": "", "res": "", "detail": ""},
+    {"step": 1, "t": 100, "tid": "T0", "kind": "THREAD_CREATE", "op": "start", "loc": "app.py:1", "res": "T1", "detail": ""},
+    {"step": 2, "t": 200, "tid": "T1", "kind": "STEP", "op": "line", "loc": "app.py:2", "res": "", "detail": ""},
+]
+with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+    for ev in events:
+        out.write(json.dumps(ev, separators=(",", ":")) + "\n")
+res = {"status": "fail", "exitCode": 1, "steps": 2, "virtualTimeNs": 200, "failure": {"kind": "assertion", "message": "det", "step": 2, "thread": "T1", "location": None, "deadlock": None, "divergence": None}}
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump(res, out)
+"#;
+                Ok(WorkerCommand {
+                    program: "python3".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script.to_string(),
+                        config_path.to_string_lossy().into_owned(),
+                    ],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+        let det_fail_rec = execute_single_run(&store, &AlwaysFailAdapter, &base_req).unwrap();
+        let (_, det_dir) = store.resolve_run(&det_fail_rec.run_id).unwrap();
+        let det_res = analyze_failure(&store, &AlwaysFailAdapter, &base_req, &det_fail_rec, &det_dir, &[], Some(2)).unwrap();
+        assert_eq!(det_res.deciding_step, Some(0));
+        let warn = det_res.confidence_warning.expect("expected confidence_warning");
+        assert!(warn.contains("24/24"), "unexpected warning: {warn}");
+
+        // And unmanaged_threads_observed > 0 produces a warning too:
+        let mut unmanaged_rec = fail_rec.clone();
+        unmanaged_rec.unmanaged_threads_observed = Some(2);
+        let unm_warn = compute_confidence_warning(&unmanaged_rec, true, &[], Some(5), None);
+        assert!(unm_warn.is_some());
     }
 }

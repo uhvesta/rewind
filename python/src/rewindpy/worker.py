@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 import inspect
+import json
 import os
 import runpy
 import shlex
@@ -14,8 +16,21 @@ from typing import Any, Callable
 
 from . import _orig
 from .patch import install_patches
-from .protocol import FailureInfo, WorkerConfig, WorkerResult, read_worker_config, write_worker_result
-from .runtime import RewindSession, RewindUnsupportedPythonError, ensure_supported_python
+from .protocol import (
+    SUPPORTED_CLI_PROTOCOL_VERSION,
+    FailureInfo,
+    HarnessConfigError,
+    WorkerConfig,
+    WorkerResult,
+    read_worker_config,
+    write_worker_result,
+)
+from .runtime import (
+    RewindSession,
+    RewindUnsupportedPythonError,
+    ensure_supported_python,
+    mark_active_target_reached,
+)
 from .scheduler import (
     ProcessWatchdog,
     resolve_parent_pid,
@@ -24,16 +39,114 @@ from .scheduler import (
     should_watch_stdin_eof,
 )
 
+try:
+    from .scheduler import terminate_tracked_child_processes
+except ImportError:
+    def terminate_tracked_child_processes() -> int:
+        return 0
 
-def _load_module_from_path(file_path: Path) -> Any:
-    mod_name = f"_rewind_target_{file_path.stem}"
-    spec = importlib.util.spec_from_file_location(mod_name, str(file_path))
+
+def _call_lifecycle_hook(inst: Any, attr_name: str, test_method: Any) -> None:
+    """Invoke a pytest-style setup_method/teardown_method hook with or without test_method."""
+    hook = getattr(inst, attr_name, None)
+    if not callable(hook):
+        return
+    try:
+        params = inspect.signature(hook).parameters.values()
+        accepts_positional = any(
+            p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.VAR_POSITIONAL,
+            )
+            for p in params
+        )
+    except (TypeError, ValueError):
+        accepts_positional = False
+    if accepts_positional:
+        hook(test_method)
+    else:
+        hook()
+
+
+def _resolve_importable_module_name(file_path: Path, project_root: Path | None = None) -> tuple[str, Path]:
+    """Return ``(dotted_module_name, sys_path_dir)`` for ``file_path``."""
+    resolved_path = file_path.resolve()
+    parent = resolved_path.parent
+    if not (parent / "__init__.py").is_file():
+        return resolved_path.stem, parent
+
+    resolved_root = project_root.resolve() if project_root is not None else None
+    parts = [resolved_path.stem]
+    curr = parent
+    while (curr / "__init__.py").is_file():
+        parts.append(curr.name)
+        if curr.parent == curr:
+            break
+        if resolved_root is not None and curr == resolved_root:
+            curr = curr.parent
+            break
+        curr = curr.parent
+    return ".".join(reversed(parts)), curr
+
+
+def _ensure_sys_path(path: Path) -> None:
+    path_str = str(path)
+    if path_str not in sys.path:
+        sys.path.insert(0, path_str)
+
+
+def _load_module_from_path(file_path: Path, project_root: Path | None = None) -> Any:
+    """Load ``file_path`` under an importable module name so spawn workers can re-import it."""
+    resolved_path = file_path.resolve()
+    mod_name, sys_path_dir = _resolve_importable_module_name(resolved_path, project_root)
+
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        existing_file = getattr(existing, "__file__", None)
+        if existing_file is not None and os.path.realpath(existing_file) == os.path.realpath(str(resolved_path)):
+            if project_root is not None:
+                _ensure_sys_path(project_root.resolve())
+            _ensure_sys_path(sys_path_dir)
+            return existing
+        mod_name = f"_rewind_target_{resolved_path.stem}"
+    else:
+        if project_root is not None:
+            _ensure_sys_path(project_root.resolve())
+        _ensure_sys_path(sys_path_dir)
+
+    spec = importlib.util.spec_from_file_location(mod_name, str(resolved_path))
     if spec is None or spec.loader is None:
         raise ImportError(f"Could not load module spec from {file_path}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = module
-    spec.loader.exec_module(module)
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(mod_name, None)
+        raise
     return module
+
+
+def _run_pytest_with_target_plugin(pytest_args: list[str], fallback_name: str) -> None:
+    """Invoke pytest.main with a plugin that marks target_reached on pytest_runtest_call."""
+    import pytest
+
+    class _TargetReachedPlugin:
+        def __init__(self, fallback: str) -> None:
+            self.fallback_name = fallback
+
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_runtest_call(self, item: Any) -> None:
+            mark_active_target_reached(getattr(item, "nodeid", None) or self.fallback_name)
+
+    rc = pytest.main(
+        ["-q", "--no-header", "--no-summary", "-p", "no:cacheprovider", *pytest_args],
+        plugins=[_TargetReachedPlugin(fallback_name)],
+    )
+    if rc not in (0, 5):
+        raise AssertionError(f"pytest exited with code {rc}")
 
 
 def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Callable[[], Any], list[Path]]:
@@ -108,10 +221,7 @@ def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Calla
                 pytest_args.append(arg)
 
         def run_pytest_args() -> None:
-            import pytest
-            rc = pytest.main(["-q", "--no-header", "--no-summary", "-p", "no:cacheprovider", *pytest_args])
-            if rc not in (0, 5):
-                raise AssertionError(f"pytest exited with code {rc}")
+            _run_pytest_with_target_plugin(pytest_args, cfg.target)
 
         return run_pytest_args, include_paths
 
@@ -130,22 +240,24 @@ def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Calla
 
         if len(parts) == 1:
             def run_pytest_file() -> None:
-                import pytest
-                rc = pytest.main(["-q", "--no-header", "--no-summary", "-p", "no:cacheprovider", str(file_path)])
-                if rc not in (0, 5):
-                    raise AssertionError(f"pytest exited with code {rc}")
+                _run_pytest_with_target_plugin([str(file_path)], cfg.target)
             return run_pytest_file, include_paths
 
         if "[" not in parts[-1]:
             try:
-                mod = _load_module_from_path(file_path)
+                mod = _load_module_from_path(file_path, project_root)
                 obj: Any = mod
                 if len(parts) == 2:
                     fn = getattr(obj, parts[1])
                     if not isinstance(fn, type) and not inspect.iscoroutinefunction(fn):
                         sig = inspect.signature(fn)
                         if len(sig.parameters) == 0:
-                            return fn, include_paths
+                            @functools.wraps(fn)
+                            def run_fn() -> Any:
+                                mark_active_target_reached(cfg.target)
+                                return fn()
+
+                            return run_fn, include_paths
                 elif len(parts) == 3:
                     cls = getattr(obj, parts[1])
                     if not (isinstance(cls, type) and issubclass(cls, unittest.TestCase)):
@@ -155,13 +267,12 @@ def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Calla
                             sig = inspect.signature(method)
                             if len(sig.parameters) == 0:
                                 def run_method() -> None:
-                                    if hasattr(inst, "setup_method"):
-                                        inst.setup_method(method)
+                                    _call_lifecycle_hook(inst, "setup_method", method)
+                                    mark_active_target_reached(cfg.target)
                                     try:
                                         method()
                                     finally:
-                                        if hasattr(inst, "teardown_method"):
-                                            inst.teardown_method(method)
+                                        _call_lifecycle_hook(inst, "teardown_method", method)
                                 return run_method, include_paths
             except ImportError:
                 pass
@@ -170,10 +281,7 @@ def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Calla
         node_spec = f"{file_path}::{'::'.join(parts[1:])}"
 
         def run_pytest_node() -> None:
-            import pytest
-            rc = pytest.main(["-q", "--no-header", "--no-summary", "-p", "no:cacheprovider", node_spec])
-            if rc not in (0, 5):
-                raise AssertionError(f"pytest exited with code {rc}")
+            _run_pytest_with_target_plugin([node_spec], cfg.target)
         return run_pytest_node, include_paths
 
     # Script mode
@@ -187,42 +295,159 @@ def _build_target_callable(cfg: WorkerConfig, project_root: Path) -> tuple[Calla
         include_paths.append(script_path.parent)
 
     def run_script() -> None:
+        if not script_path.exists():
+            raise FileNotFoundError(f"Script path does not exist: {script_path}")
+        if script_path.is_dir():
+            main_py = script_path / "__main__.py"
+            if not main_py.is_file():
+                raise FileNotFoundError(f"Directory script missing __main__.py: {script_path}")
+            compile(main_py.read_bytes(), str(main_py), "exec")
+        elif script_path.suffix == ".py":
+            compile(script_path.read_bytes(), str(script_path), "exec")
+        mark_active_target_reached(cfg.target)
         runpy.run_path(str(script_path), run_name="__main__")
 
     return run_script, include_paths
 
 
-def _make_error_result(cfg: WorkerConfig, message: str, *, write_result: bool) -> WorkerResult:
+def _build_error_result(
+    run_dir: Path,
+    message: str,
+    *,
+    write_result: bool,
+    status: str = "error",
+    failure_kind: str = "exception",
+    target_reached: bool | None = None,
+    target_name: str | None = None,
+) -> WorkerResult:
     """Build an error WorkerResult and optionally write .worker_result.json."""
     res = WorkerResult(
-        status="error",
+        status=status,
         exit_code=1,
         steps=0,
         virtual_time_ns=0,
         event_count=0,
         event_hash="sha256:" + "0" * 64,
-        failure=FailureInfo(kind="exception", message=message),
+        failure=FailureInfo(kind=failure_kind, message=message),
+        target_reached=target_reached,
+        target_name=target_name,
     )
     if write_result:
-        write_worker_result(cfg.run_dir / ".worker_result.json", res)
+        write_worker_result(run_dir / ".worker_result.json", res)
     return res
+
+
+def _make_error_result(
+    cfg: WorkerConfig,
+    message: str,
+    *,
+    write_result: bool,
+    status: str = "error",
+    failure_kind: str = "exception",
+    target_reached: bool | None = None,
+    target_name: str | None = None,
+) -> WorkerResult:
+    """Build an error WorkerResult for cfg and optionally write .worker_result.json."""
+    return _build_error_result(
+        cfg.run_dir,
+        message,
+        write_result=write_result,
+        status=status,
+        failure_kind=failure_kind,
+        target_reached=target_reached,
+        target_name=target_name,
+    )
+
+
+def _write_harness_error(
+    run_dir: Path,
+    message: str,
+    *,
+    write_result: bool = True,
+    target_reached: bool | None = None,
+    target_name: str | None = None,
+) -> WorkerResult:
+    """Write .worker_result.json with status='harness_error' for pre-test harness failures."""
+    return _build_error_result(
+        run_dir,
+        message,
+        write_result=write_result,
+        status="harness_error",
+        failure_kind="harness_error",
+        target_reached=target_reached,
+        target_name=target_name,
+    )
+
+
+def _parse_protocol_version_value(raw_val: Any, source: str) -> int:
+    if isinstance(raw_val, (bool, float)):
+        raise HarnessConfigError(f"Invalid {source} protocol version: {raw_val!r}")
+    try:
+        pv = int(raw_val)
+    except (TypeError, ValueError) as exc:
+        raise HarnessConfigError(f"Invalid {source} protocol version {raw_val!r}: {exc}") from exc
+    if pv != SUPPORTED_CLI_PROTOCOL_VERSION:
+        raise HarnessConfigError(
+            f"Unsupported CLI protocol version {pv}; expected {SUPPORTED_CLI_PROTOCOL_VERSION}"
+        )
+    return pv
+
+
+def _validate_protocol_version(cfg: WorkerConfig | None = None) -> None:
+    """Validate REWIND_CLI_PROTOCOL_VERSION and cfg.protocol_version against supported version."""
+    env_pv = os.environ.get("REWIND_CLI_PROTOCOL_VERSION")
+    if env_pv is not None and env_pv.strip():
+        _parse_protocol_version_value(env_pv, "REWIND_CLI_PROTOCOL_VERSION")
+    if cfg is not None and cfg.protocol_version is not None:
+        _parse_protocol_version_value(cfg.protocol_version, "protocolVersion")
+
+
+def _peek_run_dir(config_path: str | Path) -> Path:
+    """Best-effort extraction of runDir from a worker config path, falling back to its parent."""
+    path = Path(config_path)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            run_dir = raw.get("runDir")
+            if isinstance(run_dir, str) and run_dir.strip():
+                return Path(run_dir)
+    except Exception:
+        pass
+    return path.parent
 
 
 def execute_worker_config(cfg: WorkerConfig, *, write_result: bool = True) -> WorkerResult:
     """Execute a WorkerConfig under RewindSession and return its WorkerResult."""
     try:
+        _validate_protocol_version(cfg)
         ensure_supported_python()
-    except RewindUnsupportedPythonError as exc:
+    except (HarnessConfigError, RewindUnsupportedPythonError) as exc:
         sys.stderr.write(f"rewindpy.worker: {exc}\n")
-        return _make_error_result(cfg, str(exc), write_result=write_result)
+        return _write_harness_error(
+            cfg.run_dir,
+            str(exc),
+            write_result=write_result,
+            target_reached=False,
+            target_name=cfg.target,
+        )
 
     # Install patches BEFORE importing any test/target code
-    install_patches(
-        virtual_cpus=cfg.virtual_cpus,
-        timezone=cfg.timezone,
-        locale=cfg.locale,
-        granularity=cfg.granularity,
-    )
+    try:
+        install_patches(
+            virtual_cpus=cfg.virtual_cpus,
+            timezone=cfg.timezone,
+            locale=cfg.locale,
+            granularity=cfg.granularity,
+        )
+    except Exception as exc:
+        sys.stderr.write(f"rewindpy.worker: failed to install runtime patches: {exc}\n")
+        return _write_harness_error(
+            cfg.run_dir,
+            f"Runtime patch error: {exc}",
+            write_result=write_result,
+            target_reached=False,
+            target_name=cfg.target,
+        )
 
     project_root = (cfg.project_root or Path.cwd()).resolve()
     if str(project_root) not in sys.path:
@@ -232,7 +457,13 @@ def execute_worker_config(cfg: WorkerConfig, *, write_result: bool = True) -> Wo
         target_fn, include_paths = _build_target_callable(cfg, project_root)
     except Exception as exc:
         sys.stderr.write(f"rewindpy.worker: failed to load target {cfg.target!r}: {exc}\n")
-        return _make_error_result(cfg, f"Target load error: {exc}", write_result=write_result)
+        return _write_harness_error(
+            cfg.run_dir,
+            f"Target load error: {exc}",
+            write_result=write_result,
+            target_reached=False,
+            target_name=cfg.target,
+        )
 
     session = RewindSession(
         run_dir=cfg.run_dir,
@@ -293,6 +524,8 @@ def execute_worker_config(cfg: WorkerConfig, *, write_result: bool = True) -> Wo
         forced_tid=cfg.forced_tid,
         record_branch_points=cfg.record_branch_points,
         test_id=cfg.target,
+        target_name=cfg.target,
+        track_target_reached=True,
     )
     had_order_env = "REWIND_TEST_ORDER_SEED" in os.environ
     prev_order_env = os.environ.get("REWIND_TEST_ORDER_SEED")
@@ -316,7 +549,15 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write("rewindpy.worker: REWIND_CONFIG environment variable is required\n")
         return 1
 
-    cfg = read_worker_config(config_path)
+    try:
+        _validate_protocol_version()
+        cfg = read_worker_config(config_path)
+    except Exception as exc:
+        run_dir = _peek_run_dir(config_path)
+        _write_harness_error(run_dir, str(exc), write_result=True)
+        sys.stderr.write(f"rewindpy.worker: {exc}\n")
+        return 1
+
     ppid = resolve_parent_pid(fallback_ppid=_orig.orig_os_getppid())
     wall_ms = resolve_wall_timeout_ms(default_ms=120_000)
     watch_stdin = should_watch_stdin_eof(default_piped=True)
@@ -329,6 +570,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         result = execute_worker_config(cfg, write_result=True)
     finally:
+        try:
+            terminate_tracked_child_processes()
+        except Exception:
+            pass
         pw.stop()
         set_active_process_watchdog(None)
     return result.exit_code

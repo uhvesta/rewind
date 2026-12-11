@@ -1369,6 +1369,10 @@ public class DeterministicToolsAndWarmWorkerAgentTest {
                 + "        }\n"
                 + "    }\n"
                 + "    public static void main(String[] args) throws Exception {\n"
+                + "        MethodHandles.Lookup refl = (MethodHandles.Lookup) MethodHandles.class.getMethod(\"lookup\").invoke(null);\n"
+                + "        if (refl.lookupClass() != MultiJdkSmokeTarget.class) {\n"
+                + "            throw new AssertionError(\"Reflective lookup mismatch: \" + refl.lookupClass());\n"
+                + "        }\n"
                 + "        MultiJdkSmokeTarget t = new MultiJdkSmokeTarget();\n"
                 + "        VH.setRelease(t, 7);\n"
                 + "        int val = (int) VH.getAcquire(t);\n"
@@ -1451,6 +1455,8 @@ public class DeterministicToolsAndWarmWorkerAgentTest {
             Map<String, Object> parsed = RewindRunner.parseFlatJsonObject(
                     Files.readString(resultPath, StandardCharsets.UTF_8));
             assertEquals("pass", parsed.get("status"), "Non-pass status on " + javaBin + ": " + parsed);
+            assertEquals(Boolean.TRUE, parsed.get("targetReached"));
+            assertEquals("smoke.MultiJdkSmokeTarget", parsed.get("targetName"));
             assertEquals(0L, ((Number) parsed.get("exitCode")).longValue());
             assertTrue(((Number) parsed.get("eventCount")).longValue() > 0L);
         }

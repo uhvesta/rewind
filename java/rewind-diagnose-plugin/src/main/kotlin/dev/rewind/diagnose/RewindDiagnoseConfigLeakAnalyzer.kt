@@ -702,6 +702,7 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
         val isStandardJavaTask = task.name in STANDARD_JAVA_TASK_NAMES
         return leaks.mapNotNull { leak ->
             if (RewindCacheExplainAnalyzer.isRewindInternalPropertyKey(leak.propertyKey) ||
+                RewindCacheExplainAnalyzer.isRewindInternalMapEntry(leak.propertyKey, leak.value) ||
                 RewindCacheExplainAnalyzer.isJavaToolchainProperty(leak.propertyKey) ||
                 (isStandardJavaTask && isStandardJavaInternalProperty(leak.propertyKey))
             ) {
@@ -894,6 +895,7 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
                     return
                 }
                 val rawValue = runCatching { value.call() }.getOrNull() ?: return
+                if (RewindCacheExplainAnalyzer.isRewindInternalMapEntry(propertyName, rawValue)) return
                 inspectSingleValueInput(
                     task = task,
                     propertyKey = propertyName,
@@ -918,6 +920,7 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
                 continue
             }
             if (rawVal == null) continue
+            if (RewindCacheExplainAnalyzer.isRewindInternalMapEntry(key, rawVal)) continue
             inspectSingleValueInput(
                 task = task,
                 propertyKey = key,
@@ -989,6 +992,9 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
             is RegularFile -> return "RegularFile"
             is Directory -> return "Directory"
             is String -> {
+                if (RewindCacheExplainAnalyzer.isRewindInternalInjectedArg(unwrapped)) {
+                    return null
+                }
                 val trimmed = unwrapped.trim()
                 if (trimmed.isEmpty() || trimmed.length > 512 || trimmed.contains('\n') || trimmed.contains('\r')) {
                     return null
@@ -1007,6 +1013,7 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
             }
             is Iterable<*> -> {
                 for (item in unwrapped) {
+                    if (item is String && RewindCacheExplainAnalyzer.isRewindInternalInjectedArg(item)) continue
                     if (item != null) {
                         val hit = detectFileDeclaredAsValue(item, projectDir, rootDir, depth + 1)
                         if (hit != null) return hit
@@ -1015,7 +1022,7 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
             }
             is Map<*, *> -> {
                 for ((k, v) in unwrapped) {
-                    if (k is String && RewindCacheExplainAnalyzer.isRewindInternalPropertyKey(k)) continue
+                    if (RewindCacheExplainAnalyzer.isRewindInternalMapEntry(k, v)) continue
                     if (v != null) {
                         val hit = detectFileDeclaredAsValue(v, projectDir, rootDir, depth + 1)
                         if (hit != null) return hit
@@ -1024,6 +1031,7 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
             }
             is Array<*> -> {
                 for (item in unwrapped) {
+                    if (item is String && RewindCacheExplainAnalyzer.isRewindInternalInjectedArg(item)) continue
                     if (item != null) {
                         val hit = detectFileDeclaredAsValue(item, projectDir, rootDir, depth + 1)
                         if (hit != null) return hit
@@ -1055,7 +1063,7 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
             }
             is Map<*, *> -> {
                 for ((k, v) in unwrapped) {
-                    if (k is String && RewindCacheExplainAnalyzer.isRewindInternalPropertyKey(k)) continue
+                    if (RewindCacheExplainAnalyzer.isRewindInternalMapEntry(k, v)) continue
                     if (v != null) {
                         val hit = detectNonDeterministicInputValue(v, depth + 1)
                         if (hit != null) return hit
@@ -2043,6 +2051,7 @@ internal object RewindDiagnoseConfigLeakAnalyzer {
                 val props = RewindCacheExplainAnalyzer.snapshotInputProperties(task)
                 for ((k, str) in props) {
                     if (RewindCacheExplainAnalyzer.isRewindInternalPropertyKey(k) ||
+                        RewindCacheExplainAnalyzer.isRewindInternalMapEntry(k, str) ||
                         RewindCacheExplainAnalyzer.isJavaToolchainProperty(k) ||
                         (isStandardJava && isStandardJavaInternalProperty(k))
                     ) {

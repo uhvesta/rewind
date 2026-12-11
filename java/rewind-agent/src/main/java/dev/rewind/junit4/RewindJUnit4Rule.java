@@ -1,9 +1,11 @@
 package dev.rewind.junit4;
 
+import dev.rewind.rt.RewindProfileRecorder;
 import dev.rewind.rt.RewindScheduler;
 import dev.rewind.rt.RewindScheduler.Mode;
 import dev.rewind.rt.RewindScheduler.SessionConfig;
 import dev.rewind.rt.RewindScheduler.SessionResult;
+import dev.rewind.rt.RewindSyncSketchRecorder;
 import org.junit.AssumptionViolatedException;
 import org.junit.rules.TestRule;
 import org.junit.runner.Description;
@@ -54,7 +56,25 @@ public final class RewindJUnit4Rule implements TestRule {
 
     @Override
     public Statement apply(Statement base, Description description) {
-        if (!isRewindEnabled() || RewindScheduler.current() != null) {
+        if (!isRewindEnabled()) {
+            if (RewindProfileRecorder.isEnabled() || RewindSyncSketchRecorder.isEnabled()) {
+                return new Statement() {
+                    @Override
+                    public void evaluate() throws Throwable {
+                        try {
+                            base.evaluate();
+                        } catch (AssumptionViolatedException ave) {
+                            throw ave;
+                        } catch (Throwable t) {
+                            forwardProfileFailure(description, t);
+                            throw t;
+                        }
+                    }
+                };
+            }
+            return base;
+        }
+        if (RewindScheduler.current() != null) {
             return base;
         }
         return new Statement() {
@@ -67,6 +87,19 @@ public final class RewindJUnit4Rule implements TestRule {
                 executeWithRewind(base, description);
             }
         };
+    }
+
+    private static void forwardProfileFailure(Description description, Throwable t) {
+        try {
+            String target = resolveClassName(description) + "#" + resolveMethodName(description);
+            if (RewindProfileRecorder.isEnabled()) {
+                RewindProfileRecorder.markFailure(target, t);
+            }
+            if (RewindSyncSketchRecorder.isEnabled()) {
+                RewindSyncSketchRecorder.markFailure(target, t);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private static void executeWithRewind(Statement base, Description description) throws Throwable {

@@ -25,7 +25,10 @@ _COMPILE_DATA = [
     "//:plugins/copilot/com.github.copilot/agents/rewind.agent.md",
     "//:skills/rewind-debug/SKILL.md",
     "//:skills/rewind-gradle-build/SKILL.md",
+    "//:skills/rewind-repro/SKILL.md",
+    "//:skills/rewind-boundary/SKILL.md",
     "//:java/rewind-gradle-plugin/src/main/resources/rewind-init.gradle.kts",
+    "//:java/rewind-gradle-plugin/src/main/resources/rewind-profile-init.gradle.kts",
     "//:java/rewind-diagnose-plugin/src/main/resources/rewind-diagnose-init.gradle.kts",
 ]
 

@@ -15,7 +15,14 @@ from typing import Any, Sequence, TextIO
 from . import _orig
 from .patch import install_patches, is_patched, uninstall_patches
 from .prng import python_hash_seed
-from .protocol import FailureInfo, WorkerConfig, WorkerResult, read_worker_config, write_worker_result
+from .protocol import (
+    FailureInfo,
+    HarnessConfigError,
+    WorkerConfig,
+    WorkerResult,
+    read_worker_config,
+    write_worker_result,
+)
 from .runtime import ensure_supported_python
 from .scheduler import (
     ProcessWatchdog,
@@ -23,6 +30,12 @@ from .scheduler import (
     resolve_wall_timeout_ms,
     set_active_process_watchdog,
 )
+
+try:
+    from .scheduler import terminate_tracked_child_processes
+except ImportError:
+    def terminate_tracked_child_processes() -> int:
+        return 0
 from .worker import execute_worker_config
 
 
@@ -86,6 +99,49 @@ def _preimport_target_hints(target_hints: Sequence[str], project_root: Path) -> 
         except Exception:
             # Target hints are best-effort warmups; ignore unimportable hints gracefully.
             continue
+
+
+def _extract_run_dir_from_request(raw: dict[str, Any]) -> Path | None:
+    """Best-effort extraction of runDir from a RunRequest for harness_error reporting."""
+    cfg_obj = raw.get("config")
+    if isinstance(cfg_obj, dict):
+        run_dir = cfg_obj.get("runDir")
+        if isinstance(run_dir, str) and run_dir.strip():
+            return Path(run_dir)
+    run_dir = raw.get("runDir")
+    if isinstance(run_dir, str) and run_dir.strip():
+        return Path(run_dir)
+    cfg_path_raw = raw.get("configPath")
+    if isinstance(cfg_path_raw, str) and cfg_path_raw.strip():
+        cfg_path = Path(cfg_path_raw)
+        try:
+            parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                rd = parsed.get("runDir")
+                if isinstance(rd, str) and rd.strip():
+                    return Path(rd)
+        except Exception:
+            pass
+        if cfg_path.parent.is_dir():
+            return cfg_path.parent
+    return None
+
+
+def _write_harness_error_result(run_dir: Path, message: str) -> None:
+    """Write .worker_result.json with status='harness_error' if config validation fails."""
+    err_res = WorkerResult(
+        status="harness_error",
+        exit_code=1,
+        steps=0,
+        virtual_time_ns=0,
+        event_count=0,
+        event_hash="sha256:" + "0" * 64,
+        failure=FailureInfo(kind="harness_error", message=message),
+    )
+    try:
+        write_worker_result(run_dir / ".worker_result.json", err_res)
+    except Exception:
+        pass
 
 
 def _parse_run_request(raw: dict[str, Any]) -> tuple[Path, WorkerConfig, dict[str, str]]:
@@ -219,6 +275,10 @@ def _execute_forked(cfg: WorkerConfig, extra_env: dict[str, str], out_stream: Te
                 pass
             exit_code = 1
         finally:
+            try:
+                terminate_tracked_child_processes()
+            except BaseException:
+                pass
             if child_pw is not None:
                 try:
                     child_pw.stop()
@@ -379,6 +439,12 @@ def serve(
 
         try:
             cfg_path, cfg, extra_env = _parse_run_request(raw)
+        except HarnessConfigError as exc:
+            run_dir = _extract_run_dir_from_request(raw)
+            if run_dir is not None:
+                _write_harness_error_result(run_dir, str(exc))
+            _write_json_line(out_stream, {"ok": False, "error": str(exc)})
+            continue
         except Exception as exc:
             _write_json_line(out_stream, {"ok": False, "error": str(exc)})
             continue

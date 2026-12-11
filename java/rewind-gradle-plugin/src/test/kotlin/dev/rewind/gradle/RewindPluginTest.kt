@@ -3329,4 +3329,63 @@ class RewindPluginTest {
         assertEquals(0, RewindJson.asInt(RewindJson.asObject(report["summary"])["configLeaks"]), reportFile.readText())
         assertTrue(RewindJson.asArray(report["configLeaks"]).isEmpty(), reportFile.readText())
     }
+
+    @Test
+    fun `auditConfigLeaks ignores worker tmpdir and Rewind DefaultFileSystemProvider while flagging custom provider`(@TempDir tempDir: File) {
+        val pbProject = ProjectBuilder.builder().withProjectDir(tempDir).build()
+        val workerTmpDir = File(tempDir, "build/tmp/test/work").apply { mkdirs() }
+        val rewindProvider = "dev.rewind.gradle.tracer.RewindTaskIoFileSystemProvider"
+
+        val integrationTest = pbProject.tasks.register("integrationTest", GradleTestTask::class.java) {
+            jvmArgs(
+                "-Dorg.gradle.internal.worker.tmpdir=${workerTmpDir.absolutePath}",
+                "-Djava.nio.file.spi.DefaultFileSystemProvider=$rewindProvider"
+            )
+            systemProperty("org.gradle.internal.worker.tmpdir", workerTmpDir)
+            systemProperty("java.nio.file.spi.DefaultFileSystemProvider", rewindProvider)
+            inputs.property("org.gradle.internal.worker.tmpdir", workerTmpDir)
+            inputs.property("systemProperties.org.gradle.internal.worker.tmpdir", workerTmpDir.absolutePath)
+        }.get()
+
+        val cleanLeaks = RewindHermeticityAuditor.collectTaskConfigLeaks(
+            integrationTest,
+            ":",
+            tempDir,
+            tempDir
+        )
+        assertTrue(cleanLeaks.isEmpty(), "Expected 0 leaks for worker.tmpdir & Rewind FS provider, got: $cleanLeaks")
+
+        assertTrue(RewindHermeticityAuditor.isRewindInternalPropertyKey("org.gradle.internal.worker.tmpdir"))
+        assertTrue(RewindHermeticityAuditor.isRewindInternalPropertyKey("systemProperties.org.gradle.internal.worker.tmpdir"))
+        assertTrue(RewindHermeticityAuditor.isRewindInternalMapEntry("java.nio.file.spi.DefaultFileSystemProvider", rewindProvider))
+        assertFalse(RewindHermeticityAuditor.isRewindInternalMapEntry("java.nio.file.spi.DefaultFileSystemProvider", "com.example.CustomFsProvider"))
+
+        val sanitized = RewindHermeticityAuditor.sanitizeForLeakCheck(
+            "[-Dorg.gradle.internal.worker.tmpdir=${workerTmpDir.absolutePath}, -Djava.nio.file.spi.DefaultFileSystemProvider=$rewindProvider, {org.gradle.internal.worker.tmpdir=${workerTmpDir.absolutePath}, java.nio.file.spi.DefaultFileSystemProvider=$rewindProvider}]",
+            isTestTask = true
+        )
+        assertFalse(sanitized.contains(tempDir.absolutePath.replace('\\', '/')), "sanitized=$sanitized")
+        assertFalse(sanitized.contains("dev.rewind."), "sanitized=$sanitized")
+
+        val customPreserved = RewindHermeticityAuditor.sanitizeForLeakCheck(
+            "[-Djava.nio.file.spi.DefaultFileSystemProvider=com.example.CustomFsProvider, -Duser.leak=${tempDir.absolutePath}]",
+            isTestTask = true
+        )
+        assertTrue(customPreserved.contains("com.example.CustomFsProvider"), "customPreserved=$customPreserved")
+        assertTrue(customPreserved.contains(tempDir.absolutePath.replace('\\', '/')), "customPreserved=$customPreserved")
+
+        // Non-Rewind provider with a path leak or separate user leak must still be caught
+        integrationTest.systemProperty("java.nio.file.spi.DefaultFileSystemProvider", "com.example.CustomFsProvider")
+        integrationTest.systemProperty("customLeakPath", File(tempDir, "custom-leak.txt"))
+        val realLeaks = RewindHermeticityAuditor.collectTaskConfigLeaks(
+            integrationTest,
+            ":",
+            tempDir,
+            tempDir
+        )
+        assertTrue(
+            realLeaks.any { it.kind == "absolute_path_input_property" && it.propertyKey == "systemProperties" },
+            "Expected customLeakPath leak in $realLeaks"
+        )
+    }
 }

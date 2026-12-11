@@ -627,6 +627,9 @@ public class RewindTaskIoFileSystemProvider extends FileSystemProvider {
 
         @Override
         public File toFile() {
+            if (fs == java.nio.file.FileSystems.getDefault()) {
+                return new File(delegate.toString());
+            }
             return delegate.toFile();
         }
 

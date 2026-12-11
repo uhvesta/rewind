@@ -14,13 +14,20 @@ import collections
 import concurrent.futures
 import concurrent.futures._base
 import concurrent.futures.thread
+import contextlib
 import contextvars
 import datetime
 import gc
 import heapq
+import importlib.util
 import inspect
 import io
 import math
+import multiprocessing.connection as mp_connection
+import multiprocessing.pool as mp_pool
+import multiprocessing.process as mp_process
+import multiprocessing.queues as mp_queues
+import multiprocessing.util as mp_util
 import os
 import queue
 import random
@@ -40,9 +47,19 @@ from typing import Any, Callable, Iterator
 
 from . import _orig
 from .protocol import normalize_loc
-from .scheduler import ManagedThread, get_active_scheduler
+from .scheduler import (
+    ManagedThread,
+    RewindAbortError,
+    get_active_scheduler,
+    register_internal_os_thread,
+    register_tracked_child_pid,
+    unregister_internal_os_thread,
+    unregister_tracked_child_pid,
+)
 
 _PATCHED = False
+_PATCHED_DATE = False
+_PATCHED_DATETIME = False
 _IN_CREATE_CONNECTION: set[int] = set()
 _IN_HERMETIC_FS_HOOK: set[int] = set()
 _IN_MANIFEST_HOOK: set[int] = set()
@@ -50,6 +67,9 @@ _IN_ENV_HOOK: set[int] = set()
 _IN_ENTROPY_HOOK: set[int] = set()
 _IN_COLLECTION_HOOK: set[int] = set()
 _IN_ASYNCIO_SLEEP_HOOK: set[int] = set()
+_IN_REAL_WAIT_THREADS: dict[int, int] = {}
+_REAL_WAIT_DEADLINES: dict[int, list[tuple[Any, float | None]]] = {}
+_MP_POOL_INIT_LOCK = _orig.orig_Lock()
 _ZERO_DELAY_TIMER_REFS: dict[int, weakref.ref[Any]] = {}
 _SENTINEL = object()
 _FS_INTERNAL_SKIP_PREFIXES = (
@@ -477,6 +497,37 @@ class RewindRLock:
         self.release()
 
 
+def _is_stdlib_condition_caller() -> bool:
+    """Return True if the first non-rewindpy caller frame is in stdlib or concurrent.futures."""
+    try:
+        frame: Any = sys._getframe(1)
+    except Exception:
+        return False
+    while frame is not None:
+        fn = frame.f_code.co_filename
+        f_globals = frame.f_globals
+        mod_name = f_globals.get("__name__", "") if f_globals else ""
+        if "rewindpy" in fn or _is_module_in(mod_name, ("rewindpy",)):
+            frame = frame.f_back
+            continue
+        if mod_name == "concurrent.futures" or mod_name.startswith("concurrent.futures."):
+            return True
+        if fn and not fn.startswith("<"):
+            abs_fn = os.path.abspath(fn)
+            real_fn = os.path.realpath(fn)
+            if "site-packages" not in abs_fn and "site-packages" not in real_fn:
+                if any(
+                    abs_fn == d
+                    or abs_fn.startswith(d + os.sep)
+                    or real_fn == d
+                    or real_fn.startswith(d + os.sep)
+                    for d in _STDLIB_CHECK_DIRS
+                ):
+                    return True
+        return False
+    return False
+
+
 class RewindCondition:
     """Cooperative replacement for threading.Condition."""
 
@@ -511,7 +562,13 @@ class RewindCondition:
                 return False
             if not self._is_owned():
                 raise RuntimeError("cannot wait on un-acquired lock")
-            return sched.cond_wait(self, self._lock, timeout=timeout, loc=_caller_loc(sched))
+            return sched.cond_wait(
+                self,
+                self._lock,
+                timeout=timeout,
+                loc=_caller_loc(sched),
+                allow_spurious=not _is_stdlib_condition_caller(),
+            )
         # Fallback outside active session
         if not self._is_owned():
             raise RuntimeError("cannot wait on un-acquired lock")
@@ -1399,22 +1456,102 @@ def _handle_clock_read(
     return val
 
 
+def _rewind_date_today(cls: type[Any], base_cls: type[Any]) -> Any:
+    sched = get_active_scheduler()
+    if sched is not None:
+        loc = _caller_loc(sched) if sched.clock_chaos else ""
+        wall_ns = sched.read_time_ns(loc=loc)
+        _record_clock_manifest_only(sched, "datetime.date.today", start_depth=4)
+        return cls.fromtimestamp(wall_ns // 1_000_000_000)
+    if cls is base_cls:
+        return _orig.orig_date.today()
+    if base_cls in getattr(cls, "__mro__", ()):
+        return super(base_cls, cls).today()
+    return _orig.orig_date.__dict__["today"].__get__(None, cls)()
+
+
+def _rewind_datetime_now(cls: type[Any], base_cls: type[Any], tz: datetime.tzinfo | None = None) -> Any:
+    sched = get_active_scheduler()
+    if sched is not None:
+        loc = _caller_loc(sched) if sched.clock_chaos else ""
+        wall_ns = sched.read_time_ns(loc=loc)
+        _record_clock_manifest_only(sched, "datetime.now", start_depth=4)
+        sec, rem_ns = divmod(wall_ns, 1_000_000_000)
+        return cls.fromtimestamp(sec, tz=tz) + _orig.orig_timedelta(microseconds=rem_ns // 1_000)
+    if cls is base_cls:
+        return _orig.orig_datetime.now(tz)
+    if base_cls in getattr(cls, "__mro__", ()):
+        return super(base_cls, cls).now(tz)
+    return _orig.orig_datetime.__dict__["now"].__get__(None, cls)(tz)
+
+
+def _rewind_datetime_utcnow(cls: type[Any], base_cls: type[Any]) -> Any:
+    sched = get_active_scheduler()
+    if sched is not None:
+        loc = _caller_loc(sched) if sched.clock_chaos else ""
+        wall_ns = sched.read_time_ns(loc=loc)
+        _record_clock_manifest_only(sched, "datetime.utcnow", start_depth=4)
+        sec, rem_ns = divmod(wall_ns, 1_000_000_000)
+        utc_dt = _orig.orig_datetime.fromtimestamp(sec, tz=datetime.timezone.utc)
+        return cls(
+            utc_dt.year,
+            utc_dt.month,
+            utc_dt.day,
+            utc_dt.hour,
+            utc_dt.minute,
+            utc_dt.second,
+            rem_ns // 1_000,
+        )
+    if cls is base_cls:
+        return _orig.orig_datetime.utcnow()
+    if base_cls in getattr(cls, "__mro__", ()):
+        return super(base_cls, cls).utcnow()
+    return _orig.orig_datetime.__dict__["utcnow"].__get__(None, cls)()
+
+
+def _rewind_datetime_today(cls: type[Any], base_cls: type[Any]) -> Any:
+    sched = get_active_scheduler()
+    if sched is not None:
+        loc = _caller_loc(sched) if sched.clock_chaos else ""
+        wall_ns = sched.read_time_ns(loc=loc)
+        _record_clock_manifest_only(sched, "datetime.today", start_depth=4)
+        sec, rem_ns = divmod(wall_ns, 1_000_000_000)
+        return cls.fromtimestamp(sec) + _orig.orig_timedelta(microseconds=rem_ns // 1_000)
+    if cls is base_cls:
+        return _orig.orig_datetime.today()
+    if base_cls in getattr(cls, "__mro__", ()):
+        return super(base_cls, cls).today()
+    return _orig.orig_date.__dict__["today"].__get__(None, cls)()
+
+
+def _wrap_fragile_timedelta(res: Any) -> Any:
+    if type(res) is _orig.orig_timedelta:
+        sched = get_active_scheduler()
+        if (
+            sched is not None
+            and getattr(sched, "detect_fragile_asserts", False)
+            and not sched._should_bypass_sync()
+        ):
+            return _TrackedTimedelta(
+                days=res.days, seconds=res.seconds, microseconds=res.microseconds
+            )
+    return res
+
+
 class _RewindDate(_orig.orig_date, metaclass=_make_delegating_meta(_orig.orig_date)):  # type: ignore[misc]
     """Deterministic replacement for datetime.date."""
 
     @classmethod
     def today(cls) -> Any:
-        sched = get_active_scheduler()
-        if sched is not None:
-            loc = _caller_loc(sched) if sched.clock_chaos else ""
-            wall_ns = sched.read_time_ns(loc=loc)
-            _record_clock_manifest_only(sched, "datetime.date.today", start_depth=3)
-            return cls.fromtimestamp(wall_ns // 1_000_000_000)
-        if cls is _RewindDate:
-            return _orig.orig_date.today()
-        if _RewindDate in getattr(cls, "__mro__", ()):
-            return super().today()
-        return _orig.orig_date.__dict__["today"].__get__(None, cls)()
+        return _rewind_date_today(cls, _RewindDate)
+
+
+class _RewindDatePlain(_orig.orig_date):  # type: ignore[misc]
+    """Plain-metaclass deterministic replacement for datetime.date (freezegun-compatible)."""
+
+    @classmethod
+    def today(cls) -> Any:
+        return _rewind_date_today(cls, _RewindDatePlain)
 
 
 class _RewindDatetime(_orig.orig_datetime, metaclass=_make_delegating_meta(_orig.orig_datetime)):  # type: ignore[misc]
@@ -1422,85 +1559,61 @@ class _RewindDatetime(_orig.orig_datetime, metaclass=_make_delegating_meta(_orig
 
     @classmethod
     def now(cls, tz: datetime.tzinfo | None = None) -> Any:
-        sched = get_active_scheduler()
-        if sched is not None:
-            loc = _caller_loc(sched) if sched.clock_chaos else ""
-            wall_ns = sched.read_time_ns(loc=loc)
-            _record_clock_manifest_only(sched, "datetime.now", start_depth=3)
-            sec, rem_ns = divmod(wall_ns, 1_000_000_000)
-            return cls.fromtimestamp(sec, tz=tz) + _orig.orig_timedelta(microseconds=rem_ns // 1_000)
-        if cls is _RewindDatetime:
-            return _orig.orig_datetime.now(tz)
-        if _RewindDatetime in getattr(cls, "__mro__", ()):
-            return super().now(tz)
-        return _orig.orig_datetime.__dict__["now"].__get__(None, cls)(tz)
+        return _rewind_datetime_now(cls, _RewindDatetime, tz)
 
     @classmethod
     def utcnow(cls) -> Any:
-        sched = get_active_scheduler()
-        if sched is not None:
-            loc = _caller_loc(sched) if sched.clock_chaos else ""
-            wall_ns = sched.read_time_ns(loc=loc)
-            _record_clock_manifest_only(sched, "datetime.utcnow", start_depth=3)
-            sec, rem_ns = divmod(wall_ns, 1_000_000_000)
-            utc_dt = _orig.orig_datetime.fromtimestamp(sec, tz=datetime.timezone.utc)
-            return cls(
-                utc_dt.year,
-                utc_dt.month,
-                utc_dt.day,
-                utc_dt.hour,
-                utc_dt.minute,
-                utc_dt.second,
-                rem_ns // 1_000,
-            )
-        if cls is _RewindDatetime:
-            return _orig.orig_datetime.utcnow()
-        if _RewindDatetime in getattr(cls, "__mro__", ()):
-            return super().utcnow()
-        return _orig.orig_datetime.__dict__["utcnow"].__get__(None, cls)()
+        return _rewind_datetime_utcnow(cls, _RewindDatetime)
 
     @classmethod
     def today(cls) -> Any:
-        sched = get_active_scheduler()
-        if sched is not None:
-            loc = _caller_loc(sched) if sched.clock_chaos else ""
-            wall_ns = sched.read_time_ns(loc=loc)
-            _record_clock_manifest_only(sched, "datetime.today", start_depth=3)
-            sec, rem_ns = divmod(wall_ns, 1_000_000_000)
-            return cls.fromtimestamp(sec) + _orig.orig_timedelta(microseconds=rem_ns // 1_000)
-        if cls is _RewindDatetime:
-            return _orig.orig_datetime.today()
-        if _RewindDatetime in getattr(cls, "__mro__", ()):
-            return super().today()
-        return _orig.orig_date.__dict__["today"].__get__(None, cls)()
+        return _rewind_datetime_today(cls, _RewindDatetime)
 
     def __sub__(self, other: Any) -> Any:
-        res = _orig.orig_datetime.__sub__(self, other)
-        if type(res) is _orig.orig_timedelta:
-            sched = get_active_scheduler()
-            if (
-                sched is not None
-                and getattr(sched, "detect_fragile_asserts", False)
-                and not sched._should_bypass_sync()
-            ):
-                return _TrackedTimedelta(
-                    days=res.days, seconds=res.seconds, microseconds=res.microseconds
-                )
-        return res
+        return _wrap_fragile_timedelta(_orig.orig_datetime.__sub__(self, other))
 
     def __rsub__(self, other: Any) -> Any:
-        res = _orig.orig_datetime.__rsub__(self, other)
-        if type(res) is _orig.orig_timedelta:
-            sched = get_active_scheduler()
-            if (
-                sched is not None
-                and getattr(sched, "detect_fragile_asserts", False)
-                and not sched._should_bypass_sync()
-            ):
-                return _TrackedTimedelta(
-                    days=res.days, seconds=res.seconds, microseconds=res.microseconds
-                )
-        return res
+        return _wrap_fragile_timedelta(_orig.orig_datetime.__rsub__(self, other))
+
+
+class _RewindDatetimePlain(_orig.orig_datetime):  # type: ignore[misc]
+    """Plain-metaclass deterministic replacement for datetime.datetime (freezegun-compatible)."""
+
+    @classmethod
+    def now(cls, tz: datetime.tzinfo | None = None) -> Any:
+        return _rewind_datetime_now(cls, _RewindDatetimePlain, tz)
+
+    @classmethod
+    def utcnow(cls) -> Any:
+        return _rewind_datetime_utcnow(cls, _RewindDatetimePlain)
+
+    @classmethod
+    def today(cls) -> Any:
+        return _rewind_datetime_today(cls, _RewindDatetimePlain)
+
+    def date(self) -> Any:
+        d = super().date()
+        return _RewindDatePlain(d.year, d.month, d.day)
+
+    def __sub__(self, other: Any) -> Any:
+        return _wrap_fragile_timedelta(_orig.orig_datetime.__sub__(self, other))
+
+    def __rsub__(self, other: Any) -> Any:
+        return _wrap_fragile_timedelta(_orig.orig_datetime.__rsub__(self, other))
+
+
+_REWIND_DATE_CLASSES = (_RewindDate, _RewindDatePlain)
+_REWIND_DATETIME_CLASSES = (_RewindDatetime, _RewindDatetimePlain)
+
+
+def _should_use_plain_datetime() -> bool:
+    """Return True when freezegun or pytest-freezer is loaded or importable."""
+    if "freezegun" in sys.modules or "pytest_freezer" in sys.modules:
+        return True
+    try:
+        return importlib.util.find_spec("freezegun") is not None
+    except Exception:
+        return False
 
 
 def _rewind_sleep(seconds: float) -> None:
@@ -2296,6 +2409,106 @@ def _patched_create_connection(
         _IN_CREATE_CONNECTION.discard(ident)
 
 
+def _get_child_pgid(pid: int) -> int | None:
+    if os.name != "posix" or not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        pgid = os.getpgid(pid)
+        if pgid > 0 and pgid != os.getpgrp():
+            return pgid
+    except OSError:
+        pass
+    return None
+
+
+def _register_child_pid_everywhere(pid: Any, pgid: int | None = None) -> None:
+    if not isinstance(pid, int) or pid <= 0:
+        return
+    sched = get_active_scheduler()
+    if sched is not None:
+        sched.register_spawned_pid(pid, pgid)
+    else:
+        register_tracked_child_pid(pid, pgid)
+
+
+def _unregister_child_pid_everywhere(pid: Any) -> None:
+    if not isinstance(pid, int) or pid <= 0:
+        return
+    sched = get_active_scheduler()
+    if sched is not None:
+        sched.unregister_spawned_pid(pid)
+    else:
+        unregister_tracked_child_pid(pid)
+
+
+def _real_wait_step(
+    sched: Any,
+    real_endtime: float | None,
+    delay: float,
+    wait_fn: Callable[[float], Any],
+    loc: str = "",
+) -> tuple[bool, float]:
+    """Perform one cooperative real-time wait slice; return (timed_out, next_delay)."""
+    if real_endtime is not None:
+        rem = real_endtime - _orig.orig_monotonic()
+        if rem <= 0:
+            return True, delay
+        slice_s = min(delay, rem, 0.02)
+    else:
+        slice_s = min(delay, 0.02)
+    sched.touch_external_wait()
+    if sched._abort_requested:
+        raise RewindAbortError()
+    if sched.has_other_runnable_threads():
+        sched.selector_yield(loc=loc, step_ns=0)
+    else:
+        wait_fn(slice_s)
+    return False, min(delay * 2, 0.02)
+
+
+@contextlib.contextmanager
+def _real_wait_scope(
+    sched: Any,
+    proc: Any,
+    real_endtime: float | None,
+    loc: str = "",
+) -> Iterator[None]:
+    ident = _orig.orig_get_ident()
+    prev_depth = _IN_REAL_WAIT_THREADS.get(ident, 0)
+    if prev_depth == 0:
+        with sched._sched_lock:
+            caller = sched.get_managed_thread()
+            tid_name = caller.name if caller is not None else "T0"
+            eff_loc = loc or (caller.loc if caller is not None else "")
+            sched.event_writer.emit(
+                step=sched.current_step,
+                t=sched.virtual_time_ns,
+                tid=tid_name,
+                kind="STEP",
+                op="subprocess.wait",
+                loc=eff_loc,
+                res="proc",
+                detail="",
+            )
+    _IN_REAL_WAIT_THREADS[ident] = prev_depth + 1
+    _REAL_WAIT_DEADLINES.setdefault(ident, []).append((proc, real_endtime))
+    sched.enter_external_wait()
+    try:
+        yield
+    finally:
+        sched.exit_external_wait()
+        stack = _REAL_WAIT_DEADLINES.get(ident)
+        if stack:
+            stack.pop()
+            if not stack:
+                _REAL_WAIT_DEADLINES.pop(ident, None)
+        new_depth = _IN_REAL_WAIT_THREADS.get(ident, 1) - 1
+        if new_depth <= 0:
+            _IN_REAL_WAIT_THREADS.pop(ident, None)
+        else:
+            _IN_REAL_WAIT_THREADS[ident] = new_depth
+
+
 class _RewindPopen(_orig.orig_Popen):  # type: ignore[type-arg]
     """Audited/fault-injectable wrapper for subprocess.Popen."""
 
@@ -2310,6 +2523,9 @@ class _RewindPopen(_orig.orig_Popen):  # type: ignore[type-arg]
         ):
             super().__init__(*args, **kwargs)
             self._waitpid_lock = _orig.orig_Lock()
+            pid = getattr(self, "pid", None)
+            if isinstance(pid, int) and pid > 0:
+                _register_child_pid_everywhere(pid, _get_child_pgid(pid))
             return
         cmd_arg = args[0] if args else kwargs.get("args", "")
         cmd = _format_cmd(cmd_arg)
@@ -2329,6 +2545,9 @@ class _RewindPopen(_orig.orig_Popen):  # type: ignore[type-arg]
                     kwargs["preexec_fn"] = os.setpgrp
         super().__init__(*args, **kwargs)
         self._waitpid_lock = _orig.orig_Lock()
+        pid = getattr(self, "pid", None)
+        if isinstance(pid, int) and pid > 0:
+            _register_child_pid_everywhere(pid, _get_child_pgid(pid))
         if sched.detect_external_io or sched.detect_subprocess:
             sched.register_spawned_process(self, cmd=cmd, loc=loc)
         if record_manifest and not sched._should_bypass_sync():
@@ -2345,6 +2564,103 @@ class _RewindPopen(_orig.orig_Popen):  # type: ignore[type-arg]
             sched = getattr(self, "_rewind_manifest_sched", None)
             if entry is not None and sched is not None:
                 sched.update_subprocess_exit_code(entry, rc)
+            _unregister_child_pid_everywhere(getattr(self, "pid", None))
+
+    def _active_real_endtime(self) -> tuple[bool, float | None]:
+        stack = _REAL_WAIT_DEADLINES.get(_orig.orig_get_ident())
+        if not stack:
+            return False, None
+        for entry_proc, entry_endtime in reversed(stack):
+            if entry_proc is self:
+                return True, entry_endtime
+        return False, None
+
+    def _remaining_time(self, endtime: float | None) -> float | None:
+        if endtime is None:
+            return None
+        active, real_endtime = self._active_real_endtime()
+        if active:
+            return None if real_endtime is None else real_endtime - _orig.orig_monotonic()
+        if _orig.orig_Popen_remaining_time is not None:
+            return _orig.orig_Popen_remaining_time(self, endtime)
+        return endtime - _orig.orig_monotonic()
+
+    def _check_timeout(
+        self,
+        endtime: float | None,
+        orig_timeout: float | None,
+        stdout_seq: Any,
+        stderr_seq: Any,
+        skip_check_and_raise: bool = False,
+    ) -> None:
+        if endtime is None:
+            return
+        active, real_endtime = self._active_real_endtime()
+        if active:
+            if real_endtime is None:
+                return
+            if skip_check_and_raise or _orig.orig_monotonic() > real_endtime:
+                raise _orig.orig_TimeoutExpired(
+                    self.args,
+                    orig_timeout,
+                    output=b"".join(stdout_seq) if stdout_seq else None,
+                    stderr=b"".join(stderr_seq) if stderr_seq else None,
+                )
+            return
+        if _orig.orig_Popen_check_timeout is not None:
+            _orig.orig_Popen_check_timeout(
+                self, endtime, orig_timeout, stdout_seq, stderr_seq, skip_check_and_raise
+            )
+
+    def _try_poll_once(self) -> bool:
+        if os.name == "posix" and hasattr(self, "_try_wait"):
+            if self._waitpid_lock.acquire(False):
+                try:
+                    if self.returncode is not None:
+                        return True
+                    pid, sts = self._try_wait(os.WNOHANG)
+                    if pid == self.pid:
+                        self._handle_exitstatus(sts)
+                        return True
+                finally:
+                    self._waitpid_lock.release()
+            return self.returncode is not None
+        return super().poll() is not None
+
+    def _wait_loop_real_time(
+        self, sched: Any, timeout: float | None, real_endtime: float | None, loc: str
+    ) -> int:
+        delay = 0.001
+        while self.returncode is None:
+            if self._try_poll_once():
+                break
+            timed_out, delay = _real_wait_step(
+                sched, real_endtime, delay, _orig.orig_sleep, loc=loc
+            )
+            if timed_out:
+                raise _orig.orig_TimeoutExpired(self.args, timeout)
+        self._record_manifest_exit_code(self.returncode)
+        return self.returncode  # type: ignore[return-value]
+
+    def _wait(self, timeout: float | None) -> int:
+        if self.returncode is not None:
+            self._record_manifest_exit_code(self.returncode)
+            return self.returncode
+        sched = get_active_scheduler()
+        if sched is None or sched._should_bypass_sync():
+            if _orig.orig_Popen_wait_internal is not None:
+                rc = _orig.orig_Popen_wait_internal(self, timeout)
+            else:
+                rc = _orig.orig_Popen_wait(self, timeout=timeout)
+            self._record_manifest_exit_code(rc)
+            return rc
+        loc = _external_caller_loc(sched)
+        active, active_endtime = self._active_real_endtime()
+        if active:
+            return self._wait_loop_real_time(sched, timeout, active_endtime, loc)
+        real_endtime = _orig.orig_monotonic() + timeout if timeout is not None else None
+        with _real_wait_scope(sched, self, real_endtime, loc=loc):
+            return self._wait_loop_real_time(sched, timeout, real_endtime, loc)
 
     def poll(self) -> int | None:
         rc = super().poll()
@@ -2352,9 +2668,38 @@ class _RewindPopen(_orig.orig_Popen):  # type: ignore[type-arg]
         return rc
 
     def wait(self, timeout: float | None = None) -> int:
-        rc = super().wait(timeout=timeout)
-        self._record_manifest_exit_code(rc)
-        return rc
+        if self.returncode is not None:
+            self._record_manifest_exit_code(self.returncode)
+            return self.returncode
+        sched = get_active_scheduler()
+        if sched is None or sched._should_bypass_sync():
+            rc = _orig.orig_Popen_wait(self, timeout=timeout)
+            self._record_manifest_exit_code(rc)
+            return rc
+        active, _ = self._active_real_endtime()
+        if active:
+            rc = _orig.orig_Popen_wait(self, timeout=timeout)
+            self._record_manifest_exit_code(rc)
+            return rc
+        loc = _external_caller_loc(sched)
+        real_endtime = _orig.orig_monotonic() + timeout if timeout is not None else None
+        with _real_wait_scope(sched, self, real_endtime, loc=loc):
+            rc = _orig.orig_Popen_wait(self, timeout=timeout)
+            self._record_manifest_exit_code(rc)
+            return rc
+
+    def communicate(self, input: Any = None, timeout: float | None = None) -> tuple[Any, Any]:
+        sched = get_active_scheduler()
+        if sched is None or sched._should_bypass_sync():
+            res = _orig.orig_Popen_communicate(self, input=input, timeout=timeout)
+            self._record_manifest_exit_code(self.returncode)
+            return res
+        loc = _external_caller_loc(sched)
+        real_endtime = _orig.orig_monotonic() + timeout if timeout is not None else None
+        with _real_wait_scope(sched, self, real_endtime, loc=loc):
+            res = _orig.orig_Popen_communicate(self, input=input, timeout=timeout)
+            self._record_manifest_exit_code(self.returncode)
+            return res
 
 
 # ----------------------------------------------------------------------
@@ -3227,11 +3572,54 @@ def _cooperative_select_poll(
         sched.selector_yield(loc=loc, step_ns=step_ns)
 
 
+def _real_time_select_poll(
+    sched: Any,
+    timeout: float | None,
+    poll_fn: Callable[[float | None], Any],
+    is_ready: Callable[[Any], bool],
+    empty_result: Any,
+) -> Any:
+    ready = poll_fn(0)
+    if is_ready(ready):
+        return ready
+    if timeout is not None and timeout <= 0:
+        return empty_result
+    slice_s = min(timeout, 0.02) if (timeout is not None and math.isfinite(timeout)) else 0.02
+    if sched.has_other_runnable_threads():
+        slice_deadline = _orig.orig_monotonic() + slice_s
+        while True:
+            sched.touch_external_wait()
+            if sched._abort_requested:
+                raise RewindAbortError()
+            sched.selector_yield(loc="", step_ns=0)
+            ready = poll_fn(0)
+            if is_ready(ready):
+                return ready
+            if _orig.orig_monotonic() >= slice_deadline:
+                return empty_result
+            if not sched.has_other_runnable_threads():
+                rem = max(0.0, slice_deadline - _orig.orig_monotonic())
+                res = poll_fn(rem)
+                sched.touch_external_wait()
+                return res
+    res = poll_fn(slice_s)
+    sched.touch_external_wait()
+    return res
+
+
 def _make_patched_selector_select(orig_select: Any) -> Any:
     def _patched_select(self: Any, timeout: float | None = None) -> Any:
         sched = get_active_scheduler()
-        if sched is None:
+        if sched is None or sched._should_bypass_sync():
             return orig_select(self, timeout)
+        if _orig.orig_get_ident() in _IN_REAL_WAIT_THREADS:
+            return _real_time_select_poll(
+                sched=sched,
+                timeout=timeout,
+                poll_fn=lambda t: orig_select(self, t),
+                is_ready=bool,
+                empty_result=[],
+            )
         return _cooperative_select_poll(
             sched=sched,
             timeout=timeout,
@@ -3250,8 +3638,19 @@ def _patched_select_select(
     timeout: float | None = None,
 ) -> tuple[list[Any], list[Any], list[Any]]:
     sched = get_active_scheduler()
-    if sched is None:
+    if sched is None or sched._should_bypass_sync():
         return _orig.orig_select_select(rlist, wlist, xlist, timeout)
+    if _orig.orig_get_ident() in _IN_REAL_WAIT_THREADS:
+        rlist_seq = list(rlist)
+        wlist_seq = list(wlist)
+        xlist_seq = list(xlist)
+        return _real_time_select_poll(
+            sched=sched,
+            timeout=timeout,
+            poll_fn=lambda t: _orig.orig_select_select(rlist_seq, wlist_seq, xlist_seq, t),
+            is_ready=lambda res: bool(res[0] or res[1] or res[2]),
+            empty_result=([], [], []),
+        )
     if timeout is not None and timeout <= 0:
         return _orig.orig_select_select(rlist, wlist, xlist, timeout)
     rlist_seq = list(rlist)
@@ -3264,6 +3663,544 @@ def _patched_select_select(
         is_ready=lambda res: bool(res[0] or res[1] or res[2]),
         empty_result=([], [], []),
     )
+
+
+# ----------------------------------------------------------------------
+# Cooperative Multiprocessing Pool, Queue, Process & Connection Hooks
+# ----------------------------------------------------------------------
+
+
+class _MpInternalThread(_orig.orig_Thread):  # type: ignore[misc]
+    """Internal OS thread used by multiprocessing Pool/Queue helpers."""
+
+    _is_rewind_internal = True
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._started = _orig.orig_Event()
+
+    def run(self) -> None:
+        ident = _orig.orig_get_ident()
+        register_internal_os_thread(ident)
+        try:
+            super().run()
+        finally:
+            unregister_internal_os_thread(ident)
+
+    def join(self, timeout: float | None = None) -> None:
+        sched = get_active_scheduler()
+        if sched is None or sched._should_bypass_sync() or self is _orig.orig_current_thread():
+            super().join(timeout)
+            return
+        real_endtime = _orig.orig_monotonic() + max(0.0, timeout) if timeout is not None else None
+        delay = 0.001
+        sched.enter_external_wait()
+        try:
+            while self.is_alive():
+                timed_out, delay = _real_wait_step(sched, real_endtime, delay, _orig.orig_sleep)
+                if timed_out:
+                    return
+            super().join(0)
+        finally:
+            sched.exit_external_wait()
+
+
+class _UnpatchedMpThreading:
+    Thread = _MpInternalThread
+    Lock = _orig.orig_Lock
+    RLock = _orig.orig_RLock
+    Condition = _orig.orig_Condition
+    Event = _orig.orig_Event
+    Semaphore = _orig.orig_Semaphore
+    BoundedSemaphore = _orig.orig_BoundedSemaphore
+    Barrier = _orig.orig_Barrier
+    current_thread = staticmethod(_orig.orig_current_thread)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(threading, name)
+
+
+class _UnpatchedMpQueue:
+    Queue = _orig.orig_Queue
+    LifoQueue = _orig.orig_LifoQueue
+    PriorityQueue = _orig.orig_PriorityQueue
+    SimpleQueue = _orig.orig_SimpleQueue
+    Empty = queue.Empty
+    Full = queue.Full
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(queue, name)
+
+
+_UNPATCHED_MP_THREADING = _UnpatchedMpThreading()
+_UNPATCHED_MP_QUEUE = _UnpatchedMpQueue()
+
+
+def _wait_readable_fd(reader: Any, timeout_s: float) -> None:
+    try:
+        _orig.orig_select_select([reader], [], [], timeout_s)
+    except (OSError, ValueError, TypeError):
+        _orig.orig_sleep(timeout_s)
+
+
+def _patched_mp_spawnv_passfds(path: Any, args: Any, passfds: Any) -> int:
+    has_rewind_env = False
+    env_list: list[bytes] | None = None
+    ident = _orig.orig_get_ident()
+    _IN_ENV_HOOK.add(ident)
+    try:
+        for k in os.environ:
+            if k.startswith("REWIND_"):
+                has_rewind_env = True
+                break
+        if has_rewind_env:
+            env_list = []
+            for k in os.environ:
+                if k.startswith("REWIND_"):
+                    continue
+                v = _orig.orig_environ_getitem(os.environ, k)
+                k_b = os.fsencode(k)
+                if b"=" in k_b:
+                    continue
+                env_list.append(k_b + b"=" + os.fsencode(v))
+    finally:
+        _IN_ENV_HOOK.discard(ident)
+
+    if env_list is not None:
+        import _posixsubprocess
+
+        passfds_t = tuple(sorted(map(int, passfds)))
+        errpipe_read, errpipe_write = os.pipe()
+        try:
+            pid = _posixsubprocess.fork_exec(
+                args,
+                [path],
+                True,
+                passfds_t,
+                None,
+                env_list,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                errpipe_read,
+                errpipe_write,
+                False,
+                False,
+                -1,
+                None,
+                None,
+                None,
+                -1,
+                None,
+                getattr(subprocess, "_USE_VFORK", False),
+            )
+        finally:
+            os.close(errpipe_read)
+            os.close(errpipe_write)
+    else:
+        pid = _orig.orig_mp_spawnv_passfds(path, args, passfds)
+
+    _register_child_pid_everywhere(pid, _get_child_pgid(pid) if isinstance(pid, int) else None)
+    return pid
+
+
+def _patched_mp_BaseProcess_start(self: Any) -> Any:
+    res = _orig.orig_mp_BaseProcess_start(self)
+    popen = getattr(self, "_popen", None)
+    pid = getattr(popen, "pid", None) if popen is not None else None
+    if isinstance(pid, int) and pid > 0:
+        _register_child_pid_everywhere(pid, _get_child_pgid(pid))
+    return res
+
+
+def _patched_mp_BaseProcess_join(self: Any, timeout: float | None = None) -> Any:
+    sched = get_active_scheduler()
+    if sched is None or sched._should_bypass_sync():
+        res = _orig.orig_mp_BaseProcess_join(self, timeout)
+        popen = getattr(self, "_popen", None)
+        if popen is not None and getattr(popen, "returncode", None) is not None:
+            _unregister_child_pid_everywhere(getattr(popen, "pid", None))
+        return res
+    if getattr(self, "_popen", None) is None or getattr(self, "_closed", False):
+        return _orig.orig_mp_BaseProcess_join(self, timeout)
+    # Validate state (closed / parent_pid / started) and perform initial non-blocking check.
+    _orig.orig_mp_BaseProcess_join(self, 0)
+    if getattr(self._popen, "returncode", None) is not None:
+        _unregister_child_pid_everywhere(getattr(self._popen, "pid", None))
+        return None
+    if timeout is not None and timeout <= 0:
+        return None
+
+    real_endtime = _orig.orig_monotonic() + timeout if timeout is not None else None
+    delay = 0.001
+    sched.enter_external_wait()
+    try:
+        while True:
+            if self._popen.poll() is not None:
+                mp_process._children.discard(self)
+                _unregister_child_pid_everywhere(getattr(self._popen, "pid", None))
+                return None
+            timed_out, delay = _real_wait_step(
+                sched, real_endtime, delay, _orig.orig_sleep
+            )
+            if timed_out:
+                return None
+    finally:
+        sched.exit_external_wait()
+
+
+def _patched_mp_Pool_init(
+    self: Any,
+    processes: int | None = None,
+    initializer: Any = None,
+    initargs: Any = (),
+    maxtasksperchild: int | None = None,
+    context: Any = None,
+) -> None:
+    if isinstance(self, _orig.orig_mp_ThreadPool):
+        _orig.orig_mp_Pool_init(self, processes, initializer, initargs, maxtasksperchild, context)
+        return
+    with _MP_POOL_INIT_LOCK:
+        prev_threading = mp_pool.threading
+        prev_queue = mp_pool.queue
+        mp_pool.threading = _UNPATCHED_MP_THREADING  # type: ignore[assignment]
+        mp_pool.queue = _UNPATCHED_MP_QUEUE  # type: ignore[assignment]
+        try:
+            _orig.orig_mp_Pool_init(self, processes, initializer, initargs, maxtasksperchild, context)
+        finally:
+            mp_pool.threading = prev_threading
+            mp_pool.queue = prev_queue
+
+
+def _patched_mp_Pool_terminate_pool(
+    cls: Any,
+    taskqueue: Any,
+    inqueue: Any,
+    outqueue: Any,
+    pool: Any,
+    change_notifier: Any,
+    worker_handler: Any,
+    task_handler: Any,
+    result_handler: Any,
+    cache: Any,
+) -> Any:
+    is_thread_pool = issubclass(cls, _orig.orig_mp_ThreadPool)
+    sched = get_active_scheduler()
+    use_external_wait = (
+        not is_thread_pool and sched is not None and not sched._should_bypass_sync()
+    )
+    if use_external_wait:
+        sched.enter_external_wait()
+    try:
+        return _orig.orig_mp_Pool_terminate_pool.__func__(
+            cls,
+            taskqueue,
+            inqueue,
+            outqueue,
+            pool,
+            change_notifier,
+            worker_handler,
+            task_handler,
+            result_handler,
+            cache,
+        )
+    finally:
+        if use_external_wait:
+            sched.exit_external_wait()
+        if not is_thread_pool and pool:
+            for p in pool:
+                if getattr(p, "exitcode", None) is not None:
+                    _unregister_child_pid_everywhere(getattr(p, "pid", None))
+
+
+def _patched_mp_ApplyResult_init(
+    self: Any, pool: Any, callback: Any, error_callback: Any
+) -> None:
+    if isinstance(pool, _orig.orig_mp_ThreadPool):
+        _orig.orig_mp_ApplyResult_init(self, pool, callback, error_callback)
+        return
+    with _MP_POOL_INIT_LOCK:
+        prev_threading = mp_pool.threading
+        mp_pool.threading = _UNPATCHED_MP_THREADING  # type: ignore[assignment]
+        try:
+            _orig.orig_mp_ApplyResult_init(self, pool, callback, error_callback)
+        finally:
+            mp_pool.threading = prev_threading
+
+
+def _patched_mp_ApplyResult_wait(self: Any, timeout: float | None = None) -> None:
+    ev = getattr(self, "_event", None)
+    if isinstance(ev, RewindEvent) or not isinstance(ev, (_orig.orig_Event, _orig.orig_Event_type)):
+        _orig.orig_mp_ApplyResult_wait(self, timeout)
+        return
+    sched = get_active_scheduler()
+    if sched is None or sched._should_bypass_sync():
+        _orig.orig_mp_ApplyResult_wait(self, timeout)
+        return
+    if ev.is_set():
+        return
+    if timeout is not None and timeout <= 0:
+        ev.wait(timeout)
+        return
+    real_endtime = _orig.orig_monotonic() + timeout if timeout is not None else None
+    delay = 0.001
+    sched.enter_external_wait()
+    try:
+        while not ev.is_set():
+            timed_out, delay = _real_wait_step(sched, real_endtime, delay, ev.wait)
+            if timed_out:
+                return
+    finally:
+        sched.exit_external_wait()
+
+
+def _patched_mp_IMapIterator_init(self: Any, pool: Any) -> None:
+    if isinstance(pool, _orig.orig_mp_ThreadPool):
+        _orig.orig_mp_IMapIterator_init(self, pool)
+        return
+    with _MP_POOL_INIT_LOCK:
+        prev_threading = mp_pool.threading
+        mp_pool.threading = _UNPATCHED_MP_THREADING  # type: ignore[assignment]
+        try:
+            _orig.orig_mp_IMapIterator_init(self, pool)
+        finally:
+            mp_pool.threading = prev_threading
+
+
+def _patched_mp_IMapIterator_next(self: Any, timeout: float | None = None) -> Any:
+    cond = getattr(self, "_cond", None)
+    if isinstance(cond, RewindCondition):
+        return _orig.orig_mp_IMapIterator_next(self, timeout)
+    sched = get_active_scheduler()
+    if sched is None or sched._should_bypass_sync():
+        return _orig.orig_mp_IMapIterator_next(self, timeout)
+    real_endtime = _orig.orig_monotonic() + timeout if timeout is not None else None
+    delay = 0.001
+    sched.enter_external_wait()
+    try:
+        while True:
+            with cond:
+                try:
+                    item = self._items.popleft()
+                    break
+                except IndexError:
+                    if self._index == self._length:
+                        self._pool = None
+                        raise StopIteration from None
+                    if real_endtime is not None:
+                        rem = real_endtime - _orig.orig_monotonic()
+                        if rem <= 0:
+                            raise TimeoutError from None
+                        slice_s = min(delay, rem, 0.02)
+                    else:
+                        slice_s = min(delay, 0.02)
+                    if not sched.has_other_runnable_threads():
+                        sched.touch_external_wait()
+                        cond.wait(slice_s)
+                        try:
+                            item = self._items.popleft()
+                            break
+                        except IndexError:
+                            if self._index == self._length:
+                                self._pool = None
+                                raise StopIteration from None
+                            if real_endtime is not None and _orig.orig_monotonic() >= real_endtime:
+                                raise TimeoutError from None
+                            delay = min(delay * 2, 0.02)
+                            continue
+            sched.touch_external_wait()
+            if sched._abort_requested:
+                raise RewindAbortError()
+            sched.selector_yield(loc="", step_ns=0)
+            delay = min(delay * 2, 0.02)
+    finally:
+        sched.exit_external_wait()
+
+    success, value = item
+    if success:
+        return value
+    raise value
+
+
+def _patched_mp_Queue_init(self: Any, maxsize: int = 0, *, ctx: Any) -> None:
+    _orig.orig_mp_Queue_init(self, maxsize=maxsize, ctx=ctx)
+    self._notempty = _orig.orig_Condition(_orig.orig_Lock())
+
+
+def _patched_mp_Queue_start_thread(self: Any) -> Any:
+    with _MP_POOL_INIT_LOCK:
+        prev_threading = mp_queues.threading
+        mp_queues.threading = _UNPATCHED_MP_THREADING  # type: ignore[assignment]
+        try:
+            return _orig.orig_mp_Queue_start_thread(self)
+        finally:
+            mp_queues.threading = prev_threading
+
+
+def _patched_mp_Queue_get(self: Any, block: bool = True, timeout: float | None = None) -> Any:
+    sched = get_active_scheduler()
+    if sched is None or sched._should_bypass_sync() or not block:
+        return _orig.orig_mp_Queue_get(self, block=block, timeout=timeout)
+    if self._closed:
+        raise ValueError(f"Queue {self!r} is closed")
+    real_endtime = _orig.orig_monotonic() + timeout if timeout is not None else None
+    delay = 0.001
+    sched.enter_external_wait()
+    try:
+        while True:
+            if self._rlock.acquire(False):
+                try:
+                    if self._poll(0):
+                        res = self._recv_bytes()
+                        self._sem.release()
+                        return mp_queues._ForkingPickler.loads(res)
+                finally:
+                    self._rlock.release()
+            timed_out, delay = _real_wait_step(
+                sched,
+                real_endtime,
+                delay,
+                lambda s: _wait_readable_fd(self._reader, s),
+            )
+            if timed_out:
+                raise queue.Empty
+    finally:
+        sched.exit_external_wait()
+
+
+def _patched_mp_SimpleQueue_get(self: Any) -> Any:
+    sched = get_active_scheduler()
+    if sched is None or sched._should_bypass_sync():
+        return _orig.orig_mp_SimpleQueue_get(self)
+    delay = 0.001
+    sched.enter_external_wait()
+    try:
+        while True:
+            if self._rlock.acquire(False):
+                try:
+                    if self._reader.poll(0):
+                        res = self._reader.recv_bytes()
+                        return mp_queues._ForkingPickler.loads(res)
+                finally:
+                    self._rlock.release()
+            _, delay = _real_wait_step(
+                sched,
+                None,
+                delay,
+                lambda s: _wait_readable_fd(self._reader, s),
+            )
+    finally:
+        sched.exit_external_wait()
+
+
+def _raw_mp_wait_poll(sel: Any, timeout: float | None) -> Any:
+    raw_sel = _orig.orig_selector_selects.get(type(sel))
+    if raw_sel is not None:
+        return raw_sel(sel, timeout)
+    return sel.select(timeout)
+
+
+def _patched_mp_conn_wait(object_list: Any, timeout: float | None = None) -> list[Any]:
+    sched = get_active_scheduler()
+    WaitSel = mp_connection._WaitSelector
+    if sched is None or sched._should_bypass_sync():
+        if sched is None or timeout is None:
+            return _orig.orig_mp_conn_wait(object_list, timeout)
+        with WaitSel() as selector:
+            for obj in object_list:
+                selector.register(obj, selectors.EVENT_READ)
+            deadline = _orig.orig_monotonic() + timeout
+            cur_timeout: float | None = timeout
+            while True:
+                ready = _raw_mp_wait_poll(selector, cur_timeout)
+                if ready:
+                    return [key.fileobj for (key, _events) in ready]
+                cur_timeout = deadline - _orig.orig_monotonic()
+                if cur_timeout <= 0:
+                    return []
+
+    with WaitSel() as selector:
+        for obj in object_list:
+            selector.register(obj, selectors.EVENT_READ)
+        ready = _raw_mp_wait_poll(selector, 0)
+        if ready:
+            return [key.fileobj for (key, _events) in ready]
+        if timeout is not None and timeout <= 0:
+            return []
+        real_endtime = (
+            _orig.orig_monotonic() + timeout
+            if timeout is not None and math.isfinite(timeout)
+            else None
+        )
+        sched.enter_external_wait()
+        try:
+            while True:
+                ready = _raw_mp_wait_poll(selector, 0)
+                if ready:
+                    return [key.fileobj for (key, _events) in ready]
+                if real_endtime is not None:
+                    rem = real_endtime - _orig.orig_monotonic()
+                    if rem <= 0:
+                        return []
+                    slice_s = min(rem, 0.02)
+                else:
+                    slice_s = 0.02
+                sched.touch_external_wait()
+                if sched._abort_requested:
+                    raise RewindAbortError()
+                if sched.has_other_runnable_threads():
+                    sched.selector_yield(loc="", step_ns=0)
+                else:
+                    ready = _raw_mp_wait_poll(selector, slice_s)
+                    sched.touch_external_wait()
+                    if ready:
+                        return [key.fileobj for (key, _events) in ready]
+        finally:
+            sched.exit_external_wait()
+
+
+def _patched_mp_Conn_poll(self: Any, timeout: float | None = 0.0) -> bool:
+    sched = get_active_scheduler()
+    if sched is None or sched._should_bypass_sync() or (timeout is not None and timeout <= 0):
+        return _orig.orig_mp_Conn_poll(self, timeout)
+    if _orig.orig_mp_Conn_poll(self, 0.0):
+        return True
+    return bool(_patched_mp_conn_wait([self], timeout=timeout))
+
+
+def _patched_mp_Conn_recv(self: Any) -> Any:
+    sched = get_active_scheduler()
+    if sched is None or sched._should_bypass_sync():
+        return _orig.orig_mp_Conn_recv(self)
+    self._check_closed()
+    self._check_readable()
+    if not self._poll(0):
+        _patched_mp_conn_wait([self], timeout=None)
+    sched.enter_external_wait()
+    try:
+        return _orig.orig_mp_Conn_recv(self)
+    finally:
+        sched.exit_external_wait()
+
+
+def _patched_mp_Conn_recv_bytes(self: Any, maxlength: int | None = None) -> bytes:
+    sched = get_active_scheduler()
+    if sched is None or sched._should_bypass_sync():
+        return _orig.orig_mp_Conn_recv_bytes(self, maxlength)
+    self._check_closed()
+    self._check_readable()
+    if maxlength is not None and maxlength < 0:
+        raise ValueError("negative maxlength")
+    if not self._poll(0):
+        _patched_mp_conn_wait([self], timeout=None)
+    sched.enter_external_wait()
+    try:
+        return _orig.orig_mp_Conn_recv_bytes(self, maxlength)
+    finally:
+        sched.exit_external_wait()
 
 
 def _run_asyncio_handle(loop: Any, handle: Any) -> None:
@@ -3864,7 +4801,7 @@ def install_patches(
 ) -> None:
     """Idempotently install cooperative and deterministic stdlib patches."""
     del virtual_cpus, timezone, locale, granularity
-    global _PATCHED
+    global _PATCHED, _PATCHED_DATE, _PATCHED_DATETIME
     if _PATCHED:
         return
     _PATCHED = True
@@ -3914,8 +4851,19 @@ def install_patches(
     time.localtime = _rewind_localtime
     time.gmtime = _rewind_gmtime
     time.ctime = _rewind_ctime
-    datetime.datetime = _RewindDatetime  # type: ignore[misc]
-    datetime.date = _RewindDate  # type: ignore[misc]
+    use_plain_dt = _should_use_plain_datetime()
+    cur_dt = datetime.datetime
+    if type(cur_dt) is type or cur_dt in _REWIND_DATETIME_CLASSES:
+        datetime.datetime = _RewindDatetimePlain if use_plain_dt else _RewindDatetime  # type: ignore[misc]
+        _PATCHED_DATETIME = True
+    else:
+        _PATCHED_DATETIME = False
+    cur_date = datetime.date
+    if type(cur_date) is type or cur_date in _REWIND_DATE_CLASSES:
+        datetime.date = _RewindDatePlain if use_plain_dt else _RewindDate  # type: ignore[misc]
+        _PATCHED_DATE = True
+    else:
+        _PATCHED_DATE = False
 
     # random
     random.Random.__init__ = _patched_Random_init  # type: ignore[method-assign]
@@ -3943,6 +4891,26 @@ def install_patches(
     socket.socket.recv_into = _patched_socket_recv_into  # type: ignore[method-assign]
     socket.create_connection = _patched_create_connection  # type: ignore[assignment]
     subprocess.Popen = _RewindPopen  # type: ignore[misc]
+
+    # multiprocessing
+    if _orig.orig_mp_spawnv_passfds is not None:
+        mp_util.spawnv_passfds = _patched_mp_spawnv_passfds  # type: ignore[assignment]
+    mp_process.BaseProcess.start = _patched_mp_BaseProcess_start  # type: ignore[method-assign]
+    mp_process.BaseProcess.join = _patched_mp_BaseProcess_join  # type: ignore[method-assign]
+    mp_pool.Pool.__init__ = _patched_mp_Pool_init  # type: ignore[method-assign]
+    mp_pool.Pool._terminate_pool = classmethod(_patched_mp_Pool_terminate_pool)  # type: ignore[assignment]
+    mp_pool.ApplyResult.__init__ = _patched_mp_ApplyResult_init  # type: ignore[method-assign]
+    mp_pool.ApplyResult.wait = _patched_mp_ApplyResult_wait  # type: ignore[method-assign]
+    mp_pool.IMapIterator.__init__ = _patched_mp_IMapIterator_init  # type: ignore[method-assign]
+    mp_pool.IMapIterator.next = _patched_mp_IMapIterator_next  # type: ignore[method-assign]
+    mp_queues.Queue.__init__ = _patched_mp_Queue_init  # type: ignore[method-assign]
+    mp_queues.Queue._start_thread = _patched_mp_Queue_start_thread  # type: ignore[method-assign]
+    mp_queues.Queue.get = _patched_mp_Queue_get  # type: ignore[method-assign]
+    mp_queues.SimpleQueue.get = _patched_mp_SimpleQueue_get  # type: ignore[method-assign]
+    mp_connection.wait = _patched_mp_conn_wait  # type: ignore[assignment]
+    mp_connection._ConnectionBase.poll = _patched_mp_Conn_poll  # type: ignore[method-assign]
+    mp_connection._ConnectionBase.recv = _patched_mp_Conn_recv  # type: ignore[method-assign]
+    mp_connection._ConnectionBase.recv_bytes = _patched_mp_Conn_recv_bytes  # type: ignore[method-assign]
 
     # filesystem ordering, stat/mtime, & hermetic filesystem auditing
     os.listdir = _patched_listdir  # type: ignore[assignment]
@@ -4011,7 +4979,7 @@ def install_patches(
 
 def uninstall_patches() -> None:
     """Restore original stdlib primitives previously patched by install_patches()."""
-    global _PATCHED
+    global _PATCHED, _PATCHED_DATE, _PATCHED_DATETIME
     if not _PATCHED:
         return
     _PATCHED = False
@@ -4061,8 +5029,12 @@ def uninstall_patches() -> None:
     time.localtime = _orig.orig_localtime
     time.gmtime = _orig.orig_gmtime
     time.ctime = _orig.orig_ctime
-    datetime.datetime = _orig.orig_datetime  # type: ignore[misc]
-    datetime.date = _orig.orig_date  # type: ignore[misc]
+    if _PATCHED_DATETIME:
+        datetime.datetime = _orig.orig_datetime  # type: ignore[misc]
+        _PATCHED_DATETIME = False
+    if _PATCHED_DATE:
+        datetime.date = _orig.orig_date  # type: ignore[misc]
+        _PATCHED_DATE = False
 
     # random
     random.Random.__init__ = _orig.orig_Random_init  # type: ignore[method-assign]
@@ -4089,6 +5061,26 @@ def uninstall_patches() -> None:
     socket.socket.recv_into = _orig.orig_socket_recv_into  # type: ignore[method-assign]
     socket.create_connection = _orig.orig_create_connection  # type: ignore[assignment]
     subprocess.Popen = _orig.orig_Popen  # type: ignore[misc]
+
+    # multiprocessing
+    if _orig.orig_mp_spawnv_passfds is not None:
+        mp_util.spawnv_passfds = _orig.orig_mp_spawnv_passfds  # type: ignore[assignment]
+    mp_process.BaseProcess.start = _orig.orig_mp_BaseProcess_start  # type: ignore[method-assign]
+    mp_process.BaseProcess.join = _orig.orig_mp_BaseProcess_join  # type: ignore[method-assign]
+    mp_pool.Pool.__init__ = _orig.orig_mp_Pool_init  # type: ignore[method-assign]
+    mp_pool.Pool._terminate_pool = classmethod(_orig.orig_mp_Pool_terminate_pool.__func__)  # type: ignore[assignment]
+    mp_pool.ApplyResult.__init__ = _orig.orig_mp_ApplyResult_init  # type: ignore[method-assign]
+    mp_pool.ApplyResult.wait = _orig.orig_mp_ApplyResult_wait  # type: ignore[method-assign]
+    mp_pool.IMapIterator.__init__ = _orig.orig_mp_IMapIterator_init  # type: ignore[method-assign]
+    mp_pool.IMapIterator.next = _orig.orig_mp_IMapIterator_next  # type: ignore[method-assign]
+    mp_queues.Queue.__init__ = _orig.orig_mp_Queue_init  # type: ignore[method-assign]
+    mp_queues.Queue._start_thread = _orig.orig_mp_Queue_start_thread  # type: ignore[method-assign]
+    mp_queues.Queue.get = _orig.orig_mp_Queue_get  # type: ignore[method-assign]
+    mp_queues.SimpleQueue.get = _orig.orig_mp_SimpleQueue_get  # type: ignore[method-assign]
+    mp_connection.wait = _orig.orig_mp_conn_wait  # type: ignore[assignment]
+    mp_connection._ConnectionBase.poll = _orig.orig_mp_Conn_poll  # type: ignore[method-assign]
+    mp_connection._ConnectionBase.recv = _orig.orig_mp_Conn_recv  # type: ignore[method-assign]
+    mp_connection._ConnectionBase.recv_bytes = _orig.orig_mp_Conn_recv_bytes  # type: ignore[method-assign]
 
     # filesystem ordering, stat/mtime, & hermetic filesystem auditing
     os.listdir = _orig.orig_listdir  # type: ignore[assignment]

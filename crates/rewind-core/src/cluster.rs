@@ -1,6 +1,9 @@
 //! Failure clustering by normalized stack signature and ordering-predicate correlation.
 
-use crate::schema::{CanonicalEvent, EventKind, FailureInfo, RunRecord};
+use crate::schema::{
+    classify_outcome, CanonicalEvent, EventKind, FailureInfo, OutcomeBreakdown, OutcomeClass,
+    RunRecord,
+};
 use crate::store::RunStore;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -40,6 +43,10 @@ pub struct OrderingPredicateScore {
     pub support: usize,
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 /// Complete clustering and ordering-predicate correlation report.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -48,6 +55,10 @@ pub struct ClusterReport {
     pub total_runs: usize,
     pub passing_runs: usize,
     pub failing_runs: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub harness_errors: usize,
+    #[serde(default)]
+    pub outcome_breakdown: OutcomeBreakdown,
     pub distinct_bugs: usize,
     pub clusters: Vec<FailureCluster>,
     pub ordering_predicates: Vec<OrderingPredicateScore>,
@@ -321,6 +332,10 @@ fn compute_ordering_predicates(
     let mut pair_counts: BTreeMap<(String, String), PairCounts> = BTreeMap::new();
 
     for rec in records {
+        let outcome = classify_outcome(rec);
+        if !outcome.is_valid_run() {
+            continue;
+        }
         let Some(events) = load_run_events_if_present(store, &rec.run_id) else {
             continue;
         };
@@ -346,7 +361,7 @@ fn compute_ordering_predicates(
         }
 
         let sites: Vec<(String, usize)> = first_pos.into_iter().collect();
-        let is_pass = rec.status.is_pass();
+        let is_pass = outcome == OutcomeClass::TargetPass;
 
         for i in 0..sites.len() {
             for j in (i + 1)..sites.len() {
@@ -420,16 +435,29 @@ pub fn cluster_runs(
 ) -> Result<ClusterReport> {
     let mut passing_runs = 0usize;
     let mut failing_runs = 0usize;
+    let mut outcome_breakdown = OutcomeBreakdown::default();
 
     type ClusterKey = (String, Vec<String>, String);
     let mut grouped: BTreeMap<ClusterKey, (Vec<String>, String)> = BTreeMap::new();
 
     for rec in records {
-        if rec.status.is_pass() {
-            passing_runs += 1;
-            continue;
+        let outcome = classify_outcome(rec);
+        outcome_breakdown.add_outcome(outcome);
+        match outcome {
+            OutcomeClass::TargetPass => {
+                passing_runs += 1;
+                continue;
+            }
+            OutcomeClass::HarnessError
+            | OutcomeClass::InstrumentationAbort
+            | OutcomeClass::EnvironmentFailure
+            | OutcomeClass::TargetNotReached => {
+                continue;
+            }
+            OutcomeClass::TargetFailure => {
+                failing_runs += 1;
+            }
         }
-        failing_runs += 1;
 
         let events = load_run_events_if_present(store, &rec.run_id);
         let exception_type =
@@ -486,7 +514,18 @@ pub fn cluster_runs(
         .collect();
 
     let distinct_bugs = clusters.len();
-    let summary = format!("{distinct_bugs} distinct bugs across {failing_runs} failing seeds");
+    let harness_errors = outcome_breakdown.harness_error;
+    let other_invalid = outcome_breakdown.invalid_runs().saturating_sub(harness_errors);
+    let summary = if harness_errors > 0 && other_invalid == 0 {
+        format!("{distinct_bugs} distinct bugs across {failing_runs} failing seeds ({harness_errors} harness errors excluded)")
+    } else if outcome_breakdown.invalid_runs() > 0 {
+        format!(
+            "{distinct_bugs} distinct bugs across {failing_runs} failing seeds ({} non-target runs excluded)",
+            outcome_breakdown.invalid_runs()
+        )
+    } else {
+        format!("{distinct_bugs} distinct bugs across {failing_runs} failing seeds")
+    };
     let ordering_predicates = compute_ordering_predicates(store, records);
 
     Ok(ClusterReport {
@@ -494,6 +533,8 @@ pub fn cluster_runs(
         total_runs: records.len(),
         passing_runs,
         failing_runs,
+        harness_errors,
+        outcome_breakdown,
         distinct_bugs,
         clusters,
         ordering_predicates,
@@ -568,6 +609,10 @@ mod tests {
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
             replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
             perturbations: PerturbationConfig::default(),
         };
         store.write_run_record(&dir, &rec).unwrap();
@@ -791,5 +836,244 @@ mod tests {
             extract_exception_type(Some(&tm_failure), "fail"),
             "timing_margin"
         );
+    }
+
+    #[test]
+    fn cluster_runs_excludes_harness_errors_from_clusters_and_ordering_predicates() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+
+        let fail_evs = vec![
+            make_ev(1, "T0", EventKind::Step, "SiteB.java:20", "x"),
+            make_ev(2, "T1", EventKind::Step, "SiteA.java:10", "x"),
+        ];
+        let pass_evs = vec![
+            make_ev(1, "T0", EventKind::Step, "SiteA.java:10", "x"),
+            make_ev(2, "T1", EventKind::Step, "SiteB.java:20", "x"),
+        ];
+        // Harness error has A before B (would dilute ordering predicate if not excluded!)
+        let harness_evs = vec![
+            make_ev(1, "T0", EventKind::Step, "SiteA.java:10", "x"),
+            make_ev(2, "T1", EventKind::Step, "SiteB.java:20", "x"),
+        ];
+
+        let fail_rec = seed_run(
+            &store,
+            "fail01",
+            1,
+            RunStatus::Fail,
+            Some(FailureInfo {
+                kind: "assertion".to_string(),
+                message: "AssertionError: bad".to_string(),
+                step: Some(2),
+                thread: Some("T1".to_string()),
+                location: None,
+                deadlock: None,
+                divergence: None,
+            }),
+            fail_evs,
+        );
+        let pass_rec = seed_run(&store, "pass01", 2, RunStatus::Pass, None, pass_evs);
+        let harness_rec1 = seed_run(
+            &store,
+            "harness01",
+            3,
+            RunStatus::HarnessError,
+            Some(FailureInfo {
+                kind: "harness_spawn_failed".to_string(),
+                message: "No module named 'rewindpy'".to_string(),
+                step: None,
+                thread: None,
+                location: None,
+                deadlock: None,
+                divergence: None,
+            }),
+            harness_evs.clone(),
+        );
+        let harness_rec2 = seed_run(
+            &store,
+            "harness02",
+            4,
+            RunStatus::HarnessError,
+            Some(FailureInfo {
+                kind: "harness_protocol_error".to_string(),
+                message: "invalid .worker_result.json".to_string(),
+                step: None,
+                thread: None,
+                location: None,
+                deadlock: None,
+                divergence: None,
+            }),
+            harness_evs,
+        );
+
+        let report = cluster_runs(
+            &store,
+            &[fail_rec, pass_rec, harness_rec1, harness_rec2],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+
+        assert_eq!(report.total_runs, 4);
+        assert_eq!(report.passing_runs, 1);
+        assert_eq!(report.failing_runs, 1);
+        assert_eq!(report.harness_errors, 2);
+        assert_eq!(report.distinct_bugs, 1);
+        assert_eq!(report.clusters.len(), 1);
+        assert_eq!(report.clusters[0].count, 1);
+        assert_eq!(
+            report.summary,
+            "1 distinct bugs across 1 failing seeds (2 harness errors excluded)"
+        );
+
+        let ab = report
+            .ordering_predicates
+            .iter()
+            .find(|p| p.site_a == "SiteA.java:10" && p.site_b == "SiteB.java:20")
+            .unwrap();
+        assert_eq!(ab.a_before_b_fail, 0);
+        assert_eq!(ab.a_before_b_pass, 1);
+        assert_eq!(ab.b_before_a_fail, 1);
+        assert_eq!(ab.b_before_a_pass, 0);
+        assert!((ab.score - (-1.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cluster_runs_classifies_all_six_outcome_classes_and_excludes_non_target_runs() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        let fail_evs = vec![
+            make_ev(1, "T1", EventKind::Step, "SiteB.java:20", "x"),
+            make_ev(2, "T0", EventKind::Step, "SiteA.java:10", "x"),
+        ];
+        let pass_evs = vec![
+            make_ev(1, "T0", EventKind::Step, "SiteA.java:10", "x"),
+            make_ev(2, "T1", EventKind::Step, "SiteB.java:20", "x"),
+        ];
+
+        let target_pass = seed_run(&store, "tp_01", 1, RunStatus::Pass, None, pass_evs.clone());
+        let target_fail = seed_run(
+            &store,
+            "tf_01",
+            2,
+            RunStatus::Fail,
+            Some(FailureInfo {
+                kind: "assertion".to_string(),
+                message: "AssertionError: race".to_string(),
+                step: Some(2),
+                thread: Some("T0".to_string()),
+                location: None,
+                deadlock: None,
+                divergence: None,
+            }),
+            fail_evs,
+        );
+        let instr_abort = seed_run(
+            &store,
+            "ia_01",
+            3,
+            RunStatus::UnmanagedError,
+            Some(FailureInfo {
+                kind: "unmanaged_error".to_string(),
+                message: "unmanaged thread".to_string(),
+                step: Some(1),
+                thread: Some("T0".to_string()),
+                location: None,
+                deadlock: None,
+                divergence: None,
+            }),
+            pass_evs.clone(),
+        );
+        let env_fail = seed_run(
+            &store,
+            "ef_01",
+            4,
+            RunStatus::Fail,
+            Some(FailureInfo {
+                kind: "bind_collision".to_string(),
+                message: "Address already in use".to_string(),
+                step: Some(1),
+                thread: Some("T0".to_string()),
+                location: None,
+                deadlock: None,
+                divergence: None,
+            }),
+            pass_evs.clone(),
+        );
+        let harness_err = seed_run(
+            &store,
+            "he_01",
+            5,
+            RunStatus::HarnessError,
+            Some(FailureInfo {
+                kind: "missing_agent_jar".to_string(),
+                message: "missing jar".to_string(),
+                step: None,
+                thread: None,
+                location: None,
+                deadlock: None,
+                divergence: None,
+            }),
+            pass_evs.clone(),
+        );
+        let mut not_reached = seed_run(
+            &store,
+            "tnr_01",
+            6,
+            RunStatus::Fail,
+            Some(FailureInfo {
+                kind: "assertion".to_string(),
+                message: "no tests collected".to_string(),
+                step: None,
+                thread: None,
+                location: None,
+                deadlock: None,
+                divergence: None,
+            }),
+            pass_evs,
+        );
+        not_reached.target_reached = Some(false);
+        store
+            .write_run_record(&store.root().join(&not_reached.run_id), &not_reached)
+            .unwrap();
+
+        let report = cluster_runs(
+            &store,
+            &[
+                target_pass,
+                target_fail,
+                instr_abort,
+                env_fail,
+                harness_err,
+                not_reached,
+            ],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+
+        assert_eq!(report.total_runs, 6);
+        assert_eq!(report.passing_runs, 1);
+        assert_eq!(report.failing_runs, 1);
+        assert_eq!(report.harness_errors, 1);
+        assert_eq!(report.distinct_bugs, 1);
+        assert_eq!(report.clusters.len(), 1);
+        assert_eq!(report.clusters[0].run_ids, vec!["tf_01".to_string()]);
+        assert_eq!(report.outcome_breakdown.target_pass, 1);
+        assert_eq!(report.outcome_breakdown.target_failure, 1);
+        assert_eq!(report.outcome_breakdown.instrumentation_abort, 1);
+        assert_eq!(report.outcome_breakdown.environment_failure, 1);
+        assert_eq!(report.outcome_breakdown.harness_error, 1);
+        assert_eq!(report.outcome_breakdown.target_not_reached, 1);
+        assert!(report.summary.contains("4 non-target runs excluded"));
+        let ab = report
+            .ordering_predicates
+            .iter()
+            .find(|p| p.site_a == "SiteA.java:10" && p.site_b == "SiteB.java:20")
+            .unwrap();
+        assert_eq!(ab.a_before_b_pass, 1);
+        assert_eq!(ab.a_before_b_fail, 0);
+        assert_eq!(ab.b_before_a_pass, 0);
+        assert_eq!(ab.b_before_a_fail, 1);
     }
 }

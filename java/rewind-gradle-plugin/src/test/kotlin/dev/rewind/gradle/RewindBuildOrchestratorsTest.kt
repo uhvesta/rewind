@@ -1401,4 +1401,205 @@ class RewindBuildOrchestratorsTest {
             .withArguments("test", "-Prewind.offlineTrap=true")
             .build()
     }
+
+    // -------------------------------------------------------------------------
+    // 8. TracingPath.toFile() & clean + traceTaskIo Outside build/
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `TracingPath toFile works under DefaultFileSystemProvider in forked JVM`(@TempDir tempDir: File) {
+        val loader = RewindPlugin::class.java.classLoader
+        val tracerBytes = checkNotNull(
+            loader.getResourceAsStream("rewind-io-tracer.jar")
+        ) { "Expected rewind-io-tracer.jar resource on plugin classpath" }.use { it.readBytes() }
+        val tracerJarFile = File(tempDir, "rewind-io-tracer.jar").apply { writeBytes(tracerBytes) }
+
+        val probeDir = File(tempDir, "tofile-probe").apply { mkdirs() }
+        val probeSrc = File(probeDir, "ToFileProbe.java").apply {
+            writeText(
+                """
+                import java.io.File;
+                import java.nio.charset.StandardCharsets;
+                import java.nio.file.Files;
+                import java.nio.file.Path;
+                import java.nio.file.Paths;
+
+                public class ToFileProbe {
+                    public static void main(String[] args) throws Exception {
+                        Path tempFile = Files.createTempFile("rewind-tofile-", ".txt");
+                        Files.write(tempFile, "hello".getBytes(StandardCharsets.UTF_8));
+                        File f1 = tempFile.toFile();
+                        if (!f1.isFile()) {
+                            throw new AssertionError("Files.createTempFile().toFile() missing: " + f1);
+                        }
+
+                        Path p2 = Paths.get(args[0]);
+                        File f2 = p2.toFile();
+                        if (!f2.isFile()) {
+                            throw new AssertionError("Paths.get().toFile() missing: " + f2);
+                        }
+
+                        File f3 = new File(args[0]).toPath().toFile();
+                        if (!f3.isFile()) {
+                            throw new AssertionError("new File().toPath().toFile() missing: " + f3);
+                        }
+
+                        byte[] read = Files.readAllBytes(p2);
+                        if (read.length == 0) {
+                            throw new AssertionError("Empty input file");
+                        }
+                        if (!f1.delete()) {
+                            throw new AssertionError("Failed to delete temp file: " + f1);
+                        }
+                    }
+                }
+                """.trimIndent()
+            )
+        }
+        val classesDir = File(probeDir, "classes").apply { mkdirs() }
+        val javaHome = File(System.getProperty("java.home"))
+        val javacBin = File(javaHome, "bin/javac")
+        val javaBin = File(javaHome, "bin/java")
+        assertTrue(javacBin.isFile, "Expected javac at ${javacBin.absolutePath}")
+        assertTrue(javaBin.isFile, "Expected java at ${javaBin.absolutePath}")
+
+        val javaMajor = System.getProperty("java.specification.version")
+            ?.removePrefix("1.")
+            ?.substringBefore('.')
+            ?.toIntOrNull() ?: 11
+        val compileCmd = if (javaMajor >= 9) {
+            listOf(javacBin.absolutePath, "--release", "8", "-d", classesDir.absolutePath, probeSrc.absolutePath)
+        } else {
+            listOf(javacBin.absolutePath, "-d", classesDir.absolutePath, probeSrc.absolutePath)
+        }
+        val compileProc = ProcessBuilder(compileCmd).redirectErrorStream(true).start()
+        val compileOut = compileProc.inputStream.bufferedReader().readText()
+        assertEquals(0, compileProc.waitFor(), "javac failed:\n$compileOut")
+
+        val inputFile = File(probeDir, "sample-input.txt").apply { writeText("tofile-tracer\n") }
+        val manifestOut = File(probeDir, "task-io-tofile.json")
+        val runProc = ProcessBuilder(
+            javaBin.absolutePath,
+            "-Xbootclasspath/a:${tracerJarFile.absolutePath}",
+            "-Djava.nio.file.spi.DefaultFileSystemProvider=dev.rewind.gradle.tracer.RewindTaskIoFileSystemProvider",
+            "-Drewind.taskIoManifest=${manifestOut.absolutePath}",
+            "-Drewind.taskIoTaskPath=:toFileProbe",
+            "-cp", classesDir.absolutePath,
+            "ToFileProbe",
+            inputFile.absolutePath
+        ).redirectErrorStream(true).start()
+        val runOut = runProc.inputStream.bufferedReader().readText()
+        assertEquals(0, runProc.waitFor(), "ToFileProbe failed:\n$runOut")
+        assertTrue(manifestOut.isFile && manifestOut.length() > 0L, "Expected non-empty manifest")
+        val parsed = RewindJson.asObject(RewindJson.parse(manifestOut.readText()))
+        assertEquals(":toFileProbe", RewindJson.asString(parsed["taskPath"]))
+        val readFiles = RewindJson.asStringList(parsed["readFiles"])
+        val expectedNorm = inputFile.toPath().toAbsolutePath().normalize().toString()
+        assertTrue(
+            readFiles.any { it == expectedNorm || File(it).canonicalFile == inputFile.canonicalFile },
+            "Expected $expectedNorm in readFiles: $readFiles"
+        )
+    }
+
+    @Test
+    fun `clean test with traceTaskIo materializes rewind-io-tracer jar outside build directory`(@TempDir tempDir: File) {
+        val junitJars = resolveJunitJarsFromClasspath()
+        val junitLiteral = junitFilesKotlinDslLiteral(junitJars)
+
+        val projectDir = File(tempDir, "clean-trace-io").apply { mkdirs() }
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"clean-trace-io\"\n")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+                id("dev.rewind.jvm")
+            }
+
+            dependencies {
+                testImplementation(files($junitLiteral))
+            }
+
+            tasks.test {
+                useJUnitPlatform()
+                doFirst {
+                    val bootArg = allJvmArgs.firstOrNull { it.startsWith("-Xbootclasspath/a:") && it.endsWith("rewind-io-tracer.jar") }
+                        ?: throw GradleException("Missing rewind-io-tracer.jar bootclasspath arg: " + allJvmArgs)
+                    println("TRACER_JAR_PATH=" + bootArg.removePrefix("-Xbootclasspath/a:"))
+                }
+            }
+            """.trimIndent()
+        )
+        val fixtureFile = File(projectDir, "testdata/input.txt").apply {
+            parentFile.mkdirs()
+            writeText("hello-clean-trace\n")
+        }
+        File(projectDir, "src/test/java/demo/CleanIoTest.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package demo;
+
+                import org.junit.jupiter.api.Test;
+                import java.io.File;
+                import java.nio.file.Files;
+                import java.nio.file.Paths;
+                import static org.junit.jupiter.api.Assertions.assertTrue;
+
+                public class CleanIoTest {
+                    @Test
+                    void readsFixtureAndUsesToFile() throws Exception {
+                        byte[] bytes = Files.readAllBytes(Paths.get("${fixtureFile.absolutePath.replace("\\", "\\\\")}"));
+                        assertTrue(bytes.length > 0);
+                        File f = Files.createTempFile("clean-io-", ".txt").toFile();
+                        assertTrue(f.isFile());
+                        f.delete();
+                    }
+                }
+                """.trimIndent()
+            )
+        }
+
+        val buildDirPath = File(projectDir, "build").canonicalFile.toPath().normalize()
+        val result = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("clean", "test", "-Prewind.traceTaskIo=true")
+            .build()
+
+        val tracerLine = result.output.lines().firstOrNull { it.startsWith("TRACER_JAR_PATH=") }
+        assertNotNull(tracerLine, "Expected TRACER_JAR_PATH in output:\n${result.output}")
+        val tracerFile = File(tracerLine!!.removePrefix("TRACER_JAR_PATH=")).canonicalFile
+        assertTrue(tracerFile.isFile, "Expected tracer jar on disk: ${tracerFile.absolutePath}")
+        assertFalse(
+            tracerFile.toPath().normalize().startsWith(buildDirPath),
+            "Tracer jar must not be inside build/: ${tracerFile.absolutePath}"
+        )
+        assertEquals(
+            File(projectDir, ".gradle/rewind/rewind-io-tracer.jar").canonicalFile,
+            tracerFile
+        )
+        assertTrue(
+            File(projectDir, "build/reports/rewind/task-io/test.json").isFile,
+            "Expected task-io/test.json after clean test"
+        )
+
+        // When .gradle/rewind is not writable, fallback to java.io.tmpdir/rewind-jars succeeds cleanly.
+        val blockedDir = File(projectDir, ".gradle/rewind")
+        blockedDir.deleteRecursively()
+        blockedDir.parentFile.mkdirs()
+        blockedDir.writeText("not-a-directory")
+        val fallbackResult = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("clean", "test", "-Prewind.traceTaskIo=true")
+            .build()
+        val fallbackLine = fallbackResult.output.lines().firstOrNull { it.startsWith("TRACER_JAR_PATH=") }
+        assertNotNull(fallbackLine, "Expected fallback TRACER_JAR_PATH:\n${fallbackResult.output}")
+        val fallbackFile = File(fallbackLine!!.removePrefix("TRACER_JAR_PATH=")).canonicalFile
+        assertTrue(fallbackFile.isFile, "Expected fallback tracer jar on disk: ${fallbackFile.absolutePath}")
+        assertFalse(
+            fallbackFile.toPath().normalize().startsWith(buildDirPath),
+            "Fallback tracer jar must not be inside build/: ${fallbackFile.absolutePath}"
+        )
+    }
 }

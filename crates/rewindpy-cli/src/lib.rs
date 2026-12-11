@@ -90,7 +90,7 @@ impl CliBackend for PythonBackend {
             proj.tool_config.preempt_on.as_deref(),
         );
 
-        let perturbations = args.resolved_perturbations();
+        let perturbations = args.try_resolved_perturbations()?;
         let inputs_hash = hash_python_inputs_with_config(
             &proj.project_root,
             &proj.python_version,
@@ -287,6 +287,10 @@ mod tests {
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
             replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
             perturbations: PerturbationConfig::default(),
         };
 

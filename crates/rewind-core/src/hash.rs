@@ -191,6 +191,65 @@ pub fn feed_perturbations(hasher: &mut Sha256, perturbations: &PerturbationConfi
         hasher.update([u8::from(perturbations.fail_on_unmanaged)]);
         hasher.update(b"\0");
     }
+    if perturbations.unmanaged_policy.is_some()
+        || perturbations.executor_descriptors.is_some()
+        || perturbations.queue_delay_max_ms.is_some()
+        || !perturbations.fault_specs.is_empty()
+    {
+        hasher.update(b"perturbations-v6\0");
+        match perturbations.unmanaged_policy {
+            Some(policy) => {
+                let bytes = policy.as_str().as_bytes();
+                hasher.update(b"1:");
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(bytes);
+            }
+            None => hasher.update(b"0"),
+        }
+        hasher.update(b"\0");
+        match perturbations.executor_descriptors.as_deref() {
+            Some(path) => {
+                let bytes = path.as_bytes();
+                hasher.update(b"1:");
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(bytes);
+            }
+            None => hasher.update(b"0"),
+        }
+        hasher.update(b"\0");
+        match perturbations.queue_delay_max_ms {
+            Some(max_ms) => {
+                hasher.update(b"1:");
+                hasher.update(max_ms.to_le_bytes());
+            }
+            None => hasher.update(b"0"),
+        }
+        hasher.update(b"\0");
+        hasher.update((perturbations.fault_specs.len() as u64).to_le_bytes());
+        hasher.update(b"\0");
+        for rule in &perturbations.fault_specs {
+            let canonical = serde_json::to_vec(rule).unwrap_or_default();
+            hasher.update((canonical.len() as u64).to_le_bytes());
+            hasher.update(&canonical);
+            hasher.update(b"\0");
+        }
+    }
+}
+
+fn feed_executor_descriptors_file(
+    hasher: &mut Sha256,
+    perturbations: &PerturbationConfig,
+) -> Result<()> {
+    if let Some(path_str) = perturbations.executor_descriptors.as_deref() {
+        let path = Path::new(path_str);
+        if path.is_file() {
+            let digest = hash_file_sha256(path)?;
+            hasher.update(b"executor-descriptors-file\0");
+            hasher.update(digest);
+            hasher.update(b"\0");
+        }
+    }
+    Ok(())
 }
 
 fn is_excluded_py_dir(entry: &DirEntry) -> bool {
@@ -317,6 +376,7 @@ pub fn hash_python_inputs_with_config(
         hasher.update(b"\0");
     }
     feed_perturbations(&mut hasher, perturbations);
+    feed_executor_descriptors_file(&mut hasher, perturbations)?;
     for (rel, digest) in hashed_files {
         hasher.update(b"file\0");
         hasher.update(rel.as_bytes());
@@ -454,6 +514,7 @@ pub fn hash_jvm_inputs_with_config(
         hasher.update(b"\0");
     }
     feed_perturbations(&mut hasher, perturbations);
+    feed_executor_descriptors_file(&mut hasher, perturbations)?;
     for (label, digest) in hashed_items {
         hasher.update(label.as_bytes());
         hasher.update(b"\0");
@@ -609,7 +670,8 @@ mod tests {
 
     #[test]
     fn perturbation_config_preserves_legacy_hash_when_default_and_changes_on_each_flag() {
-        use crate::schema::ClockEpoch;
+        use crate::fault_spec::parse_inline_fault_rule;
+        use crate::schema::{ClockEpoch, UnmanagedPolicy};
 
         let dir = tempdir().unwrap();
         let root = dir.path();
@@ -877,6 +939,51 @@ mod tests {
                     ..Default::default()
                 },
             ),
+            (
+                "unmanaged_policy_adopt",
+                PerturbationConfig {
+                    unmanaged_policy: Some(UnmanagedPolicy::Adopt),
+                    ..Default::default()
+                },
+            ),
+            (
+                "unmanaged_policy_ignore",
+                PerturbationConfig {
+                    unmanaged_policy: Some(UnmanagedPolicy::Ignore),
+                    ..Default::default()
+                },
+            ),
+            (
+                "executor_descriptors",
+                PerturbationConfig {
+                    executor_descriptors: Some("nonexistent-executors.json".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "queue_delay_max_ms_zero",
+                PerturbationConfig {
+                    queue_delay_max_ms: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "queue_delay_max_ms_nonzero",
+                PerturbationConfig {
+                    queue_delay_max_ms: Some(250),
+                    ..Default::default()
+                },
+            ),
+            (
+                "fault_specs",
+                PerturbationConfig {
+                    fault_specs: vec![parse_inline_fault_rule(
+                        "http:api.example.com:/v1/orders:1=stream_reset",
+                    )
+                    .unwrap()],
+                    ..Default::default()
+                },
+            ),
         ];
 
         let mut seen_py = std::collections::HashSet::from([py_default_cfg]);
@@ -965,5 +1072,86 @@ mod tests {
               perturbations-v3\0\x01\0\x00\0\x00\0\x01\0",
         );
         assert_eq!(actual_v3.finalize(), expected_v3.finalize());
+
+        // Verify v5-only config does not append perturbations-v6.
+        let v5_only = PerturbationConfig {
+            fail_on_unmanaged: true,
+            ..Default::default()
+        };
+        let mut actual_v5 = Sha256::new();
+        feed_perturbations(&mut actual_v5, &v5_only);
+        let mut expected_v5 = Sha256::new();
+        expected_v5.update(
+            b"perturbations-v1\0\x00\00\0\x00\0\x00\0\x00\0\x00\0\x00\00\0\x00\0\x00\0\
+              perturbations-v5\00\00\0\x01\0",
+        );
+        assert_eq!(actual_v5.finalize(), expected_v5.finalize());
+
+        // Verify executor_descriptors file contents mutate inputsHash for both Python and JVM.
+        let exec_file = root.join("executors.json");
+        fs::write(&exec_file, br#"{"executors":["pool-a"]}"#).unwrap();
+        let exec_cfg = PerturbationConfig {
+            executor_descriptors: Some(exec_file.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let py_exec_v1 = hash_python_inputs_with_config(
+            root,
+            "3.12.0",
+            "tests/test_a.py",
+            1000,
+            30_000,
+            &[],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
+            &exec_cfg,
+        )
+        .unwrap();
+        let jvm_exec_v1 = hash_jvm_inputs_with_config(
+            &agent,
+            std::slice::from_ref(&classes),
+            "17.0.5",
+            "CounterTest#test",
+            1000,
+            30_000,
+            &[],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
+            &exec_cfg,
+        )
+        .unwrap();
+
+        fs::write(&exec_file, br#"{"executors":["pool-b"]}"#).unwrap();
+        let py_exec_v2 = hash_python_inputs_with_config(
+            root,
+            "3.12.0",
+            "tests/test_a.py",
+            1000,
+            30_000,
+            &[],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
+            &exec_cfg,
+        )
+        .unwrap();
+        let jvm_exec_v2 = hash_jvm_inputs_with_config(
+            &agent,
+            std::slice::from_ref(&classes),
+            "17.0.5",
+            "CounterTest#test",
+            1000,
+            30_000,
+            &[],
+            DEFAULT_VIRTUAL_CPUS,
+            DEFAULT_TIMEZONE,
+            DEFAULT_LOCALE,
+            &exec_cfg,
+        )
+        .unwrap();
+
+        assert_ne!(py_exec_v1, py_exec_v2);
+        assert_ne!(jvm_exec_v1, jvm_exec_v2);
     }
 }

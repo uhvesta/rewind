@@ -8,8 +8,11 @@ import org.gradle.api.file.FileCollection
 import org.gradle.api.logging.Logging
 import org.gradle.api.plugins.JavaPlugin
 import org.gradle.api.plugins.JavaPluginExtension
+import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.provider.SetProperty
+import org.gradle.api.provider.ValueSource
+import org.gradle.api.provider.ValueSourceParameters
 import org.gradle.api.services.BuildService
 import org.gradle.api.services.BuildServiceParameters
 import org.gradle.api.tasks.JavaExec
@@ -23,6 +26,8 @@ import org.gradle.tooling.events.OperationCompletionListener
 import org.gradle.tooling.events.task.TaskFailureResult
 import org.gradle.tooling.events.task.TaskFinishEvent
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.IdentityHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
@@ -112,6 +117,9 @@ abstract class RewindPlugin @Inject constructor(
         if (isRoot) {
             configureLevel2TaskOrdering(project, ext, isolatedProjects)
         }
+
+        // Tier 0 always-on build profile recorder & capsule-v1 writer (failure-only persistence)
+        RewindProfileRegistrar.register(project, listenerRegistry)
     }
 
     private fun resolveBooleanFlag(project: Project, extProp: Property<Boolean>, propName: String): Boolean =
@@ -977,16 +985,18 @@ abstract class RewindPlugin @Inject constructor(
                     rootProject.gradle.taskGraph.whenReady(
                         object : org.gradle.api.Action<org.gradle.api.execution.TaskExecutionGraph> {
                             override fun execute(graph: org.gradle.api.execution.TaskExecutionGraph) {
-                                val scheduled = graph.allTasks.filter { task ->
+                                val allGraphTasks = graph.allTasks
+                                val scheduled = allGraphTasks.filter { task ->
                                     task.project.path in allowedProjectPaths &&
                                         !shouldSkipTaskForOrdering(task.name) &&
                                         !isTaskExcludedByCli(task.name, task.path, cliExcludedTasks)
                                 }
                                 planRef.set(
                                     RewindOverlapGateService.computeOverlapPlan(
-                                        scheduled,
-                                        overlapGateSeedVal,
-                                        maxWorkerCount
+                                        tasks = scheduled,
+                                        seed = overlapGateSeedVal,
+                                        maxWorkers = maxWorkerCount,
+                                        allGraphTasks = allGraphTasks
                                     )
                                 )
                             }
@@ -1127,14 +1137,11 @@ abstract class RewindPlugin @Inject constructor(
     ) {
         val cliExcludedTasks = rootProject.gradle.startParameter.excludedTaskNames.toSet()
         val projectsToOrder = selectProjectsToOrder(rootProject)
+        // Collect all tasks in projectsToOrder so transitive dependsOn/finalizedBy edges through
+        // skipped or CLI-excluded tasks (e.g. javadoc) are preserved in predecessors.
         val allTasks = projectsToOrder.flatMap { project ->
             project.tasks.names.toList().mapNotNull { name ->
-                val taskPath = if (project.path == ":") ":$name" else "${project.path}:$name"
-                if (shouldSkipTaskForOrdering(name) || isTaskExcludedByCli(name, taskPath, cliExcludedTasks)) {
-                    null
-                } else {
-                    runCatching { project.tasks.getByName(name) }.getOrNull()
-                }
+                runCatching { project.tasks.getByName(name) }.getOrNull()
             }
         }.sortedBy { it.path }
         if (allTasks.size <= 1) return
@@ -1146,32 +1153,18 @@ abstract class RewindPlugin @Inject constructor(
         for (t in allTasks) {
             predecessors[t.path] = linkedSetOf()
         }
+        val finalizedByByTask = LinkedHashMap<String, List<String>>()
         for (t in allTasks) {
-            val deps = runCatching { t.taskDependencies.getDependencies(t) }.getOrDefault(emptySet())
-            val inputDeps = runCatching { t.inputs.files.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
-            val compileDeps = when (t) {
-                is org.gradle.api.tasks.compile.AbstractCompile ->
-                    runCatching { t.classpath.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
-                is Test ->
-                    runCatching { t.classpath.buildDependencies.getDependencies(t) }.getOrDefault(emptySet())
-                else -> emptySet()
-            }
-            val mra = runCatching { t.mustRunAfter.getDependencies(t) }.getOrDefault(emptySet())
-            val preds = predecessors.getValue(t.path)
-            for (d in deps + inputDeps + compileDeps + mra) {
-                if (d.path != t.path && d.path in byPath) {
-                    preds.add(d.path)
-                }
-            }
-        }
-        for (t in allTasks) {
+            predecessors.getValue(t.path).addAll(RewindTaskOrderService.collectTaskPredecessorPaths(t, byPath))
             val finals = runCatching { t.finalizedBy.getDependencies(t) }.getOrDefault(emptySet())
-            for (f in finals) {
-                if (f.path != t.path && f.path in byPath && !RewindTaskOrderService.reachesTask(predecessors, t.path, f.path)) {
-                    predecessors.getValue(f.path).add(t.path)
-                }
+            val finalPaths = finals.mapNotNull { f ->
+                if (f.path != t.path && f.path in byPath) f.path else null
+            }
+            if (finalPaths.isNotEmpty()) {
+                finalizedByByTask[t.path] = finalPaths
             }
         }
+        RewindTaskOrderService.addFinalizedByPredecessors(predecessors, finalizedByByTask)
 
         // Assign each task a deterministic u64 priority via SplitMix64(seed) and run Kahn's algorithm.
         val rng = TaskOrderSplitMix64(seed)
@@ -1232,12 +1225,15 @@ abstract class RewindPlugin @Inject constructor(
             "jar", "javadoc", "assemble", "build", "checkKotlinGradlePluginConfigurationErrors"
         )
 
+        val orderablePaths = allTasks
+            .filter { t -> !shouldSkipTaskForOrdering(t.name) && !isTaskExcludedByCli(t.name, t.path, cliExcludedTasks) }
+            .mapTo(LinkedHashSet()) { it.path }
         val forcedPaths = forceTaskOrder.mapNotNull { token ->
-            RewindTaskOrderService.resolveTaskPath(token, byPath.keys)
+            RewindTaskOrderService.resolveTaskPath(token, orderablePaths)
         }.distinct()
         val resolvedSwapPair = swapTaskPair?.let { (firstTok, secondTok) ->
-            val firstPath = RewindTaskOrderService.resolveTaskPath(firstTok, byPath.keys)
-            val secondPath = RewindTaskOrderService.resolveTaskPath(secondTok, byPath.keys)
+            val firstPath = RewindTaskOrderService.resolveTaskPath(firstTok, orderablePaths)
+            val secondPath = RewindTaskOrderService.resolveTaskPath(secondTok, orderablePaths)
             if (firstPath != null && secondPath != null && firstPath != secondPath) {
                 firstPath to secondPath
             } else {
@@ -1254,7 +1250,9 @@ abstract class RewindPlugin @Inject constructor(
         val hasExplicitOrderOverride = explicitOverridePaths.isNotEmpty()
 
         val candidates = topoOrder.filter { t ->
-            t.path in explicitOverridePaths || (t.name !in excludedNames && t.group !in excludedGroups)
+            !shouldSkipTaskForOrdering(t.name) &&
+                !isTaskExcludedByCli(t.name, t.path, cliExcludedTasks) &&
+                (t.path in explicitOverridePaths || (t.name !in excludedNames && t.group !in excludedGroups))
         }
 
         val requestedNames = rootProject.gradle.startParameter.taskNames.toSet()
@@ -1295,15 +1293,22 @@ abstract class RewindPlugin @Inject constructor(
         }
         val toOrder = orderedPaths.mapNotNull { byPath[it] }
 
-        for (i in 0 until toOrder.size) {
-            val prev = toOrder[i]
-            for (j in (i + 1) until toOrder.size) {
-                val next = toOrder[j]
-                if (hasExplicitOrderOverride) {
-                    if (!RewindTaskOrderService.reachesTask(predecessors, prev.path, next.path)) {
-                        next.mustRunAfter(prev)
-                    }
-                } else {
+        if (hasExplicitOrderOverride) {
+            RewindTaskOrderService.synthesizeSafeMustRunAfterPairs(
+                orderedPaths = toOrder.map { it.path },
+                basePredecessors = predecessors
+            ) { prevPath, nextPath ->
+                val prev = byPath[prevPath]
+                val next = byPath[nextPath]
+                if (prev != null && next != null) {
+                    next.mustRunAfter(prev)
+                }
+            }
+        } else {
+            for (i in 0 until toOrder.size) {
+                val prev = toOrder[i]
+                for (j in (i + 1) until toOrder.size) {
+                    val next = toOrder[j]
                     next.shouldRunAfter(prev)
                 }
             }
@@ -1575,6 +1580,136 @@ abstract class RewindPlugin @Inject constructor(
             }.getOrNull()
             return ccOpt == true
         }
+
+        internal fun isRewindEnabled(project: Project): Boolean {
+            val prop = localOrGradleProperty(project, "rewind.enabled")
+            if (prop != null) {
+                return prop.toBoolean()
+            }
+            val env = project.providers.environmentVariable("REWIND_ENABLED").orNull ?: System.getenv("REWIND_ENABLED")
+            return env.equals("true", ignoreCase = true) || env == "1"
+        }
+
+        internal fun resolveAgentJar(project: Project, ext: RewindExtension? = null): File {
+            val explicitCandidates = ArrayList<String>()
+            if (ext != null && ext.agentJar.isPresent) {
+                explicitCandidates.add(ext.agentJar.get().asFile.absolutePath)
+            }
+            (localOrGradleProperty(project, "rewind.agentJar")
+                ?: project.providers.systemProperty("rewind.agentJar").orNull)?.let {
+                explicitCandidates.add(it)
+            }
+            (project.providers.environmentVariable("REWIND_AGENT_JAR").orNull
+                ?: System.getenv("REWIND_AGENT_JAR"))?.let {
+                explicitCandidates.add(it)
+            }
+            val rootDir = safeRootProjectDirectory(project).asFile
+            val path = project.providers.of(RewindJarLocationValueSource::class.java) {
+                parameters.rootDirPath.set(rootDir.absolutePath)
+                parameters.explicitPaths.set(explicitCandidates)
+                parameters.relativeCandidates.set(
+                    listOf(
+                        "java/rewind-agent/build/libs/rewind-agent-all.jar",
+                        "../../java/rewind-agent/build/libs/rewind-agent-all.jar",
+                        "../rewind-agent/build/libs/rewind-agent-all.jar"
+                    )
+                )
+                parameters.resourcePath.set("/rewind-agent-all.jar")
+                parameters.fileName.set("rewind-agent-all.jar")
+            }.orNull
+            if (!path.isNullOrBlank()) {
+                return File(path)
+            }
+            throw org.gradle.api.GradleException(
+                "Unable to locate rewind-agent-all.jar. Set rewind.agentJar, -Prewind.agentJar, or REWIND_AGENT_JAR."
+            )
+        }
+
+        internal fun resolveJunitJar(project: Project): File {
+            val rootDir = safeRootProjectDirectory(project).asFile
+            val path = project.providers.of(RewindJarLocationValueSource::class.java) {
+                parameters.rootDirPath.set(rootDir.absolutePath)
+                parameters.explicitPaths.set(emptyList())
+                parameters.relativeCandidates.set(
+                    listOf(
+                        "java/rewind-agent/build/libs/rewind-junit.jar",
+                        "../../java/rewind-agent/build/libs/rewind-junit.jar",
+                        "../rewind-agent/build/libs/rewind-junit.jar"
+                    )
+                )
+                parameters.resourcePath.set("/rewind-junit.jar")
+                parameters.fileName.set("rewind-junit.jar")
+            }.orNull
+            if (!path.isNullOrBlank()) {
+                return File(path)
+            }
+            throw org.gradle.api.GradleException("Unable to locate rewind-junit.jar.")
+        }
+
+        /**
+         * Materializes a bundled jar resource outside `build/` (preferring `<rootDir>/.gradle/rewind/`,
+         * falling back to a dedicated temp dir) so `./gradlew clean ...` never removes it mid-build.
+         */
+        internal fun resolveBundledJar(rootDir: File, resourcePath: String, fileName: String): File? {
+            val primary = File(rootDir, ".gradle/rewind/$fileName")
+            val primaryFile = runCatching {
+                extractBundledResourceIfStale(resourcePath, primary)
+                primary.takeIf { it.isFile && it.length() > 0L }
+            }.getOrNull()
+            if (primaryFile != null) return primaryFile
+
+            val fallback = File(File(System.getProperty("java.io.tmpdir"), "rewind-jars"), fileName)
+            return runCatching {
+                extractBundledResourceIfStale(resourcePath, fallback)
+                fallback.takeIf { it.isFile && it.length() > 0L }
+            }.getOrNull()
+        }
+
+        internal fun safeRootProjectDirectory(project: Project): Directory =
+            runCatching { project.isolated.rootProject.projectDirectory }
+                .getOrElse { project.rootProject.layout.projectDirectory }
+
+        internal fun sanitizeTaskPathForFile(taskPath: String): String {
+            val trimmed = taskPath.removePrefix(":").replace(':', '_').replace('/', '_').replace('\\', '_')
+            return if (trimmed.isEmpty()) "root" else trimmed
+        }
+
+        private fun extractBundledResourceIfStale(resourcePath: String, target: File) {
+            val pluginTime = runCatching {
+                File(RewindPlugin::class.java.protectionDomain.codeSource.location.toURI()).lastModified()
+            }.getOrDefault(0L)
+            if (target.isFile && target.length() > 0L && (pluginTime == 0L || target.lastModified() >= pluginTime)) {
+                return
+            }
+            val stream = RewindPlugin::class.java.getResourceAsStream(resourcePath) ?: return
+            val parent = target.parentFile
+            if (!parent.exists() && !parent.mkdirs() && !parent.isDirectory) {
+                stream.close()
+                throw java.io.IOException("Unable to create directory: ${parent.absolutePath}")
+            }
+            val tmpTarget = File(parent, "${target.name}.tmp-${ProcessHandle.current().pid()}-${Thread.currentThread().id}")
+            try {
+                stream.use { input ->
+                    tmpTarget.outputStream().use { output ->
+                        input.copyTo(output)
+                    }
+                }
+                try {
+                    Files.move(
+                        tmpTarget.toPath(),
+                        target.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE
+                    )
+                } catch (_: Exception) {
+                    Files.move(tmpTarget.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                }
+            } finally {
+                if (tmpTarget.exists()) {
+                    tmpTarget.delete()
+                }
+            }
+        }
     }
 
     private fun discoverDefaultCodegenTasks(rootProject: Project, isolatedProjects: Boolean): List<String> {
@@ -1841,64 +1976,11 @@ abstract class RewindPlugin @Inject constructor(
         }
     }
 
-    private fun isRewindEnabled(project: Project): Boolean {
-        val prop = localOrGradleProperty(project, "rewind.enabled")
-        if (prop != null) {
-            return prop.toBoolean()
-        }
-        val env = System.getenv("REWIND_ENABLED")
-        return env.equals("true", ignoreCase = true) || env == "1"
-    }
-
-    private fun resolveAgentJar(project: Project, ext: RewindExtension): File {
-        if (ext.agentJar.isPresent) {
-            val f = ext.agentJar.get().asFile
-            if (f.isFile) return f
-        }
-        localOrGradleProperty(project, "rewind.agentJar")?.let {
-            val f = File(it)
-            if (f.isFile) return f
-        }
-        System.getenv("REWIND_AGENT_JAR")?.let {
-            val f = File(it)
-            if (f.isFile) return f
-        }
-        val rootDir = safeRootProjectDirectory(project).asFile
-        val candidates = listOf(
-            File(rootDir, "java/rewind-agent/build/libs/rewind-agent-all.jar"),
-            File(rootDir, "../../java/rewind-agent/build/libs/rewind-agent-all.jar"),
-            File(rootDir, "../rewind-agent/build/libs/rewind-agent-all.jar")
-        )
-        for (c in candidates) {
-            if (c.isFile) return c.canonicalFile
-        }
-        // Extract embedded rewind-agent-all.jar resource bundled in plugin JAR
-        val extracted = project.layout.buildDirectory.file("rewind/rewind-agent-all.jar").get().asFile
-        extractBundledResourceIfStale("/rewind-agent-all.jar", extracted)
-        if (extracted.isFile) return extracted
-        throw org.gradle.api.GradleException(
-            "Unable to locate rewind-agent-all.jar. Set rewind.agentJar, -Prewind.agentJar, or REWIND_AGENT_JAR."
-        )
-    }
-
-    private fun resolveJunitJar(project: Project): File {
-        val rootDir = safeRootProjectDirectory(project).asFile
-        val candidates = listOf(
-            File(rootDir, "java/rewind-agent/build/libs/rewind-junit.jar"),
-            File(rootDir, "../../java/rewind-agent/build/libs/rewind-junit.jar"),
-            File(rootDir, "../rewind-agent/build/libs/rewind-junit.jar")
-        )
-        for (c in candidates) {
-            if (c.isFile) return c.canonicalFile
-        }
-        val extracted = project.layout.buildDirectory.file("rewind/rewind-junit.jar").get().asFile
-        extractBundledResourceIfStale("/rewind-junit.jar", extracted)
-        if (extracted.isFile) return extracted
-        throw org.gradle.api.GradleException("Unable to locate rewind-junit.jar.")
-    }
+    internal fun safeRootProjectDirectory(project: Project): Directory =
+        Companion.safeRootProjectDirectory(project)
 
     private fun resolveIoTracerJar(project: Project): File {
-        val rootDir = safeRootProjectDirectory(project).asFile
+        val rootDir = Companion.safeRootProjectDirectory(project).asFile
         val candidates = listOf(
             File(rootDir, "java/rewind-gradle-plugin/build/libs/rewind-io-tracer.jar"),
             File(rootDir, "java/rewind-gradle-plugin/build/resources/main/rewind-io-tracer.jar"),
@@ -1908,34 +1990,42 @@ abstract class RewindPlugin @Inject constructor(
         for (c in candidates) {
             if (c.isFile) return c.canonicalFile
         }
-        val extracted = project.layout.buildDirectory.file("rewind/rewind-io-tracer.jar").get().asFile
-        extractBundledResourceIfStale("/rewind-io-tracer.jar", extracted)
-        if (extracted.isFile) return extracted
+        Companion.resolveBundledJar(rootDir, "/rewind-io-tracer.jar", "rewind-io-tracer.jar")?.let { return it }
         throw org.gradle.api.GradleException("Unable to locate rewind-io-tracer.jar.")
     }
+}
 
-    internal fun safeRootProjectDirectory(project: Project): Directory =
-        runCatching { project.isolated.rootProject.projectDirectory }
-            .getOrElse { project.rootProject.layout.projectDirectory }
+/**
+ * Configuration-cache-safe ValueSource that resolves and extracts bundled agent/junit jars
+ * without recording raw file-creation checks into Gradle's configuration cache input snapshot.
+ */
+internal abstract class RewindJarLocationValueSource :
+    ValueSource<String, RewindJarLocationValueSource.Params> {
 
-    private fun sanitizeTaskPathForFile(taskPath: String): String {
-        val trimmed = taskPath.removePrefix(":").replace(':', '_').replace('/', '_').replace('\\', '_')
-        return if (trimmed.isEmpty()) "root" else trimmed
+    interface Params : ValueSourceParameters {
+        val rootDirPath: Property<String>
+        val explicitPaths: ListProperty<String>
+        val relativeCandidates: ListProperty<String>
+        val resourcePath: Property<String>
+        val fileName: Property<String>
     }
 
-    private fun extractBundledResourceIfStale(resourcePath: String, target: File) {
-        val pluginTime = runCatching {
-            File(RewindPlugin::class.java.protectionDomain.codeSource.location.toURI()).lastModified()
-        }.getOrDefault(0L)
-        if (target.isFile && target.length() > 0L && (pluginTime == 0L || target.lastModified() >= pluginTime)) {
-            return
+    override fun obtain(): String? {
+        for (raw in parameters.explicitPaths.getOrElse(emptyList())) {
+            if (raw.isBlank()) continue
+            val f = File(raw)
+            if (f.isFile) return f.absolutePath
         }
-        val stream = RewindPlugin::class.java.getResourceAsStream(resourcePath) ?: return
-        target.parentFile.mkdirs()
-        stream.use { input ->
-            target.outputStream().use { output ->
-                input.copyTo(output)
-            }
+        val rootDir = File(parameters.rootDirPath.get())
+        for (rel in parameters.relativeCandidates.getOrElse(emptyList())) {
+            val c = File(rootDir, rel)
+            if (c.isFile) return c.canonicalFile.absolutePath
         }
+        val bundled = RewindPlugin.resolveBundledJar(
+            rootDir = rootDir,
+            resourcePath = parameters.resourcePath.get(),
+            fileName = parameters.fileName.get()
+        )
+        return bundled?.absolutePath
     }
 }

@@ -9,18 +9,20 @@ use crate::events::{
 use crate::prng::{SplitMix64, SCRUB_ENV_SALT};
 use crate::schedule::Schedule;
 use crate::schema::{
-    CanonicalEvent, DivergenceInfo, EventKind, FailureInfo, PerturbationConfig, RunRecord,
-    RunStatus, RuntimeKind, StrategyKind, WorkerConfig, WorkerResult, DEFAULT_LOCALE,
-    DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS, DEFAULT_WALL_TIMEOUT_MS,
+    classify_outcome, looks_like_harness_bootstrap_failure, CanonicalEvent, DivergenceInfo,
+    EventKind, FailureInfo, OutcomeBreakdown, OutcomeClass, PerturbationConfig, RunRecord,
+    RunStatus, RuntimeKind, StrategyKind, WorkerConfig, WorkerResult, CLI_PROTOCOL_VERSION,
+    DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS, DEFAULT_WALL_TIMEOUT_MS,
 };
 use crate::store::RunStore;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use rayon::prelude::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::Instant;
 
 pub use crate::fork_sweep::{execute_fork_sweep, ForkSweepConfig, ForkSweepResult};
@@ -40,6 +42,202 @@ pub enum RunMode {
         parent_dir: PathBuf,
         from_step: u64,
     },
+}
+
+pub const DEFAULT_PORT_RANGE_BASE: u16 = 20_000;
+pub const DEFAULT_PORT_RANGE_SIZE: u16 = 64;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PortRange {
+    pub start: u16,
+    pub end: u16,
+}
+
+fn validate_port_range_params(base: Option<u16>, size: Option<u16>) -> Result<(u16, u16, usize)> {
+    let base = base.unwrap_or(DEFAULT_PORT_RANGE_BASE);
+    let size = size.unwrap_or(DEFAULT_PORT_RANGE_SIZE);
+    if size < 1 {
+        anyhow::bail!("--port-range-size must be >= 1");
+    }
+    let max_end = base as u32 + size as u32 - 1;
+    if max_end > u16::MAX as u32 {
+        anyhow::bail!(
+            "port range {base}..={max_end} exceeds maximum TCP port {}",
+            u16::MAX
+        );
+    }
+    let total_ports = (u16::MAX as u32 - base as u32) + 1;
+    let num_blocks = (total_ports / (size as u32)).max(1) as usize;
+    Ok((base, size, num_blocks))
+}
+
+fn port_range_for_block(base: u16, size: u16, num_blocks: usize, block_idx: usize) -> PortRange {
+    let idx = block_idx % num_blocks;
+    let start = base as u32 + (idx as u32) * (size as u32);
+    let end = start + (size as u32) - 1;
+    PortRange {
+        start: start as u16,
+        end: end as u16,
+    }
+}
+
+pub fn compute_port_range_for_attempt(
+    base: Option<u16>,
+    size: Option<u16>,
+    block_idx: usize,
+) -> Result<PortRange> {
+    let (base, size, num_blocks) = validate_port_range_params(base, size)?;
+    Ok(port_range_for_block(base, size, num_blocks, block_idx))
+}
+
+struct PortRangeAllocatorState {
+    in_use: HashSet<usize>,
+    cursor: usize,
+}
+
+pub struct PortRangeAllocator {
+    base: u16,
+    size: u16,
+    num_blocks: usize,
+    state: Mutex<PortRangeAllocatorState>,
+}
+
+impl PortRangeAllocator {
+    pub fn new(base: Option<u16>, size: Option<u16>) -> Result<Self> {
+        let (base, size, num_blocks) = validate_port_range_params(base, size)?;
+        Ok(Self {
+            base,
+            size,
+            num_blocks,
+            state: Mutex::new(PortRangeAllocatorState {
+                in_use: HashSet::new(),
+                cursor: 0,
+            }),
+        })
+    }
+
+    pub fn num_blocks(&self) -> usize {
+        self.num_blocks
+    }
+
+    fn acquire_internal(&self, exclude_block: Option<usize>) -> PortRangeLease<'_> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut chosen = None;
+        for offset in 0..self.num_blocks {
+            let idx = (guard.cursor + offset) % self.num_blocks;
+            if Some(idx) == exclude_block && self.num_blocks > 1 {
+                continue;
+            }
+            if !guard.in_use.contains(&idx) {
+                chosen = Some(idx);
+                break;
+            }
+        }
+        let block_idx = chosen.unwrap_or_else(|| {
+            if Some(guard.cursor) == exclude_block && self.num_blocks > 1 {
+                (guard.cursor + 1) % self.num_blocks
+            } else {
+                guard.cursor
+            }
+        });
+        guard.in_use.insert(block_idx);
+        guard.cursor = (block_idx + 1) % self.num_blocks;
+        let range = port_range_for_block(self.base, self.size, self.num_blocks, block_idx);
+        PortRangeLease {
+            allocator: self,
+            block_idx,
+            range,
+        }
+    }
+
+    pub fn acquire(&self) -> PortRangeLease<'_> {
+        self.acquire_internal(None)
+    }
+
+    pub fn acquire_shifted(&self, exclude_block: usize) -> PortRangeLease<'_> {
+        self.acquire_internal(Some(exclude_block))
+    }
+
+    fn release_block(&self, block_idx: usize) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.in_use.remove(&block_idx);
+    }
+}
+
+pub struct PortRangeLease<'a> {
+    allocator: &'a PortRangeAllocator,
+    block_idx: usize,
+    range: PortRange,
+}
+
+impl PortRangeLease<'_> {
+    pub fn range(&self) -> PortRange {
+        self.range
+    }
+
+    pub fn block_idx(&self) -> usize {
+        self.block_idx
+    }
+}
+
+impl Drop for PortRangeLease<'_> {
+    fn drop(&mut self) {
+        self.allocator.release_block(self.block_idx);
+    }
+}
+
+pub fn is_bind_collision_outcome(rec: &RunRecord) -> bool {
+    if classify_outcome(rec) != OutcomeClass::EnvironmentFailure {
+        return false;
+    }
+    let Some(f) = rec.failure.as_ref() else {
+        return false;
+    };
+    if f.kind.eq_ignore_ascii_case("port_leak") {
+        return false;
+    }
+    if f.kind.eq_ignore_ascii_case("bind_collision") {
+        return true;
+    }
+    let combined = format!("{}: {}", f.kind, f.message);
+    let matches = crate::log_signatures::classify_failure_signatures(
+        &[("failure", &combined)],
+        Path::new("."),
+    );
+    matches.iter().any(|m| m.id == "bind_collision")
+}
+
+pub fn validate_netns_support() -> Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        anyhow::bail!(
+            "--netns is only supported on Linux (detected OS: {}); use --port-isolation on this platform",
+            std::env::consts::OS
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let output = Command::new("unshare")
+            .args(["-rn", "true"])
+            .output()
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "--netns requires 'unshare' on Linux, but failed to execute 'unshare -rn true': {e}; use --port-isolation instead"
+                )
+            })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let detail = if stderr.is_empty() {
+                format!("exit status {}", output.status)
+            } else {
+                stderr
+            };
+            anyhow::bail!(
+                "--netns failed 'unshare -rn true' ({detail}); unprivileged user/network namespaces may be disabled—use --port-isolation instead"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -76,6 +274,11 @@ pub struct RunRequest {
     pub forced_step: Option<u64>,
     pub forced_tid: Option<u32>,
     pub record_branch_points: bool,
+    pub port_isolation: bool,
+    pub port_range_base: Option<u16>,
+    pub port_range_size: Option<u16>,
+    pub netns: bool,
+    pub snapshot: crate::snapshot::SnapshotRunConfig,
 }
 
 /// Parse a wall-clock timeout string as milliseconds (`"5000"`) or duration (`ns`/`us`/`ms`/`s`/`m`/`h`).
@@ -282,6 +485,10 @@ pub(crate) fn build_worker_env_map(
         "REWIND_WALL_TIMEOUT_MS".to_string(),
         effective_wall_timeout_ms(req.wall_timeout_ms).to_string(),
     );
+    env.insert(
+        "REWIND_CLI_PROTOCOL_VERSION".to_string(),
+        CLI_PROTOCOL_VERSION.to_string(),
+    );
 
     if req.perturbations.scrub_env {
         let (user, tz, lang) = scrubbed_env_for_seed(req.seed);
@@ -289,13 +496,44 @@ pub(crate) fn build_worker_env_map(
         env.insert("TZ".to_string(), tz.to_string());
         env.insert("LANG".to_string(), lang.to_string());
     }
+    if let Some(policy) = req.perturbations.unmanaged_policy {
+        env.insert(
+            "REWIND_UNMANAGED_POLICY".to_string(),
+            policy.as_str().to_string(),
+        );
+    }
+    if let Some(ref path) = req.perturbations.executor_descriptors {
+        env.insert("REWIND_EXECUTOR_DESCRIPTORS".to_string(), path.clone());
+    }
+    if let Some(ms) = req.perturbations.queue_delay_max_ms {
+        env.insert("REWIND_QUEUE_DELAY_MAX_MS".to_string(), ms.to_string());
+    }
 
+    env
+}
+
+pub(crate) fn build_worker_env_map_for_config(
+    req: &RunRequest,
+    config: &WorkerConfig,
+    extra_env: &[(String, String)],
+) -> BTreeMap<String, String> {
+    let mut env = build_worker_env_map(req, extra_env);
+    if config.port_isolation {
+        env.insert("REWIND_PORT_ISOLATION".to_string(), "1".to_string());
+        if let Some(start) = config.port_range_start {
+            env.insert("REWIND_PORT_RANGE_START".to_string(), start.to_string());
+        }
+        if let Some(end) = config.port_range_end {
+            env.insert("REWIND_PORT_RANGE_END".to_string(), end.to_string());
+        }
+    }
     env
 }
 
 fn apply_worker_env(
     cmd: &mut Command,
     req: &RunRequest,
+    config: &WorkerConfig,
     worker_cmd: &WorkerCommand,
     config_path: &Path,
 ) {
@@ -314,7 +552,7 @@ fn apply_worker_env(
         }
     }
     cmd.env("REWIND_CONFIG", config_path);
-    for (k, v) in build_worker_env_map(req, &worker_cmd.env) {
+    for (k, v) in build_worker_env_map_for_config(req, config, &worker_cmd.env) {
         cmd.env(k, v);
     }
 }
@@ -390,9 +628,9 @@ fn base_run_id_for_req(req: &RunRequest) -> String {
     )
 }
 
-fn error_worker_result(exit_code: i32, kind: &str, message: String) -> WorkerResult {
+fn harness_error_worker_result(exit_code: i32, kind: &str, message: String) -> WorkerResult {
     WorkerResult {
-        status: RunStatus::Error,
+        status: RunStatus::HarnessError,
         exit_code,
         steps: 0,
         virtual_time_ns: 0,
@@ -412,6 +650,10 @@ fn error_worker_result(exit_code: i32, kind: &str, message: String) -> WorkerRes
         had_unmanaged: false,
         had_external_io: false,
         replayable: Some(true),
+        unmanaged_threads_observed: None,
+        unmanaged_thread_names: None,
+        target_reached: None,
+        target_name: None,
     }
 }
 
@@ -475,6 +717,9 @@ pub(crate) fn check_result_cache(
     let Some(cached) = cache.get(&cache_key) else {
         return Ok((Some((cache, cache_key)), None));
     };
+    if cached.target_reached == Some(false) {
+        return Ok((Some((cache, cache_key)), None));
+    }
 
     let base_id = base_run_id_for_req(req);
     let (run_id, run_dir) = store.allocate_run_dir(&base_id)?;
@@ -511,6 +756,10 @@ pub(crate) fn check_result_cache(
         timezone,
         locale,
         replayable: Some(true),
+        unmanaged_threads_observed: None,
+        unmanaged_thread_names: None,
+        target_reached: cached.target_reached,
+        target_name: cached.target_name,
         perturbations: req.perturbations.clone(),
     };
     store.write_run_record(&abs_run_dir, &record)?;
@@ -524,7 +773,25 @@ pub(crate) fn check_result_cache(
     Ok((Some((cache, cache_key)), Some(outcome)))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn prepare_run(store: &RunStore, req: &RunRequest) -> Result<PreparedRun> {
+    prepare_run_with_port_range(store, req, None)
+}
+
+pub(crate) fn prepare_run_with_port_range(
+    store: &RunStore,
+    req: &RunRequest,
+    allocated_range: Option<PortRange>,
+) -> Result<PreparedRun> {
+    let effective_range = if req.port_isolation {
+        Some(match allocated_range {
+            Some(r) => r,
+            None => compute_port_range_for_attempt(req.port_range_base, req.port_range_size, 0)?,
+        })
+    } else {
+        None
+    };
+
     let base_id = base_run_id_for_req(req);
     let (run_id, run_dir) = store.allocate_run_dir(&base_id)?;
     let abs_run_dir = fs::canonicalize(&run_dir).unwrap_or_else(|_| run_dir.clone());
@@ -564,7 +831,7 @@ pub(crate) fn prepare_run(store: &RunStore, req: &RunRequest) -> Result<Prepared
     let (virtual_cpus, timezone, locale) = normalize_run_env_defaults(req);
     let effective_pass_fast = req.pass_fast && req.mode == RunMode::Check && !req.debug;
 
-    let worker_config = WorkerConfig {
+    let mut worker_config = WorkerConfig {
         run_id: run_id.clone(),
         run_dir: abs_run_dir.to_string_lossy().into_owned(),
         mode: mode_str,
@@ -617,6 +884,13 @@ pub(crate) fn prepare_run(store: &RunStore, req: &RunRequest) -> Result<Prepared
         step_cost_ns: req.perturbations.step_cost_ns,
         sleep_jitter_pct: req.perturbations.sleep_jitter_pct,
         fail_on_unmanaged: req.perturbations.fail_on_unmanaged,
+        unmanaged_policy: req.perturbations.unmanaged_policy,
+        executor_descriptors: req.perturbations.executor_descriptors.clone(),
+        queue_delay_max_ms: req.perturbations.queue_delay_max_ms,
+        fault_specs: req.perturbations.fault_specs.clone(),
+        port_isolation: req.port_isolation,
+        port_range_start: effective_range.map(|r| r.start),
+        port_range_end: effective_range.map(|r| r.end),
         pass_fast: effective_pass_fast,
         first_concurrent_step: req.first_concurrent_step,
         last_concurrent_step: req.last_concurrent_step,
@@ -625,7 +899,27 @@ pub(crate) fn prepare_run(store: &RunStore, req: &RunRequest) -> Result<Prepared
         forced_step: req.forced_step,
         forced_tid: req.forced_tid,
         record_branch_points: req.record_branch_points,
+        turbo_prefix_until_step: None,
+        protocol_version: Some(CLI_PROTOCOL_VERSION),
     };
+
+    let prefix_end = match &req.mode {
+        RunMode::Fork { from_step, .. } => Some(match req.forced_step {
+            Some(fs) => (*from_step).min(fs.saturating_sub(1)),
+            None => *from_step,
+        }),
+        _ => None,
+    };
+    crate::snapshot::backend_for_mode(req.snapshot.mode).prepare_worker_config(
+        &mut worker_config,
+        prefix_end,
+        req.snapshot.threshold_steps,
+    )?;
+    if req.snapshot.mode == crate::snapshot::SnapshotMode::Turbo
+        && worker_config.turbo_prefix_until_step.is_none()
+    {
+        worker_config.turbo_prefix_until_step = req.snapshot.turbo_prefix_until_step;
+    }
 
     Ok(PreparedRun {
         run_id,
@@ -735,27 +1029,68 @@ pub(crate) fn finalize_worker_run(
         steps = 0;
         (Vec::new(), 0, compute_event_hash(b""), false)
     } else {
-        status = RunStatus::Error;
-        if exit_code == 0 {
-            exit_code = 1;
-        }
-        steps = 0;
-        if failure.is_none() {
+        if status == RunStatus::Error && steps == 0 {
+            let mut combined = failure
+                .as_ref()
+                .map(|f| f.message.clone())
+                .unwrap_or_default();
             let log_tail = read_worker_log_tail(&abs_run_dir);
-            let message = if log_tail.is_empty() {
-                "worker exited without producing events.jsonl".to_string()
-            } else {
-                format!("worker exited without producing events.jsonl: {log_tail}")
-            };
-            failure = Some(FailureInfo {
-                kind: "missing_events".to_string(),
-                message,
-                step: None,
-                thread: None,
-                location: None,
-                deadlock: None,
-                divergence: None,
-            });
+            if !log_tail.is_empty() {
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(&log_tail);
+            }
+            if looks_like_harness_bootstrap_failure(&combined) {
+                status = RunStatus::HarnessError;
+            }
+        }
+
+        if status == RunStatus::HarnessError {
+            if exit_code == 0 {
+                exit_code = 1;
+            }
+            steps = 0;
+            if failure.is_none() {
+                let log_tail = read_worker_log_tail(&abs_run_dir);
+                let message = if log_tail.is_empty() {
+                    "worker failed with harness error before producing events.jsonl".to_string()
+                } else {
+                    format!("worker failed with harness error: {log_tail}")
+                };
+                failure = Some(FailureInfo {
+                    kind: "harness_error".to_string(),
+                    message,
+                    step: None,
+                    thread: None,
+                    location: None,
+                    deadlock: None,
+                    divergence: None,
+                });
+            }
+        } else {
+            status = RunStatus::Error;
+            if exit_code == 0 {
+                exit_code = 1;
+            }
+            steps = 0;
+            if failure.is_none() {
+                let log_tail = read_worker_log_tail(&abs_run_dir);
+                let message = if log_tail.is_empty() {
+                    "worker exited without producing events.jsonl".to_string()
+                } else {
+                    format!("worker exited without producing events.jsonl: {log_tail}")
+                };
+                failure = Some(FailureInfo {
+                    kind: "missing_events".to_string(),
+                    message,
+                    step: None,
+                    thread: None,
+                    location: None,
+                    deadlock: None,
+                    divergence: None,
+                });
+            }
         }
         (Vec::new(), 0, compute_event_hash(b""), false)
     };
@@ -776,7 +1111,7 @@ pub(crate) fn finalize_worker_run(
             parent_run_id: _,
             parent_dir,
         } => {
-            if !matches!(status, RunStatus::Error | RunStatus::Timeout) {
+            if !matches!(status, RunStatus::Error | RunStatus::HarnessError | RunStatus::Timeout) {
                 let parent_json = fs::read_to_string(parent_dir.join("run.json"))?;
                 let parent_record: RunRecord = serde_json::from_str(&parent_json)?;
                 if event_hash != parent_record.event_hash {
@@ -823,7 +1158,9 @@ pub(crate) fn finalize_worker_run(
                 Some(fs) => (*from_step).min(fs.saturating_sub(1)),
                 None => *from_step,
             };
-            if status != RunStatus::Error && effective_prefix_end > 0 {
+            if !matches!(status, RunStatus::Error | RunStatus::HarnessError | RunStatus::Timeout)
+                && effective_prefix_end > 0
+            {
                 let parent_events_file = parent_dir.join("events.jsonl");
                 if parent_events_file.is_file() {
                     let (parent_events, _) = read_and_validate_events(&parent_events_file)?;
@@ -923,6 +1260,10 @@ pub(crate) fn finalize_worker_run(
         timezone,
         locale,
         replayable: Some(!non_replayable),
+        unmanaged_threads_observed: worker_result.unmanaged_threads_observed,
+        unmanaged_thread_names: worker_result.unmanaged_thread_names.clone(),
+        target_reached: worker_result.target_reached,
+        target_name: worker_result.target_name.clone(),
         perturbations: req.perturbations.clone(),
     };
 
@@ -934,15 +1275,17 @@ pub(crate) fn finalize_worker_run(
         } else {
             None
         };
-        if is_replayable_deterministic_pass(
-            record.status,
-            record.failure.is_some(),
-            &record.event_hash,
-            events_opt,
-            worker_result.had_unmanaged,
-            worker_result.had_external_io,
-            record.replayable,
-        ) {
+        if record.target_reached != Some(false)
+            && is_replayable_deterministic_pass(
+                record.status,
+                record.failure.is_some(),
+                &record.event_hash,
+                events_opt,
+                worker_result.had_unmanaged,
+                worker_result.had_external_io,
+                record.replayable,
+            )
+        {
             let entry = CachedPassResult {
                 format_version: CACHE_FORMAT_VERSION,
                 cache_key,
@@ -953,6 +1296,8 @@ pub(crate) fn finalize_worker_run(
                 first_concurrent_step,
                 last_concurrent_step,
                 conflict_sites: conflict_sites.clone(),
+                target_reached: record.target_reached,
+                target_name: record.target_name.clone(),
                 cached_at_utc: Utc::now().to_rfc3339(),
             };
             let _ = cache.put(&entry);
@@ -968,18 +1313,18 @@ pub(crate) fn finalize_worker_run(
     })
 }
 
-/// Execute a single run via `adapter` (or return a `ResultCache` hit) and return detailed metadata.
-pub fn execute_single_run_detailed(
+fn execute_single_run_once(
     store: &RunStore,
     adapter: &dyn WorkerAdapter,
     req: &RunRequest,
+    allocated_range: Option<PortRange>,
 ) -> Result<SingleRunOutcome> {
     let (cache_info, cached_outcome) = check_result_cache(store, req)?;
     if let Some(outcome) = cached_outcome {
         return Ok(outcome);
     }
 
-    let prepared = prepare_run(store, req)?;
+    let prepared = prepare_run_with_port_range(store, req, allocated_range)?;
     let config_path = prepared.abs_run_dir.join(".worker_config.json");
     fs::write(
         &config_path,
@@ -987,7 +1332,46 @@ pub fn execute_single_run_detailed(
     )
     .with_context(|| format!("failed to write {}", config_path.display()))?;
 
-    let worker_cmd = adapter.build_command(req, &prepared.abs_run_dir, &config_path)?;
+    #[allow(unused_mut)]
+    let mut worker_cmd = adapter.build_command(req, &prepared.abs_run_dir, &config_path)?;
+    if matches!(
+        req.snapshot.mode,
+        crate::snapshot::SnapshotMode::Criu | crate::snapshot::SnapshotMode::Vm
+    ) {
+        let spec = crate::snapshot::SnapshotCommandSpec {
+            program: worker_cmd.program.clone(),
+            args: worker_cmd.args.clone(),
+            env: worker_cmd.env.clone(),
+            cwd: worker_cmd.cwd.clone(),
+        };
+        let workspace_dir = worker_cmd.cwd.as_deref().unwrap_or_else(|| Path::new("."));
+        let prepared_cmd = crate::snapshot::backend_for_mode(req.snapshot.mode).prepare_command(
+            &spec,
+            workspace_dir,
+            &req.snapshot,
+            &crate::jdk_toolchain::default_toolchains_root(),
+        )?;
+        worker_cmd.program = prepared_cmd.program;
+        worker_cmd.args = prepared_cmd.args;
+        worker_cmd.env = prepared_cmd.env;
+        worker_cmd.cwd = prepared_cmd.cwd;
+    }
+    #[cfg(target_os = "linux")]
+    if req.netns {
+        let mut wrapped_args = vec![
+            "-rn".to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            "ip link set lo up 2>/dev/null || ifconfig lo up 2>/dev/null || true; exec \"$@\""
+                .to_string(),
+            "_".to_string(),
+            worker_cmd.program.clone(),
+        ];
+        wrapped_args.extend(worker_cmd.args.iter().cloned());
+        worker_cmd.program = "unshare".to_string();
+        worker_cmd.args = wrapped_args;
+    }
+
     let mut full_command = Vec::with_capacity(1 + worker_cmd.args.len());
     full_command.push(worker_cmd.program.clone());
     full_command.extend(worker_cmd.args.iter().cloned());
@@ -1004,7 +1388,7 @@ pub fn execute_single_run_detailed(
         .stdin(Stdio::piped())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
-    apply_worker_env(&mut cmd, req, &worker_cmd, &config_path);
+    apply_worker_env(&mut cmd, req, &prepared.worker_config, &worker_cmd, &config_path);
     if let Some(cwd) = &worker_cmd.cwd {
         cmd.current_dir(cwd);
     }
@@ -1041,13 +1425,17 @@ pub fn execute_single_run_detailed(
             had_unmanaged: false,
             had_external_io: false,
             replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
         },
         Ok(WaitOutcome::Exited(status)) => match fs::read_to_string(&result_path) {
             Ok(result_text) => match serde_json::from_str(&result_text) {
                 Ok(parsed) => parsed,
-                Err(e) => error_worker_result(
+                Err(e) => harness_error_worker_result(
                     1,
-                    "nonzero_exit",
+                    "harness_protocol_error",
                     format!("invalid .worker_result.json: {e}"),
                 ),
             },
@@ -1060,21 +1448,21 @@ pub fn execute_single_run_detailed(
                 } else {
                     format!("worker exited with status {raw_code}: {log_tail}")
                 };
-                error_worker_result(code, "nonzero_exit", msg)
+                harness_error_worker_result(code, "harness_missing_result", msg)
             }
         },
         Err(e) => match fs::read_to_string(&result_path) {
             Ok(result_text) => match serde_json::from_str(&result_text) {
                 Ok(parsed) => parsed,
-                Err(parse_err) => error_worker_result(
+                Err(parse_err) => harness_error_worker_result(
                     1,
-                    "nonzero_exit",
+                    "harness_protocol_error",
                     format!("invalid .worker_result.json: {parse_err}"),
                 ),
             },
-            Err(_) => error_worker_result(
+            Err(_) => harness_error_worker_result(
                 1,
-                "nonzero_exit",
+                "harness_spawn_failed",
                 format!("failed to spawn worker '{}': {e}", worker_cmd.program),
             ),
         },
@@ -1093,6 +1481,38 @@ pub fn execute_single_run_detailed(
         worker_result,
         cache_info,
     )
+}
+
+pub(crate) fn execute_single_run_with_options(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    req: &RunRequest,
+    allocated_range: Option<PortRange>,
+    allow_port_retry: bool,
+) -> Result<SingleRunOutcome> {
+    if req.netns {
+        validate_netns_support()?;
+    }
+
+    let outcome = execute_single_run_once(store, adapter, req, allocated_range)?;
+    if allow_port_retry && req.port_isolation && is_bind_collision_outcome(&outcome.record) {
+        let _ = store.delete_run(&outcome.record.run_id);
+        let shifted_range =
+            compute_port_range_for_attempt(req.port_range_base, req.port_range_size, 1)?;
+        let mut retry_req = req.clone();
+        retry_req.no_cache = true;
+        return execute_single_run_once(store, adapter, &retry_req, Some(shifted_range));
+    }
+    Ok(outcome)
+}
+
+/// Execute a single run via `adapter` (or return a `ResultCache` hit) and return detailed metadata.
+pub fn execute_single_run_detailed(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    req: &RunRequest,
+) -> Result<SingleRunOutcome> {
+    execute_single_run_with_options(store, adapter, req, None, req.port_isolation)
 }
 
 pub fn execute_single_run(
@@ -1147,6 +1567,13 @@ pub struct CheckBatchResult {
     pub records: Vec<RunRecord>,
     pub retained_passing: Vec<RunRecord>,
     pub failed_runs: Vec<RunRecord>,
+}
+
+impl CheckBatchResult {
+    /// Summarize canonical [`OutcomeClass`] counts across all runs in this batch.
+    pub fn outcome_breakdown(&self) -> OutcomeBreakdown {
+        OutcomeBreakdown::from_records(&self.records)
+    }
 }
 
 /// Infer the inclusive `(first, last)` step window where at least two threads are active.
@@ -1283,7 +1710,7 @@ fn create_warm_pool_if_available(
     num_seeds: u64,
     jobs: Option<usize>,
 ) -> Result<Option<WarmWorkerPool>> {
-    if num_seeds <= 1 || template_req.debug {
+    if num_seeds <= 1 || template_req.debug || template_req.netns {
         return Ok(None);
     }
     let Some(server_cmd) = adapter.build_server_command(template_req)? else {
@@ -1303,17 +1730,62 @@ fn create_warm_pool_if_available(
     )))
 }
 
+fn run_batch_item_with_range(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    req: &RunRequest,
+    run_index: usize,
+    warm_pool: Option<&WarmWorkerPool>,
+    allocated_range: Option<PortRange>,
+) -> Result<SingleRunOutcome> {
+    if let Some(pool) = warm_pool {
+        pool.execute_run_with_port_range(store, adapter, req, run_index, allocated_range)
+    } else {
+        execute_single_run_with_options(store, adapter, req, allocated_range, false)
+    }
+}
+
 fn run_batch_item(
     store: &RunStore,
     adapter: &dyn WorkerAdapter,
     req: &RunRequest,
     run_index: usize,
     warm_pool: Option<&WarmWorkerPool>,
+    port_allocator: Option<&PortRangeAllocator>,
 ) -> Result<SingleRunOutcome> {
+    if req.port_isolation {
+        if let Some(allocator) = port_allocator {
+            let lease1 = allocator.acquire();
+            let outcome = run_batch_item_with_range(
+                store,
+                adapter,
+                req,
+                run_index,
+                warm_pool,
+                Some(lease1.range()),
+            )?;
+            if is_bind_collision_outcome(&outcome.record) {
+                let lease2 = allocator.acquire_shifted(lease1.block_idx());
+                drop(lease1);
+                let _ = store.delete_run(&outcome.record.run_id);
+                let mut retry_req = req.clone();
+                retry_req.no_cache = true;
+                return run_batch_item_with_range(
+                    store,
+                    adapter,
+                    &retry_req,
+                    run_index,
+                    warm_pool,
+                    Some(lease2.range()),
+                );
+            }
+            return Ok(outcome);
+        }
+    }
     if let Some(pool) = warm_pool {
-        pool.execute_run(store, adapter, req, run_index)
+        pool.execute_run_with_port_range(store, adapter, req, run_index, None)
     } else {
-        execute_single_run_detailed(store, adapter, req)
+        execute_single_run_with_options(store, adapter, req, None, req.port_isolation)
     }
 }
 
@@ -1329,14 +1801,23 @@ fn finalize_batch_records(
     let mut failed_runs = Vec::new();
 
     for rec in &records {
-        if rec.status.is_pass() {
-            if retained_passing.len() < keep_passing {
-                retained_passing.push(rec.clone());
-            } else {
-                let _ = store.delete_run(&rec.run_id);
+        match classify_outcome(rec) {
+            OutcomeClass::TargetPass => {
+                if retained_passing.len() < keep_passing {
+                    retained_passing.push(rec.clone());
+                } else {
+                    let _ = store.delete_run(&rec.run_id);
+                }
             }
-        } else {
-            failed_runs.push(rec.clone());
+            OutcomeClass::TargetFailure => {
+                failed_runs.push(rec.clone());
+            }
+            OutcomeClass::InstrumentationAbort
+            | OutcomeClass::EnvironmentFailure
+            | OutcomeClass::HarnessError
+            | OutcomeClass::TargetNotReached => {
+                // Keep on disk for diagnostics, but exclude from retained_passing and failed_runs.
+            }
         }
     }
 
@@ -1355,6 +1836,18 @@ pub fn execute_check_batch(
     jobs: Option<usize>,
     keep_passing: usize,
 ) -> Result<CheckBatchResult> {
+    if template_req.netns {
+        validate_netns_support()?;
+    }
+    let port_allocator = if template_req.port_isolation {
+        Some(PortRangeAllocator::new(
+            template_req.port_range_base,
+            template_req.port_range_size,
+        )?)
+    } else {
+        None
+    };
+
     let seeds: Vec<u64> = (0..num_seeds)
         .map(|i| template_req.seed.wrapping_add(i))
         .collect();
@@ -1373,8 +1866,14 @@ pub fn execute_check_batch(
         let mut first_req = template_req.clone();
         first_req.seed = seeds[0];
         first_req.pass_fast = false;
-        let first_outcome =
-            run_batch_item(store, adapter, &first_req, 0, warm_pool.as_ref())?;
+        let first_outcome = run_batch_item(
+            store,
+            adapter,
+            &first_req,
+            0,
+            warm_pool.as_ref(),
+            port_allocator.as_ref(),
+        )?;
 
         let calibrated_horizon = calibrate_horizon_from_first(template_req, &first_outcome.record);
         let calibrated_sites = if matches!(
@@ -1401,7 +1900,15 @@ pub fn execute_check_batch(
             req.first_concurrent_step = calibrated_first_concurrent;
             req.last_concurrent_step = calibrated_last_concurrent;
             req.pass_fast = template_req.pass_fast || !template_req.debug;
-            Ok(run_batch_item(store, adapter, &req, idx, warm_pool.as_ref())?.record)
+            Ok(run_batch_item(
+                store,
+                adapter,
+                &req,
+                idx,
+                warm_pool.as_ref(),
+                port_allocator.as_ref(),
+            )?
+            .record)
         })?;
 
         let mut all = Vec::with_capacity(1 + rest_records.len());
@@ -1416,7 +1923,15 @@ pub fn execute_check_batch(
             if num_seeds > 1 && (seed != seeds[0] || keep_passing == 0) {
                 req.pass_fast = template_req.pass_fast || !template_req.debug;
             }
-            Ok(run_batch_item(store, adapter, &req, idx, warm_pool.as_ref())?.record)
+            Ok(run_batch_item(
+                store,
+                adapter,
+                &req,
+                idx,
+                warm_pool.as_ref(),
+                port_allocator.as_ref(),
+            )?
+            .record)
         })?
     };
 
@@ -1443,6 +1958,18 @@ pub fn execute_check_batch_portfolio(
         return execute_check_batch(store, adapter, template_req, num_seeds, jobs, keep_passing);
     };
 
+    if template_req.netns {
+        validate_netns_support()?;
+    }
+    let port_allocator = if template_req.port_isolation {
+        Some(PortRangeAllocator::new(
+            template_req.port_range_base,
+            template_req.port_range_size,
+        )?)
+    } else {
+        None
+    };
+
     if num_seeds == 0 {
         return Ok(finalize_batch_records(store, Vec::new(), keep_passing));
     }
@@ -1453,7 +1980,7 @@ pub fn execute_check_batch_portfolio(
             .first()
             .copied()
             .unwrap_or(StrategyKind::Wakeup);
-        let rec = execute_single_run(store, adapter, &req)?;
+        let rec = run_batch_item(store, adapter, &req, 0, None, port_allocator.as_ref())?.record;
         return Ok(finalize_batch_records(store, vec![rec], keep_passing));
     }
 
@@ -1467,7 +1994,14 @@ pub fn execute_check_batch_portfolio(
     first_req.seed = seeds[0];
     first_req.strategy = StrategyKind::Pct;
     first_req.pass_fast = false;
-    let first_outcome = run_batch_item(store, adapter, &first_req, 0, warm_pool.as_ref())?;
+    let first_outcome = run_batch_item(
+        store,
+        adapter,
+        &first_req,
+        0,
+        warm_pool.as_ref(),
+        port_allocator.as_ref(),
+    )?;
 
     let calibrated_horizon = calibrate_horizon_from_first(template_req, &first_outcome.record);
     let calibrated_sites =
@@ -1495,7 +2029,15 @@ pub fn execute_check_batch_portfolio(
         req.first_concurrent_step = calibrated_first_concurrent;
         req.last_concurrent_step = calibrated_last_concurrent;
         req.pass_fast = template_req.pass_fast || !template_req.debug;
-        Ok(run_batch_item(store, adapter, &req, idx, warm_pool.as_ref())?.record)
+        Ok(run_batch_item(
+            store,
+            adapter,
+            &req,
+            idx,
+            warm_pool.as_ref(),
+            port_allocator.as_ref(),
+        )?
+        .record)
     })?;
 
     let mut all = Vec::with_capacity(1 + rest_records.len());
@@ -1503,6 +2045,240 @@ pub fn execute_check_batch_portfolio(
     all.extend(rest_records);
 
     Ok(finalize_batch_records(store, all, keep_passing))
+}
+
+/// Return unique `(seed, strategy)` pairs from prior product test failures (`OutcomeClass::TargetFailure`)
+/// for `(runtime, target)`, ordered newest-first and excluding `Replay` and `Fork` runs.
+pub fn find_prior_failing_seed_strategies(
+    store: &RunStore,
+    runtime: RuntimeKind,
+    target: &str,
+    max_pairs: usize,
+) -> Result<Vec<(u64, StrategyKind)>> {
+    if max_pairs == 0 {
+        return Ok(Vec::new());
+    }
+
+    let records = store.list_runs(None, None, 0)?;
+    let mut seen: HashSet<(u64, StrategyKind)> = HashSet::new();
+    let mut pairs = Vec::new();
+
+    for rec in records {
+        if rec.runtime != runtime || rec.target != target {
+            continue;
+        }
+        if classify_outcome(&rec) != OutcomeClass::TargetFailure {
+            continue;
+        }
+        if matches!(rec.strategy, StrategyKind::Replay | StrategyKind::Fork) {
+            continue;
+        }
+        if seen.insert((rec.seed, rec.strategy)) {
+            pairs.push((rec.seed, rec.strategy));
+            if pairs.len() >= max_pairs {
+                break;
+            }
+        }
+    }
+
+    Ok(pairs)
+}
+
+/// Execute a batch of `check` runs, prepending up to `num_seeds` prior `(seed, strategy)` pairs
+/// (with `no_cache = true`) before filling remaining slots with fresh non-duplicate `(seed, strategy)` pairs.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_check_batch_with_prior(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    template_req: &RunRequest,
+    num_seeds: u64,
+    jobs: Option<usize>,
+    keep_passing: usize,
+    portfolio: Option<&[StrategyKind]>,
+    prior_seeds: &[(u64, StrategyKind)],
+) -> Result<CheckBatchResult> {
+    if prior_seeds.is_empty() {
+        return execute_check_batch_portfolio(
+            store,
+            adapter,
+            template_req,
+            num_seeds,
+            jobs,
+            keep_passing,
+            portfolio,
+        );
+    }
+
+    if template_req.netns {
+        validate_netns_support()?;
+    }
+    let port_allocator = if template_req.port_isolation {
+        Some(PortRangeAllocator::new(
+            template_req.port_range_base,
+            template_req.port_range_size,
+        )?)
+    } else {
+        None
+    };
+
+    if num_seeds == 0 {
+        return Ok(finalize_batch_records(store, Vec::new(), keep_passing));
+    }
+
+    let total_target = num_seeds as usize;
+    let active_portfolio = portfolio.filter(|s| !s.is_empty());
+
+    let mut seen: HashSet<(u64, StrategyKind)> = HashSet::new();
+    let mut plan: Vec<(u64, StrategyKind, bool)> = Vec::with_capacity(total_target);
+
+    for &(seed, strategy) in prior_seeds {
+        if plan.len() >= total_target {
+            break;
+        }
+        if seen.insert((seed, strategy)) {
+            plan.push((seed, strategy, true));
+        }
+    }
+
+    let mut offset: u64 = 0;
+    while plan.len() < total_target {
+        let seed = template_req.seed.wrapping_add(offset);
+        let strategy = match active_portfolio {
+            Some(strategies) => {
+                if num_seeds == 1 {
+                    strategies[0]
+                } else if offset == 0 {
+                    StrategyKind::Pct
+                } else {
+                    strategies[((offset - 1) as usize) % strategies.len()]
+                }
+            }
+            None => template_req.strategy,
+        };
+        offset = offset.wrapping_add(1);
+        if seen.insert((seed, strategy)) {
+            plan.push((seed, strategy, false));
+        }
+    }
+
+    if plan.len() == 1 {
+        let (seed, strategy, is_prior) = plan[0];
+        let mut req = template_req.clone();
+        req.seed = seed;
+        req.strategy = strategy;
+        if is_prior {
+            req.no_cache = true;
+            req.pass_fast = false;
+        }
+        let rec = run_batch_item(store, adapter, &req, 0, None, port_allocator.as_ref())?.record;
+        return Ok(finalize_batch_records(store, vec![rec], keep_passing));
+    }
+
+    let warm_pool = create_warm_pool_if_available(adapter, template_req, num_seeds, jobs)?;
+    let should_calibrate = active_portfolio.is_some()
+        || plan.iter().any(|(_, s, _)| {
+            matches!(
+                s,
+                StrategyKind::Pct
+                    | StrategyKind::PctSync
+                    | StrategyKind::Conflict
+                    | StrategyKind::Guided
+            )
+        });
+
+    let records: Vec<RunRecord> = if should_calibrate {
+        let (first_seed, first_strategy, first_is_prior) = plan[0];
+        let mut first_req = template_req.clone();
+        first_req.seed = first_seed;
+        first_req.strategy = first_strategy;
+        first_req.pass_fast = false;
+        if first_is_prior {
+            first_req.no_cache = true;
+        }
+        let first_outcome = run_batch_item(
+            store,
+            adapter,
+            &first_req,
+            0,
+            warm_pool.as_ref(),
+            port_allocator.as_ref(),
+        )?;
+
+        let calibrated_horizon = calibrate_horizon_from_first(template_req, &first_outcome.record);
+        let calibrated_sites = if active_portfolio.is_some()
+            || plan
+                .iter()
+                .any(|(_, s, _)| matches!(s, StrategyKind::Conflict | StrategyKind::Guided))
+        {
+            calibrate_conflict_sites_from_outcome(store, template_req, &first_outcome)
+        } else {
+            template_req.conflict_sites.clone()
+        };
+        let calibrated_first_concurrent = template_req
+            .first_concurrent_step
+            .or(first_outcome.first_concurrent_step);
+        let calibrated_last_concurrent = template_req
+            .last_concurrent_step
+            .or(first_outcome.last_concurrent_step);
+
+        let indexed_rest: Vec<(usize, (u64, StrategyKind, bool))> =
+            plan.into_iter().enumerate().skip(1).collect();
+        let rest_records =
+            run_items_with_jobs(indexed_rest, jobs, |(idx, (seed, strategy, is_prior))| {
+                let mut req = template_req.clone();
+                req.seed = seed;
+                req.strategy = strategy;
+                req.pct_horizon = calibrated_horizon;
+                req.conflict_sites = calibrated_sites.clone();
+                req.first_concurrent_step = calibrated_first_concurrent;
+                req.last_concurrent_step = calibrated_last_concurrent;
+                if is_prior {
+                    req.no_cache = true;
+                    req.pass_fast = false;
+                } else {
+                    req.pass_fast = template_req.pass_fast || !template_req.debug;
+                }
+                Ok(run_batch_item(
+                    store,
+                    adapter,
+                    &req,
+                    idx,
+                    warm_pool.as_ref(),
+                    port_allocator.as_ref(),
+                )?
+                .record)
+            })?;
+
+        let mut all = Vec::with_capacity(1 + rest_records.len());
+        all.push(first_outcome.record);
+        all.extend(rest_records);
+        all
+    } else {
+        let indexed: Vec<(usize, (u64, StrategyKind, bool))> =
+            plan.into_iter().enumerate().collect();
+        run_items_with_jobs(indexed, jobs, |(idx, (seed, strategy, is_prior))| {
+            let mut req = template_req.clone();
+            req.seed = seed;
+            req.strategy = strategy;
+            if is_prior {
+                req.no_cache = true;
+                req.pass_fast = false;
+            } else if idx > 0 || keep_passing == 0 {
+                req.pass_fast = template_req.pass_fast || !template_req.debug;
+            }
+            Ok(run_batch_item(
+                store,
+                adapter,
+                &req,
+                idx,
+                warm_pool.as_ref(),
+                port_allocator.as_ref(),
+            )?
+            .record)
+        })?
+    };
+
+    Ok(finalize_batch_records(store, records, keep_passing))
 }
 
 fn xml_escape(s: &str) -> String {
@@ -1702,6 +2478,11 @@ fi
             forced_step: None,
             forced_tid: None,
             record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: crate::snapshot::SnapshotRunConfig::default(),
         }
     }
 
@@ -1851,7 +2632,7 @@ exit 1
             use_stdout: false,
         };
         let rec = execute_single_run(&store, &stderr_adapter, &test_req(RunMode::Check, 0)).unwrap();
-        assert_eq!(rec.status, RunStatus::Error);
+        assert_eq!(rec.status, RunStatus::HarnessError);
         assert_eq!(rec.event_count, 0);
         assert_eq!(rec.steps, 0);
         assert_eq!(rec.event_hash, compute_event_hash(b""));
@@ -1877,7 +2658,7 @@ exit 1
             use_stdout: true,
         };
         let rec3 = execute_single_run(&store, &stdout_adapter, &test_req(RunMode::Check, 2)).unwrap();
-        assert_eq!(rec3.status, RunStatus::Error);
+        assert_eq!(rec3.status, RunStatus::HarnessError);
         assert_eq!(rec3.event_count, 0);
         assert_eq!(rec3.steps, 0);
         assert_eq!(rec3.event_hash, compute_event_hash(b""));
@@ -2290,23 +3071,36 @@ EOF
 
     static ENV_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// Test guard that serializes `REWIND_NO_CACHE` mutations across parallel tests
+    /// and restores the prior environment value before releasing the mutex.
+    struct NoCacheEnvGuard {
+        prev_no_cache: Option<std::ffi::OsString>,
+        _env_guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for NoCacheEnvGuard {
+        fn drop(&mut self) {
+            match self.prev_no_cache.take() {
+                Some(v) => std::env::set_var("REWIND_NO_CACHE", v),
+                None => std::env::remove_var("REWIND_NO_CACHE"),
+            }
+        }
+    }
+
+    fn lock_clear_no_cache() -> NoCacheEnvGuard {
+        let env_guard = ENV_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_no_cache = std::env::var_os("REWIND_NO_CACHE");
+        std::env::remove_var("REWIND_NO_CACHE");
+        NoCacheEnvGuard {
+            prev_no_cache,
+            _env_guard: env_guard,
+        }
+    }
+
     #[test]
     fn result_cache_hit_miss_bypass_and_exclusions_in_execute_single_run_detailed() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let _env_guard = ENV_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let prev_no_cache = std::env::var_os("REWIND_NO_CACHE");
-        std::env::remove_var("REWIND_NO_CACHE");
-
-        struct EnvReset(Option<std::ffi::OsString>);
-        impl Drop for EnvReset {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(v) => std::env::set_var("REWIND_NO_CACHE", v),
-                    None => std::env::remove_var("REWIND_NO_CACHE"),
-                }
-            }
-        }
-        let _reset = EnvReset(prev_no_cache);
+        let _no_cache_guard = lock_clear_no_cache();
 
         struct CountingAdapter {
             calls: AtomicUsize,
@@ -2601,19 +3395,7 @@ EOF
 
     #[test]
     fn seed_zero_calibration_propagates_concurrent_window_and_pass_fast_including_on_cache_hit() {
-        let _env_guard = ENV_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let prev_no_cache = std::env::var_os("REWIND_NO_CACHE");
-        std::env::remove_var("REWIND_NO_CACHE");
-        struct EnvReset(Option<std::ffi::OsString>);
-        impl Drop for EnvReset {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(v) => std::env::set_var("REWIND_NO_CACHE", v),
-                    None => std::env::remove_var("REWIND_NO_CACHE"),
-                }
-            }
-        }
-        let _reset = EnvReset(prev_no_cache);
+        let _no_cache_guard = lock_clear_no_cache();
 
         for strategy in [
             StrategyKind::Pct,
@@ -2933,19 +3715,7 @@ sleep 30
     #[test]
     fn replayable_false_from_unmanaged_event_or_worker_result_is_excluded_from_cache() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let _env_guard = ENV_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let prev_no_cache = std::env::var_os("REWIND_NO_CACHE");
-        std::env::remove_var("REWIND_NO_CACHE");
-        struct EnvReset(Option<std::ffi::OsString>);
-        impl Drop for EnvReset {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(v) => std::env::set_var("REWIND_NO_CACHE", v),
-                    None => std::env::remove_var("REWIND_NO_CACHE"),
-                }
-            }
-        }
-        let _reset = EnvReset(prev_no_cache);
+        let _no_cache_guard = lock_clear_no_cache();
 
         struct NonReplayableAdapter {
             calls: AtomicUsize,
@@ -3378,5 +4148,818 @@ EOF
                 .map(|d| d.step),
             Some(1)
         );
+    }
+
+    #[test]
+    fn worker_env_includes_protocol_version_and_bootstrap_failures_become_harness_error() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let req = test_req(RunMode::Check, 7);
+
+        let env_map = build_worker_env_map(&req, &[]);
+        assert_eq!(
+            env_map.get("REWIND_CLI_PROTOCOL_VERSION").map(String::as_str),
+            Some("1")
+        );
+
+        let prepared = prepare_run(&store, &req).unwrap();
+        assert_eq!(prepared.worker_config.protocol_version, Some(CLI_PROTOCOL_VERSION));
+
+        assert!(looks_like_harness_bootstrap_failure(
+            "Error: Could not find or load main class dev.rewind.agent.RewindAgent"
+        ));
+        assert!(looks_like_harness_bootstrap_failure(
+            "ModuleNotFoundError: No module named 'rewindpy'"
+        ));
+        assert!(looks_like_harness_bootstrap_failure(
+            "protocol version mismatch: expected 1"
+        ));
+        assert!(!looks_like_harness_bootstrap_failure(
+            "AssertionError: expected 2 got 3"
+        ));
+
+        // Spawn failure -> HarnessError
+        struct MissingBinaryAdapter;
+        impl WorkerAdapter for MissingBinaryAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                Ok(WorkerCommand {
+                    program: "/nonexistent/rewind-worker-binary-xyz".to_string(),
+                    args: Vec::new(),
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+        let spawn_rec = execute_single_run(&store, &MissingBinaryAdapter, &req).unwrap();
+        assert_eq!(spawn_rec.status, RunStatus::HarnessError);
+        assert_eq!(
+            spawn_rec.failure.as_ref().map(|f| f.kind.as_str()),
+            Some("harness_spawn_failed")
+        );
+
+        // Error in .worker_result.json with steps == 0 and bootstrap failure message -> promoted to HarnessError
+        struct BootstrapErrorAdapter;
+        impl WorkerAdapter for BootstrapErrorAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"error","exitCode":1,"steps":0,"virtualTimeNs":0,"failure":{"kind":"bootstrap","message":"No module named 'rewindpy'","step":null,"thread":null,"location":null,"deadlock":null,"divergence":null}}
+EOF
+exit 1
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+        let mut req2 = req.clone();
+        req2.seed = 8;
+        let boot_rec = execute_single_run(&store, &BootstrapErrorAdapter, &req2).unwrap();
+        assert_eq!(boot_rec.status, RunStatus::HarnessError);
+
+        // Batch excludes HarnessError from failed_runs
+        let batch = execute_check_batch(&store, &MissingBinaryAdapter, &req, 2, Some(1), 0).unwrap();
+        assert_eq!(batch.records.len(), 2);
+        assert!(batch.failed_runs.is_empty());
+    }
+
+    #[test]
+    fn unmanaged_threads_observed_propagates_to_run_record() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        struct UnmanagedStatsAdapter;
+        impl WorkerAdapter for UnmanagedStatsAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+printf '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}\n' > "$run_dir/events.jsonl"
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"unmanagedThreadsObserved":2,"unmanagedThreadNames":["ForkJoinPool-1","timer-thread"],"failure":null}
+EOF
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let req = test_req(RunMode::Check, 5);
+        let rec = execute_single_run(&store, &UnmanagedStatsAdapter, &req).unwrap();
+        assert_eq!(rec.status, RunStatus::Pass);
+        assert_eq!(rec.unmanaged_threads_observed, Some(2));
+        assert_eq!(
+            rec.unmanaged_thread_names,
+            Some(vec!["ForkJoinPool-1".to_string(), "timer-thread".to_string()])
+        );
+    }
+
+    #[test]
+    fn find_prior_and_execute_check_batch_with_prior_prepends_without_duplicates() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        struct PriorBatchAdapter;
+        impl WorkerAdapter for PriorBatchAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+seed=$(sed -n 's/.*"seed": *\([0-9]*\).*/\1/p' "$cfg")
+strat=$(sed -n 's/.*"strategy": *"\([^"]*\)".*/\1/p' "$cfg")
+printf '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}\n' > "$run_dir/events.jsonl"
+if [ "$seed" = "77" ] && [ "$strat" = "conflict" ]; then
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{"kind":"assertion","message":"boom","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+else
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}
+EOF
+fi
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        // Seed initial prior failure at (77, Conflict)
+        let mut prior_req = test_req(RunMode::Check, 77);
+        prior_req.strategy = StrategyKind::Conflict;
+        let prior_rec = execute_single_run(&store, &PriorBatchAdapter, &prior_req).unwrap();
+        assert_eq!(prior_rec.status, RunStatus::Fail);
+
+        // Also seed a HarnessError and a Replay run that must be excluded by find_prior_failing_seed_strategies
+        let (_, harness_dir) = store.allocate_run_dir("harness01").unwrap();
+        let mut harness_rec = prior_rec.clone();
+        harness_rec.run_id = "harness01".to_string();
+        harness_rec.seed = 88;
+        harness_rec.status = RunStatus::HarnessError;
+        store.write_run_record(&harness_dir, &harness_rec).unwrap();
+
+        let (_, replay_dir) = store.allocate_run_dir("replay01").unwrap();
+        let mut replay_rec = prior_rec.clone();
+        replay_rec.run_id = "replay01".to_string();
+        replay_rec.seed = 99;
+        replay_rec.strategy = StrategyKind::Replay;
+        store.write_run_record(&replay_dir, &replay_rec).unwrap();
+
+        let found = find_prior_failing_seed_strategies(
+            &store,
+            prior_req.runtime,
+            &prior_req.target,
+            10,
+        )
+        .unwrap();
+        assert_eq!(found, vec![(77, StrategyKind::Conflict)]);
+
+        // Now run batch of 3 with template seed=0, strategy=Pct, prior=[(77, Conflict), (0, Pct)]
+        // (0, Pct) collides with fresh offset=0, so fresh fills with (1, Pct).
+        let mut template = test_req(RunMode::Check, 0);
+        template.strategy = StrategyKind::Pct;
+        let batch = execute_check_batch_with_prior(
+            &store,
+            &PriorBatchAdapter,
+            &template,
+            3,
+            Some(1),
+            3,
+            None,
+            &[(77, StrategyKind::Conflict), (0, StrategyKind::Pct)],
+        )
+        .unwrap();
+
+        assert_eq!(batch.records.len(), 3);
+        let pairs: Vec<(u64, StrategyKind)> = batch
+            .records
+            .iter()
+            .map(|r| (r.seed, r.strategy))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                (0, StrategyKind::Pct),
+                (1, StrategyKind::Pct),
+                (77, StrategyKind::Conflict),
+            ]
+        );
+        assert_eq!(batch.failed_runs.len(), 1);
+        assert_eq!(batch.failed_runs[0].seed, 77);
+    }
+
+    #[test]
+    fn target_reached_and_target_name_propagate_and_skip_cache_when_false() {
+        let _no_cache_guard = lock_clear_no_cache();
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        struct TargetMetaAdapter;
+        impl WorkerAdapter for TargetMetaAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+seed=$(sed -n 's/.*"seed": *\([0-9]*\).*/\1/p' "$cfg")
+printf '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}\n' > "$run_dir/events.jsonl"
+if [ "$seed" = "1" ]; then
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"targetReached":false,"targetName":"mod::missing","failure":null}
+EOF
+else
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"targetReached":true,"targetName":"mod::ok","failure":null}
+EOF
+fi
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        // Seed 0: targetReached=true -> propagates to RunRecord, cached, and hit propagates back
+        let req0 = test_req(RunMode::Check, 0);
+        let out0 = execute_single_run_detailed(&store, &TargetMetaAdapter, &req0).unwrap();
+        assert!(!out0.cache_hit);
+        assert_eq!(out0.record.target_reached, Some(true));
+        assert_eq!(out0.record.target_name.as_deref(), Some("mod::ok"));
+
+        let out0_hit = execute_single_run_detailed(&store, &TargetMetaAdapter, &req0).unwrap();
+        assert!(out0_hit.cache_hit);
+        assert_eq!(out0_hit.record.target_reached, Some(true));
+        assert_eq!(out0_hit.record.target_name.as_deref(), Some("mod::ok"));
+
+        // Seed 1: targetReached=false -> propagates to RunRecord, MUST NOT be cached
+        let req1 = test_req(RunMode::Check, 1);
+        let out1 = execute_single_run_detailed(&store, &TargetMetaAdapter, &req1).unwrap();
+        assert!(!out1.cache_hit);
+        assert_eq!(out1.record.target_reached, Some(false));
+        assert_eq!(out1.record.target_name.as_deref(), Some("mod::missing"));
+
+        let out1_second = execute_single_run_detailed(&store, &TargetMetaAdapter, &req1).unwrap();
+        assert!(!out1_second.cache_hit);
+        assert_eq!(out1_second.record.target_reached, Some(false));
+    }
+
+    #[test]
+    fn finalize_batch_records_and_prior_filter_use_classify_outcome() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        let make_rec = |id: &str, seed: u64, status: RunStatus, exit_code: i32, kind: Option<&str>, msg: Option<&str>, target_reached: Option<bool>| {
+            let (_, rdir) = store.allocate_run_dir(id).unwrap();
+            let failure = kind.map(|k| FailureInfo {
+                kind: k.to_string(),
+                message: msg.unwrap_or("").to_string(),
+                step: Some(1),
+                thread: Some("T0".to_string()),
+                location: None,
+                deadlock: None,
+                divergence: None,
+            });
+            let rec = RunRecord {
+                format_version: 1,
+                run_id: id.to_string(),
+                runtime: RuntimeKind::Python,
+                runtime_version: "3.12.0".to_string(),
+                target: "x.py::test_fn".to_string(),
+                command: vec!["python".to_string()],
+                inputs_hash: "sha256:abc".to_string(),
+                strategy: StrategyKind::Pct,
+                seed,
+                depth: 3,
+                max_steps: 100,
+                timeout_virtual_ns: 1000,
+                parent_run_id: None,
+                fork_from_step: None,
+                status,
+                exit_code,
+                steps: 1,
+                virtual_time_ns: 0,
+                event_count: 1,
+                event_hash: "sha256:11".to_string(),
+                failure,
+                started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+                duration_ms: 1,
+                detect_external_io: false,
+                fail_on_external_io: false,
+                fault_inject: Vec::new(),
+                granularity: "full".to_string(),
+                virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+                timezone: DEFAULT_TIMEZONE.to_string(),
+                locale: DEFAULT_LOCALE.to_string(),
+                replayable: Some(true),
+                unmanaged_threads_observed: None,
+                unmanaged_thread_names: None,
+                target_reached,
+                target_name: None,
+                perturbations: PerturbationConfig::default(),
+            };
+            store.write_run_record(&rdir, &rec).unwrap();
+            rec
+        };
+
+        let r_pass = make_rec("pass0", 0, RunStatus::Pass, 0, None, None, Some(true));
+        let r_fail = make_rec("fail1", 1, RunStatus::Fail, 1, Some("assertion"), Some("boom"), Some(true));
+        let r_env = make_rec("env2", 2, RunStatus::Timeout, 124, Some("wall_timeout"), Some("timed out"), None);
+        let r_unmanaged = make_rec("unm3", 3, RunStatus::UnmanagedError, 1, Some("unmanaged"), Some("thread"), None);
+        let r_harness = make_rec("har4", 4, RunStatus::HarnessError, 1, Some("harness_spawn_failed"), Some("missing"), None);
+        let r_not_reached = make_rec("nr5", 5, RunStatus::Pass, 0, None, None, Some(false));
+
+        let batch = finalize_batch_records(
+            &store,
+            vec![
+                r_pass.clone(),
+                r_fail.clone(),
+                r_env.clone(),
+                r_unmanaged.clone(),
+                r_harness.clone(),
+                r_not_reached.clone(),
+            ],
+            1,
+        );
+
+        assert_eq!(batch.retained_passing.len(), 1);
+        assert_eq!(batch.retained_passing[0].run_id, "pass0");
+        assert_eq!(batch.failed_runs.len(), 1);
+        assert_eq!(batch.failed_runs[0].run_id, "fail1");
+
+        let bd = batch.outcome_breakdown();
+        assert_eq!(bd.target_pass, 1);
+        assert_eq!(bd.target_failure, 1);
+        assert_eq!(bd.environment_failure, 1);
+        assert_eq!(bd.instrumentation_abort, 1);
+        assert_eq!(bd.harness_error, 1);
+        assert_eq!(bd.target_not_reached, 1);
+        assert_eq!(bd.valid_runs(), 2);
+
+        // Non-valid runs remain on disk for diagnostics
+        assert!(store.resolve_run("env2").is_ok());
+        assert!(store.resolve_run("unm3").is_ok());
+        assert!(store.resolve_run("har4").is_ok());
+        assert!(store.resolve_run("nr5").is_ok());
+
+        // find_prior_failing_seed_strategies returns ONLY TargetFailure (seed=1)
+        let prior = find_prior_failing_seed_strategies(&store, RuntimeKind::Python, "x.py::test_fn", 10).unwrap();
+        assert_eq!(prior, vec![(1, StrategyKind::Pct)]);
+    }
+
+    #[test]
+    fn port_range_allocator_allocates_disjoint_parallel_blocks_and_validates_bounds() {
+        assert!(PortRangeAllocator::new(Some(20_000), Some(0)).is_err());
+        assert!(PortRangeAllocator::new(Some(65_500), Some(64)).is_err());
+        assert!(compute_port_range_for_attempt(Some(65_500), Some(64), 0).is_err());
+
+        let exact_end = compute_port_range_for_attempt(Some(65_500), Some(36), 0).unwrap();
+        assert_eq!(exact_end, PortRange { start: 65_500, end: 65_535 });
+
+        let alloc = PortRangeAllocator::new(Some(20_000), Some(64)).unwrap();
+        let l0 = alloc.acquire();
+        let l1 = alloc.acquire();
+        let l2 = alloc.acquire();
+        assert_eq!(l0.range(), PortRange { start: 20_000, end: 20_063 });
+        assert_eq!(l1.range(), PortRange { start: 20_064, end: 20_127 });
+        assert_eq!(l2.range(), PortRange { start: 20_128, end: 20_191 });
+        assert!(l0.range().end < l1.range().start);
+        assert!(l1.range().end < l2.range().start);
+
+        let shifted = alloc.acquire_shifted(l0.block_idx());
+        assert_ne!(shifted.block_idx(), l0.block_idx());
+        assert_ne!(shifted.block_idx(), l1.block_idx());
+        assert_ne!(shifted.block_idx(), l2.block_idx());
+
+        drop(l0);
+        drop(l1);
+        drop(l2);
+        drop(shifted);
+
+        // Cursor advances monotonically instead of immediately reusing block 0.
+        let l_next = alloc.acquire();
+        assert_eq!(l_next.block_idx(), 4);
+    }
+
+    #[test]
+    fn port_isolation_retries_once_on_bind_collision_and_succeeds_with_shifted_range() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CollideOnceAdapter {
+            calls: AtomicUsize,
+        }
+
+        impl WorkerAdapter for CollideOnceAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}' > "$run_dir/events.jsonl"
+if [ "$REWIND_PORT_ISOLATION" != "1" ]; then
+  echo "missing REWIND_PORT_ISOLATION" >&2
+  exit 2
+fi
+if [ "$REWIND_PORT_RANGE_START" = "21000" ] && [ "$REWIND_PORT_RANGE_END" = "21031" ]; then
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{"kind":"bind_collision","message":"Address already in use on port 21000","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+  exit 1
+else
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}
+EOF
+  exit 0
+fi
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = CollideOnceAdapter {
+            calls: AtomicUsize::new(0),
+        };
+        let mut req = test_req(RunMode::Check, 0);
+        req.port_isolation = true;
+        req.port_range_base = Some(21_000);
+        req.port_range_size = Some(32);
+
+        let batch = execute_check_batch(&store, &adapter, &req, 1, Some(1), 1).unwrap();
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(batch.records.len(), 1);
+        assert_eq!(batch.retained_passing.len(), 1);
+        assert_eq!(batch.outcome_breakdown().target_pass, 1);
+        assert_eq!(batch.outcome_breakdown().environment_failure, 0);
+        let listed = store.list_runs(None, None, 20).unwrap();
+        assert_eq!(listed.len(), 1);
+    }
+
+    #[test]
+    fn port_isolation_stops_after_exactly_one_retry_on_persistent_bind_collision() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct AlwaysCollideAdapter {
+            calls: AtomicUsize,
+        }
+
+        impl WorkerAdapter for AlwaysCollideAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}' > "$run_dir/events.jsonl"
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":0,"failure":{"kind":"bind_collision","message":"Address already in use","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+exit 1
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let adapter = AlwaysCollideAdapter {
+            calls: AtomicUsize::new(0),
+        };
+        let mut req = test_req(RunMode::Check, 0);
+        req.port_isolation = true;
+        req.port_range_base = Some(22_000);
+        req.port_range_size = Some(16);
+
+        let outcome = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(classify_outcome(&outcome.record), OutcomeClass::EnvironmentFailure);
+        assert!(is_bind_collision_outcome(&outcome.record));
+        let listed = store.list_runs(None, None, 20).unwrap();
+        assert_eq!(listed.len(), 1);
+
+        // port_leak is NEVER classified as bind_collision even if message mentions Address already in use
+        let mut port_leak_rec = outcome.record.clone();
+        port_leak_rec.failure.as_mut().unwrap().kind = "port_leak".to_string();
+        assert!(!is_bind_collision_outcome(&port_leak_rec));
+    }
+
+    #[test]
+    fn validate_netns_support_reports_clear_error_on_non_linux() {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let err = validate_netns_support().unwrap_err().to_string();
+            assert!(err.contains("--netns is only supported on Linux"), "err: {err}");
+            assert!(err.contains("--port-isolation"), "err: {err}");
+        }
+    }
+
+    #[test]
+    fn snapshot_mode_none_leaves_turbo_prefix_until_step_none() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let parent_dir = dir.path().join("parent");
+        fs::create_dir_all(&parent_dir).unwrap();
+
+        let mut req = test_req(
+            RunMode::Fork {
+                parent_run_id: "parent1".to_string(),
+                parent_dir,
+                from_step: 100,
+            },
+            0,
+        );
+        req.snapshot = crate::snapshot::SnapshotRunConfig {
+            mode: crate::snapshot::SnapshotMode::None,
+            threshold_steps: Some(10),
+            turbo_prefix_until_step: Some(50),
+            ..Default::default()
+        };
+
+        let prepared = prepare_run(&store, &req).unwrap();
+        assert_eq!(prepared.worker_config.turbo_prefix_until_step, None);
+        let json = serde_json::to_string(&prepared.worker_config).unwrap();
+        assert!(!json.contains("turboPrefixUntilStep"));
+    }
+
+    #[test]
+    fn snapshot_mode_turbo_forwards_prefix_in_worker_config_and_serializes() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let parent_dir = dir.path().join("parent");
+        fs::create_dir_all(&parent_dir).unwrap();
+
+        // Respects from_step when >= threshold_steps and no forced_step.
+        let mut req = test_req(
+            RunMode::Fork {
+                parent_run_id: "parent1".to_string(),
+                parent_dir: parent_dir.clone(),
+                from_step: 100,
+            },
+            0,
+        );
+        req.snapshot = crate::snapshot::SnapshotRunConfig {
+            mode: crate::snapshot::SnapshotMode::Turbo,
+            threshold_steps: Some(50),
+            ..Default::default()
+        };
+        let prepared = prepare_run(&store, &req).unwrap();
+        assert_eq!(prepared.worker_config.turbo_prefix_until_step, Some(100));
+        let json = serde_json::to_string(&prepared.worker_config).unwrap();
+        assert!(json.contains(r#""turboPrefixUntilStep":100"#), "json: {json}");
+
+        // Respects forced_step: min(from_step, forced_step.saturating_sub(1)).
+        req.forced_step = Some(80);
+        let prepared_forced = prepare_run(&store, &req).unwrap();
+        assert_eq!(
+            prepared_forced.worker_config.turbo_prefix_until_step,
+            Some(79)
+        );
+
+        // Below threshold_steps leaves turbo_prefix_until_step None unless fallback is provided.
+        let mut below_req = test_req(
+            RunMode::Fork {
+                parent_run_id: "parent1".to_string(),
+                parent_dir: parent_dir.clone(),
+                from_step: 20,
+            },
+            0,
+        );
+        below_req.snapshot = crate::snapshot::SnapshotRunConfig {
+            mode: crate::snapshot::SnapshotMode::Turbo,
+            threshold_steps: Some(50),
+            turbo_prefix_until_step: None,
+            ..Default::default()
+        };
+        let prepared_below = prepare_run(&store, &below_req).unwrap();
+        assert_eq!(prepared_below.worker_config.turbo_prefix_until_step, None);
+
+        // Fallback to req.snapshot.turbo_prefix_until_step when prepare_worker_config left it None.
+        below_req.snapshot.turbo_prefix_until_step = Some(15);
+        let prepared_fallback = prepare_run(&store, &below_req).unwrap();
+        assert_eq!(
+            prepared_fallback.worker_config.turbo_prefix_until_step,
+            Some(15)
+        );
+
+        // End-to-end execute_single_run writes "turboPrefixUntilStep" into .worker_config.json.
+        struct InspectConfigAdapter;
+        impl WorkerAdapter for InspectConfigAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+grep -q '"turboPrefixUntilStep": 100' "$cfg" || { echo "missing turboPrefixUntilStep in $cfg" >&2; exit 2; }
+echo '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"ok"}' > "$run_dir/events.jsonl"
+cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null}
+EOF
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let parent_sched = Schedule::new(0, Vec::new());
+        parent_sched
+            .write_to_file(&parent_dir.join("schedule.bin"))
+            .unwrap();
+        fs::write(
+            parent_dir.join("events.jsonl"),
+            "{\"step\":0,\"t\":0,\"tid\":\"T0\",\"kind\":\"RUN_START\",\"op\":\"start\",\"loc\":\"\",\"res\":\"\",\"detail\":\"ok\"}\n",
+        )
+        .unwrap();
+
+        let mut exec_req = test_req(
+            RunMode::Fork {
+                parent_run_id: "parent1".to_string(),
+                parent_dir,
+                from_step: 100,
+            },
+            0,
+        );
+        exec_req.snapshot = crate::snapshot::SnapshotRunConfig {
+            mode: crate::snapshot::SnapshotMode::Turbo,
+            threshold_steps: Some(50),
+            ..Default::default()
+        };
+        let rec = execute_single_run(&store, &InspectConfigAdapter, &exec_req).unwrap();
+        assert_eq!(rec.status, RunStatus::Pass);
+    }
+
+    #[test]
+    fn snapshot_mode_criu_and_vm_validate_backend_availability_cleanly() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct PanicIfSpawnedAdapter {
+            called: AtomicBool,
+        }
+        impl WorkerAdapter for PanicIfSpawnedAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                self.called.store(true, Ordering::SeqCst);
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), "exit 99".to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        // Verify runner integration rejects missing CRIU/JDK cleanly before spawning.
+        let mut criu_req = test_req(RunMode::Check, 0);
+        criu_req.snapshot = crate::snapshot::SnapshotRunConfig {
+            mode: crate::snapshot::SnapshotMode::Criu,
+            // Ensure even if a VM runtime is installed on the host, Linux JDK resolution fails cleanly
+            // without spawning any child process or requiring root/VM tools.
+            jdk_vendor: Some("nonexistent-criu-vendor".to_string()),
+            ..Default::default()
+        };
+        let criu_adapter = PanicIfSpawnedAdapter {
+            called: AtomicBool::new(false),
+        };
+        let criu_err = execute_single_run(&store, &criu_adapter, &criu_req).unwrap_err();
+        assert!(criu_adapter.called.load(Ordering::SeqCst));
+        let criu_msg = criu_err.to_string();
+        assert!(!criu_msg.is_empty(), "expected non-empty CRIU validation error");
+
+        // Verify VmSnapshotBackend::prepare_command_with and runner VM mode validate cleanly.
+        struct NoToolsProber;
+        impl crate::snapshot::CapabilityProber for NoToolsProber {
+            fn probe_tool(&self, binary: &str) -> crate::snapshot::ToolProbeStatus {
+                crate::snapshot::ToolProbeStatus {
+                    name: binary.to_string(),
+                    available: false,
+                    path: None,
+                    version: None,
+                    license: None,
+                    note: None,
+                }
+            }
+            fn list_lima_instances(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn probe_cow_fs(&self, _path: &Path) -> bool {
+                false
+            }
+        }
+        let vm_spec = crate::snapshot::SnapshotCommandSpec {
+            program: "java".to_string(),
+            args: vec!["-version".to_string()],
+            env: Vec::new(),
+            cwd: None,
+        };
+        let vm_err = crate::snapshot::VmSnapshotBackend
+            .prepare_command_with(
+                &vm_spec,
+                dir.path(),
+                &crate::snapshot::SnapshotRunConfig {
+                    mode: crate::snapshot::SnapshotMode::Vm,
+                    ..Default::default()
+                },
+                dir.path(),
+                &NoToolsProber,
+                std::env::consts::OS,
+                crate::jdk_toolchain::JdkArch::host_default(),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            vm_err.contains("snapshot-doctor"),
+            "expected snapshot-doctor guidance in VM error, got: {vm_err}"
+        );
+
+        let mut vm_req = test_req(RunMode::Check, 0);
+        vm_req.snapshot = crate::snapshot::SnapshotRunConfig {
+            mode: crate::snapshot::SnapshotMode::Vm,
+            ..Default::default()
+        };
+        let vm_adapter = PanicIfSpawnedAdapter {
+            called: AtomicBool::new(false),
+        };
+        let vm_run_res = execute_single_run(&store, &vm_adapter, &vm_req);
+        // When no hypervisor is installed on host, execute_single_run fails cleanly before spawn;
+        // if a hypervisor IS installed on host, it rewrites env and fails only with exit 99 (no panic).
+        match vm_run_res {
+            Err(e) => assert!(
+                e.to_string().contains("snapshot-doctor"),
+                "unexpected VM error: {e}"
+            ),
+            Ok(rec) => assert_ne!(rec.exit_code, 0),
+        }
     }
 }

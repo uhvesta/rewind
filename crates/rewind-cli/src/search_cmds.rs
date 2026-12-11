@@ -12,7 +12,8 @@ use rewind_cli_common::commands::{
     flush_ignoring_broken_pipe, write_line_ignoring_broken_pipe, CliBackend, ResolvedRunContext,
 };
 use rewind_core::bisect_time::{
-    execute_bisect_time, format_epoch_utc, parse_epoch_millis, BisectTimeConfig, BisectTimeReport,
+    execute_bisect_time, execute_queue_delay_bisect, format_epoch_utc, parse_epoch_millis,
+    BisectTimeConfig, BisectTimeReport, QueueDelayBisectConfig, QueueDelayBisectReport,
 };
 use rewind_core::blindspots::{
     audit_blindspots_command, audit_blindspots_from_files, BlindSpotCategory, BlindSpotReport,
@@ -113,13 +114,25 @@ pub struct BisectTimeArgs {
     #[arg(long, default_value = "2039-01-01T00:00:00Z", value_name = "DATE_OR_MS")]
     pub to_epoch: String,
 
-    /// Binary search stopping tolerance in milliseconds.
-    #[arg(long, default_value_t = 1000, value_name = "MS")]
-    pub tolerance_ms: i64,
+    /// Binary search stopping tolerance in milliseconds (defaults to 1000ms for epochs, 1ms for --queue-delay).
+    #[arg(long, value_name = "MS")]
+    pub tolerance_ms: Option<i64>,
 
     /// Also probe canonical edge-case clock presets (`midnight`, `leap_day`, `y2038`, `dst`).
     #[arg(long)]
     pub probe_presets: bool,
+
+    /// Bisect artificial executor/queue dispatch delay `[min_ms, max_ms]` instead of wall-clock epochs.
+    #[arg(long, alias = "queue-delay-sweep")]
+    pub queue_delay: bool,
+
+    /// Lower bound artificial queue delay in milliseconds (implies `--queue-delay`).
+    #[arg(long, value_name = "MS")]
+    pub queue_delay_min_ms: Option<u64>,
+
+    /// Upper bound artificial queue delay in milliseconds (implies `--queue-delay`).
+    #[arg(long, value_name = "MS")]
+    pub queue_delay_max_ms: Option<u64>,
 
     /// Deterministic scheduler seed for probes.
     #[arg(long, default_value_t = 0, value_name = "U64")]
@@ -144,6 +157,48 @@ pub struct BisectTimeArgs {
     pub python: PythonCliExtra,
 
     /// Target test or command to bisect across virtual time.
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "TARGET")]
+    pub target: Vec<String>,
+}
+
+/// CLI arguments for `rewind sweep-queue-delay`.
+#[derive(Clone, Debug, Args)]
+pub struct QueueDelaySweepArgs {
+    /// Lower bound artificial queue delay in milliseconds.
+    #[arg(long, default_value_t = 0, value_name = "MS")]
+    pub queue_delay_min_ms: u64,
+
+    /// Upper bound artificial queue delay in milliseconds.
+    #[arg(long, default_value_t = 5000, value_name = "MS")]
+    pub queue_delay_max_ms: u64,
+
+    /// Binary search stopping tolerance in milliseconds.
+    #[arg(long, default_value_t = 1, value_name = "MS")]
+    pub tolerance_ms: u64,
+
+    /// Deterministic scheduler seed for probes.
+    #[arg(long, default_value_t = 0, value_name = "U64")]
+    pub seed: u64,
+
+    /// Target runtime (`auto`, `jvm`, or `python`).
+    #[arg(long, value_enum, default_value_t = RuntimeChoice::Auto)]
+    pub runtime: RuntimeChoice,
+
+    /// Override run store directory.
+    #[arg(long, value_name = "PATH")]
+    pub store: Option<PathBuf>,
+
+    /// Emit machine-readable JSON including `"next"` pointers.
+    #[arg(long)]
+    pub json: bool,
+
+    #[command(flatten)]
+    pub jvm: JvmCliExtra,
+
+    #[command(flatten)]
+    pub python: PythonCliExtra,
+
+    /// Target test or command to sweep across queue-dispatch delays.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "TARGET")]
     pub target: Vec<String>,
 }
@@ -332,10 +387,15 @@ fn build_check_args(
         junit_xml: None,
         no_analyze: true,
         no_cache: true,
+        replay_failures_first: Some(false),
         detect_external_io: false,
         fail_on_external_io: false,
         fault_inject: Vec::new(),
         all_deterministic: false,
+        port_isolation: false,
+        port_range_base: None,
+        port_range_size: None,
+        netns: false,
         perturbations: PerturbationArgs::default(),
         target,
     }
@@ -398,6 +458,11 @@ fn build_run_request_from_ctx(
         forced_step: None,
         forced_tid: None,
         record_branch_points: false,
+        port_isolation: false,
+        port_range_base: None,
+        port_range_size: None,
+        netns: false,
+        snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
     };
 
     (ctx.adapter, req)
@@ -867,8 +932,175 @@ fn write_bisect_time_output(
     flush_ignoring_broken_pipe(out)
 }
 
+fn build_queue_delay_next_pointers(
+    report: &QueueDelayBisectReport,
+    req: &RunRequest,
+    store: Option<&Path>,
+) -> Vec<String> {
+    let sflag = store_flag(store);
+    let mut next = Vec::new();
+    if let Some(ref run_id) = report
+        .first_fail_run_id
+        .as_ref()
+        .or(report.flip_run_id.as_ref())
+    {
+        next.push(format!("rewind where {run_id}{sflag}"));
+        if let Some(delay_ms) = report
+            .first_fail_delay_ms
+            .or(report.smallest_flip_delay_ms)
+        {
+            let junit_flag = if req.runtime == RuntimeKind::Jvm && req.target_kind == "junit" {
+                " --junit"
+            } else {
+                ""
+            };
+            let target_suffix = if req.target.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" -- {}", shell_quote_arg(&req.target))
+            };
+            next.push(format!(
+                "rewind check --queue-delay-max-ms {delay_ms} --runtime {}{junit_flag}{sflag}{target_suffix}",
+                req.runtime
+            ));
+        }
+        next.push(format!("rewind replay {run_id}{sflag}"));
+    } else {
+        next.push(format!("rewind ls{sflag}"));
+    }
+    next
+}
+
+fn write_queue_delay_output(
+    report: &QueueDelayBisectReport,
+    store_dir: &Path,
+    next: &[String],
+    json_mode: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    if json_mode {
+        let mut val = serde_json::to_value(report)?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "storeDir".to_string(),
+                Value::String(store_dir.to_string_lossy().into_owned()),
+            );
+        }
+        return write_json_with_next(out, val, next.to_vec());
+    }
+
+    let mut keep = write_line_ignoring_broken_pipe(
+        out,
+        format_args!(
+            "sweep-queue-delay: range=[{}ms .. {}ms] min_status={} max_status={} transition_found={} probes={}",
+            report.min_delay_ms,
+            report.max_delay_ms,
+            report.min_status,
+            report.max_status,
+            report.transition_found,
+            report.probes_executed
+        ),
+    )?;
+    if keep {
+        if let Some(ms) = report.last_pass_delay_ms {
+            keep = write_line_ignoring_broken_pipe(
+                out,
+                format_args!("  last_pass: {ms}ms"),
+            )?;
+        }
+    }
+    if keep {
+        if let Some(ms) = report.first_fail_delay_ms {
+            let run_suffix = report
+                .first_fail_run_id
+                .as_deref()
+                .map(|id| format!(" first_fail_run_id={id}"))
+                .unwrap_or_default();
+            keep = write_line_ignoring_broken_pipe(
+                out,
+                format_args!("  first_fail: {ms}ms{run_suffix}"),
+            )?;
+        }
+    }
+    if keep {
+        if let Some(ms) = report.smallest_flip_delay_ms {
+            let flip_suffix = report
+                .flip_run_id
+                .as_deref()
+                .map(|id| format!(" flip_run_id={id}"))
+                .unwrap_or_default();
+            keep = write_line_ignoring_broken_pipe(
+                out,
+                format_args!("  smallest_flip: {ms}ms{flip_suffix}"),
+            )?;
+        }
+    }
+    if keep {
+        print_next_pointers(out, next)?;
+    }
+    flush_ignoring_broken_pipe(out)
+}
+
+/// CLI handler for `rewind sweep-queue-delay`.
+pub fn handle_queue_delay_sweep(args: &QueueDelaySweepArgs) -> Result<i32> {
+    let setup = resolve_target_execution(
+        args.runtime,
+        args.target.clone(),
+        args.store.as_deref(),
+        args.seed,
+        CliStrategy::Pct,
+        100_000,
+        "30s",
+        &args.jvm,
+        &args.python,
+    )?;
+
+    let cfg = QueueDelayBisectConfig {
+        min_delay_ms: args.queue_delay_min_ms,
+        max_delay_ms: args.queue_delay_max_ms,
+        tolerance_ms: args.tolerance_ms.max(1),
+    };
+    let report = execute_queue_delay_bisect(&setup.store, setup.adapter.as_ref(), &setup.req, &cfg)?;
+    let next = build_queue_delay_next_pointers(&report, &setup.req, args.store.as_deref());
+
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    write_queue_delay_output(&report, &setup.store_dir, &next, args.json, &mut out)?;
+    Ok(
+        if report.transition_found || !report.min_status.is_pass() || !report.max_status.is_pass() {
+            1
+        } else {
+            0
+        },
+    )
+}
+
 /// CLI handler for `rewind bisect-time`.
 pub fn handle_bisect_time(args: &BisectTimeArgs) -> Result<i32> {
+    if args.queue_delay
+        || args.queue_delay_min_ms.is_some()
+        || args.queue_delay_max_ms.is_some()
+    {
+        let tol = match args.tolerance_ms {
+            Some(v) if v < 0 => bail!("tolerance-ms must be >= 0"),
+            Some(v) => (v as u64).max(1),
+            None => 1,
+        };
+        let sweep_args = QueueDelaySweepArgs {
+            queue_delay_min_ms: args.queue_delay_min_ms.unwrap_or(0),
+            queue_delay_max_ms: args.queue_delay_max_ms.unwrap_or(5_000),
+            tolerance_ms: tol,
+            seed: args.seed,
+            runtime: args.runtime,
+            store: args.store.clone(),
+            json: args.json,
+            jvm: args.jvm.clone(),
+            python: args.python.clone(),
+            target: args.target.clone(),
+        };
+        return handle_queue_delay_sweep(&sweep_args);
+    }
+
     let from_epoch_ms = parse_epoch_millis(&args.from_epoch)?;
     let to_epoch_ms = parse_epoch_millis(&args.to_epoch)?;
     let setup = resolve_target_execution(
@@ -886,7 +1118,7 @@ pub fn handle_bisect_time(args: &BisectTimeArgs) -> Result<i32> {
     let cfg = BisectTimeConfig {
         from_epoch_ms,
         to_epoch_ms,
-        tolerance_ms: args.tolerance_ms,
+        tolerance_ms: args.tolerance_ms.unwrap_or(1000),
         probe_presets: args.probe_presets,
         presets: Vec::new(),
     };
@@ -1262,14 +1494,29 @@ fn build_cluster_next_pointers(
         .first()
         .and_then(|c| c.run_ids.first())
         .map(String::as_str)
+        .filter(|id| {
+            records
+                .iter()
+                .find(|r| r.run_id == *id)
+                .is_none_or(|r| !r.status.is_harness_error())
+        })
     {
         vec![
             format!("rewind where {first_id}{sflag}"),
             format!("rewind confirm {first_id}{sflag}"),
             format!("rewind minimize {first_id}{sflag}"),
         ]
-    } else if let Some(first_run) = records.first() {
-        vec![format!("rewind where {}{sflag}", first_run.run_id)]
+    } else if let Some(first_non_harness) = records
+        .iter()
+        .find(|r| !r.status.is_harness_error() && !r.status.is_pass())
+        .or_else(|| records.iter().find(|r| !r.status.is_harness_error()))
+    {
+        vec![format!("rewind where {}{sflag}", first_non_harness.run_id)]
+    } else if let Some(harness_rec) = records.iter().find(|r| r.status.is_harness_error()) {
+        vec![
+            format!("rewind triage --run-id {}{sflag}", harness_rec.run_id),
+            format!("rewind ls --status harness_error{sflag}"),
+        ]
     } else {
         vec![format!("rewind ls{sflag}")]
     }
@@ -1293,10 +1540,37 @@ fn write_cluster_output(
         return write_json_with_next(out, val, next.to_vec());
     }
 
+    let mut invalid_notes = Vec::new();
+    if report.harness_errors > 0 {
+        invalid_notes.push(format!("harness_errors={}", report.harness_errors));
+    }
+    if report.outcome_breakdown.instrumentation_abort > 0 {
+        invalid_notes.push(format!(
+            "instrumentation_aborts={}",
+            report.outcome_breakdown.instrumentation_abort
+        ));
+    }
+    if report.outcome_breakdown.environment_failure > 0 {
+        invalid_notes.push(format!(
+            "environment_failures={}",
+            report.outcome_breakdown.environment_failure
+        ));
+    }
+    if report.outcome_breakdown.target_not_reached > 0 {
+        invalid_notes.push(format!(
+            "target_not_reached={}",
+            report.outcome_breakdown.target_not_reached
+        ));
+    }
+    let invalid_suffix = if invalid_notes.is_empty() {
+        String::new()
+    } else {
+        format!(", {}", invalid_notes.join(", "))
+    };
     let mut keep = write_line_ignoring_broken_pipe(
         out,
         format_args!(
-            "cluster: {} (total_runs={}, passing={}, failing={})",
+            "cluster: {} (total_runs={}, passing={}, failing={}{invalid_suffix})",
             report.summary, report.total_runs, report.passing_runs, report.failing_runs
         ),
     )?;
@@ -1830,6 +2104,10 @@ mod tests {
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
             replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
             perturbations: PerturbationConfig::default(),
         };
         store.write_run_record(&dir, &rec).unwrap();
@@ -2119,5 +2397,164 @@ public class TimerTest {
         assert_eq!(jval["coveragePct"], 50.0);
         assert_eq!(jval["unobservedNativeOpens"].as_array().unwrap().len(), 1);
         assert!(!jval["next"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cluster_output_and_next_pointers_exclude_harness_errors_from_where_prove() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let h_rec = seed_run(&store, "harn1111", 0, RunStatus::HarnessError, None, vec![]);
+        let report = ClusterReport {
+            summary: "0 distinct bugs across 0 failing seeds".to_string(),
+            total_runs: 1,
+            passing_runs: 0,
+            failing_runs: 0,
+            harness_errors: 1,
+            outcome_breakdown: Default::default(),
+            distinct_bugs: 0,
+            clusters: Vec::new(),
+            ordering_predicates: Vec::new(),
+        };
+        let next = build_cluster_next_pointers(&report, &[h_rec], None);
+        assert_eq!(
+            next,
+            vec![
+                "rewind triage --run-id harn1111",
+                "rewind ls --status harness_error",
+            ]
+        );
+        assert!(!next.iter().any(|c| c.contains("rewind where") || c.contains("rewind prove")));
+
+        let mut buf = Vec::new();
+        write_cluster_output(&report, dir.path(), &next, false, &mut buf).unwrap();
+        let txt = String::from_utf8(buf).unwrap();
+        assert!(txt.contains("harness_errors=1"));
+    }
+
+    #[test]
+    fn queue_delay_sweep_output_and_next_pointers_format_text_and_json() {
+        use clap::Parser;
+        use rewind_core::schema::PerturbationConfig;
+
+        #[derive(Parser)]
+        struct WrapBisect {
+            #[command(flatten)]
+            args: BisectTimeArgs,
+        }
+
+        let b = WrapBisect::try_parse_from([
+            "bisect-time",
+            "--queue-delay",
+            "--queue-delay-min-ms",
+            "10",
+            "--queue-delay-max-ms",
+            "500",
+            "--tolerance-ms",
+            "5",
+            "--",
+            "com.example.AsyncTest#race",
+        ])
+        .unwrap();
+        assert!(b.args.queue_delay);
+        assert_eq!(b.args.queue_delay_min_ms, Some(10));
+        assert_eq!(b.args.queue_delay_max_ms, Some(500));
+        assert_eq!(b.args.tolerance_ms, Some(5));
+
+        #[derive(Parser)]
+        struct WrapSweep {
+            #[command(flatten)]
+            args: QueueDelaySweepArgs,
+        }
+        let s = WrapSweep::try_parse_from([
+            "sweep-queue-delay",
+            "--queue-delay-min-ms",
+            "0",
+            "--queue-delay-max-ms",
+            "2000",
+            "--",
+            "tests/test_async.py::test_timeout",
+        ])
+        .unwrap();
+        assert_eq!(s.args.queue_delay_min_ms, 0);
+        assert_eq!(s.args.queue_delay_max_ms, 2000);
+        assert_eq!(s.args.tolerance_ms, 1);
+
+        let report = QueueDelayBisectReport {
+            min_delay_ms: 0,
+            max_delay_ms: 1000,
+            min_status: RunStatus::Pass,
+            max_status: RunStatus::Fail,
+            transition_found: true,
+            last_pass_delay_ms: Some(49),
+            first_fail_delay_ms: Some(50),
+            smallest_flip_delay_ms: Some(50),
+            first_fail_run_id: Some("qd000001".to_string()),
+            flip_run_id: Some("qd000001".to_string()),
+            probes_executed: 11,
+        };
+        let req = RunRequest {
+            runtime: RuntimeKind::Jvm,
+            target: "com.example.AsyncTest#race".to_string(),
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 0,
+            depth: 3,
+            max_steps: 100_000,
+            timeout_virtual_ns: 30_000_000_000,
+            debug: false,
+            inputs_hash: "sha256:00".to_string(),
+            runtime_version: "21".to_string(),
+            unmanaged_block_ms: 2000,
+            target_kind: "junit".to_string(),
+            preempt_on: "line".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: true,
+            wall_timeout_ms: 60_000,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: rewind_core::snapshot::SnapshotRunConfig::default(),
+        };
+
+        let next = build_queue_delay_next_pointers(&report, &req, None);
+        assert_eq!(next[0], "rewind where qd000001");
+        assert_eq!(
+            next[1],
+            "rewind check --queue-delay-max-ms 50 --runtime jvm --junit -- com.example.AsyncTest#race"
+        );
+        assert_eq!(next[2], "rewind replay qd000001");
+
+        let mut txt_buf = Vec::new();
+        write_queue_delay_output(&report, Path::new("/tmp/store"), &next, false, &mut txt_buf)
+            .unwrap();
+        let txt = String::from_utf8(txt_buf).unwrap();
+        assert!(txt.contains("sweep-queue-delay: range=[0ms .. 1000ms]"));
+        assert!(txt.contains("first_fail: 50ms first_fail_run_id=qd000001"));
+        assert!(txt.contains("next: rewind where qd000001"));
+        assert!(txt.contains("next: rewind check --queue-delay-max-ms 50"));
+
+        let mut json_buf = Vec::new();
+        write_queue_delay_output(&report, Path::new("/tmp/store"), &next, true, &mut json_buf)
+            .unwrap();
+        let val: Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(val["firstFailDelayMs"], 50);
+        assert_eq!(val["firstFailRunId"], "qd000001");
+        assert_eq!(val["next"].as_array().unwrap().len(), 3);
     }
 }

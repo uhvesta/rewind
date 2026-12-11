@@ -1,7 +1,13 @@
-use crate::gradle::{
-    build_error_excerpt, hash_output_files, resolve_gradlew, run_gradle_check_build,
-    GradleCheckBuildParams,
+use crate::build_snapshot::{
+    build_gradle_snapshot_args, evaluate_task_order_with_snapshot_cache,
+    BuildPrefixSnapshotCache, BuildSnapshotStats, AcceleratedEvalRequest,
 };
+use crate::gradle::{
+    apply_snapshot_command_spec, build_error_excerpt, hash_output_files,
+    resolve_jdk_env_for_snapshot, resolve_gradlew, run_gradle_check_build, GradleCheckBuildParams,
+};
+use crate::jdk_toolchain::default_toolchains_root;
+use crate::snapshot::{backend_for_mode, SnapshotCommandSpec, SnapshotMode, SnapshotRunConfig};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -49,6 +55,8 @@ pub struct BisectTasksConfig {
     pub base_seed: u64,
     #[serde(default = "default_max_runs")]
     pub max_runs: usize,
+    #[serde(default)]
+    pub snapshot: SnapshotRunConfig,
 }
 
 impl Default for BisectTasksConfig {
@@ -63,6 +71,7 @@ impl Default for BisectTasksConfig {
             check_seeds: default_check_seeds(),
             base_seed: 0,
             max_runs: default_max_runs(),
+            snapshot: SnapshotRunConfig::default(),
         }
     }
 }
@@ -98,6 +107,8 @@ pub struct BisectTasksReport {
     pub failure_excerpt: Option<String>,
     pub lazy_config_note: String,
     pub diagnosis: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_stats: Option<BuildSnapshotStats>,
 }
 
 const LAZY_CONFIG_NOTE: &str = "Use TaskProvider lazy configuration (tasks.named(...) / tasks.register(...)) rather than eager tasks.getByName(...) to preserve configuration-cache compatibility and task avoidance.";
@@ -313,6 +324,7 @@ where
             lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
             diagnosis: "Evaluation budget exhausted before baseline passing order could run."
                 .to_string(),
+            snapshot_stats: None,
         });
     };
 
@@ -334,6 +346,7 @@ where
             lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
             diagnosis: "Supposed passing_order failed; cannot bisect a pass-to-fail transition."
                 .to_string(),
+            snapshot_stats: None,
         });
     }
 
@@ -354,6 +367,7 @@ where
             failure_excerpt: None,
             lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
             diagnosis: "Passing and failing task orders have zero inversions.".to_string(),
+            snapshot_stats: None,
         });
     }
 
@@ -374,6 +388,7 @@ where
             failure_excerpt: None,
             lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
             diagnosis: "Evaluation budget exhausted before failing order could run.".to_string(),
+            snapshot_stats: None,
         });
     };
 
@@ -395,6 +410,7 @@ where
             lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
             diagnosis: "Supposed failing_order passed with identical outputs; no conflict reproduced."
                 .to_string(),
+            snapshot_stats: None,
         });
     }
 
@@ -444,6 +460,7 @@ where
             diagnosis: format!(
                 "Evaluation budget ({max_runs}) exhausted during binary search at window [{lo}..{hi}]."
             ),
+            snapshot_stats: None,
         });
     }
 
@@ -589,6 +606,7 @@ where
         failure_excerpt: last_failure_excerpt,
         lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
         diagnosis,
+        snapshot_stats: None,
     })
 }
 
@@ -681,6 +699,142 @@ pub fn execute_gradle_task_order(
     )
 }
 
+/// Execute Gradle for either a clean prefix/full task sequence (`reset_clean_before_run == true`)
+/// or a CoW-restored suffix-only run (`reset_clean_before_run == false`, omitting `--rerun-tasks`).
+pub fn execute_gradle_task_order_with_snapshot_control(
+    project_dir: &Path,
+    gradlew: &Path,
+    cfg: &BisectTasksConfig,
+    tasks_to_run: &[String],
+    reset_clean_before_run: bool,
+) -> Result<TaskOrderEval> {
+    if reset_clean_before_run {
+        let build_dir = project_dir.join("build");
+        if build_dir.exists() {
+            fs::remove_dir_all(&build_dir).with_context(|| {
+                format!("failed to clean build dir '{}'", build_dir.display())
+            })?;
+        }
+    }
+
+    let mut args = tasks_to_run.to_vec();
+    if !tasks_to_run.is_empty() {
+        args.push(format!("-Prewind.taskOrder={}", tasks_to_run.join(",")));
+    }
+    if reset_clean_before_run {
+        args.push("--rerun-tasks".to_string());
+    }
+    args.push("--no-build-cache".to_string());
+    args.push("--no-daemon".to_string());
+    args.push("--max-workers=2".to_string());
+    args.extend(cfg.gradle_args.iter().cloned());
+
+    let prefix_k = if reset_clean_before_run {
+        Some(tasks_to_run.len())
+    } else {
+        None
+    };
+    for extra in build_gradle_snapshot_args(&cfg.snapshot, prefix_k) {
+        if !args.contains(&extra) {
+            args.push(extra);
+        }
+    }
+
+    let toolchains_root = default_toolchains_root();
+    let vm_bridges_linux_jdk =
+        cfg!(target_os = "macos") && cfg.snapshot.mode == SnapshotMode::Criu;
+    let jdk_env = if !vm_bridges_linux_jdk {
+        resolve_jdk_env_for_snapshot(&cfg.snapshot, &toolchains_root)?
+    } else {
+        Vec::new()
+    };
+
+    let mut cmd_spec = SnapshotCommandSpec {
+        program: gradlew.display().to_string(),
+        args,
+        env: jdk_env,
+        cwd: Some(project_dir.to_path_buf()),
+    };
+    if matches!(cfg.snapshot.mode, SnapshotMode::Criu | SnapshotMode::Vm) {
+        let backend = backend_for_mode(cfg.snapshot.mode);
+        cmd_spec = backend.prepare_command(&cmd_spec, project_dir, &cfg.snapshot, &toolchains_root)?;
+    }
+
+    let mut cmd = Command::new(&cmd_spec.program);
+    apply_snapshot_command_spec(&mut cmd, &cmd_spec);
+    let output = cmd.output().with_context(|| {
+        format!(
+            "failed to execute {} in {}",
+            gradlew.display(),
+            project_dir.display()
+        )
+    })?;
+
+    let passed = output.status.success();
+    let output_hashes = hash_output_files(project_dir, &cfg.output_files)?;
+    let excerpt = if !passed {
+        build_error_excerpt(&output.stdout, &output.stderr)
+    } else {
+        String::new()
+    };
+
+    Ok(TaskOrderEval {
+        passed,
+        output_hashes,
+        excerpt,
+    })
+}
+
+/// Bisect a passing vs failing task ordering with optional CoW prefix snapshot acceleration.
+///
+/// When `cfg.snapshot.mode == SnapshotMode::None`, behaves identically to
+/// [`bisect_task_order_with_eval`] with `snapshot_stats: None`.
+pub fn run_bisect_tasks_with_eval_and_snapshots<F>(
+    project_dir: &Path,
+    passing_order: &[String],
+    failing_order: &[String],
+    cfg: &BisectTasksConfig,
+    mut eval: F,
+) -> Result<BisectTasksReport>
+where
+    F: FnMut(&[String], bool) -> Result<TaskOrderEval>,
+{
+    if cfg.snapshot.mode == SnapshotMode::None {
+        return bisect_task_order_with_eval(
+            passing_order,
+            failing_order,
+            cfg.max_runs.max(1),
+            |order| eval(order, true),
+        );
+    }
+
+    let mut cache = BuildPrefixSnapshotCache::new_temp("bisect-tasks-prefix")?;
+    let mut stats = BuildSnapshotStats::default();
+    let mut report = bisect_task_order_with_eval(
+        passing_order,
+        failing_order,
+        cfg.max_runs.max(1),
+        |order| {
+            let req = AcceleratedEvalRequest {
+                project_dir,
+                tasks: &cfg.tasks,
+                gradle_args: &cfg.gradle_args,
+                output_files: &cfg.output_files,
+                order,
+                snapshot: &cfg.snapshot,
+            };
+            evaluate_task_order_with_snapshot_cache(
+                &mut cache,
+                &mut stats,
+                &req,
+                |tasks_to_run, reset_clean_before_run| eval(tasks_to_run, reset_clean_before_run),
+            )
+        },
+    )?;
+    report.snapshot_stats = Some(stats);
+    Ok(report)
+}
+
 fn flip_pair_in_order(order: &[String], earlier: &str, later: &str) -> Option<Vec<String>> {
     let idx_a = order.iter().position(|t| t == earlier)?;
     let idx_b = order.iter().position(|t| t == later)?;
@@ -727,6 +881,8 @@ pub fn run_bisect_tasks(cfg: &BisectTasksConfig) -> Result<BisectTasksReport> {
                 pairwise: true,
                 parallel_clones: false,
                 jobs: None,
+                snapshot: cfg.snapshot.clone(),
+                vm_offline: false,
             })?;
 
             let p_opt = cfg
@@ -767,18 +923,37 @@ pub fn run_bisect_tasks(cfg: &BisectTasksConfig) -> Result<BisectTasksReport> {
                         failure_excerpt: None,
                         lazy_config_note: LAZY_CONFIG_NOTE.to_string(),
                         diagnosis: check_report.diagnosis,
+                        snapshot_stats: None,
                     });
                 }
             }
         }
     };
 
-    let mut report = bisect_task_order_with_eval(
-        &passing_order,
-        &failing_order,
-        cfg.max_runs.max(1),
-        |order| execute_gradle_task_order(&project_dir, &gradlew, cfg, order),
-    )?;
+    let mut report = if cfg.snapshot.mode == SnapshotMode::None {
+        bisect_task_order_with_eval(
+            &passing_order,
+            &failing_order,
+            cfg.max_runs.max(1),
+            |order| execute_gradle_task_order(&project_dir, &gradlew, cfg, order),
+        )?
+    } else {
+        run_bisect_tasks_with_eval_and_snapshots(
+            &project_dir,
+            &passing_order,
+            &failing_order,
+            cfg,
+            |tasks_to_run, reset_clean_before_run| {
+                execute_gradle_task_order_with_snapshot_control(
+                    &project_dir,
+                    &gradlew,
+                    cfg,
+                    tasks_to_run,
+                    reset_clean_before_run,
+                )
+            },
+        )?
+    };
     if report.status == "no_conflict" {
         if let Some(diag) = check_diag {
             report.diagnosis = diag;
@@ -1006,6 +1181,7 @@ exit 0
             check_seeds: 4,
             base_seed: 0,
             max_runs: 30,
+            ..Default::default()
         };
 
         let report = run_bisect_tasks(&cfg).unwrap();
@@ -1042,5 +1218,113 @@ exit 0
             find_single_adjacent_swap(&s(&[":a", ":a"]), &s(&[":a", ":a"])),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bisect_tasks_with_cow_prefix_snapshots_hits_cache_and_isolates_critical_pair() {
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        let gradlew = proj.join("gradlew");
+        let log_file = proj.join("invocations.log");
+
+        // Prefix tasks :p1,:p2 write build/prefix-state.txt; suffix tasks :sub-a:gen and :sub-b:use
+        // require prefix-state.txt to exist (proving CoW restore + no --rerun-tasks preserves it).
+        let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> invocations.log
+order=""
+for arg in "$@"; do
+  case "$arg" in
+    -Prewind.taskOrder=*)
+      order="${arg#-Prewind.taskOrder=}"
+      ;;
+  esac
+done
+
+case ",$order," in
+  *",:p1,"*)
+    mkdir -p build
+    printf "warmed" > build/prefix-state.txt
+    ;;
+esac
+
+if [[ ",$order," == *",:sub-b:use,"* ]]; then
+  if [ ! -f build/prefix-state.txt ]; then
+    echo "missing build/prefix-state.txt during suffix run" >&2
+    exit 1
+  fi
+fi
+
+if [[ "$order" == *":sub-b:use"*":sub-a:gen"* ]]; then
+  echo "Task :sub-b:use failed because :sub-a:gen ran later" >&2
+  exit 1
+fi
+exit 0
+"#;
+        fs::write(&gradlew, script).unwrap();
+        let mut perms = fs::metadata(&gradlew).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&gradlew, perms).unwrap();
+
+        let cfg = BisectTasksConfig {
+            project_dir: proj.to_string_lossy().into_owned(),
+            tasks: s(&[":p1", ":p2", ":sub-a:gen", ":sub-b:use", ":post"]),
+            passing_order: Some(s(&[":p1", ":p2", ":sub-a:gen", ":sub-b:use", ":post"])),
+            failing_order: Some(s(&[":p1", ":p2", ":post", ":sub-b:use", ":sub-a:gen"])),
+            output_files: Vec::new(),
+            gradle_args: Vec::new(),
+            check_seeds: 2,
+            base_seed: 0,
+            max_runs: 30,
+            snapshot: SnapshotRunConfig {
+                mode: SnapshotMode::Turbo,
+                threshold_steps: Some(1),
+                ..Default::default()
+            },
+        };
+
+        let report = run_bisect_tasks(&cfg).unwrap();
+        assert_eq!(report.status, "found_critical_pair");
+        let pair = report.critical_pair.expect("expected critical pair");
+        assert_eq!(pair.producer_before_in_pass, ":sub-a:gen");
+        assert_eq!(pair.consumer_after_in_pass, ":sub-b:use");
+
+        let stats = report.snapshot_stats.expect("expected snapshot_stats");
+        assert!(stats.prefix_hits > 0, "expected prefix_hits > 0, got {stats:?}");
+        assert!(
+            stats.suffix_only_runs > 0,
+            "expected suffix_only_runs > 0, got {stats:?}"
+        );
+        assert!(stats.cow_clones > 0, "expected cow_clones > 0, got {stats:?}");
+
+        // Verify clean prefix runs passed -Prewind.turboPrefixUntilStep and --rerun-tasks,
+        // while suffix-only runs omitted --rerun-tasks so CoW-restored build/ stayed intact.
+        let logged = fs::read_to_string(&log_file).unwrap();
+        let prefix_lines: Vec<&str> = logged
+            .lines()
+            .filter(|l| l.contains("-Prewind.turboPrefixUntilStep="))
+            .collect();
+        let suffix_lines: Vec<&str> = logged
+            .lines()
+            .filter(|l| !l.contains("-Prewind.turboPrefixUntilStep="))
+            .collect();
+        assert!(!prefix_lines.is_empty());
+        assert!(suffix_lines.len() >= stats.suffix_only_runs);
+        for line in prefix_lines {
+            assert!(
+                line.contains("--rerun-tasks"),
+                "clean prefix run missing --rerun-tasks: {line}"
+            );
+        }
+        for line in suffix_lines {
+            assert!(
+                !line.contains("--rerun-tasks"),
+                "suffix run unexpectedly had --rerun-tasks: {line}"
+            );
+        }
     }
 }

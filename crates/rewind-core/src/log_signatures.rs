@@ -46,7 +46,11 @@ fn contains_http_status_code(line_lower: &str) -> bool {
     for code in CODES {
         if line_lower.contains(&format!("received status code {code}"))
             || line_lower.contains(&format!("status code: {code}"))
+            || line_lower.contains(&format!("status code {code}"))
+            || line_lower.contains(&format!("status={code}"))
             || line_lower.contains(&format!("http {code}"))
+            || line_lower.contains(&format!("http/1.1 {code}"))
+            || line_lower.contains(&format!("http/2 {code}"))
             || line_lower.contains(&format!("status {code}"))
             || line_lower.contains(&format!("{code} bad gateway"))
             || line_lower.contains(&format!("{code} service unavailable"))
@@ -65,7 +69,11 @@ fn is_os_oom_exit_137(line_lower: &str) -> bool {
             "exit value 137",
             "exit code 137",
             "exited with 137",
+            "exit 137",
+            "status 137",
+            "returncode 137",
             "returned 137",
+            "killed (sigkill)",
             "sigkill",
             "oom-killer",
             "killed process",
@@ -86,6 +94,81 @@ fn is_jvm_oom(line_lower: &str) -> bool {
             "metaspace",
             "gc overhead limit exceeded",
         ],
+    )
+}
+
+fn is_bind_collision(line_lower: &str) -> bool {
+    contains_any_ascii_ci(
+        line_lower,
+        &[
+            "bindexception",
+            "address already in use",
+            "eaddrinuse",
+            "port already in use",
+            "failed to bind to",
+        ],
+    ) || ((line_lower.contains("bind") || line_lower.contains("socket"))
+        && (line_lower.contains("errno 98") || line_lower.contains("errno 48")))
+}
+
+fn is_statistical_assertion(line_lower: &str) -> bool {
+    contains_any_ascii_ci(
+        line_lower,
+        &[
+            "p-value",
+            "p_value",
+            "pvalue",
+            "chi-square",
+            "chi square",
+            "chi_square",
+            "chisquare",
+            "chi2",
+            "ks-test",
+            "ks_test",
+            "kstest",
+            "kolmogorov",
+            "monte carlo",
+            "monte-carlo",
+            "confidence interval",
+            "z-score",
+            "z_score",
+            "significance level",
+            "margin of error",
+            "statistical",
+            "alpha=",
+            "rel_tol",
+            "abs_tol",
+            "within tolerance",
+            "exceeded tolerance",
+            "outside tolerance",
+            "tolerance=",
+            "standard deviation",
+            "std_dev",
+            "stddev",
+            "empirical distribution",
+            "uniform distribution",
+            "normal distribution",
+            "gaussian",
+            "binomial",
+            "quantile",
+            "percentile",
+            "rng assertion",
+        ],
+    )
+}
+
+/// Returns `true` iff `sig_id` identifies an infrastructure/environment failure signature
+/// rather than a product-code or test assertion failure.
+pub fn is_environment_failure_signature(sig_id: &str) -> bool {
+    matches!(
+        sig_id,
+        "bind_collision"
+            | "network_connection_error"
+            | "dependency_resolve_http_error"
+            | "oom_exit_137"
+            | "jvm_out_of_memory"
+            | "gradle_lock_timeout"
+            | "gradle_daemon_disappeared"
     )
 }
 
@@ -170,6 +253,49 @@ fn classify_line(line: &str, source: &str, proj: &str) -> Option<LogSignatureMat
         });
     }
 
+    if contains_any_ascii_ci(
+        &lower,
+        &[
+            "connectionrefused",
+            "connection refused",
+            "econnrefused",
+            "connectexception",
+            "urlerror",
+            "urllib.error.",
+            "requests.exceptions.connectionerror",
+            "gaierror",
+            "nameresolutionerror",
+            "temporary failure in name resolution",
+            "nodename nor servname",
+        ],
+    ) {
+        return Some(LogSignatureMatch {
+            id: "network_connection_error".to_string(),
+            category: SignatureCategory::Infra,
+            label: "Network / DNS / External-IO Error".to_string(),
+            matched_text: truncate_line(line),
+            source: source.to_string(),
+            remediation: "External network, socket, or DNS resolution failed. Isolate or mock external I/O, or verify upstream service and DNS availability.".to_string(),
+            next_commands: vec![format!("rewind why-failed --dir {proj}")],
+        });
+    }
+
+    if is_bind_collision(&lower) {
+        return Some(LogSignatureMatch {
+            id: "bind_collision".to_string(),
+            category: SignatureCategory::Infra,
+            label: "Port / Socket Bind Collision".to_string(),
+            matched_text: truncate_line(line),
+            source: source.to_string(),
+            remediation: "A socket bind failed because the port or address is already in use (EADDRINUSE / BindException). Use ephemeral port 0, isolate workers, or scan for leaked/hardcoded ports.".to_string(),
+            next_commands: vec![
+                format!("rewind scan --dir {proj}"),
+                "rewind check --detect-port-leaks".to_string(),
+                format!("rewind why-failed --dir {proj}"),
+            ],
+        });
+    }
+
     if lower.contains("gradle build daemon disappeared") {
         return Some(LogSignatureMatch {
             id: "gradle_daemon_disappeared".to_string(),
@@ -226,6 +352,49 @@ fn classify_line(line: &str, source: &str, proj: &str) -> Option<LogSignatureMat
             remediation: "Classpath contains missing classes or ABI-incompatible dependency versions. Audit runtime vs compile classpaths.".to_string(),
             next_commands: vec![
                 format!("rewind audit-classpath --dir {proj} --symbol {sym}"),
+                format!("rewind why-failed --dir {proj}"),
+            ],
+        });
+    }
+
+    if contains_any_ascii_ci(
+        &lower,
+        &[
+            "state_leak",
+            "state leak",
+            "static_mutation",
+            "static mutation",
+            "order-dependent",
+            "order dependent",
+            "test-order",
+            "test pollution",
+            "polluter",
+        ],
+    ) {
+        return Some(LogSignatureMatch {
+            id: "order_dependent_state_leak".to_string(),
+            category: SignatureCategory::Code,
+            label: "Order-Dependent / State-Leak Signal".to_string(),
+            matched_text: truncate_line(line),
+            source: source.to_string(),
+            remediation: "Tests exhibit order-dependent state leakage or shared static mutation. Bisect test order to isolate the polluter and victim.".to_string(),
+            next_commands: vec![
+                "rewind bisect-order".to_string(),
+                format!("rewind why-failed --dir {proj}"),
+            ],
+        });
+    }
+
+    if is_statistical_assertion(&lower) {
+        return Some(LogSignatureMatch {
+            id: "statistical_assertion".to_string(),
+            category: SignatureCategory::Code,
+            label: "Statistical / Stochastic Assertion Failure".to_string(),
+            matched_text: truncate_line(line),
+            source: source.to_string(),
+            remediation: "A stochastic or statistical tolerance assertion failed (e.g., p-value, chi-square, confidence interval, or distribution check). Seed RNG deterministically or widen/adjust statistical bounds and sample size.".to_string(),
+            next_commands: vec![
+                "rewind check --seed-entropy".to_string(),
                 format!("rewind why-failed --dir {proj}"),
             ],
         });
@@ -437,5 +606,216 @@ mod tests {
             matches[1].next_commands,
             vec!["rewind why-failed --dir /workspace/demo".to_string()]
         );
+    }
+
+    #[test]
+    fn classifies_expanded_http_502_503_504_formats() {
+        let cases = [
+            "HTTP/1.1 502 Bad Gateway",
+            "HTTP/1.1 503 Service Unavailable",
+            "HTTP/1.1 504 Gateway Timeout",
+            "HTTP/2 502 from upstream",
+            "HTTP/2 503",
+            "HTTP/2 504",
+            "upstream failure status=502",
+            "proxy error status=503",
+            "gateway status=504",
+            "server returned status code 502",
+            "server returned status code 503",
+            "server returned status code 504",
+        ];
+        for text in cases {
+            let matches = classify_failure_signatures(&[("build.log", text)], &proj());
+            assert_eq!(matches.len(), 1, "failed on: {text}");
+            assert_eq!(matches[0].id, "dependency_resolve_http_error");
+            assert_eq!(matches[0].category, SignatureCategory::Infra);
+        }
+
+        // Assertion messages containing 502/503/504 must still not trigger HTTP errors.
+        for non_http in [
+            "expected: <502> but was: <501>",
+            "expected: <503> but was: <200>",
+            "expected: <504> but was: <404>",
+        ] {
+            let matches = classify_failure_signatures(&[("test", non_http)], &proj());
+            assert!(matches.is_empty(), "false positive on: {non_http}");
+        }
+    }
+
+    #[test]
+    fn classifies_expanded_oom_exit_137_formats() {
+        for text in [
+            "Command failed with exit 137",
+            "Worker terminated with status 137",
+            "Subprocess failed with returncode 137",
+            "Process was killed (SIGKILL) by supervisor",
+        ] {
+            let matches = classify_failure_signatures(&[("build.log", text)], &proj());
+            assert_eq!(matches.len(), 1, "failed on: {text}");
+            assert_eq!(matches[0].id, "oom_exit_137");
+            assert_eq!(matches[0].category, SignatureCategory::Infra);
+        }
+    }
+
+    #[test]
+    fn classifies_network_connection_and_dns_errors() {
+        let cases = [
+            "ConnectionRefusedError: [Errno 111] Connection refused",
+            "java.net.ConnectException: Connection refused (Connection refused)",
+            "connect ECONNREFUSED 127.0.0.1:8080",
+            "urllib.error.URLError: <urlopen error [Errno 61] Connection refused>",
+            "requests.exceptions.ConnectionError: HTTPConnectionPool(host='api.local', port=80)",
+            "socket.gaierror: [Errno -2] Name or service not known",
+            "urllib3.exceptions.NameResolutionError: Failed to resolve 'db.internal'",
+            "Temporary failure in name resolution",
+            "nodename nor servname provided, or not known",
+        ];
+        for text in cases {
+            let matches = classify_failure_signatures(&[("test.log", text)], &proj());
+            assert_eq!(matches.len(), 1, "failed on: {text}");
+            assert_eq!(matches[0].id, "network_connection_error");
+            assert_eq!(matches[0].category, SignatureCategory::Infra);
+            assert_eq!(matches[0].label, "Network / DNS / External-IO Error");
+            assert!(matches[0]
+                .next_commands
+                .iter()
+                .any(|c| c.contains("rewind why-failed")));
+        }
+    }
+
+    #[test]
+    fn classifies_order_dependent_state_leak_signals() {
+        let cases = [
+            "Detected state_leak across test cases",
+            "Mutable state leak in GlobalRegistry",
+            "static_mutation detected on Config.INSTANCE",
+            "Unexpected static mutation between tests",
+            "Failure is order-dependent under shuffled execution",
+            "Test exhibits order dependent behavior",
+            "Reproduced under test-order seed 42",
+            "Suspected test pollution from earlier suite",
+            "Identify polluter test before victim test",
+        ];
+        for text in cases {
+            let matches = classify_failure_signatures(&[("test.log", text)], &proj());
+            assert_eq!(matches.len(), 1, "failed on: {text}");
+            assert_eq!(matches[0].id, "order_dependent_state_leak");
+            assert_eq!(matches[0].category, SignatureCategory::Code);
+            assert_eq!(matches[0].label, "Order-Dependent / State-Leak Signal");
+            assert!(matches[0]
+                .next_commands
+                .contains(&"rewind bisect-order".to_string()));
+            assert!(matches[0]
+                .next_commands
+                .iter()
+                .any(|c| c.contains("rewind why-failed")));
+        }
+
+        // Normal assertion/compile failures must not match order_dependent_state_leak.
+        for normal in [
+            "java.lang.AssertionError: expected true",
+            "org.opentest4j.AssertionFailedError: expected: <1> but was: <2>",
+            "Compilation failed; see the compiler error output for details.",
+        ] {
+            let matches = classify_failure_signatures(&[("task::test", normal)], &proj());
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].id, "test_or_compile_failure");
+        }
+    }
+
+    #[test]
+    fn classifies_bind_collision_signatures() {
+        let cases = [
+            "java.net.BindException: Address already in use (Bind failed)",
+            "OSError: [Errno 98] Address already in use",
+            "socket.bind failed with Errno 48",
+            "bind() failed: errno 98",
+            "listen EADDRINUSE: address already in use 127.0.0.1:8080",
+            "Port already in use: 9000",
+            "Failed to bind to 0.0.0.0:8080",
+        ];
+        for text in cases {
+            let matches = classify_failure_signatures(&[("stderr.log", text)], &proj());
+            assert_eq!(matches.len(), 1, "failed on: {text}");
+            assert_eq!(matches[0].id, "bind_collision");
+            assert_eq!(matches[0].category, SignatureCategory::Infra);
+            assert!(matches[0]
+                .next_commands
+                .iter()
+                .any(|c| c.contains("rewind scan")));
+            assert!(matches[0]
+                .next_commands
+                .iter()
+                .any(|c| c.contains("rewind check --detect-port-leaks")));
+            assert!(matches[0]
+                .next_commands
+                .iter()
+                .any(|c| c.contains("rewind why-failed")));
+            assert!(is_environment_failure_signature(&matches[0].id));
+        }
+
+        // Unrelated socket/bind text without collision indicators must not match.
+        let non_bind = classify_failure_signatures(
+            &[("test.log", "bound socket successfully on ephemeral port 54321")],
+            &proj(),
+        );
+        assert!(non_bind.is_empty());
+    }
+
+    #[test]
+    fn classifies_statistical_assertion_before_generic_test_failure() {
+        let cases = [
+            "AssertionError: p-value 0.002 < 0.01",
+            "AssertionFailedError: p_value=0.001 below threshold",
+            "pvalue check failed for uniform sample",
+            "chi-square test failed: stat=24.1",
+            "chi2 goodness-of-fit rejected null hypothesis",
+            "ks-test failed (kolmogorov-smirnov statistic too high)",
+            "Monte Carlo estimate outside confidence interval",
+            "z-score 3.8 exceeded alpha=0.001",
+            "within tolerance check failed (rel_tol=1e-3, abs_tol=1e-6)",
+            "Empirical distribution diverged from normal distribution (gaussian)",
+            "quantile / percentile bound failed for binomial RNG assertion",
+            "standard deviation (std_dev) exceeded tolerance",
+        ];
+        for text in cases {
+            let matches = classify_failure_signatures(&[("test.log", text)], &proj());
+            assert_eq!(matches.len(), 1, "failed on: {text}");
+            assert_eq!(matches[0].id, "statistical_assertion", "text: {text}");
+            assert_eq!(matches[0].category, SignatureCategory::Code);
+            assert!(!is_environment_failure_signature(&matches[0].id));
+        }
+
+        // Standard assertion errors without statistical terms must still match test_or_compile_failure.
+        let standard = classify_failure_signatures(
+            &[("test.log", "AssertionError: expected 42 but was 41")],
+            &proj(),
+        );
+        assert_eq!(standard.len(), 1);
+        assert_eq!(standard[0].id, "test_or_compile_failure");
+    }
+
+    #[test]
+    fn environment_failure_signature_predicate_matches_exact_set() {
+        for env_sig in [
+            "bind_collision",
+            "network_connection_error",
+            "dependency_resolve_http_error",
+            "oom_exit_137",
+            "jvm_out_of_memory",
+            "gradle_lock_timeout",
+            "gradle_daemon_disappeared",
+        ] {
+            assert!(is_environment_failure_signature(env_sig), "{env_sig}");
+        }
+        for non_env in [
+            "statistical_assertion",
+            "test_or_compile_failure",
+            "order_dependent_state_leak",
+            "classpath_abi_linkage",
+            "unknown",
+        ] {
+            assert!(!is_environment_failure_signature(non_env), "{non_env}");
+        }
     }
 }

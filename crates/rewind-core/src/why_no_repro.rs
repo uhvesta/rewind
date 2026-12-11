@@ -1,0 +1,1128 @@
+//! Structured control-plane diagnostics explaining why a flaky bug did not reproduce.
+
+use crate::manifest::InputManifest;
+use crate::schema::{
+    classify_outcome, CanonicalEvent, EventKind, OutcomeBreakdown, OutcomeClass, RunRecord,
+    DEFAULT_VIRTUAL_CPUS,
+};
+use crate::store::{list_runs_across_stores, resolve_store_for_run, RunStore};
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+
+/// Environment capsule snapshot captured from an original failing or CI run.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapsuleSnapshot {
+    #[serde(
+        default,
+        alias = "jdk_version",
+        alias = "javaVersion",
+        alias = "java_version",
+        alias = "runtimeVersion",
+        alias = "runtime_version"
+    )]
+    pub jdk_version: Option<String>,
+    #[serde(
+        default,
+        alias = "classpath_hash",
+        alias = "inputsHash",
+        alias = "inputs_hash"
+    )]
+    pub classpath_hash: Option<String>,
+    #[serde(default, alias = "os", alias = "osName", alias = "os_name")]
+    pub os: Option<String>,
+    #[serde(
+        default,
+        alias = "cpu_count",
+        alias = "virtualCpus",
+        alias = "virtual_cpus",
+        alias = "cpus"
+    )]
+    pub cpu_count: Option<u32>,
+}
+
+impl CapsuleSnapshot {
+    /// Read and deserialize a [`CapsuleSnapshot`] from a JSON file.
+    pub fn read_from_file(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed to read capsule file {}", path.display()))?;
+        serde_json::from_str(&raw)
+            .with_context(|| format!("failed to parse capsule file {}", path.display()))
+    }
+}
+
+/// Single structured diagnostic entry paired with a concrete next command.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticLine {
+    pub key: String,
+    pub label: String,
+    pub summary: String,
+    pub next: String,
+}
+
+/// Diagnostic 1: whether the requested target actually executed.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetExecutionDiagnostic {
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_reached: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_name: Option<String>,
+    pub target_not_reached_runs: usize,
+}
+
+/// Diagnostic 2: thread boundary coverage (managed, adopted, and unmanaged/ignored).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadBoundaryDiagnostic {
+    pub managed: usize,
+    pub adopted: usize,
+    pub unmanaged_or_ignored: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmanaged_names: Vec<String>,
+}
+
+/// Diagnostic 3: controlled vs uncontrolled async/callback activity.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallbackDiagnostic {
+    pub controlled: usize,
+    pub uncontrolled: usize,
+}
+
+/// Diagnostic 4: external I/O and subprocess boundary observations.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalBoundaryDiagnostic {
+    pub hit: usize,
+    pub skipped_or_unobserved: usize,
+    pub detect_external_io: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_endpoints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subprocesses: Vec<String>,
+}
+
+/// Diagnostic 5: virtual clock activity, jumps, and clock read counts.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClockDiagnostic {
+    pub virtual_clock_active: bool,
+    pub clock_jumps: usize,
+    pub clock_reads: u64,
+    pub virtual_time_ns: u64,
+}
+
+/// Diagnostic 6: runtime environment summary and optional capsule comparison.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentMatchDiagnostic {
+    pub capsule_provided: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched: Option<bool>,
+    pub jdk_version: String,
+    pub classpath_hash: String,
+    pub os: String,
+    pub cpu_count: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mismatches: Vec<String>,
+}
+
+/// Diagnostic 7: schedule diversity, valid runs, and 95% confidence bound.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleDiversityDiagnostic {
+    pub distinct_schedules: usize,
+    pub zero_step_runs: usize,
+    pub valid_runs: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence_bound_95: Option<f64>,
+    pub outcome_breakdown: OutcomeBreakdown,
+}
+
+/// Complete 7-point control-plane diagnostic report explaining why a bug did not reproduce.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhyNoReproReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    pub target: String,
+    pub summary: String,
+    pub target_executed: TargetExecutionDiagnostic,
+    pub threads: ThreadBoundaryDiagnostic,
+    pub callbacks: CallbackDiagnostic,
+    pub external_boundaries: ExternalBoundaryDiagnostic,
+    pub clock: ClockDiagnostic,
+    pub environment: EnvironmentMatchDiagnostic,
+    pub schedule_diversity: ScheduleDiversityDiagnostic,
+    pub diagnostics: Vec<DiagnosticLine>,
+    pub next_commands: Vec<String>,
+}
+
+impl WhyNoReproReport {
+    /// Render a concise 2-to-4 line control footer suitable for `rewind check` all-pass output.
+    pub fn render_control_footer(&self) -> Vec<String> {
+        let ci_str = self
+            .schedule_diversity
+            .confidence_bound_95
+            .map(|b| format!("{b:.4}"))
+            .unwrap_or_else(|| "n/a".to_string());
+
+        let mut lines = vec![
+            format!(
+                "control: target_executed={} threads=(managed={} adopted={} unmanaged={}) callbacks=(controlled={} uncontrolled={})",
+                self.target_executed.status,
+                self.threads.managed,
+                self.threads.adopted,
+                self.threads.unmanaged_or_ignored,
+                self.callbacks.controlled,
+                self.callbacks.uncontrolled
+            ),
+            format!(
+                "boundaries: external_io=(hit={} unobserved={}) clock=(virtual={} jumps={} reads={}) diversity=(schedules={} valid={} ci95_ub={})",
+                self.external_boundaries.hit,
+                self.external_boundaries.skipped_or_unobserved,
+                self.clock.virtual_clock_active,
+                self.clock.clock_jumps,
+                self.clock.clock_reads,
+                self.schedule_diversity.distinct_schedules,
+                self.schedule_diversity.valid_runs,
+                ci_str
+            ),
+        ];
+
+        if self.environment.capsule_provided {
+            if !self.environment.mismatches.is_empty() {
+                lines.push(format!(
+                    "capsule: mismatch ({})",
+                    self.environment.mismatches.join("; ")
+                ));
+            } else {
+                lines.push(format!(
+                    "capsule: matched (jdk={} os={} cpus={})",
+                    self.environment.jdk_version,
+                    self.environment.os,
+                    self.environment.cpu_count
+                ));
+            }
+        }
+
+        let next = self
+            .next_commands
+            .first()
+            .cloned()
+            .unwrap_or_else(|| format!("rewind why-no-repro --target {}", self.target));
+        lines.push(format!("next: {next}"));
+        lines
+    }
+
+    /// Render all 7 structured diagnostic lines with concrete `next:` pointers for `rewind why-no-repro`.
+    pub fn render_human_lines(&self) -> Vec<String> {
+        let mut lines = Vec::with_capacity(self.diagnostics.len() + 2);
+        match &self.run_id {
+            Some(rid) => lines.push(format!(
+                "why-no-repro: run={} target={} — {}",
+                rid, self.target, self.summary
+            )),
+            None => lines.push(format!(
+                "why-no-repro: target={} — {}",
+                self.target, self.summary
+            )),
+        }
+        for (idx, diag) in self.diagnostics.iter().enumerate() {
+            lines.push(format!(
+                "  {}. [{}] {}: {} | next: {}",
+                idx + 1,
+                diag.key,
+                diag.label,
+                diag.summary,
+                diag.next
+            ));
+        }
+        lines
+    }
+}
+
+fn contains_any_ci(haystack: &str, needles: &[&str]) -> bool {
+    let lower = haystack.to_ascii_lowercase();
+    needles.iter().any(|n| lower.contains(n))
+}
+
+fn is_unmanaged_tid(tid: &str) -> bool {
+    tid.trim().to_ascii_lowercase().starts_with("unmanaged:")
+}
+
+fn is_controlled_callback_event(ev: &CanonicalEvent) -> bool {
+    if ev.kind == EventKind::Unmanaged {
+        return false;
+    }
+    const CONTROLLED_KEYWORDS: &[&str] = &[
+        "callback",
+        "completable",
+        "future",
+        "asyncio",
+        "timer",
+        "completion",
+        "on_done",
+        "thenapply",
+        "whencomplete",
+    ];
+    const UNCONTROLLED_MARKERS: &[&str] = &[
+        "uncontrolled",
+        "unmanaged_callback",
+        "external_callback",
+        "unmanaged",
+    ];
+    let has_controlled =
+        contains_any_ci(&ev.op, CONTROLLED_KEYWORDS) || contains_any_ci(&ev.detail, CONTROLLED_KEYWORDS);
+    if !has_controlled {
+        return false;
+    }
+    !contains_any_ci(&ev.op, UNCONTROLLED_MARKERS)
+        && !contains_any_ci(&ev.detail, UNCONTROLLED_MARKERS)
+}
+
+fn is_uncontrolled_callback_event(ev: &CanonicalEvent) -> bool {
+    const UNMANAGED_CB_KEYWORDS: &[&str] = &["callback", "async", "timer", "forkjoin"];
+    const EXPLICIT_UNCONTROLLED: &[&str] =
+        &["uncontrolled", "unmanaged_callback", "external_callback"];
+    if ev.kind == EventKind::Unmanaged {
+        return contains_any_ci(&ev.op, UNMANAGED_CB_KEYWORDS)
+            || contains_any_ci(&ev.detail, UNMANAGED_CB_KEYWORDS)
+            || contains_any_ci(&ev.res, UNMANAGED_CB_KEYWORDS);
+    }
+    contains_any_ci(&ev.op, EXPLICIT_UNCONTROLLED)
+        || contains_any_ci(&ev.detail, EXPLICIT_UNCONTROLLED)
+}
+
+fn load_run_artifacts(
+    store: &RunStore,
+    run_id: &str,
+) -> (Option<Vec<CanonicalEvent>>, Option<InputManifest>) {
+    let Ok((_, run_dir)) = store.resolve_run(run_id) else {
+        return (None, None);
+    };
+    let events = store.read_run_events(&run_dir).ok().map(|(evs, _)| evs);
+    let manifest = InputManifest::read_from_file(&run_dir.join("manifest.json")).ok();
+    (events, manifest)
+}
+
+fn push_unique(out: &mut Vec<String>, cmd: String) {
+    if !cmd.is_empty() && !out.contains(&cmd) {
+        out.push(cmd);
+    }
+}
+
+/// Build a [`WhyNoReproReport`] for a single recorded run.
+pub fn build_why_no_repro_for_run(
+    store: &RunStore,
+    record: &RunRecord,
+    capsule: Option<&CapsuleSnapshot>,
+) -> WhyNoReproReport {
+    let breakdown = OutcomeBreakdown::from_records(std::slice::from_ref(record));
+    let mut report = build_why_no_repro_from_batch(
+        store,
+        std::slice::from_ref(record),
+        &breakdown,
+        &record.target,
+        capsule,
+    );
+    report.run_id = Some(record.run_id.clone());
+    report
+}
+
+/// Build a [`WhyNoReproReport`] across a batch of runs for `target`.
+pub fn build_why_no_repro_from_batch(
+    store: &RunStore,
+    records: &[RunRecord],
+    breakdown: &OutcomeBreakdown,
+    target: &str,
+    capsule: Option<&CapsuleSnapshot>,
+) -> WhyNoReproReport {
+    let mut target_not_reached_runs = 0usize;
+    let mut any_target_reached_true = false;
+    let mut any_target_reached_false = false;
+    let mut any_valid_with_steps = false;
+    let mut target_name: Option<String> = None;
+
+    let mut managed_tids: BTreeSet<String> = BTreeSet::new();
+    let mut any_steps_without_events = false;
+    let mut adopted_callbacks_or_threads = 0usize;
+    let mut max_unmanaged_observed = 0usize;
+    let mut unmanaged_tid_or_event_count = 0usize;
+    let mut unmanaged_names_set: BTreeSet<String> = BTreeSet::new();
+
+    let mut controlled_callbacks = 0usize;
+    let mut uncontrolled_callbacks = 0usize;
+
+    let mut external_hit = 0usize;
+    let mut external_skipped = 0usize;
+    let mut any_detect_external_io = false;
+    let mut network_endpoints_set: BTreeSet<String> = BTreeSet::new();
+    let mut subprocesses_set: BTreeSet<String> = BTreeSet::new();
+
+    let mut clock_jumps = 0usize;
+    let mut clock_reads = 0u64;
+    let mut max_virtual_time_ns = 0u64;
+    let mut any_virtual_clock_flag = false;
+
+    let mut distinct_hashes: BTreeSet<&str> = BTreeSet::new();
+    let mut zero_step_runs = 0usize;
+
+    for rec in records {
+        let outcome = classify_outcome(rec);
+        if outcome == OutcomeClass::TargetNotReached || rec.target_reached == Some(false) {
+            target_not_reached_runs += 1;
+        }
+        match rec.target_reached {
+            Some(true) => any_target_reached_true = true,
+            Some(false) => any_target_reached_false = true,
+            None => {}
+        }
+        if outcome.is_valid_run() && rec.steps > 0 {
+            any_valid_with_steps = true;
+        }
+        if target_name.is_none() {
+            target_name = rec.target_name.clone().filter(|s| !s.is_empty());
+        }
+
+        if let Some(obs) = rec.unmanaged_threads_observed {
+            max_unmanaged_observed = max_unmanaged_observed.max(obs as usize);
+        }
+        if let Some(names) = &rec.unmanaged_thread_names {
+            for name in names {
+                if !name.is_empty() {
+                    unmanaged_names_set.insert(name.clone());
+                }
+            }
+        }
+
+        if rec.detect_external_io {
+            any_detect_external_io = true;
+        }
+        max_virtual_time_ns = max_virtual_time_ns.max(rec.virtual_time_ns);
+        if rec.steps > 0
+            || rec.virtual_time_ns > 0
+            || rec.perturbations.clock_chaos
+            || rec.perturbations.clock_epoch.is_some()
+        {
+            any_virtual_clock_flag = true;
+        }
+
+        if outcome != OutcomeClass::HarnessError && rec.steps == 0 {
+            zero_step_runs += 1;
+        }
+        if outcome.is_valid_run() && rec.steps > 0 && !rec.event_hash.is_empty() {
+            distinct_hashes.insert(rec.event_hash.as_str());
+        }
+
+        let (events_opt, manifest_opt) = load_run_artifacts(store, &rec.run_id);
+
+        if let Some(events) = events_opt.as_deref() {
+            let mut run_unmanaged_tids: BTreeSet<String> = BTreeSet::new();
+            let mut run_unmanaged_events = 0usize;
+            for ev in events {
+                let tid = ev.tid.trim();
+                if !tid.is_empty() {
+                    if is_unmanaged_tid(tid) {
+                        run_unmanaged_tids.insert(tid.to_string());
+                        if let Some(name) = tid.split_once(':').map(|(_, rest)| rest.trim()) {
+                            if !name.is_empty() {
+                                unmanaged_names_set.insert(name.to_string());
+                            }
+                        }
+                    } else {
+                        managed_tids.insert(tid.to_string());
+                    }
+                }
+
+                if contains_any_ci(&ev.op, &["adopt"]) || contains_any_ci(&ev.detail, &["adopt"]) {
+                    adopted_callbacks_or_threads += 1;
+                }
+
+                if ev.kind == EventKind::Unmanaged {
+                    if !is_unmanaged_tid(tid) {
+                        run_unmanaged_events += 1;
+                    }
+                    if !ev.res.trim().is_empty() {
+                        unmanaged_names_set.insert(ev.res.trim().to_string());
+                    }
+                } else if contains_any_ci(&ev.op, &["ignored", "thread_ignored"])
+                    || contains_any_ci(&ev.detail, &["ignored_thread", "thread_ignored"])
+                {
+                    run_unmanaged_events += 1;
+                }
+
+                if is_controlled_callback_event(ev) {
+                    controlled_callbacks += 1;
+                }
+                if is_uncontrolled_callback_event(ev) {
+                    uncontrolled_callbacks += 1;
+                }
+
+                if ev.kind == EventKind::ExternalIo {
+                    external_hit += 1;
+                }
+                if ev.kind == EventKind::ClockJump {
+                    clock_jumps += 1;
+                    any_virtual_clock_flag = true;
+                }
+            }
+            unmanaged_tid_or_event_count = unmanaged_tid_or_event_count
+                .max(run_unmanaged_tids.len().max(run_unmanaged_events));
+        } else if rec.steps > 0 {
+            any_steps_without_events = true;
+        }
+
+        if let Some(manifest) = manifest_opt.as_ref() {
+            clock_reads = clock_reads.saturating_add(manifest.clock_reads);
+            for ep in &manifest.network_endpoints {
+                network_endpoints_set.insert(ep.clone());
+            }
+            for sp in &manifest.subprocesses {
+                subprocesses_set.insert(sp.clone());
+            }
+            for (cap_k, cap_v) in &manifest.capabilities {
+                if contains_any_ci(cap_k, &["uncontrolled_callback"])
+                    || contains_any_ci(cap_v, &["uncontrolled_callback"])
+                {
+                    uncontrolled_callbacks += 1;
+                }
+            }
+
+            let manifest_ext = manifest.network_endpoints.len() + manifest.subprocesses.len();
+            if rec.detect_external_io {
+                external_hit += manifest_ext;
+                if manifest_ext > 0 && !rec.fail_on_external_io {
+                    external_skipped += manifest_ext;
+                }
+            } else {
+                external_skipped += manifest_ext.max(1);
+            }
+        } else if !rec.detect_external_io {
+            external_skipped += 1;
+        }
+    }
+
+    let managed_threads = if !managed_tids.is_empty() {
+        managed_tids.len()
+    } else if any_steps_without_events {
+        1
+    } else {
+        0
+    };
+    let unmanaged_or_ignored = max_unmanaged_observed.max(unmanaged_tid_or_event_count);
+
+    let (target_status, target_reached) = if records.is_empty() {
+        ("unknown".to_string(), None)
+    } else if target_not_reached_runs == records.len()
+        || (any_target_reached_false && !any_target_reached_true && !any_valid_with_steps)
+    {
+        ("no".to_string(), Some(false))
+    } else if any_target_reached_true || any_valid_with_steps {
+        (
+            "yes".to_string(),
+            if any_target_reached_true {
+                Some(true)
+            } else {
+                None
+            },
+        )
+    } else if target_not_reached_runs > 0 {
+        ("no".to_string(), Some(false))
+    } else {
+        ("unknown".to_string(), None)
+    };
+
+    let target_executed = TargetExecutionDiagnostic {
+        status: target_status,
+        target_reached,
+        target_name,
+        target_not_reached_runs,
+    };
+
+    let threads = ThreadBoundaryDiagnostic {
+        managed: managed_threads,
+        adopted: adopted_callbacks_or_threads,
+        unmanaged_or_ignored,
+        unmanaged_names: unmanaged_names_set.into_iter().collect(),
+    };
+
+    let callbacks = CallbackDiagnostic {
+        controlled: controlled_callbacks,
+        uncontrolled: uncontrolled_callbacks,
+    };
+
+    let external_boundaries = ExternalBoundaryDiagnostic {
+        hit: external_hit,
+        skipped_or_unobserved: external_skipped,
+        detect_external_io: any_detect_external_io,
+        network_endpoints: network_endpoints_set.into_iter().collect(),
+        subprocesses: subprocesses_set.into_iter().collect(),
+    };
+
+    let clock = ClockDiagnostic {
+        virtual_clock_active: any_virtual_clock_flag,
+        clock_jumps,
+        clock_reads,
+        virtual_time_ns: max_virtual_time_ns,
+    };
+
+    let jdk_version = records
+        .iter()
+        .map(|r| r.runtime_version.trim())
+        .find(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_string();
+    let classpath_hash = records
+        .iter()
+        .map(|r| r.inputs_hash.trim())
+        .find(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_string();
+    let os = std::env::consts::OS.to_string();
+    let cpu_count = records
+        .iter()
+        .map(|r| r.virtual_cpus)
+        .find(|&c| c > 0)
+        .unwrap_or(DEFAULT_VIRTUAL_CPUS);
+
+    let mut mismatches = Vec::new();
+    let (capsule_provided, matched) = if let Some(cap) = capsule {
+        if let Some(ref cap_jdk) = cap.jdk_version {
+            if !cap_jdk.trim().is_empty() && cap_jdk.trim() != jdk_version {
+                mismatches.push(format!(
+                    "jdkVersion: capsule={} current={}",
+                    cap_jdk.trim(),
+                    jdk_version
+                ));
+            }
+        }
+        if let Some(ref cap_hash) = cap.classpath_hash {
+            if !cap_hash.trim().is_empty() && cap_hash.trim() != classpath_hash {
+                mismatches.push(format!(
+                    "classpathHash: capsule={} current={}",
+                    cap_hash.trim(),
+                    classpath_hash
+                ));
+            }
+        }
+        if let Some(ref cap_os) = cap.os {
+            if !cap_os.trim().is_empty() && !cap_os.trim().eq_ignore_ascii_case(&os) {
+                mismatches.push(format!("os: capsule={} current={}", cap_os.trim(), os));
+            }
+        }
+        if let Some(cap_cpus) = cap.cpu_count {
+            if cap_cpus > 0 && cap_cpus != cpu_count {
+                mismatches.push(format!(
+                    "cpuCount: capsule={} current={}",
+                    cap_cpus, cpu_count
+                ));
+            }
+        }
+        (true, Some(mismatches.is_empty()))
+    } else {
+        (false, None)
+    };
+
+    let environment = EnvironmentMatchDiagnostic {
+        capsule_provided,
+        matched,
+        jdk_version,
+        classpath_hash,
+        os,
+        cpu_count,
+        mismatches,
+    };
+
+    let distinct_schedules = distinct_hashes.len();
+    let valid_runs = breakdown.valid_runs();
+    let confidence_bound_95 = breakdown.confidence_bound_95(distinct_schedules);
+    let schedule_diversity = ScheduleDiversityDiagnostic {
+        distinct_schedules,
+        zero_step_runs,
+        valid_runs,
+        confidence_bound_95,
+        outcome_breakdown: *breakdown,
+    };
+
+    let line1_next = if target_executed.status == "no" || target_executed.target_not_reached_runs > 0
+    {
+        format!("rewind triage -- {target}")
+    } else if target_executed.status == "unknown" {
+        format!("rewind triage -- {target}")
+    } else {
+        format!("rewind check --all-deterministic --seeds 200 -- {target}")
+    };
+    let line2_next = if threads.unmanaged_or_ignored > 0 {
+        format!("rewind check --fail-on-unmanaged --preempt-on line -- {target}")
+    } else {
+        format!("rewind audit-blindspots -- {target}")
+    };
+    let line3_next = if callbacks.uncontrolled > 0 {
+        format!("rewind audit-blindspots -- {target}")
+    } else {
+        format!("rewind check --preempt-on line --seeds 20 -- {target}")
+    };
+    let line4_next = if !external_boundaries.detect_external_io
+        || external_boundaries.skipped_or_unobserved > 0
+    {
+        format!("rewind check --detect-external-io --fail-on-external-io --seeds 1 -- {target}")
+    } else {
+        format!("rewind audit-blindspots -- {target}")
+    };
+    let line5_next = if !clock.virtual_clock_active || (clock.clock_reads > 0 && clock.clock_jumps == 0)
+    {
+        format!("rewind check --clock-chaos --seeds 50 -- {target}")
+    } else {
+        format!("rewind sleep-sweep -- {target}")
+    };
+    let line6_next = if environment.matched == Some(false) || !environment.capsule_provided {
+        format!("rewind sweep-env -- {target}")
+    } else {
+        format!("rewind verify-inputs -- {target}")
+    };
+    let line7_next = if distinct_schedules <= 1 || valid_runs < 200 {
+        format!("rewind check --all-deterministic --seeds 200 -- {target}")
+    } else {
+        format!("rewind guided --seeds 100 -- {target}")
+    };
+
+    let diagnostics = vec![
+        DiagnosticLine {
+            key: "target_executed".to_string(),
+            label: "Target executed".to_string(),
+            summary: format!(
+                "status={}, targetReached={:?}, targetNotReachedRuns={}",
+                target_executed.status,
+                target_executed.target_reached,
+                target_executed.target_not_reached_runs
+            ),
+            next: line1_next,
+        },
+        DiagnosticLine {
+            key: "threads".to_string(),
+            label: "Thread boundaries".to_string(),
+            summary: format!(
+                "managed={}, adopted={}, unmanagedOrIgnored={}",
+                threads.managed, threads.adopted, threads.unmanaged_or_ignored
+            ),
+            next: line2_next,
+        },
+        DiagnosticLine {
+            key: "callbacks".to_string(),
+            label: "Async & callbacks".to_string(),
+            summary: format!(
+                "controlled={}, uncontrolled={}",
+                callbacks.controlled, callbacks.uncontrolled
+            ),
+            next: line3_next,
+        },
+        DiagnosticLine {
+            key: "external_boundaries".to_string(),
+            label: "External boundaries".to_string(),
+            summary: format!(
+                "hit={}, skippedOrUnobserved={}, detectExternalIo={}",
+                external_boundaries.hit,
+                external_boundaries.skipped_or_unobserved,
+                external_boundaries.detect_external_io
+            ),
+            next: line4_next,
+        },
+        DiagnosticLine {
+            key: "clock".to_string(),
+            label: "Virtual clock".to_string(),
+            summary: format!(
+                "active={}, clockJumps={}, clockReads={}, virtualTimeNs={}",
+                clock.virtual_clock_active, clock.clock_jumps, clock.clock_reads, clock.virtual_time_ns
+            ),
+            next: line5_next,
+        },
+        DiagnosticLine {
+            key: "environment".to_string(),
+            label: "Environment match".to_string(),
+            summary: if environment.capsule_provided {
+                format!(
+                    "capsuleMatched={:?}, jdk={}, os={}, cpus={}, mismatches={}",
+                    environment.matched,
+                    environment.jdk_version,
+                    environment.os,
+                    environment.cpu_count,
+                    environment.mismatches.len()
+                )
+            } else {
+                format!(
+                    "no capsule provided; jdk={}, os={}, cpus={}",
+                    environment.jdk_version, environment.os, environment.cpu_count
+                )
+            },
+            next: line6_next,
+        },
+        DiagnosticLine {
+            key: "schedule_diversity".to_string(),
+            label: "Schedule diversity".to_string(),
+            summary: format!(
+                "distinctSchedules={}, validRuns={}, zeroStepRuns={}, ci95UpperBound={}",
+                schedule_diversity.distinct_schedules,
+                schedule_diversity.valid_runs,
+                schedule_diversity.zero_step_runs,
+                schedule_diversity
+                    .confidence_bound_95
+                    .map(|b| format!("{b:.4}"))
+                    .unwrap_or_else(|| "n/a".to_string())
+            ),
+            next: line7_next,
+        },
+    ];
+
+    let mut next_commands = Vec::new();
+    // Prioritize anomalous diagnostics first so `next_commands[0]` points directly to the biggest gap.
+    if target_executed.status == "no" || target_executed.target_not_reached_runs > 0 {
+        push_unique(&mut next_commands, diagnostics[0].next.clone());
+    }
+    if threads.unmanaged_or_ignored > 0 {
+        push_unique(&mut next_commands, diagnostics[1].next.clone());
+    }
+    if callbacks.uncontrolled > 0 {
+        push_unique(&mut next_commands, diagnostics[2].next.clone());
+    }
+    if !external_boundaries.detect_external_io || external_boundaries.skipped_or_unobserved > 0 {
+        push_unique(&mut next_commands, diagnostics[3].next.clone());
+    }
+    if environment.matched == Some(false) {
+        push_unique(&mut next_commands, diagnostics[5].next.clone());
+    }
+    if !clock.virtual_clock_active || (clock.clock_reads > 0 && clock.clock_jumps == 0) {
+        push_unique(&mut next_commands, diagnostics[4].next.clone());
+    }
+    for diag in &diagnostics {
+        push_unique(&mut next_commands, diag.next.clone());
+    }
+
+    let mut issues = Vec::new();
+    if target_executed.status == "no" {
+        issues.push("target was not reached".to_string());
+    }
+    if threads.unmanaged_or_ignored > 0 {
+        issues.push(format!(
+            "{} unmanaged/ignored thread(s)",
+            threads.unmanaged_or_ignored
+        ));
+    }
+    if callbacks.uncontrolled > 0 {
+        issues.push(format!(
+            "{} uncontrolled callback(s)",
+            callbacks.uncontrolled
+        ));
+    }
+    if !external_boundaries.detect_external_io {
+        issues.push("external I/O detection disabled".to_string());
+    }
+    if environment.matched == Some(false) {
+        issues.push(format!(
+            "{} capsule environment mismatch(es)",
+            environment.mismatches.len()
+        ));
+    }
+    if distinct_schedules <= 1 && valid_runs > 0 {
+        issues.push("only 1 distinct schedule observed".to_string());
+    }
+    let summary = if issues.is_empty() {
+        format!(
+            "Target executed across {valid_runs} valid run(s) and {distinct_schedules} distinct schedule(s) within Rewind's managed boundary."
+        )
+    } else {
+        format!(
+            "Potential blindspots/coverage gaps for '{target}': {}.",
+            issues.join(", ")
+        )
+    };
+
+    WhyNoReproReport {
+        run_id: None,
+        target: target.to_string(),
+        summary,
+        target_executed,
+        threads,
+        callbacks,
+        external_boundaries,
+        clock,
+        environment,
+        schedule_diversity,
+        diagnostics,
+        next_commands,
+    }
+}
+
+/// Inspect recorded runs in the store (by run ID/prefix or batch target filter) and produce
+/// a [`WhyNoReproReport`].
+pub fn inspect_why_no_repro(
+    store_override: Option<&Path>,
+    working_dir: Option<&Path>,
+    run_id_or_prefix: Option<&str>,
+    target_filter: Option<&str>,
+    capsule_path: Option<&Path>,
+) -> Result<WhyNoReproReport> {
+    let capsule = match capsule_path {
+        Some(path) => Some(CapsuleSnapshot::read_from_file(path)?),
+        None => None,
+    };
+
+    if let Some(rid) = run_id_or_prefix {
+        let (store, rec, _run_dir, _store_dir) =
+            resolve_store_for_run(rid, store_override, working_dir)?;
+        return Ok(build_why_no_repro_for_run(&store, &rec, capsule.as_ref()));
+    }
+
+    let ls = list_runs_across_stores(store_override, working_dir, None, target_filter, 0)?;
+    if ls.runs.is_empty() {
+        bail!(
+            "no matching runs found in store {}",
+            ls.primary_store_dir.display()
+        );
+    }
+
+    let store = RunStore::new(ls.primary_store_dir);
+    let target = target_filter
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| ls.runs[0].target.clone());
+    let filtered: Vec<RunRecord> = if target_filter.is_some() {
+        ls.runs
+    } else {
+        ls.runs
+            .into_iter()
+            .filter(|r| r.target == target)
+            .collect()
+    };
+    let breakdown = OutcomeBreakdown::from_records(&filtered);
+    Ok(build_why_no_repro_from_batch(
+        &store,
+        &filtered,
+        &breakdown,
+        &target,
+        capsule.as_ref(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::{compute_event_hash, serialize_events};
+    use crate::schema::{
+        PerturbationConfig, RunStatus, RuntimeKind, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    use tempfile::tempdir;
+
+    fn make_record(run_id: &str, seed: u64, status: RunStatus, steps: u64, hash: &str) -> RunRecord {
+        RunRecord {
+            format_version: 1,
+            run_id: run_id.to_string(),
+            runtime: RuntimeKind::Jvm,
+            runtime_version: "21.0.5".to_string(),
+            target: "com.acme.RaceTest#testTransfer".to_string(),
+            command: vec!["java".to_string()],
+            inputs_hash: "sha256:inputs01".to_string(),
+            strategy: StrategyKind::Pct,
+            seed,
+            depth: 3,
+            max_steps: 1000,
+            timeout_virtual_ns: 30_000_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status,
+            exit_code: if status.is_pass() { 0 } else { 1 },
+            steps,
+            virtual_time_ns: steps * 1_000_000,
+            event_count: steps + 1,
+            event_hash: hash.to_string(),
+            failure: None,
+            started_at_utc: "2026-12-10T00:00:00Z".to_string(),
+            duration_ms: 12,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
+            perturbations: PerturbationConfig::default(),
+        }
+    }
+
+    fn make_ev(step: u64, tid: &str, kind: EventKind, op: &str, res: &str, detail: &str) -> CanonicalEvent {
+        CanonicalEvent {
+            step,
+            t: step * 100,
+            tid: tid.to_string(),
+            kind,
+            op: op.to_string(),
+            loc: "App.java:10".to_string(),
+            res: res.to_string(),
+            detail: detail.to_string(),
+        }
+    }
+
+    fn write_run_with_artifacts(
+        store: &RunStore,
+        rec: &RunRecord,
+        events: &[CanonicalEvent],
+        manifest: Option<&InputManifest>,
+    ) {
+        let dir = store.root().join(&rec.run_id);
+        fs::create_dir_all(&dir).unwrap();
+        let bytes = serialize_events(events).unwrap();
+        fs::write(dir.join("events.jsonl"), &bytes).unwrap();
+        let mut stored_rec = rec.clone();
+        if stored_rec.event_hash.is_empty() {
+            stored_rec.event_hash = compute_event_hash(&bytes);
+        }
+        store.write_run_record(&dir, &stored_rec).unwrap();
+        if let Some(m) = manifest {
+            m.write_to_file(&dir.join("manifest.json")).unwrap();
+        }
+    }
+
+    #[test]
+    fn why_no_repro_extracts_all_seven_fields_and_capsule_match_and_mismatch() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        let mut rec = make_record("run_ok_01", 1, RunStatus::Pass, 5, "sha256:sched1");
+        rec.detect_external_io = true;
+        rec.target_reached = Some(true);
+        rec.target_name = Some("testTransfer".to_string());
+        rec.unmanaged_threads_observed = Some(1);
+        rec.unmanaged_thread_names = Some(vec!["ForkJoinPool-1-worker-1".to_string()]);
+
+        let events = vec![
+            make_ev(0, "T0", EventKind::RunStart, "start", "", ""),
+            make_ev(1, "T0", EventKind::ThreadStart, "adopt_thread", "", "adopted worker"),
+            make_ev(2, "T1", EventKind::Step, "CompletableFuture.thenApply", "f1", "callback"),
+            make_ev(3, "unmanaged:async-cb", EventKind::Unmanaged, "uncontrolled_callback", "cb1", "async timer"),
+            make_ev(4, "T1", EventKind::ClockJump, "clock.jump", "", "+1000ns"),
+            make_ev(5, "T0", EventKind::ExternalIo, "socket.connect", "127.0.0.1:8080", ""),
+        ];
+
+        let mut manifest = InputManifest::new();
+        manifest.clock_reads = 7;
+        let mut endpoints = BTreeSet::new();
+        endpoints.insert("127.0.0.1:8080".to_string());
+        manifest.network_endpoints = endpoints;
+        let mut subs = BTreeSet::new();
+        subs.insert("curl --version".to_string());
+        manifest.subprocesses = subs;
+        let mut caps = BTreeMap::new();
+        caps.insert("uncontrolled_callback".to_string(), "detected".to_string());
+        manifest.capabilities = caps;
+
+        write_run_with_artifacts(&store, &rec, &events, Some(&manifest));
+
+        let matching_capsule = CapsuleSnapshot {
+            jdk_version: Some("21.0.5".to_string()),
+            classpath_hash: Some("sha256:inputs01".to_string()),
+            os: Some(std::env::consts::OS.to_string()),
+            cpu_count: Some(DEFAULT_VIRTUAL_CPUS),
+        };
+        let report_match = build_why_no_repro_for_run(&store, &rec, Some(&matching_capsule));
+
+        assert_eq!(report_match.diagnostics.len(), 7);
+        assert!(report_match.diagnostics.iter().all(|d| !d.next.is_empty()));
+        assert_eq!(report_match.target_executed.status, "yes");
+        assert_eq!(report_match.target_executed.target_reached, Some(true));
+        assert_eq!(report_match.target_executed.target_name.as_deref(), Some("testTransfer"));
+        assert_eq!(report_match.threads.managed, 2);
+        assert_eq!(report_match.threads.adopted, 1);
+        assert_eq!(report_match.threads.unmanaged_or_ignored, 1);
+        assert!(report_match.threads.unmanaged_names.contains(&"ForkJoinPool-1-worker-1".to_string()));
+        assert!(report_match.threads.unmanaged_names.contains(&"async-cb".to_string()));
+        assert_eq!(report_match.callbacks.controlled, 1);
+        assert_eq!(report_match.callbacks.uncontrolled, 2);
+        assert_eq!(report_match.external_boundaries.hit, 3);
+        assert_eq!(report_match.external_boundaries.skipped_or_unobserved, 2);
+        assert!(report_match.external_boundaries.detect_external_io);
+        assert!(report_match.clock.virtual_clock_active);
+        assert_eq!(report_match.clock.clock_jumps, 1);
+        assert_eq!(report_match.clock.clock_reads, 7);
+        assert!(report_match.environment.capsule_provided);
+        assert_eq!(report_match.environment.matched, Some(true));
+        assert!(report_match.environment.mismatches.is_empty());
+        assert_eq!(report_match.schedule_diversity.distinct_schedules, 1);
+        assert_eq!(report_match.schedule_diversity.valid_runs, 1);
+        assert!(report_match.schedule_diversity.confidence_bound_95.is_some());
+
+        let footer_match = report_match.render_control_footer();
+        assert!((2..=4).contains(&footer_match.len()), "footer len={}", footer_match.len());
+        assert!(footer_match.iter().any(|l| l.starts_with("next: ")));
+
+        let mismatch_capsule_path = dir.path().join("capsule.json");
+        fs::write(
+            &mismatch_capsule_path,
+            r#"{"javaVersion":"17.0.9","inputsHash":"sha256:other","osName":"plan9","cpus":8}"#,
+        )
+        .unwrap();
+
+        let report_mismatch = inspect_why_no_repro(
+            Some(store.root()),
+            None,
+            Some("run_ok_01"),
+            None,
+            Some(&mismatch_capsule_path),
+        )
+        .unwrap();
+        assert_eq!(report_mismatch.environment.matched, Some(false));
+        assert_eq!(report_mismatch.environment.mismatches.len(), 4);
+        let footer_mismatch = report_mismatch.render_control_footer();
+        assert!((2..=4).contains(&footer_mismatch.len()));
+        assert!(footer_mismatch.iter().any(|l| l.contains("capsule: mismatch")));
+        let human = report_mismatch.render_human_lines();
+        assert_eq!(human.len(), 8);
+    }
+
+    #[test]
+    fn why_no_repro_reports_target_not_reached_and_zero_step_diversity() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        let mut r1 = make_record("nr_01", 1, RunStatus::Fail, 0, "");
+        r1.target_reached = Some(false);
+        let mut r2 = make_record("nr_02", 2, RunStatus::Pass, 0, "");
+        r2.target_reached = Some(false);
+        write_run_with_artifacts(&store, &r1, &[], None);
+        write_run_with_artifacts(&store, &r2, &[], None);
+
+        let records = vec![r1, r2];
+        let breakdown = OutcomeBreakdown::from_records(&records);
+        let report = build_why_no_repro_from_batch(
+            &store,
+            &records,
+            &breakdown,
+            "com.acme.RaceTest#testTransfer",
+            None,
+        );
+
+        assert_eq!(report.diagnostics.len(), 7);
+        assert_eq!(report.target_executed.status, "no");
+        assert_eq!(report.target_executed.target_reached, Some(false));
+        assert_eq!(report.target_executed.target_not_reached_runs, 2);
+        assert_eq!(report.schedule_diversity.distinct_schedules, 0);
+        assert_eq!(report.schedule_diversity.zero_step_runs, 2);
+        assert_eq!(report.schedule_diversity.valid_runs, 0);
+        assert_eq!(report.schedule_diversity.confidence_bound_95, None);
+        assert!(!report.clock.virtual_clock_active);
+
+        let footer = report.render_control_footer();
+        assert!((2..=4).contains(&footer.len()));
+        assert!(footer[0].contains("target_executed=no"));
+    }
+}

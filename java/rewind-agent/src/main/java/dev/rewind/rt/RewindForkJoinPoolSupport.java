@@ -4,6 +4,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinTask;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -51,25 +52,37 @@ final class RewindForkJoinPoolSupport {
         return exec;
     }
 
+    private static void dispatchTask(RewindExecutor exec, Runnable wrappedTask) {
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null && RewindScheduler.isActive() && !sched.isManagedCurrentThread()) {
+            if (RewindHttpServerSupport.tryDispatchToManagedBridge(wrappedTask)) {
+                return;
+            }
+            ForkJoinPool.commonPool().execute(wrappedTask);
+            return;
+        }
+        exec.execute(wrappedTask);
+    }
+
     void execute(RewindExecutor exec, Runnable task) {
         if (task == null) {
             throw new NullPointerException();
         }
-        exec.execute(wrapRunnable(exec, task));
+        dispatchTask(exec, wrapRunnable(exec, task));
     }
 
     void execute(RewindExecutor exec, ForkJoinTask<?> task) {
         if (task == null) {
             throw new NullPointerException();
         }
-        exec.execute(() -> runForkJoinTask(exec, task));
+        dispatchTask(exec, () -> runForkJoinTask(exec, task));
     }
 
     <T> ForkJoinTask<T> submit(RewindExecutor exec, ForkJoinTask<T> task) {
         if (task == null) {
             throw new NullPointerException();
         }
-        exec.execute(() -> runForkJoinTask(exec, task));
+        dispatchTask(exec, () -> runForkJoinTask(exec, task));
         return task;
     }
 
@@ -78,7 +91,7 @@ final class RewindForkJoinPoolSupport {
             throw new NullPointerException();
         }
         ForkJoinTask<T> fjTask = ForkJoinTask.adapt(task);
-        exec.execute(() -> runForkJoinTask(exec, fjTask));
+        dispatchTask(exec, () -> runForkJoinTask(exec, fjTask));
         return fjTask;
     }
 
@@ -87,7 +100,7 @@ final class RewindForkJoinPoolSupport {
             throw new NullPointerException();
         }
         ForkJoinTask<T> fjTask = ForkJoinTask.adapt(task, result);
-        exec.execute(() -> runForkJoinTask(exec, fjTask));
+        dispatchTask(exec, () -> runForkJoinTask(exec, fjTask));
         return fjTask;
     }
 
@@ -96,7 +109,7 @@ final class RewindForkJoinPoolSupport {
             throw new NullPointerException();
         }
         ForkJoinTask<?> fjTask = ForkJoinTask.adapt(task);
-        exec.execute(() -> runForkJoinTask(exec, fjTask));
+        dispatchTask(exec, () -> runForkJoinTask(exec, fjTask));
         return fjTask;
     }
 

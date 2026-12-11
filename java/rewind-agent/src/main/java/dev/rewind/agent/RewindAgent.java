@@ -1,10 +1,14 @@
 package dev.rewind.agent;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.lang.instrument.Instrumentation;
+import java.lang.management.ManagementFactory;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
@@ -14,14 +18,21 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
+import java.util.Collections;
 import java.util.Enumeration;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.jar.JarOutputStream;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 /**
  * JVM -javaagent premain entrypoint.
@@ -36,9 +47,58 @@ public final class RewindAgent {
             PosixFilePermissions.fromString("rwx------");
     private static final Set<PosixFilePermission> FILE_PERMS =
             PosixFilePermissions.fromString("rw-------");
+    private static final Pattern AGENT_ARG_KEY_PATTERN =
+            Pattern.compile("(?:^|[;&,])([A-Za-z0-9_.-]+)=");
+    private static final String RT_CLASS_LIST_RESOURCE = "META-INF/rewind-rt-classes.txt";
     private static volatile String cachedFingerprint;
+    private static volatile String bootstrapConflictCause;
+    private static volatile String bootstrapConflictMessage;
+    private static volatile Set<String> foreignAgentLocations = Collections.emptySet();
+    private static volatile String agentExcludeArg = "";
+    private static volatile String agentIncludeArg = "";
+    private static volatile String agentModeArg = "";
+    private static volatile String agentTierArg = "";
+    private static volatile String agentOutArg = "";
+    private static volatile String agentEventsOutArg = "";
+    private static volatile String agentSketchOutArg = "";
+    private static volatile String agentSampleRateArg = "";
+    private static volatile String agentWindowSizeArg = "";
+    private static volatile String agentJfrArg = "";
+    private static volatile String agentSampleIntervalMsArg = "";
 
     private RewindAgent() {}
+
+    public static String getBootstrapConflictCause() {
+        return bootstrapConflictCause;
+    }
+
+    public static String getBootstrapConflictMessage() {
+        return bootstrapConflictMessage;
+    }
+
+    static void setBootstrapConflictForTest(String cause, String message) {
+        bootstrapConflictCause = cause;
+        bootstrapConflictMessage = message;
+    }
+
+    static Set<String> getForeignAgentLocations() {
+        return foreignAgentLocations;
+    }
+
+    static String getAgentExcludeArg() {
+        return agentExcludeArg;
+    }
+
+    static String getAgentIncludeArg() {
+        return agentIncludeArg;
+    }
+
+    private static void recordBootstrapConflict(String cause, String message) {
+        if (bootstrapConflictCause == null) {
+            bootstrapConflictCause = cause;
+            bootstrapConflictMessage = message;
+        }
+    }
 
     public static String getAgentFingerprint() {
         String cached = cachedFingerprint;
@@ -69,17 +129,451 @@ public final class RewindAgent {
     }
 
     public static void premain(String agentArgs, Instrumentation inst) {
+        bootstrapConflictCause = null;
+        bootstrapConflictMessage = null;
+        parseAgentArgs(agentArgs);
+
+        File agentFile = null;
+        Set<String> selfLocations = new HashSet<>();
         try {
-            URI location = RewindAgent.class.getProtectionDomain().getCodeSource().getLocation().toURI();
-            File agentFile = new File(location);
-            if (agentFile.isFile()) {
-                File bootJar = extractRtBootstrapJar(agentFile);
-                inst.appendToBootstrapClassLoaderSearch(new JarFile(bootJar));
+            java.security.CodeSource cs = RewindAgent.class.getProtectionDomain().getCodeSource();
+            if (cs != null && cs.getLocation() != null) {
+                URI location = cs.getLocation().toURI();
+                if ("file".equalsIgnoreCase(location.getScheme())) {
+                    File f = new File(location);
+                    addCanonicalPathAndUri(f.toPath(), selfLocations);
+                    if (f.isFile()) {
+                        agentFile = f;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        String profileProp = firstNonBlank(System.getProperty("rewind.profile"), System.getenv("REWIND_PROFILE"));
+        String mode = firstNonBlank(agentModeArg, System.getProperty("rewind.mode"), System.getenv("REWIND_MODE"));
+        String tier = firstNonBlank(agentTierArg, System.getProperty("rewind.tier"), System.getenv("REWIND_TIER"));
+        boolean isProfileMode = "profile".equalsIgnoreCase(mode)
+                || "profile-sketch".equalsIgnoreCase(mode)
+                || (isBlank(mode) && !isBlank(profileProp) && !"off".equalsIgnoreCase(profileProp));
+        if (isProfileMode) {
+            if ("off".equalsIgnoreCase(profileProp)) {
+                return;
+            }
+            boolean isTier2 = "profile-sketch".equalsIgnoreCase(mode)
+                    || "tier2".equalsIgnoreCase(tier)
+                    || "tier2".equalsIgnoreCase(profileProp);
+            if (isTier2) {
+                foreignAgentLocations = collectForeignAgentLocations(selfLocations);
+                startTier2Profile(agentFile, inst);
+            } else {
+                startTier1Profile();
+            }
+            return;
+        }
+
+        foreignAgentLocations = collectForeignAgentLocations(selfLocations);
+
+        File bootJar = null;
+        if (agentFile != null) {
+            try {
+                File extracted = extractRtBootstrapJar(agentFile);
+                inst.appendToBootstrapClassLoaderSearch(new JarFile(extracted));
+                bootJar = extracted;
+            } catch (Throwable t) {
+                recordBootstrapConflict(
+                        "bootstrap_classload_error",
+                        "Failed to append rt bootstrap jar: " + t
+                );
+                System.err.println("[rewind-agent] Warning: failed to append rt bootstrap jar: " + t);
+            }
+        }
+
+        preloadRuntimeClasses(agentFile, bootJar);
+
+        try {
+            RewindClassTransformer transformer = new RewindClassTransformer(
+                    foreignAgentLocations, agentExcludeArg, agentIncludeArg);
+            transformer.warmUp();
+            inst.addTransformer(transformer, false);
+        } catch (Throwable t) {
+            recordBootstrapConflict(
+                    "agent_conflict",
+                    "Failed to initialize or register RewindClassTransformer: " + t
+            );
+            System.err.println("[rewind-agent] Warning: failed to register transformer: " + t);
+        }
+    }
+
+    private static void startTier1Profile() {
+        try {
+            String eventsOutRaw = firstNonBlank(
+                    agentEventsOutArg,
+                    System.getProperty("rewind.eventsOut"),
+                    System.getProperty("rewind.profile.eventsOut"),
+                    System.getenv("REWIND_EVENTS_OUT"),
+                    agentOutArg,
+                    System.getProperty("rewind.out"),
+                    System.getenv("REWIND_OUT")
+            );
+            Path eventsOut = !isBlank(eventsOutRaw)
+                    ? Paths.get(eventsOutRaw)
+                    : Paths.get(".rewind", "tier1-events.json");
+            String jfrMode = firstNonBlank(
+                    agentJfrArg,
+                    System.getProperty("rewind.profile.jfr"),
+                    System.getenv("REWIND_PROFILE_JFR")
+            );
+            long sampleIntervalMs = parsePositiveLong(
+                    firstNonBlank(
+                            agentSampleIntervalMsArg,
+                            System.getProperty("rewind.profile.sampleIntervalMs"),
+                            System.getenv("REWIND_PROFILE_SAMPLE_INTERVAL_MS")
+                    ),
+                    250L
+            );
+            dev.rewind.rt.RewindProfileRecorder.configure(eventsOut, jfrMode, sampleIntervalMs);
+            dev.rewind.rt.RewindProfileRecorder.start();
+        } catch (Throwable ignored) {
+            // Tier 1 profiler must never fail user code or JVM startup.
+        }
+    }
+
+    private static void startTier2Profile(File agentFile, Instrumentation inst) {
+        String eventsOutRaw = firstNonBlank(
+                agentEventsOutArg,
+                System.getProperty("rewind.eventsOut"),
+                System.getProperty("rewind.profile.eventsOut"),
+                System.getenv("REWIND_EVENTS_OUT")
+        );
+        boolean hasEventsOut = !isBlank(eventsOutRaw);
+
+        File bootJar = null;
+        if (agentFile != null) {
+            try {
+                File extracted = extractProfileRtBootstrapJar(agentFile);
+                inst.appendToBootstrapClassLoaderSearch(new JarFile(extracted));
+                bootJar = extracted;
+            } catch (Throwable t) {
+                recordBootstrapConflict(
+                        "bootstrap_classload_error",
+                        "Failed to append profile rt bootstrap jar: " + t
+                );
+                System.err.println("[rewind-agent] Warning: failed to append profile rt bootstrap jar: " + t);
+            }
+        }
+
+        ClassLoader targetLoader = bootJar != null ? null : RewindAgent.class.getClassLoader();
+        try {
+            Class.forName("dev.rewind.rt.RewindSyncSketchRecorder", true, targetLoader);
+            if (hasEventsOut) {
+                Class.forName("dev.rewind.rt.RewindProfileRecorder", true, targetLoader);
             }
         } catch (Throwable t) {
-            System.err.println("[rewind-agent] Warning: failed to append rt bootstrap jar: " + t);
+            recordBootstrapConflict(
+                    "bootstrap_classload_error",
+                    "Failed to preload profile runtime classes: " + t
+            );
         }
-        inst.addTransformer(new RewindClassTransformer(), false);
+
+        try {
+            String sketchOutRaw = firstNonBlank(
+                    agentSketchOutArg,
+                    System.getProperty("rewind.sketchOut"),
+                    System.getProperty("rewind.profile.sketchOut"),
+                    System.getenv("REWIND_SKETCH_OUT"),
+                    agentOutArg,
+                    System.getProperty("rewind.out"),
+                    System.getenv("REWIND_OUT")
+            );
+            Path sketchOut = !isBlank(sketchOutRaw)
+                    ? Paths.get(sketchOutRaw)
+                    : Paths.get(".rewind", "tier2-sketch.json");
+            int sampleRate = (int) parsePositiveLong(
+                    firstNonBlank(
+                            agentSampleRateArg,
+                            System.getProperty("rewind.sketchSampleRate"),
+                            System.getenv("REWIND_SKETCH_SAMPLE_RATE")
+                    ),
+                    1L
+            );
+            int windowSize = (int) parsePositiveLong(
+                    firstNonBlank(
+                            agentWindowSizeArg,
+                            System.getProperty("rewind.sketchWindowSize"),
+                            System.getenv("REWIND_SKETCH_WINDOW_SIZE")
+                    ),
+                    64L
+            );
+            dev.rewind.rt.RewindSyncSketchRecorder.configure(sketchOut, sampleRate, windowSize);
+            dev.rewind.rt.RewindSyncSketchRecorder.start();
+
+            if (hasEventsOut) {
+                String jfrMode = firstNonBlank(
+                        agentJfrArg,
+                        System.getProperty("rewind.profile.jfr"),
+                        System.getenv("REWIND_PROFILE_JFR")
+                );
+                long sampleIntervalMs = parsePositiveLong(
+                        firstNonBlank(
+                                agentSampleIntervalMsArg,
+                                System.getProperty("rewind.profile.sampleIntervalMs"),
+                                System.getenv("REWIND_PROFILE_SAMPLE_INTERVAL_MS")
+                        ),
+                        250L
+                );
+                dev.rewind.rt.RewindProfileRecorder.configure(Paths.get(eventsOutRaw), jfrMode, sampleIntervalMs);
+                dev.rewind.rt.RewindProfileRecorder.start();
+            }
+
+            RewindSyncSketchTransformer transformer = new RewindSyncSketchTransformer(
+                    foreignAgentLocations, agentExcludeArg, agentIncludeArg);
+            transformer.warmUp();
+            inst.addTransformer(transformer, false);
+        } catch (Throwable t) {
+            recordBootstrapConflict(
+                    "agent_conflict",
+                    "Failed to initialize Tier 2 sync sketch profiler: " + t
+            );
+            System.err.println("[rewind-agent] Warning: failed to initialize Tier 2 profiler: " + t);
+        }
+    }
+
+    private static void parseAgentArgs(String agentArgs) {
+        agentExcludeArg = "";
+        agentIncludeArg = "";
+        agentModeArg = "";
+        agentTierArg = "";
+        agentOutArg = "";
+        agentEventsOutArg = "";
+        agentSketchOutArg = "";
+        agentSampleRateArg = "";
+        agentWindowSizeArg = "";
+        agentJfrArg = "";
+        agentSampleIntervalMsArg = "";
+        if (isBlank(agentArgs)) {
+            return;
+        }
+        StringBuilder excludeBuf = new StringBuilder();
+        StringBuilder includeBuf = new StringBuilder();
+        Matcher m = AGENT_ARG_KEY_PATTERN.matcher(agentArgs);
+        String currentKey = null;
+        int valueStart = -1;
+        while (m.find()) {
+            if (currentKey != null) {
+                appendAgentArgValue(currentKey, agentArgs.substring(valueStart, m.start()), excludeBuf, includeBuf);
+            }
+            currentKey = m.group(1);
+            valueStart = m.end();
+        }
+        if (currentKey != null) {
+            appendAgentArgValue(currentKey, agentArgs.substring(valueStart), excludeBuf, includeBuf);
+        }
+        agentExcludeArg = excludeBuf.toString();
+        agentIncludeArg = includeBuf.toString();
+    }
+
+    private static void appendAgentArgValue(
+            String key, String rawVal, StringBuilder excludeBuf, StringBuilder includeBuf) {
+        String val = rawVal == null ? "" : rawVal.trim();
+        if (val.isEmpty()) {
+            return;
+        }
+        if ("exclude".equals(key) || "rewind.exclude".equals(key)) {
+            if (excludeBuf.length() > 0) {
+                excludeBuf.append(',');
+            }
+            excludeBuf.append(val);
+        } else if ("include".equals(key) || "rewind.include".equals(key)) {
+            if (includeBuf.length() > 0) {
+                includeBuf.append(',');
+            }
+            includeBuf.append(val);
+        } else if ("mode".equals(key) || "rewind.mode".equals(key)) {
+            agentModeArg = val;
+        } else if ("tier".equals(key) || "rewind.tier".equals(key)) {
+            agentTierArg = val;
+        } else if ("out".equals(key) || "rewind.out".equals(key)) {
+            agentOutArg = val;
+        } else if ("eventsOut".equals(key) || "rewind.eventsOut".equals(key)) {
+            agentEventsOutArg = val;
+        } else if ("sketchOut".equals(key) || "rewind.sketchOut".equals(key)) {
+            agentSketchOutArg = val;
+        } else if ("sampleRate".equals(key) || "rewind.sketchSampleRate".equals(key)) {
+            agentSampleRateArg = val;
+        } else if ("windowSize".equals(key) || "rewind.sketchWindowSize".equals(key)) {
+            agentWindowSizeArg = val;
+        } else if ("jfr".equals(key) || "rewind.profile.jfr".equals(key)) {
+            agentJfrArg = val;
+        } else if ("sampleIntervalMs".equals(key) || "rewind.profile.sampleIntervalMs".equals(key)) {
+            agentSampleIntervalMsArg = val;
+        }
+    }
+
+    private static String firstNonBlank(String... candidates) {
+        if (candidates == null) {
+            return null;
+        }
+        for (String c : candidates) {
+            if (!isBlank(c)) {
+                return c.trim();
+            }
+        }
+        return null;
+    }
+
+    private static long parsePositiveLong(String raw, long defaultVal) {
+        if (isBlank(raw)) {
+            return defaultVal;
+        }
+        try {
+            long v = Long.parseLong(raw.trim());
+            return v > 0L ? v : defaultVal;
+        } catch (NumberFormatException ignored) {
+            return defaultVal;
+        }
+    }
+
+    private static Path normalizePath(Path p) {
+        try {
+            return p.toRealPath().normalize();
+        } catch (Throwable ignored) {
+            return p.toAbsolutePath().normalize();
+        }
+    }
+
+    private static void addCanonicalPathAndUri(Path p, Set<String> out) {
+        Path norm = normalizePath(p);
+        out.add(norm.toString());
+        out.add(norm.toUri().toString());
+    }
+
+    private static Set<String> collectForeignAgentLocations(Set<String> selfLocations) {
+        Set<String> foreign = new HashSet<>();
+        try {
+            List<String> inputArgs = ManagementFactory.getRuntimeMXBean().getInputArguments();
+            for (String arg : inputArgs) {
+                if (arg == null || !arg.startsWith("-javaagent:")) {
+                    continue;
+                }
+                String spec = arg.substring("-javaagent:".length());
+                if (spec.isEmpty()) {
+                    continue;
+                }
+                File candidate = new File(spec);
+                if (!candidate.exists()) {
+                    int eq = spec.indexOf('=');
+                    if (eq > 0) {
+                        spec = spec.substring(0, eq);
+                    } else if (eq == 0) {
+                        continue;
+                    }
+                }
+                Path norm = normalizePath(Paths.get(spec));
+                String normStr = norm.toString();
+                String normUri = norm.toUri().toString();
+                if (!selfLocations.contains(normStr) && !selfLocations.contains(normUri)) {
+                    foreign.add(normStr);
+                    foreign.add(normUri);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return foreign.isEmpty() ? Collections.<String>emptySet() : Collections.unmodifiableSet(foreign);
+    }
+
+    private static void preloadRuntimeClasses(File agentFile, File bootJar) {
+        if (bootJar != null) {
+            try {
+                Class<?> hooksCls = Class.forName(
+                        "dev.rewind.rt.RewindHooks", false, RewindAgent.class.getClassLoader());
+                if (hooksCls.getClassLoader() != null) {
+                    recordBootstrapConflict(
+                            "agent_conflict",
+                            "dev.rewind.rt.RewindHooks was loaded by non-bootstrap classloader: "
+                                    + hooksCls.getClassLoader()
+                    );
+                    System.err.println("[rewind-agent] Warning: RewindHooks loaded by non-bootstrap classloader: "
+                            + hooksCls.getClassLoader());
+                }
+            } catch (Throwable t) {
+                recordBootstrapConflict(
+                        "bootstrap_classload_error",
+                        "Failed to resolve dev.rewind.rt.RewindHooks on bootstrap classloader: " + t
+                );
+                System.err.println("[rewind-agent] Warning: failed to resolve RewindHooks: " + t);
+            }
+        }
+
+        Set<String> bootEntries = null;
+        if (bootJar != null) {
+            bootEntries = new HashSet<>();
+            try (JarFile jf = new JarFile(bootJar)) {
+                Enumeration<JarEntry> entries = jf.entries();
+                while (entries.hasMoreElements()) {
+                    JarEntry je = entries.nextElement();
+                    if (!je.isDirectory() && je.getName().endsWith(".class")) {
+                        bootEntries.add(je.getName());
+                    }
+                }
+            } catch (Throwable t) {
+                recordBootstrapConflict(
+                        "bootstrap_classload_error",
+                        "Failed to read rt bootstrap jar entries: " + t
+                );
+                System.err.println("[rewind-agent] Warning: failed to read rt bootstrap jar entries: " + t);
+                return;
+            }
+        }
+
+        ClassLoader agentLoader = RewindAgent.class.getClassLoader();
+        ClassLoader targetLoader = bootJar != null ? null : agentLoader;
+        try (InputStream in = agentLoader.getResourceAsStream(RT_CLASS_LIST_RESOURCE)) {
+            if (in == null) {
+                if (agentFile != null && agentFile.isFile()) {
+                    recordBootstrapConflict(
+                            "bootstrap_classload_error",
+                            "Missing " + RT_CLASS_LIST_RESOURCE + " in agent jar " + agentFile
+                    );
+                    System.err.println("[rewind-agent] Warning: missing " + RT_CLASS_LIST_RESOURCE);
+                }
+                return;
+            }
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    String name = line.trim();
+                    if (name.isEmpty()) {
+                        continue;
+                    }
+                    if (bootEntries != null) {
+                        String entryName = name.replace('.', '/') + ".class";
+                        if (!bootEntries.contains(entryName)) {
+                            continue;
+                        }
+                    }
+                    try {
+                        Class.forName(name, true, targetLoader);
+                    } catch (Throwable t) {
+                        if (bootJar != null || t instanceof LinkageError) {
+                            recordBootstrapConflict(
+                                    "bootstrap_classload_error",
+                                    "Failed to preload " + name + ": " + t
+                            );
+                            System.err.println("[rewind-agent] Warning: failed to preload " + name + ": " + t);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            if (agentFile != null && agentFile.isFile()) {
+                recordBootstrapConflict(
+                        "bootstrap_classload_error",
+                        "Failed to read " + RT_CLASS_LIST_RESOURCE + ": " + t
+                );
+            }
+            System.err.println("[rewind-agent] Warning: failed reading " + RT_CLASS_LIST_RESOURCE + ": " + t);
+        }
     }
 
     static File extractRtBootstrapJar(File agentFile) throws Exception {
@@ -92,18 +586,80 @@ public final class RewindAgent {
         return extractRtBootstrapJar(agentFile, resolveVersionedCacheDir(baseCacheDir));
     }
 
+    private static final String[] PROFILE_RT_FIXED_ENTRIES = {
+            "dev/rewind/rt/RewindProfileRecorder.class",
+            "dev/rewind/rt/RewindProfileRecorder$EventEntry.class",
+            "dev/rewind/rt/RewindProfileRecorder$ExceptionEntry.class",
+            "dev/rewind/rt/RewindProfileRecorder$SampledThreadEntry.class",
+            "dev/rewind/rt/RewindSyncSketchRecorder.class",
+            "dev/rewind/rt/RewindSyncSketchRecorder$HeldLock.class",
+            "dev/rewind/rt/RewindSyncSketchRecorder$MaterializedEvent.class",
+            "dev/rewind/rt/RewindSyncSketchRecorder$OrderingEdge.class",
+            "dev/rewind/rt/RewindSyncSketchRecorder$ThreadRing.class"
+    };
+
+    private static final String[] PROFILE_RT_ANON_PREFIXES = {
+            "dev/rewind/rt/RewindProfileRecorder$",
+            "dev/rewind/rt/RewindSyncSketchRecorder$"
+    };
+
+    static File extractProfileRtBootstrapJar(File agentFile) throws Exception {
+        String rewindHome = System.getenv("REWIND_HOME");
+        String home = System.getenv("HOME");
+        if (isBlank(home)) {
+            home = System.getProperty("user.home");
+        }
+        Path baseCacheDir = resolveSecureCacheDir(rewindHome, home);
+        Path cacheDir = resolveVersionedCacheDir(baseCacheDir);
+        Path agentPath = agentFile.toPath();
+        String cacheKey = Files.size(agentPath) + "-" + Files.getLastModifiedTime(agentPath).toMillis();
+        String prefix = "rewind-profile-rt-boot-";
+        Path cachedJar = cacheDir.resolve(prefix + cacheKey + ".jar");
+        if (Files.isRegularFile(cachedJar) && Files.size(cachedJar) > 0) {
+            return cachedJar.toFile();
+        }
+
+        Path tempFile = createTempBootJar(cacheDir, prefix);
+        byte[] buf = new byte[8192];
+        try {
+            try (ZipFile src = new ZipFile(agentFile);
+                 JarOutputStream out = new JarOutputStream(Files.newOutputStream(tempFile))) {
+                for (String entryName : PROFILE_RT_FIXED_ENTRIES) {
+                    ZipEntry entry = src.getEntry(entryName);
+                    if (entry != null && !entry.isDirectory()) {
+                        copyBootEntry(src, entry, entryName, out, buf);
+                    }
+                }
+                for (String anonPrefix : PROFILE_RT_ANON_PREFIXES) {
+                    for (int i = 1; i <= 16; i++) {
+                        String entryName = anonPrefix + i + ".class";
+                        ZipEntry entry = src.getEntry(entryName);
+                        if (entry == null) {
+                            break;
+                        }
+                        if (!entry.isDirectory()) {
+                            copyBootEntry(src, entry, entryName, out, buf);
+                        }
+                    }
+                }
+            }
+            finalizeTempBootJar(tempFile, cachedJar);
+        } finally {
+            Files.deleteIfExists(tempFile);
+        }
+        return cachedJar.toFile();
+    }
+
     static File extractRtBootstrapJar(File agentFile, Path cacheDir) throws Exception {
         String sha256Hex = sha256Hex(agentFile.toPath());
-        Path cachedJar = cacheDir.resolve("rewind-rt-boot-" + sha256Hex + ".jar");
+        String prefix = "rewind-rt-boot-";
+        Path cachedJar = cacheDir.resolve(prefix + sha256Hex + ".jar");
         if (Files.isRegularFile(cachedJar) && Files.size(cachedJar) > 0) {
             return cachedJar.toFile();
         }
 
         int runtimeVersion = getRuntimeJavaFeatureVersion();
-        Path tempFile = POSIX_SUPPORTED
-                ? Files.createTempFile(cacheDir, "rewind-rt-boot-tmp-", ".jar",
-                        PosixFilePermissions.asFileAttribute(FILE_PERMS))
-                : Files.createTempFile(cacheDir, "rewind-rt-boot-tmp-", ".jar");
+        Path tempFile = createTempBootJar(cacheDir, prefix);
         byte[] buf = new byte[8192];
         try {
             try (JarFile src = new JarFile(agentFile);
@@ -150,37 +706,57 @@ public final class RewindAgent {
                     }
                 }
                 for (Map.Entry<String, JarEntry> sel : selectedEntries.entrySet()) {
-                    JarEntry outEntry = new JarEntry(sel.getKey());
-                    out.putNextEntry(outEntry);
-                    try (InputStream in = src.getInputStream(sel.getValue())) {
-                        int n;
-                        while ((n = in.read(buf)) >= 0) {
-                            out.write(buf, 0, n);
-                        }
-                    }
-                    out.closeEntry();
+                    copyBootEntry(src, sel.getValue(), sel.getKey(), out, buf);
                 }
             }
-            if (POSIX_SUPPORTED) {
-                try {
-                    Files.setPosixFilePermissions(tempFile, FILE_PERMS);
-                } catch (UnsupportedOperationException | IOException ignored) {
-                }
-            }
-            try {
-                Files.move(
-                        tempFile,
-                        cachedJar,
-                        StandardCopyOption.ATOMIC_MOVE,
-                        StandardCopyOption.REPLACE_EXISTING
-                );
-            } catch (AtomicMoveNotSupportedException ignored) {
-                Files.move(tempFile, cachedJar, StandardCopyOption.REPLACE_EXISTING);
-            }
+            finalizeTempBootJar(tempFile, cachedJar);
         } finally {
             Files.deleteIfExists(tempFile);
         }
         return cachedJar.toFile();
+    }
+
+    private static Path createTempBootJar(Path cacheDir, String prefix) throws IOException {
+        return POSIX_SUPPORTED
+                ? Files.createTempFile(cacheDir, prefix + "tmp-", ".jar",
+                        PosixFilePermissions.asFileAttribute(FILE_PERMS))
+                : Files.createTempFile(cacheDir, prefix + "tmp-", ".jar");
+    }
+
+    private static void copyBootEntry(
+            ZipFile src,
+            ZipEntry entry,
+            String entryName,
+            JarOutputStream out,
+            byte[] buf
+    ) throws IOException {
+        out.putNextEntry(new JarEntry(entryName));
+        try (InputStream in = src.getInputStream(entry)) {
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                out.write(buf, 0, n);
+            }
+        }
+        out.closeEntry();
+    }
+
+    private static void finalizeTempBootJar(Path tempFile, Path cachedJar) throws IOException {
+        if (POSIX_SUPPORTED) {
+            try {
+                Files.setPosixFilePermissions(tempFile, FILE_PERMS);
+            } catch (UnsupportedOperationException | IOException ignored) {
+            }
+        }
+        try {
+            Files.move(
+                    tempFile,
+                    cachedJar,
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING
+            );
+        } catch (AtomicMoveNotSupportedException ignored) {
+            Files.move(tempFile, cachedJar, StandardCopyOption.REPLACE_EXISTING);
+        }
     }
 
     static int getRuntimeJavaFeatureVersion() {

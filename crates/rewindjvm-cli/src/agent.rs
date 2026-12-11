@@ -1,5 +1,9 @@
 use anyhow::{bail, Context, Result};
 use rewind_core::hash::sha256_hex;
+use rewind_core::jdk_toolchain::{
+    default_toolchains_root, resolve_java_executable_from_cache, validate_jdk_version, JdkArch,
+    JdkOs, JdkVendor,
+};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -58,7 +62,41 @@ pub fn query_java_version(java_exe: &Path) -> Result<String> {
     Ok("17".to_string())
 }
 
+/// Locate the Rewind JVM agent JAR using the compiled-in embedded JAR bytes.
 pub fn find_agent_jar(cli_agent_jar: Option<&Path>, start_dir: &Path) -> Result<PathBuf> {
+    find_agent_jar_with_embedded(cli_agent_jar, start_dir, EMBEDDED_AGENT_JAR)
+}
+
+/// Locate the Rewind JVM agent JAR with explicit embedded JAR bytes.
+///
+/// Precedence:
+/// 1. Explicit `--agent-jar` CLI path (must exist)
+/// 2. `REWIND_AGENT_JAR` environment variable (must exist if non-empty)
+/// 3. Non-empty `embedded_jar` bytes, extracted to `<rewind_home_or_tmp>/cache/agent/rewind-agent-all-<sha16>.jar`
+/// 4. Only when `embedded_jar` is empty:
+///    a) Rewind source repo root ancestors (`Cargo.toml` and `java/rewind-agent/build.gradle.kts`)
+///    b) `$REWIND_HOME/lib/` (or `~/.rewind/lib/`)
+///    c) `<exe_prefix>/lib/`
+pub fn find_agent_jar_with_embedded(
+    cli_agent_jar: Option<&Path>,
+    start_dir: &Path,
+    embedded_jar: &[u8],
+) -> Result<PathBuf> {
+    let current_exe = env::current_exe().ok();
+    find_agent_jar_impl(
+        cli_agent_jar,
+        start_dir,
+        current_exe.as_deref(),
+        embedded_jar,
+    )
+}
+
+fn find_agent_jar_impl(
+    cli_agent_jar: Option<&Path>,
+    start_dir: &Path,
+    current_exe: Option<&Path>,
+    embedded_jar: &[u8],
+) -> Result<PathBuf> {
     if let Some(p) = cli_agent_jar {
         if p.is_file() {
             return Ok(fs_canon(p));
@@ -77,40 +115,39 @@ pub fn find_agent_jar(cli_agent_jar: Option<&Path>, start_dir: &Path) -> Result<
         }
     }
 
-    let mut roots = vec![start_dir.to_path_buf()];
-    if let Ok(exe) = env::current_exe() {
-        if let Some(p) = exe.parent() {
-            roots.push(p.to_path_buf());
-        }
+    // Use the embedded agent jar whenever present so standalone binaries always run
+    // with their exact matching bundled agent rather than stale local/ancestor jars.
+    if !embedded_jar.is_empty() {
+        let cache_dir = rewind_home_dir()
+            .unwrap_or_else(|| env::temp_dir().join("rewind"))
+            .join("cache")
+            .join("agent");
+        return extract_embedded_agent_jar(embedded_jar, &cache_dir);
     }
 
-    let rel_candidates = [
+    let mut roots = vec![start_dir.to_path_buf()];
+    if let Some(exe_parent) = current_exe.and_then(|exe| exe.parent()) {
+        roots.push(exe_parent.to_path_buf());
+    }
+
+    let repo_jar_rels = [
         "java/rewind-agent/build/libs/rewind-agent-all.jar",
         "java/rewind-agent/build/libs/rewind-agent.jar",
-        "rewind-agent-all.jar",
-        "rewind-agent.jar",
     ];
 
     for root in roots {
         let mut cur = Some(root.as_path());
         while let Some(dir) = cur {
-            for rel in rel_candidates {
-                let cand = dir.join(rel);
-                if cand.is_file() {
-                    return Ok(fs_canon(&cand));
+            if is_rewind_repo_root(dir) {
+                for rel in repo_jar_rels {
+                    let cand = dir.join(rel);
+                    if cand.is_file() {
+                        return Ok(fs_canon(&cand));
+                    }
                 }
             }
             cur = dir.parent();
         }
-    }
-
-    // Check embedded agent jar before ~/.rewind/lib so upgraded standalone binaries
-    // always use their matching bundled agent unless overridden locally.
-    if !EMBEDDED_AGENT_JAR.is_empty() {
-        let cache_dir = rewind_home_dir()
-            .unwrap_or_else(|| env::temp_dir().join("rewind"))
-            .join("cache");
-        return extract_embedded_agent_jar(EMBEDDED_AGENT_JAR, &cache_dir);
     }
 
     // Check standard install.sh home location ($REWIND_HOME/lib or ~/.rewind/lib)
@@ -123,20 +160,25 @@ pub fn find_agent_jar(cli_agent_jar: Option<&Path>, start_dir: &Path) -> Result<
         }
     }
 
-    if let Ok(exe) = env::current_exe() {
-        if let Some(prefix) = exe.parent().and_then(|p| p.parent()) {
-            for name in ["rewind-agent-all.jar", "rewind-agent.jar"] {
-                let cand = prefix.join("lib").join(name);
-                if cand.is_file() {
-                    return Ok(fs_canon(&cand));
-                }
+    if let Some(prefix) = current_exe
+        .and_then(|exe| exe.parent())
+        .and_then(|p| p.parent())
+    {
+        for name in ["rewind-agent-all.jar", "rewind-agent.jar"] {
+            let cand = prefix.join("lib").join(name);
+            if cand.is_file() {
+                return Ok(fs_canon(&cand));
             }
         }
     }
 
     bail!(
-        "could not locate rewind-agent.jar (checked --agent-jar, REWIND_AGENT_JAR, ~/.rewind/lib/rewind-agent-all.jar, and java/rewind-agent/build/libs/rewind-agent-all.jar)"
+        "could not locate rewind-agent.jar (checked --agent-jar, REWIND_AGENT_JAR, embedded agent jar, Rewind repo java/rewind-agent/build/libs/, $REWIND_HOME/lib/ or ~/.rewind/lib/, and <exe_prefix>/lib/)"
     )
+}
+
+fn is_rewind_repo_root(dir: &Path) -> bool {
+    dir.join("Cargo.toml").is_file() && dir.join("java/rewind-agent/build.gradle.kts").is_file()
 }
 
 fn rewind_home_dir() -> Option<PathBuf> {
@@ -152,12 +194,14 @@ fn rewind_home_dir() -> Option<PathBuf> {
         })
 }
 
+/// Extract embedded agent JAR bytes into a content-addressed cache file (`rewind-agent-all-<sha16>.jar`).
 pub fn extract_embedded_agent_jar(bytes: &[u8], cache_dir: &Path) -> Result<PathBuf> {
     if bytes.is_empty() {
         bail!("embedded rewind-agent-all.jar is empty");
     }
     let digest = sha256_hex(bytes);
-    let target = cache_dir.join(format!("rewind-agent-all-{digest}.jar"));
+    let sha16 = &digest[..digest.len().min(16)];
+    let target = cache_dir.join(format!("rewind-agent-all-{sha16}.jar"));
     if let Ok(meta) = fs::metadata(&target) {
         if meta.is_file() && meta.len() == bytes.len() as u64 {
             return Ok(fs_canon(&target));
@@ -166,7 +210,7 @@ pub fn extract_embedded_agent_jar(bytes: &[u8], cache_dir: &Path) -> Result<Path
     fs::create_dir_all(cache_dir)
         .with_context(|| format!("failed to create agent cache dir {}", cache_dir.display()))?;
     let tmp = cache_dir.join(format!(
-        "rewind-agent-all-{digest}.{}.tmp",
+        "rewind-agent-all-{sha16}.{}.tmp",
         std::process::id()
     ));
     fs::write(&tmp, bytes)
@@ -237,12 +281,56 @@ pub fn resolve_classpath(cli_cp: Option<&str>, agent_jar: &Path, work_dir: &Path
     (entries, cp_str)
 }
 
-pub fn discover_jvm_env(
+/// Resolve a cached `java` executable from `toolchains_root` matching optional `jdk_vendor` and `jdk_version`.
+///
+/// Returns an actionable error instructing the user to run `rewind jdk-fetch` when no matching
+/// cached toolchain is installed.
+pub fn resolve_cached_java_in_root(
+    toolchains_root: &Path,
+    jdk_vendor: Option<JdkVendor>,
+    jdk_version: Option<u16>,
+) -> Result<PathBuf> {
+    if let Some(version) = jdk_version {
+        validate_jdk_version(version)?;
+    }
+
+    let os = JdkOs::host_default();
+    let arch = JdkArch::host_default();
+    if let Some(toolchain) =
+        resolve_java_executable_from_cache(toolchains_root, jdk_vendor, jdk_version, os, arch)?
+    {
+        return Ok(toolchain.java_exe);
+    }
+
+    let vendor_hint = jdk_vendor.unwrap_or(JdkVendor::Temurin);
+    let version_hint = jdk_version.unwrap_or(21);
+    bail!(
+        "no cached JDK toolchain found in {} for vendor={} version={} ({}-{}); run `rewind jdk-fetch --vendor {} --version {}`",
+        toolchains_root.display(),
+        jdk_vendor.map_or("any", JdkVendor::as_str),
+        jdk_version.map_or_else(|| "any".to_string(), |v| v.to_string()),
+        os,
+        arch,
+        vendor_hint,
+        version_hint,
+    )
+}
+
+/// Resolve a cached `java` executable from [`default_toolchains_root`].
+pub fn resolve_cached_java_executable(
+    jdk_vendor: Option<JdkVendor>,
+    jdk_version: Option<u16>,
+) -> Result<PathBuf> {
+    let root = default_toolchains_root();
+    resolve_cached_java_in_root(&root, jdk_vendor, jdk_version)
+}
+
+fn discover_jvm_env_with_java(
     cli_cp: Option<&str>,
     cli_agent_jar: Option<&Path>,
+    java_exe: PathBuf,
 ) -> Result<DiscoveredJvmEnv> {
     let work_dir = env::current_dir().context("failed to determine current working directory")?;
-    let java_exe = find_java_executable()?;
     let java_version = query_java_version(&java_exe)?;
     let agent_jar = find_agent_jar(cli_agent_jar, &work_dir)?;
     let (classpath_entries, classpath_string) =
@@ -258,27 +346,122 @@ pub fn discover_jvm_env(
     })
 }
 
+pub fn discover_jvm_env(
+    cli_cp: Option<&str>,
+    cli_agent_jar: Option<&Path>,
+) -> Result<DiscoveredJvmEnv> {
+    let java_exe = find_java_executable()?;
+    discover_jvm_env_with_java(cli_cp, cli_agent_jar, java_exe)
+}
+
+/// Discover the JVM environment, optionally selecting a cached hermetic JDK toolchain.
+///
+/// When both `jdk_vendor` and `jdk_version` are `None`, delegates directly to
+/// [`discover_jvm_env`] with unchanged default behavior.
+pub fn discover_jvm_env_with_toolchain(
+    cli_cp: Option<&str>,
+    cli_agent_jar: Option<&Path>,
+    jdk_vendor: Option<JdkVendor>,
+    jdk_version: Option<u16>,
+) -> Result<DiscoveredJvmEnv> {
+    if jdk_vendor.is_none() && jdk_version.is_none() {
+        return discover_jvm_env(cli_cp, cli_agent_jar);
+    }
+    let java_exe = resolve_cached_java_executable(jdk_vendor, jdk_version)?;
+    discover_jvm_env_with_java(cli_cp, cli_agent_jar, java_exe)
+}
+
 fn fs_canon(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::ffi::OsString;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, MutexGuard};
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) struct EnvVarGuard {
+        _lock: MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<OsString>)>,
+    }
+
+    impl EnvVarGuard {
+        pub(crate) fn acquire(vars: &[&'static str]) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let saved = vars.iter().map(|&k| (k, env::var_os(k))).collect();
+            Self { _lock: lock, saved }
+        }
+
+        pub(crate) fn set(&self, key: &str, value: &Path) {
+            env::set_var(key, value);
+        }
+
+        pub(crate) fn remove(&self, key: &str) {
+            env::remove_var(key);
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            for (key, prev) in &self.saved {
+                match prev {
+                    Some(v) => env::set_var(key, v),
+                    None => env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    pub(crate) struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        pub(crate) fn new(label: &str) -> Self {
+            let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!(
+                "rewind-agent-test-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub(crate) fn write_fake_file(path: &Path, bytes: &[u8]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn sha16_for(bytes: &[u8]) -> String {
+        let digest = sha256_hex(bytes);
+        digest[..digest.len().min(16)].to_string()
+    }
 
     #[test]
     fn extract_embedded_agent_jar_writes_content_addressed_cache_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "rewind-agent-extract-test-{}-{}",
-            std::process::id(),
-            sha256_hex(b"seed")
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        let cache_dir = dir.join("cache");
+        let root = TestTempDir::new("extract");
+        let cache_dir = root.path().join("cache");
         let payload = b"PK\x03\x04fake-agent-jar-bytes";
 
         let extracted = extract_embedded_agent_jar(payload, &cache_dir).unwrap();
-        let expected_name = format!("rewind-agent-all-{}.jar", sha256_hex(payload));
+        let expected_name = format!("rewind-agent-all-{}.jar", sha16_for(payload));
         assert_eq!(
             extracted.file_name().and_then(|n| n.to_str()),
             Some(expected_name.as_str())
@@ -288,13 +471,302 @@ mod tests {
         // Second call reuses the cached file cleanly.
         let extracted_again = extract_embedded_agent_jar(payload, &cache_dir).unwrap();
         assert_eq!(extracted, extracted_again);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn extract_embedded_agent_jar_rejects_empty_bytes() {
-        let dir = std::env::temp_dir().join("rewind-agent-empty-test");
-        assert!(extract_embedded_agent_jar(&[], &dir).is_err());
+        let root = TestTempDir::new("empty");
+        assert!(extract_embedded_agent_jar(&[], root.path()).is_err());
+    }
+
+    #[test]
+    fn find_agent_jar_never_picks_up_stale_jar_in_ancestor_dir() {
+        let env_guard = EnvVarGuard::acquire(&["REWIND_HOME", "REWIND_AGENT_JAR"]);
+        let root = TestTempDir::new("stale-ancestor");
+
+        let rewind_home = root.path().join("rewind_home");
+        fs::create_dir_all(&rewind_home).unwrap();
+        env_guard.set("REWIND_HOME", &rewind_home);
+        env_guard.remove("REWIND_AGENT_JAR");
+
+        let stale_parent = root.path().join("stale_parent");
+        let work = stale_parent.join("child").join("work");
+        fs::create_dir_all(&work).unwrap();
+        let stale_jar = stale_parent.join("rewind-agent-all.jar");
+        write_fake_file(&stale_jar, b"stale-ancestor-jar");
+        write_fake_file(&stale_parent.join("rewind-agent.jar"), b"stale-ancestor-jar-2");
+
+        // Non-empty embedded jar extracts into <REWIND_HOME>/cache/agent/rewind-agent-all-<sha16>.jar
+        // and never picks up <root>/stale_parent/rewind-agent-all.jar.
+        let embedded = b"PK\x03\x04embedded-jar-bytes";
+        let resolved = find_agent_jar_with_embedded(None, &work, embedded).unwrap();
+        let expected_cached = rewind_home
+            .join("cache")
+            .join("agent")
+            .join(format!("rewind-agent-all-{}.jar", sha16_for(embedded)));
+        assert_eq!(resolved, fs_canon(&expected_cached));
+        assert_ne!(resolved, fs_canon(&stale_jar));
+        assert_eq!(fs::read(&resolved).unwrap(), embedded);
+
+        // Empty embedded jar with an isolated executable outside any Rewind source repo
+        // returns Err(...) and never picks up <root>/stale_parent/rewind-agent-all.jar.
+        let isolated_exe = root.path().join("isolated").join("bin").join("rewindjvm");
+        let err = find_agent_jar_impl(None, &work, Some(&isolated_exe), &[]).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("could not locate rewind-agent.jar"),
+            "unexpected error message: {msg}"
+        );
+    }
+
+    #[test]
+    fn find_agent_jar_respects_cli_env_embedded_and_repo_root_precedence() {
+        let env_guard = EnvVarGuard::acquire(&["REWIND_HOME", "REWIND_AGENT_JAR"]);
+        let root = TestTempDir::new("precedence");
+
+        let rewind_home = root.path().join("rewind_home");
+        let home_lib_jar = rewind_home.join("lib").join("rewind-agent-all.jar");
+        write_fake_file(&home_lib_jar, b"home-lib-jar");
+        env_guard.set("REWIND_HOME", &rewind_home);
+
+        // Mock Rewind repo with both Cargo.toml and java/rewind-agent/build.gradle.kts markers.
+        let mock_repo = root.path().join("mock_repo");
+        write_fake_file(&mock_repo.join("Cargo.toml"), b"[workspace]\n");
+        write_fake_file(
+            &mock_repo.join("java/rewind-agent/build.gradle.kts"),
+            b"plugins {}\n",
+        );
+        let mock_repo_jar = mock_repo.join("java/rewind-agent/build/libs/rewind-agent-all.jar");
+        write_fake_file(&mock_repo_jar, b"mock-repo-jar");
+        let mock_work = mock_repo.join("examples").join("demo");
+        fs::create_dir_all(&mock_work).unwrap();
+
+        // Directory with Cargo.toml and build/libs jar, but missing java/rewind-agent/build.gradle.kts,
+        // must NOT be recognized as a Rewind repo root.
+        let partial_repo = root.path().join("partial_repo");
+        write_fake_file(&partial_repo.join("Cargo.toml"), b"[package]\n");
+        write_fake_file(
+            &partial_repo.join("java/rewind-agent/build/libs/rewind-agent-all.jar"),
+            b"partial-repo-jar",
+        );
+        let partial_work = partial_repo.join("sub");
+        fs::create_dir_all(&partial_work).unwrap();
+
+        let env_jar = root.path().join("env-agent.jar");
+        write_fake_file(&env_jar, b"env-jar");
+        let cli_jar = root.path().join("cli-agent.jar");
+        write_fake_file(&cli_jar, b"cli-jar");
+        let embedded = b"PK\x03\x04embedded-precedence";
+        let isolated_exe = root.path().join("isolated").join("bin").join("rewindjvm");
+
+        env_guard.set("REWIND_AGENT_JAR", &env_jar);
+
+        // 1. --agent-jar beats REWIND_AGENT_JAR, embedded, repo root, and REWIND_HOME/lib.
+        let resolved = find_agent_jar_with_embedded(Some(&cli_jar), &mock_work, embedded).unwrap();
+        assert_eq!(resolved, fs_canon(&cli_jar));
+
+        // Non-existent --agent-jar fails fast even if REWIND_AGENT_JAR / embedded exist.
+        let missing_cli = root.path().join("missing-cli.jar");
+        let cli_err =
+            find_agent_jar_with_embedded(Some(&missing_cli), &mock_work, embedded).unwrap_err();
+        assert!(cli_err
+            .to_string()
+            .contains("specified --agent-jar does not exist"));
+
+        // 2. REWIND_AGENT_JAR beats embedded, repo root, and REWIND_HOME/lib.
+        let resolved = find_agent_jar_with_embedded(None, &mock_work, embedded).unwrap();
+        assert_eq!(resolved, fs_canon(&env_jar));
+
+        // Non-existent REWIND_AGENT_JAR fails fast even if embedded / repo root exist.
+        let missing_env = root.path().join("missing-env.jar");
+        env_guard.set("REWIND_AGENT_JAR", &missing_env);
+        let env_err = find_agent_jar_with_embedded(None, &mock_work, embedded).unwrap_err();
+        assert!(env_err
+            .to_string()
+            .contains("REWIND_AGENT_JAR does not exist"));
+
+        // 3. Non-empty embedded jar beats repo root and REWIND_HOME/lib.
+        env_guard.remove("REWIND_AGENT_JAR");
+        let resolved = find_agent_jar_with_embedded(None, &mock_work, embedded).unwrap();
+        let expected_cached = rewind_home
+            .join("cache")
+            .join("agent")
+            .join(format!("rewind-agent-all-{}.jar", sha16_for(embedded)));
+        assert_eq!(resolved, fs_canon(&expected_cached));
+
+        // 4. When embedded is empty, mock Rewind repo root beats REWIND_HOME/lib.
+        let resolved = find_agent_jar_with_embedded(None, &mock_work, &[]).unwrap();
+        assert_eq!(resolved, fs_canon(&mock_repo_jar));
+
+        // 5. Partial repo (missing java/rewind-agent/build.gradle.kts) is skipped; falls back to REWIND_HOME/lib.
+        let resolved =
+            find_agent_jar_impl(None, &partial_work, Some(&isolated_exe), &[]).unwrap();
+        assert_eq!(resolved, fs_canon(&home_lib_jar));
+    }
+
+    pub(crate) fn write_cached_jdk_stub(
+        toolchains_root: &Path,
+        vendor: JdkVendor,
+        version: u16,
+        macos_bundle_layout: bool,
+        reported_version: &str,
+    ) -> PathBuf {
+        use rewind_core::jdk_toolchain::{JdkSpec, JDK_MANIFEST_FILENAME};
+
+        let spec = JdkSpec::new(vendor, version, JdkOs::host_default(), JdkArch::host_default());
+        let install_dir = toolchains_root.join(spec.cache_key());
+        fs::create_dir_all(&install_dir).unwrap();
+
+        let manifest_json = format!(
+            "{{\n  \"vendor\": \"{}\",\n  \"version\": {},\n  \"os\": \"{}\",\n  \"arch\": \"{}\",\n  \"sha256\": \"{}\",\n  \"source_url\": \"https://example.invalid/{}.tar.gz\",\n  \"fetched_at_utc\": \"2026-01-01T00:00:00Z\"\n}}\n",
+            spec.vendor.as_str(),
+            spec.version,
+            spec.os.as_str(),
+            spec.arch.as_str(),
+            "a".repeat(64),
+            spec.cache_key()
+        );
+        fs::write(install_dir.join(JDK_MANIFEST_FILENAME), manifest_json).unwrap();
+
+        let java_exe = if macos_bundle_layout {
+            install_dir.join("Contents/Home/bin/java")
+        } else {
+            install_dir.join("bin/java")
+        };
+        write_executable_java_stub(&java_exe, reported_version);
+        java_exe
+    }
+
+    pub(crate) fn write_executable_java_stub(path: &Path, reported_version: &str) {
+        let script = format!("#!/bin/sh\necho 'openjdk version \"{reported_version}\"' >&2\n");
+        write_fake_file(path, script.as_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(path, perms).unwrap();
+        }
+    }
+
+    #[test]
+    fn resolve_cached_java_in_root_reports_actionable_fetch_hint_when_missing() {
+        let root = TestTempDir::new("missing-jdk");
+
+        let err_both_none = resolve_cached_java_in_root(root.path(), None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_both_none.contains("rewind jdk-fetch --vendor temurin --version 21"),
+            "unexpected error: {err_both_none}"
+        );
+
+        let err_specific =
+            resolve_cached_java_in_root(root.path(), Some(JdkVendor::Zulu), Some(17))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err_specific.contains("rewind jdk-fetch --vendor zulu --version 17"),
+            "unexpected error: {err_specific}"
+        );
+
+        let err_vendor_only =
+            resolve_cached_java_in_root(root.path(), Some(JdkVendor::Corretto), None)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err_vendor_only.contains("rewind jdk-fetch --vendor corretto --version 21"),
+            "unexpected error: {err_vendor_only}"
+        );
+
+        let err_invalid_ver = resolve_cached_java_in_root(root.path(), None, Some(16))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_invalid_ver.contains("unsupported JDK version 16"),
+            "unexpected error: {err_invalid_ver}"
+        );
+    }
+
+    #[test]
+    fn resolve_cached_java_in_root_selects_matching_cached_toolchain() {
+        let root = TestTempDir::new("cached-jdk");
+
+        let zulu17 = write_cached_jdk_stub(root.path(), JdkVendor::Zulu, 17, false, "17.0.10");
+        let zulu21 = write_cached_jdk_stub(root.path(), JdkVendor::Zulu, 21, false, "21.0.5");
+        let temurin21 =
+            write_cached_jdk_stub(root.path(), JdkVendor::Temurin, 21, true, "21.0.6");
+
+        assert_eq!(
+            resolve_cached_java_in_root(root.path(), Some(JdkVendor::Zulu), Some(17)).unwrap(),
+            zulu17
+        );
+        assert_eq!(
+            resolve_cached_java_in_root(root.path(), Some(JdkVendor::Zulu), None).unwrap(),
+            zulu21
+        );
+        // When vendor is omitted, Temurin priority beats Zulu for the same version.
+        assert_eq!(
+            resolve_cached_java_in_root(root.path(), None, Some(21)).unwrap(),
+            temurin21
+        );
+    }
+
+    #[test]
+    fn discover_jvm_env_with_toolchain_preserves_default_and_overrides_when_requested() {
+        let env_guard = EnvVarGuard::acquire(&[
+            "REWIND_TOOLCHAINS_DIR",
+            "REWIND_HOME",
+            "REWIND_AGENT_JAR",
+            "JAVA_HOME",
+            "PATH",
+        ]);
+        let root = TestTempDir::new("discover-toolchain");
+
+        let default_java_home = root.path().join("system_jdk");
+        let default_java = default_java_home.join("bin/java");
+        write_executable_java_stub(&default_java, "17.0.99");
+
+        let toolchains_dir = root.path().join("toolchains");
+        let cached_zulu21 =
+            write_cached_jdk_stub(&toolchains_dir, JdkVendor::Zulu, 21, false, "21.0.88");
+
+        let fake_agent = root.path().join("agent.jar");
+        write_fake_file(&fake_agent, b"PK\x03\x04agent");
+
+        env_guard.set("JAVA_HOME", &default_java_home);
+        env_guard.set("REWIND_TOOLCHAINS_DIR", &toolchains_dir);
+        env_guard.remove("REWIND_AGENT_JAR");
+
+        // Default behavior (None, None) delegates to discover_jvm_env using JAVA_HOME.
+        let default_env =
+            discover_jvm_env_with_toolchain(Some("."), Some(&fake_agent), None, None).unwrap();
+        assert_eq!(default_env.java_exe, default_java);
+        assert_eq!(default_env.java_version, "17.0.99");
+
+        // Explicit toolchain overrides JAVA_HOME and queries version from cached executable.
+        let cached_env = discover_jvm_env_with_toolchain(
+            Some("."),
+            Some(&fake_agent),
+            Some(JdkVendor::Zulu),
+            Some(21),
+        )
+        .unwrap();
+        assert_eq!(cached_env.java_exe, cached_zulu21);
+        assert_eq!(cached_env.java_version, "21.0.88");
+
+        // Missing requested toolchain returns actionable error rather than falling back to JAVA_HOME.
+        let err = discover_jvm_env_with_toolchain(
+            Some("."),
+            Some(&fake_agent),
+            Some(JdkVendor::Corretto),
+            Some(21),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("rewind jdk-fetch --vendor corretto --version 21"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -11,6 +11,7 @@ use rewind_core::store::{
     RunStore,
 };
 use rewind_core::where_state::reconstruct_where_from_store;
+use rewind_core::why_no_repro::inspect_why_no_repro;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -165,7 +166,7 @@ pub fn tool_definitions() -> Value {
     Value::Array(vec![
         json!({
             "name": "rewind_check",
-            "description": "Run deterministic concurrency schedules (PCT depth=3 or random) on a Python (rewindpy) or JVM (rewindjvm) target to reproduce races, deadlocks, virtual-clock timeouts, unseeded randomness, or opt-in external-boundary I/O flakiness (`detect_external_io`, `fail_on_external_io`, `fault_inject`).\nWhen to call: First to capture a failing `runId` and `decidingStep`, and always after editing code with `seeds >= 200` to verify the fix holds across schedules. (For Gradle build task-order flakiness, use `rewind_gradle_check_build`.)\nReturns: `totalSchedules`, `passed`, `failed`, `firstFailure` (`runId`, `seed`, `status`, `failure`), and root-cause analysis (`decidingStep`, `decidingRange`, `decidingEvent`, `firstDivergence`, `passingForkRunId`, `passingForkStep`).\nWhat to do next: If any seed fails, immediately call `rewind_where(run_id=firstFailure.runId, step=decidingStep)` before reading full files or editing code. Never edit code blind without inspecting `decidingStep`.",
+            "description": "Run deterministic concurrency schedules (PCT depth=3 or random) on a Python (rewindpy) or JVM (rewindjvm) target to reproduce races, deadlocks, virtual-clock timeouts, unseeded randomness, or opt-in external-boundary I/O flakiness (`detect_external_io`, `fail_on_external_io`, `fault_inject`).\nWhen to call: First to capture a failing `runId` and `decidingStep`, and always after editing code with `seeds >= 200` to verify the fix holds across schedules. (For Gradle build task-order flakiness, use `rewind_gradle_check_build`.)\nReturns: `totalSchedules`, `passed`, `failed`, `validRuns`, `outcomeBreakdown`, `confidenceBound95`, `whyNoRepro` (when no failure reproduces or `validRuns == 0`), `firstFailure` (`runId`, `seed`, `status`, `failure`), and root-cause analysis (`decidingStep`, `decidingRange`, `decidingEvent`, `firstDivergence`, `passingForkRunId`, `passingForkStep`).\nWhat to do next: If any seed fails, immediately call `rewind_where(run_id=firstFailure.runId, step=decidingStep)` before reading full files or editing code. Never edit code blind without inspecting `decidingStep`. If all runs pass without reproducing or `validRuns == 0`, inspect `whyNoRepro` or call `rewind_why_no_repro`.",
             "inputSchema": {
                 "type": "object",
                 "properties": Value::Object(check_props),
@@ -344,7 +345,7 @@ pub fn tool_definitions() -> Value {
                     },
                     "status": {
                         "type": "string",
-                        "enum": ["pass", "fail", "deadlock", "timeout", "divergence", "unmanaged_error", "error"],
+                        "enum": ["pass", "fail", "deadlock", "timeout", "divergence", "unmanaged_error", "harness_error", "error"],
                         "description": "Filter runs by status."
                     },
                     "target": {
@@ -534,6 +535,74 @@ pub fn tool_definitions() -> Value {
                 },
                 "additionalProperties": false
             }
+        }),
+        json!({
+            "name": "rewind_why_no_repro",
+            "description": "Inspect structured 7-point control-plane diagnostics explaining why a flaky bug did not reproduce (target execution, thread boundaries, callbacks, external I/O boundaries, virtual clock, environment/capsule comparison, and schedule diversity/95% CI).\nWhen to call: When `rewind_check` passes without reproducing a known flake, reports `validRuns == 0` / `target_not_reached`, or you want to compare recorded runs against a CI capsule JSON.\nReturns: `runId`, `target`, `summary`, `targetExecuted`, `threads`, `callbacks`, `externalBoundaries`, `clock`, `environment`, `scheduleDiversity`, `diagnostics` (7 structured entries), and `nextCommands`.\nWhat to do next: Follow the concrete `next` commands in `diagnostics` / `nextCommands` (e.g., check target selector, unmanaged threads, `--detect-external-io`, or environment mismatches).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": {
+                        "type": "string",
+                        "description": "Run ID or unique prefix (>= 4 chars); omit to inspect latest passing/non-failing run in store."
+                    },
+                    "capsule": {
+                        "type": "string",
+                        "description": "Optional path to capsule JSON for JDK/classpath/OS/CPU comparison."
+                    },
+                    "target": {
+                        "type": "string",
+                        "description": "Optional target substring filter when `run_id` is omitted."
+                    },
+                    "working_dir": {
+                        "type": "string",
+                        "description": "Project root for resolving stores and relative capsule path."
+                    },
+                    "store": {
+                        "type": "string",
+                        "description": "Override run store directory."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "rewind_repro",
+            "description": "End-to-end 6-stage failure capsule reproduction (`rewind-repro/v1`): compares capsule OS/JDK/CPU/classpath hashes against local environment, classifies infrastructure signatures, runs uninstrumented reruns, probes test-order dependencies, executes `SyncSketchV1`-guided schedule search, constructs counterfactual causal proofs (`rewind-proof/v1`), and ranks `[PROVEN]` vs `[candidate]` culprit source ranges.\nWhen to call: Whenever a Gradle build or test failure captured `build/reports/rewind/capsule-v1.json` (pass `last=true` or `capsule`), before guessing or running manual schedule sweeps.\nReturns: `schemaVersion`, `verdict`, `target`, `envMismatches`, `signatures`, `stages`, `proof`, `failingRunId`, `culpritRanges`, `nextCommands`, and `next`.\nWhat to do next: Follow `next` pointers — inspect `failingRunId` with `rewind_where` at the proven pivot step or re-verify fixes with `rewind_check(seeds >= 200)` / `rewind_prove(verify=...)`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "capsule": {
+                        "type": "string",
+                        "description": "Path to a `capsule-v1.json` failure capsule file."
+                    },
+                    "last": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Auto-discover and reproduce the latest `build/reports/rewind/capsule-v1.json` under `working_dir`."
+                    },
+                    "working_dir": {
+                        "type": "string",
+                        "description": "Project root directory used for `--last` capsule discovery and relative paths."
+                    },
+                    "seeds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 200,
+                        "description": "Number of guided schedule exploration seeds (default: 200)."
+                    },
+                    "jobs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Parallel worker job count."
+                    },
+                    "store": {
+                        "type": "string",
+                        "description": "Override run store directory."
+                    }
+                },
+                "additionalProperties": false
+            }
         })
     ])
 }
@@ -583,6 +652,14 @@ pub fn call_tool(name: &str, raw_args: Value) -> std::result::Result<Value, Tool
         "rewind_prove" => {
             let p: ProveParams = parse_params(args)?;
             run_rewind_prove(p).map_err(err_exec)
+        }
+        "rewind_why_no_repro" => {
+            let p: WhyNoReproParams = parse_params(args)?;
+            run_rewind_why_no_repro(p).map_err(err_exec)
+        }
+        "rewind_repro" => {
+            let p: ReproParams = parse_params(args)?;
+            run_rewind_repro(p).map_err(err_exec)
         }
         other => Err(ToolDispatchError::UnknownTool(other.to_string())),
     }
@@ -792,6 +869,31 @@ fn default_prove_max_probes() -> usize {
 
 fn default_prove_seeds() -> u64 {
     10
+}
+
+#[derive(Deserialize)]
+struct WhyNoReproParams {
+    run_id: Option<String>,
+    capsule: Option<String>,
+    target: Option<String>,
+    working_dir: Option<String>,
+    store: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ReproParams {
+    capsule: Option<String>,
+    #[serde(default)]
+    last: bool,
+    working_dir: Option<String>,
+    #[serde(default = "default_repro_seeds")]
+    seeds: u64,
+    jobs: Option<usize>,
+    store: Option<String>,
+}
+
+fn default_repro_seeds() -> u64 {
+    200
 }
 
 fn resolve_bin(env_key: &str, bin_name: &str) -> Result<PathBuf> {
@@ -1101,14 +1203,7 @@ fn build_check_args(runtime: RuntimeKind, p: CheckParams) -> Result<Vec<String>>
     Ok(args)
 }
 
-fn run_rewind_check(p: CheckParams) -> Result<Value> {
-    let runtime = infer_check_runtime(p.runtime, &p.target, p.working_dir.as_deref())?;
-    let bin = resolve_runtime_bin(runtime)?;
-    let working_dir = p.working_dir.clone();
-    let args = build_check_args(runtime, p)?;
-
-    let mut val = run_cli_json(&bin, &args, working_dir.as_deref())?;
-
+fn compact_check_json(val: &mut Value) {
     // Surface key analysis fields at top-level for direct consumption while keeping token output compact.
     if let Some(obj) = val.as_object_mut() {
         if let Some(analysis) = obj.get("analysis").and_then(|a| a.as_object()).cloned() {
@@ -1119,6 +1214,7 @@ fn run_rewind_check(p: CheckParams) -> Result<Value> {
                 "firstDivergence",
                 "passingForkRunId",
                 "passingForkStep",
+                "confidenceWarning",
             ] {
                 if !obj.contains_key(key) {
                     if let Some(v) = analysis.get(key) {
@@ -1131,22 +1227,41 @@ fn run_rewind_check(p: CheckParams) -> Result<Value> {
         if let Some(ff) = obj.get_mut("firstFailure").and_then(|v| v.as_object_mut()) {
             ff.remove("command");
         }
-        if let Some(runs) = obj.get_mut("failedRuns").and_then(|v| v.as_array_mut()) {
-            runs.truncate(5);
-            for item in runs.iter_mut() {
-                if let Some(run_obj) = item.as_object() {
-                    let mut compact = Map::new();
-                    for k in ["runId", "seed", "status", "steps", "failure"] {
-                        if let Some(val) = run_obj.get(k) {
-                            compact.insert(k.to_string(), val.clone());
+        for array_key in ["failedRuns", "harnessErrorRuns"] {
+            if let Some(runs) = obj.get_mut(array_key).and_then(|v| v.as_array_mut()) {
+                runs.truncate(5);
+                for item in runs.iter_mut() {
+                    if let Some(run_obj) = item.as_object() {
+                        let mut compact = Map::new();
+                        for k in [
+                            "runId",
+                            "seed",
+                            "status",
+                            "steps",
+                            "failure",
+                            "targetReached",
+                            "targetName",
+                        ] {
+                            if let Some(val) = run_obj.get(k) {
+                                compact.insert(k.to_string(), val.clone());
+                            }
                         }
+                        *item = Value::Object(compact);
                     }
-                    *item = Value::Object(compact);
                 }
             }
         }
     }
+}
 
+fn run_rewind_check(p: CheckParams) -> Result<Value> {
+    let runtime = infer_check_runtime(p.runtime, &p.target, p.working_dir.as_deref())?;
+    let bin = resolve_runtime_bin(runtime)?;
+    let working_dir = p.working_dir.clone();
+    let args = build_check_args(runtime, p)?;
+
+    let mut val = run_cli_json(&bin, &args, working_dir.as_deref())?;
+    compact_check_json(&mut val);
     Ok(val)
 }
 
@@ -1438,6 +1553,7 @@ fn run_rewind_prove(p: ProveParams) -> Result<Value> {
             check_seeds: p.seeds,
             max_probes: p.max_probes,
             out_path,
+            snapshot: Default::default(),
         };
         let proof = prove_build_causation(&cfg)?;
         return Ok(serde_json::to_value(&proof)?);
@@ -1484,6 +1600,64 @@ fn run_rewind_prove(p: ProveParams) -> Result<Value> {
         "--json".to_string(),
     ];
     append_prove_common_cli_args(&mut args, &p);
+    run_cli_json(&bin, &args, p.working_dir.as_deref())
+}
+
+/// Inspect control-plane why-no-repro diagnostics in-process from recorded run stores.
+fn run_rewind_why_no_repro(p: WhyNoReproParams) -> Result<Value> {
+    let store_path = non_empty(p.store.as_deref()).map(PathBuf::from);
+    let working_dir_path = non_empty(p.working_dir.as_deref()).map(PathBuf::from);
+    let run_id = non_empty(p.run_id.as_deref());
+    let target = non_empty(p.target.as_deref());
+    let capsule_path = non_empty(p.capsule.as_deref())
+        .map(|raw| resolve_path_with_working_dir(raw, non_empty(p.working_dir.as_deref())));
+
+    let report = inspect_why_no_repro(
+        store_path.as_deref(),
+        working_dir_path.as_deref(),
+        run_id,
+        target,
+        capsule_path.as_deref(),
+    )?;
+    Ok(serde_json::to_value(report)?)
+}
+
+/// Dispatch `rewind_repro` via `rewind repro ... --json`.
+fn run_rewind_repro(p: ReproParams) -> Result<Value> {
+    if p.seeds == 0 {
+        bail!("seeds must be >= 1");
+    }
+    if let Some(0) = p.jobs {
+        bail!("jobs must be >= 1");
+    }
+    let capsule = non_empty(p.capsule.as_deref());
+    if capsule.is_none() && !p.last {
+        bail!("rewind_repro requires either `capsule` or `last=true`");
+    }
+
+    let bin = resolve_rewind_bin()?;
+    let mut args = vec!["repro".to_string()];
+    if p.last {
+        args.push("--last".to_string());
+        if let Some(wd) = non_empty(p.working_dir.as_deref()) {
+            args.push("--dir".to_string());
+            args.push(wd.to_string());
+        }
+    } else if let Some(cap) = capsule {
+        args.push(cap.to_string());
+    }
+    args.push("--seeds".to_string());
+    args.push(p.seeds.to_string());
+    if let Some(jobs) = p.jobs {
+        args.push("--jobs".to_string());
+        args.push(jobs.to_string());
+    }
+    if let Some(store) = non_empty(p.store.as_deref()) {
+        args.push("--store".to_string());
+        args.push(store.to_string());
+    }
+    args.push("--json".to_string());
+
     run_cli_json(&bin, &args, p.working_dir.as_deref())
 }
 
@@ -1537,6 +1711,10 @@ mod tests {
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
             replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
             perturbations: PerturbationConfig::default(),
         }
     }
@@ -1946,7 +2124,7 @@ mod tests {
     fn prove_tool_schema_and_parameter_validation() {
         let defs = tool_definitions();
         let tools = defs.as_array().unwrap();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 11);
         let prove_tool = tools
             .iter()
             .find(|t| t["name"] == "rewind_prove")
@@ -2096,21 +2274,9 @@ exit 0
     #[test]
     fn prove_runtime_and_verify_dispatch_via_mock_rewind_bin() {
         use std::os::unix::fs::PermissionsExt;
-        use std::sync::Mutex;
 
-        static ENV_LOCK: Mutex<()> = Mutex::new(());
-        struct EnvGuard(Option<String>);
-        impl Drop for EnvGuard {
-            fn drop(&mut self) {
-                match &self.0 {
-                    Some(prev) => std::env::set_var("REWIND_BIN", prev),
-                    None => std::env::remove_var("REWIND_BIN"),
-                }
-            }
-        }
-
-        let _lock = ENV_LOCK.lock().unwrap();
-        let _guard = EnvGuard(std::env::var("REWIND_BIN").ok());
+        let _lock = REWIND_BIN_ENV_LOCK.lock().unwrap();
+        let _guard = RewindBinEnvGuard(std::env::var("REWIND_BIN").ok());
 
         let tmp = tempdir().unwrap();
         let args_log = tmp.path().join("args.log");
@@ -2214,6 +2380,370 @@ fi
                 "python",
                 "--python",
                 "/usr/bin/python3",
+            ]
+        );
+    }
+
+    #[test]
+    fn compact_check_json_compacts_harness_error_runs_and_surfaces_confidence_warning() {
+        let mut raw = json!({
+            "totalSchedules": 6,
+            "failed": 0,
+            "harnessErrors": 6,
+            "retainedPassing": [{"runId": "p1"}],
+            "analysis": {
+                "failingRunId": "f1",
+                "decidingStep": 0,
+                "confidenceWarning": "decidingStep == 0 with multi-thread events"
+            },
+            "harnessErrorRuns": (0..7).map(|i| json!({
+                "runId": format!("he{i}"),
+                "seed": i,
+                "status": "harness_error",
+                "steps": 0,
+                "failure": {"kind": "agent_error", "message": "boom"},
+                "command": ["java", "-cp", "huge"]
+            })).collect::<Vec<_>>()
+        });
+
+        compact_check_json(&mut raw);
+        assert!(raw.get("retainedPassing").is_none());
+        assert_eq!(
+            raw["confidenceWarning"],
+            "decidingStep == 0 with multi-thread events"
+        );
+        let he_runs = raw["harnessErrorRuns"].as_array().unwrap();
+        assert_eq!(he_runs.len(), 5);
+        assert_eq!(he_runs[0]["runId"], "he0");
+        assert!(he_runs[0].get("command").is_none());
+    }
+
+    #[test]
+    fn why_no_repro_tool_schema_and_check_ls_metadata_are_present() {
+        let defs = tool_definitions();
+        let tools = defs.as_array().unwrap();
+        assert_eq!(tools.len(), 11);
+
+        let wnr_tool = tools
+            .iter()
+            .find(|t| t["name"] == "rewind_why_no_repro")
+            .expect("rewind_why_no_repro tool");
+        let schema = &wnr_tool["inputSchema"];
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["additionalProperties"], false);
+        let props = &schema["properties"];
+        for key in ["run_id", "capsule", "target", "working_dir", "store"] {
+            assert_eq!(props[key]["type"], "string", "expected string property {key}");
+        }
+
+        let check_tool = tools
+            .iter()
+            .find(|t| t["name"] == "rewind_check")
+            .expect("rewind_check tool");
+        let check_desc = check_tool["description"].as_str().unwrap();
+        for term in ["outcomeBreakdown", "validRuns", "whyNoRepro"] {
+            assert!(
+                check_desc.contains(term),
+                "expected '{term}' in rewind_check description: {check_desc}"
+            );
+        }
+
+        let ls_tool = tools
+            .iter()
+            .find(|t| t["name"] == "rewind_ls")
+            .expect("rewind_ls tool");
+        let ls_statuses = ls_tool["inputSchema"]["properties"]["status"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(
+            ls_statuses.iter().any(|v| v == "harness_error"),
+            "expected harness_error in rewind_ls status enum: {ls_statuses:?}"
+        );
+    }
+
+    #[test]
+    fn call_tool_why_no_repro_inspects_run_batch_and_capsule_mismatch() {
+        let dir = tempdir().unwrap();
+        let store_dir = dir.path().join(".rewind-rt/runs");
+        let store = RunStore::new(store_dir.clone());
+
+        let mut pass_rec = sample_record(
+            "pass0001",
+            RuntimeKind::Jvm,
+            "dev.rewind.examples.CounterTest#counterOk",
+        );
+        pass_rec.status = RunStatus::Pass;
+        pass_rec.exit_code = 0;
+        pass_rec.failure = None;
+        pass_rec.target_reached = Some(true);
+        pass_rec.target_name = Some("counterOk".to_string());
+        let (_id, run_dir) = store.allocate_run_dir("pass0001").unwrap();
+        store.write_run_record(&run_dir, &pass_rec).unwrap();
+        std::fs::write(
+            run_dir.join("events.jsonl"),
+            concat!(
+                r#"{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"seed=0"}"#,
+                "\n",
+                r#"{"step":1,"t":1000,"tid":"T0","kind":"CLOCK_JUMP","op":"sleep","loc":"CounterTest.java:10","res":"","detail":"+1000ns"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let wd = dir.path().to_string_lossy().into_owned();
+        let store_str = store_dir.to_string_lossy().into_owned();
+
+        // 1) With explicit run_id
+        let by_id = call_tool(
+            "rewind_why_no_repro",
+            json!({
+                "run_id": "pass",
+                "store": store_str,
+            }),
+        )
+        .unwrap_or_else(|e| panic!("rewind_why_no_repro by run_id failed: {e:?}"));
+        assert_eq!(by_id["runId"], "pass0001");
+        assert_eq!(by_id["targetExecuted"]["status"], "yes");
+        assert_eq!(by_id["diagnostics"].as_array().unwrap().len(), 7);
+        assert!(by_id["nextCommands"].as_array().is_some());
+
+        // 2) Without run_id (batch inspection using working_dir + target)
+        let by_batch = call_tool(
+            "rewind_why_no_repro",
+            json!({
+                "working_dir": wd,
+                "target": "counterOk",
+            }),
+        )
+        .unwrap_or_else(|e| panic!("rewind_why_no_repro batch failed: {e:?}"));
+        assert_eq!(by_batch["target"], "counterOk");
+        assert_eq!(by_batch["scheduleDiversity"]["validRuns"], 1);
+        assert_eq!(by_batch["diagnostics"].as_array().unwrap().len(), 7);
+
+        // 3) With relative capsule JSON resolved via working_dir -> detects mismatch
+        std::fs::write(
+            dir.path().join("capsule.json"),
+            r#"{"jdkVersion":"21.0.5","classpathHash":"sha256:different","os":"linux","cpuCount":16}"#,
+        )
+        .unwrap();
+        let with_capsule = call_tool(
+            "rewind_why_no_repro",
+            json!({
+                "run_id": "pass0001",
+                "capsule": "capsule.json",
+                "working_dir": wd,
+            }),
+        )
+        .unwrap_or_else(|e| panic!("rewind_why_no_repro with capsule failed: {e:?}"));
+        assert_eq!(with_capsule["environment"]["capsuleProvided"], true);
+        assert_eq!(with_capsule["environment"]["matched"], false);
+        assert_eq!(
+            with_capsule["environment"]["mismatches"]
+                .as_array()
+                .unwrap()
+                .len(),
+            if std::env::consts::OS == "linux" { 3 } else { 4 }
+        );
+    }
+
+    #[test]
+    fn compact_check_json_preserves_outcome_breakdown_valid_runs_and_why_no_repro() {
+        let mut raw = json!({
+            "totalSchedules": 12,
+            "passed": 8,
+            "failed": 2,
+            "validRuns": 10,
+            "confidenceBound95": 0.2588,
+            "outcomeBreakdown": {
+                "targetPass": 8,
+                "targetFailure": 2,
+                "targetNotReached": 1,
+                "instrumentationAbort": 0,
+                "environmentFailure": 0,
+                "harnessError": 1
+            },
+            "whyNoRepro": {
+                "target": "ExampleTest#testFlaky",
+                "summary": "10 valid runs",
+                "diagnostics": []
+            },
+            "retainedPassing": [{"runId": "p1"}],
+            "firstFailure": {
+                "runId": "f1",
+                "command": ["java", "-cp", "huge"]
+            },
+            "failedRuns": [{
+                "runId": "f1",
+                "seed": 1,
+                "status": "fail",
+                "steps": 5,
+                "failure": {"kind": "assertion", "message": "boom"},
+                "targetReached": true,
+                "targetName": "testFlaky",
+                "command": ["java"]
+            }],
+            "harnessErrorRuns": [{
+                "runId": "he0",
+                "seed": 2,
+                "status": "harness_error",
+                "steps": 0,
+                "failure": {"kind": "agent_error", "message": "boom"},
+                "targetReached": false,
+                "targetName": "testFlaky",
+                "command": ["java"]
+            }]
+        });
+
+        compact_check_json(&mut raw);
+        assert!(raw.get("retainedPassing").is_none());
+        assert!(raw["firstFailure"].get("command").is_none());
+        assert_eq!(raw["validRuns"], 10);
+        assert_eq!(raw["confidenceBound95"], 0.2588);
+        assert_eq!(raw["outcomeBreakdown"]["targetPass"], 8);
+        assert_eq!(raw["outcomeBreakdown"]["harnessError"], 1);
+        assert_eq!(raw["whyNoRepro"]["target"], "ExampleTest#testFlaky");
+
+        let failed_runs = raw["failedRuns"].as_array().unwrap();
+        assert_eq!(failed_runs[0]["targetReached"], true);
+        assert_eq!(failed_runs[0]["targetName"], "testFlaky");
+        assert!(failed_runs[0].get("command").is_none());
+
+        let he_runs = raw["harnessErrorRuns"].as_array().unwrap();
+        assert_eq!(he_runs[0]["targetReached"], false);
+        assert_eq!(he_runs[0]["targetName"], "testFlaky");
+        assert!(he_runs[0].get("command").is_none());
+    }
+
+    #[cfg(unix)]
+    static REWIND_BIN_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
+    struct RewindBinEnvGuard(Option<String>);
+
+    #[cfg(unix)]
+    impl Drop for RewindBinEnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(prev) => std::env::set_var("REWIND_BIN", prev),
+                None => std::env::remove_var("REWIND_BIN"),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repro_tool_schema_and_dispatch_via_mock_rewind_bin() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let defs = tool_definitions();
+        let tools = defs.as_array().unwrap();
+        assert_eq!(tools.len(), 11);
+        let repro_tool = tools
+            .iter()
+            .find(|t| t["name"] == "rewind_repro")
+            .expect("rewind_repro tool");
+        let schema = &repro_tool["inputSchema"];
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["additionalProperties"], false);
+        let props = &schema["properties"];
+        assert_eq!(props["capsule"]["type"], "string");
+        assert_eq!(props["last"]["type"], "boolean");
+        assert_eq!(props["working_dir"]["type"], "string");
+        assert_eq!(props["seeds"]["type"], "integer");
+        assert_eq!(props["seeds"]["default"], 200);
+        assert_eq!(props["jobs"]["type"], "integer");
+        assert_eq!(props["store"]["type"], "string");
+
+        // Reject missing both capsule and last=true.
+        match call_tool("rewind_repro", json!({})) {
+            Err(ToolDispatchError::ExecutionError(msg)) => {
+                assert!(msg.contains("capsule") || msg.contains("last"), "{msg}");
+            }
+            other => panic!("expected ExecutionError, got {other:?}"),
+        }
+
+        let _lock = REWIND_BIN_ENV_LOCK.lock().unwrap();
+        let _guard = RewindBinEnvGuard(std::env::var("REWIND_BIN").ok());
+
+        let tmp = tempdir().unwrap();
+        let args_log = tmp.path().join("repro_args.log");
+        let mock_rewind = tmp.path().join("rewind");
+        std::fs::write(
+            &mock_rewind,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$@" > "{log}"
+echo '{{"schemaVersion":"rewind-repro/v1","verdict":{{"verdict":"flake_proven","kind":"schedule"}},"target":"com.example.RaceTest#testRace","capsulePath":"build/reports/rewind/capsule-v1.json","envMismatches":[],"signatures":[],"stages":[],"uninstrumentedRuns":[],"culpritRanges":[],"nextCommands":["rewind where --run f1"],"next":["rewind where --run f1"]}}'
+"#,
+                log = args_log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&mock_rewind).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_rewind, perms).unwrap();
+        std::env::set_var("REWIND_BIN", &mock_rewind);
+
+        let wd = tmp.path().to_string_lossy().into_owned();
+        let out_last = call_tool(
+            "rewind_repro",
+            json!({
+                "last": true,
+                "working_dir": wd,
+                "seeds": 100,
+                "jobs": 2,
+                "store": "/tmp/repro-store"
+            }),
+        )
+        .unwrap_or_else(|e| panic!("rewind_repro --last failed: {e:?}"));
+        assert_eq!(out_last["schemaVersion"], "rewind-repro/v1");
+        assert_eq!(out_last["verdict"]["verdict"], "flake_proven");
+
+        let logged_last: Vec<String> = std::fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            logged_last,
+            vec![
+                "repro",
+                "--last",
+                "--dir",
+                wd.as_str(),
+                "--seeds",
+                "100",
+                "--jobs",
+                "2",
+                "--store",
+                "/tmp/repro-store",
+                "--json",
+            ]
+        );
+
+        let out_cap = call_tool(
+            "rewind_repro",
+            json!({
+                "capsule": "build/reports/rewind/capsule-v1.json",
+                "working_dir": wd
+            }),
+        )
+        .unwrap_or_else(|e| panic!("rewind_repro capsule failed: {e:?}"));
+        assert_eq!(out_cap["target"], "com.example.RaceTest#testRace");
+
+        let logged_cap: Vec<String> = std::fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            logged_cap,
+            vec![
+                "repro",
+                "build/reports/rewind/capsule-v1.json",
+                "--seeds",
+                "200",
+                "--json",
             ]
         );
     }

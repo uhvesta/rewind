@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import hashlib
+import inspect
 import ipaddress
 import json
 import math
@@ -577,6 +578,22 @@ def _float_key(val: float) -> float | str:
     return "nan" if math.isnan(val) else val
 
 
+def _is_int_not_bool(val: Any) -> bool:
+    """Return True if val is an int and not a bool."""
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _has_static_lru_cache_attrs(val: Any) -> bool:
+    """Check for cache_info/cache_clear statically without invoking __getattr__ proxies."""
+    try:
+        return (
+            inspect.getattr_static(val, "cache_info", None) is not None
+            and inspect.getattr_static(val, "cache_clear", None) is not None
+        )
+    except Exception:
+        return False
+
+
 def _snapshot_value(val: Any, seen: set[int], depth: int) -> tuple[Any, ...]:
     """Create an immutable, hashable structural snapshot of a Python value."""
     if val is None:
@@ -596,12 +613,23 @@ def _snapshot_value(val: Any, seen: set[int], depth: int) -> tuple[Any, ...]:
     if isinstance(val, bytearray):
         return ("bytearray", bytes(val))
 
-    if hasattr(val, "cache_info") and hasattr(val, "cache_clear"):
+    if _has_static_lru_cache_attrs(val):
         try:
             info = val.cache_info()
-            return ("lru_cache", info.maxsize, info.currsize, info.hits, info.misses)
+            maxsize = getattr(info, "maxsize", None)
+            currsize = getattr(info, "currsize", None)
+            hits = getattr(info, "hits", None)
+            misses = getattr(info, "misses", None)
+            if (
+                (maxsize is None or _is_int_not_bool(maxsize))
+                and _is_int_not_bool(currsize)
+                and _is_int_not_bool(hits)
+                and _is_int_not_bool(misses)
+            ):
+                return ("lru_cache", maxsize, currsize, hits, misses)
         except Exception:
-            return ("obj", id(val), type(val))
+            pass
+        return ("obj", id(val), type(val))
 
     if depth >= _MAX_SNAPSHOT_DEPTH:
         return ("obj", id(val), type(val))
@@ -638,7 +666,7 @@ def _snapshot_value(val: Any, seen: set[int], depth: int) -> tuple[Any, ...]:
 
 def _should_skip_static_value(val: Any) -> bool:
     """Return True if val is a non-state definition (function/type/module/lock/event/thread)."""
-    if hasattr(val, "cache_info") and hasattr(val, "cache_clear"):
+    if _has_static_lru_cache_attrs(val):
         return False
     if isinstance(val, _IGNORED_STATIC_TYPES):
         return True
@@ -717,9 +745,14 @@ def diff_static_mutation_snapshots(
         if before_snap[0] == "lru_cache" and after_snap[0] == "lru_cache":
             _, _, prev_currsize, prev_hits, prev_misses = before_snap
             _, maxsize, currsize, hits, misses = after_snap
-            if maxsize != 0 and (
-                currsize != prev_currsize
-                or (currsize > 0 and (hits, misses) != (prev_hits, prev_misses))
+            if (
+                _is_int_not_bool(currsize)
+                and _is_int_not_bool(prev_currsize)
+                and maxsize != 0
+                and (
+                    currsize != prev_currsize
+                    or (currsize > 0 and (hits, misses) != (prev_hits, prev_misses))
+                )
             ):
                 detail = _format_mutation_detail(before_snap, after_snap)
                 mutations.append(f"{polluter_name} -> {mod_name}.{var_name} ({detail})")

@@ -170,6 +170,30 @@ public final class RewindCompat {
         }
     }
 
+    public static Class<?> loadReflectiveClass(String name, ClassLoader preferred) throws ClassNotFoundException {
+        if (preferred != null) {
+            try {
+                return Class.forName(name, false, preferred);
+            } catch (ClassNotFoundException ignored) {
+            }
+        }
+        ClassLoader tccl = Thread.currentThread().getContextClassLoader();
+        if (tccl != null && tccl != preferred) {
+            try {
+                return Class.forName(name, false, tccl);
+            } catch (ClassNotFoundException ignored) {
+            }
+        }
+        ClassLoader sys = ClassLoader.getSystemClassLoader();
+        if (sys != null && sys != preferred && sys != tccl) {
+            try {
+                return Class.forName(name, false, sys);
+            } catch (ClassNotFoundException ignored) {
+            }
+        }
+        return Class.forName(name);
+    }
+
     private static IOException rethrowIo(Throwable t) throws IOException {
         if (t instanceof IOException) {
             throw (IOException) t;

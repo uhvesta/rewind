@@ -3,17 +3,22 @@
 //! proof re-verification (`verify_proof`).
 
 use crate::bisect_tasks::{
-    bisect_task_order_with_eval, execute_gradle_task_order, find_single_adjacent_swap,
-    BisectTasksConfig, TaskOrderEval,
+    bisect_task_order_with_eval, execute_gradle_task_order,
+    execute_gradle_task_order_with_snapshot_control, find_single_adjacent_swap, BisectTasksConfig,
+    TaskOrderEval,
+};
+use crate::build_snapshot::{
+    evaluate_task_order_with_snapshot_cache, AcceleratedEvalRequest, BuildPrefixSnapshotCache,
+    BuildSnapshotStats,
 };
 use crate::events::{format_event_summary, read_and_validate_events, serialize_events};
 use crate::gradle::{resolve_gradlew, run_gradle_check_build, GradleCheckBuildParams};
 use crate::runner::{execute_single_run, RunMode, RunRequest, WorkerAdapter};
 use crate::schedule::{DecisionKind, Schedule};
 use crate::schema::{
-    CanonicalEvent, ClockEpoch, EventKind, FailureInfo, PerturbationConfig, RunRecord, RunStatus,
-    RuntimeKind, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
-    DEFAULT_WALL_TIMEOUT_MS,
+    classify_outcome, CanonicalEvent, ClockEpoch, EventKind, FailureInfo, OutcomeBreakdown,
+    OutcomeClass, PerturbationConfig, RunRecord, RunStatus, RuntimeKind, StrategyKind,
+    DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS, DEFAULT_WALL_TIMEOUT_MS,
 };
 use crate::sleep_sweep::EnvOverlayAdapter;
 use crate::store::RunStore;
@@ -562,6 +567,8 @@ pub struct CausalProof {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_evidence: Option<BuildCausalEvidence>,
     pub probes_executed: usize,
+    #[serde(default)]
+    pub outcome_breakdown: OutcomeBreakdown,
 }
 
 impl CausalProof {
@@ -601,6 +608,8 @@ pub struct ProveConfig {
     pub out_path: Option<PathBuf>,
     pub record_branch_points: bool,
     pub template_req: Option<RunRequest>,
+    pub deciding_step: Option<u64>,
+    pub snapshot: crate::snapshot::SnapshotRunConfig,
 }
 
 impl Default for ProveConfig {
@@ -610,8 +619,89 @@ impl Default for ProveConfig {
             out_path: None,
             record_branch_points: true,
             template_req: None,
+            deciding_step: None,
+            snapshot: crate::snapshot::SnapshotRunConfig::default(),
         }
     }
+}
+
+fn harness_error_inconclusive_proof(fail_rec: &RunRecord) -> CausalProof {
+    let msg = fail_rec
+        .failure
+        .as_ref()
+        .map(|f| f.message.as_str())
+        .unwrap_or("harness_error");
+    let mut bd = OutcomeBreakdown::default();
+    bd.add_outcome(classify_outcome(fail_rec));
+    let mut proof = build_inconclusive_proof(
+        "harness_error",
+        format!(
+            "Run '{}' failed with a harness/bootstrap error ({msg}), so a causal proof cannot be constructed.",
+            fail_rec.run_id
+        ),
+        Some(fail_rec.run_id.clone()),
+        Some(fail_rec.target.clone()),
+        Some(fail_rec.seed),
+        0,
+    );
+    proof.outcome_breakdown = bd;
+    proof
+}
+
+fn check_non_provable_outcome(fail_rec: &RunRecord, context_label: &str) -> Option<CausalProof> {
+    let outcome = classify_outcome(fail_rec);
+    let mut bd = OutcomeBreakdown::default();
+    bd.add_outcome(outcome);
+
+    let (cause_kind, explanation) = match outcome {
+        OutcomeClass::HarnessError => return Some(harness_error_inconclusive_proof(fail_rec)),
+        OutcomeClass::EnvironmentFailure => (
+            "environment_failure",
+            format!(
+                "Run '{}' failed with an environment/infrastructure error ({}), so {context_label} cannot be constructed.",
+                fail_rec.run_id,
+                fail_rec
+                    .failure
+                    .as_ref()
+                    .map(|f| f.kind.as_str())
+                    .unwrap_or("environment_failure")
+            ),
+        ),
+        OutcomeClass::TargetNotReached => (
+            "target_not_reached",
+            format!(
+                "Run '{}' did not reach the requested test target (target_reached=false / 0 tests executed), so {context_label} cannot be constructed.",
+                fail_rec.run_id
+            ),
+        ),
+        _ if !fail_rec.is_replayable() => (
+            "non_replayable",
+            format!(
+                "Run '{}' is marked non-replayable (unmanaged concurrency or external non-determinism), so {context_label} cannot be constructed.",
+                fail_rec.run_id
+            ),
+        ),
+        OutcomeClass::InstrumentationAbort => (
+            "instrumentation_abort",
+            format!(
+                "Run '{}' aborted at the instrumentation/unmanaged boundary ({}), so {context_label} cannot be constructed.",
+                fail_rec.run_id,
+                fail_rec.status
+            ),
+        ),
+        OutcomeClass::TargetPass | OutcomeClass::TargetFailure => return None,
+    };
+
+    let mut proof = build_inconclusive_proof(
+        cause_kind,
+        explanation,
+        Some(fail_rec.run_id.clone()),
+        Some(fail_rec.target.clone()),
+        Some(fail_rec.seed),
+        0,
+    );
+    proof.outcome_breakdown = bd;
+    Some(proof)
 }
 
 fn default_proof_path(run_dir: &Path, cfg: &ProveConfig) -> PathBuf {
@@ -627,8 +717,31 @@ fn persist_if_requested(proof: &CausalProof, path: Option<&Path>) -> Result<()> 
     Ok(())
 }
 
+fn effective_fail_record(rec: &RunRecord, cfg: &ProveConfig) -> RunRecord {
+    let mut out = rec.clone();
+    if let Some(tmpl) = cfg.template_req.as_ref() {
+        let tp = &tmpl.perturbations;
+        if tp.unmanaged_policy.is_some() {
+            out.perturbations.unmanaged_policy = tp.unmanaged_policy;
+        }
+        if tp.executor_descriptors.is_some() {
+            out.perturbations.executor_descriptors = tp.executor_descriptors.clone();
+        }
+        if tp.queue_delay_max_ms.is_some() {
+            out.perturbations.queue_delay_max_ms = tp.queue_delay_max_ms;
+        }
+        for rule in &tp.fault_specs {
+            if !out.perturbations.fault_specs.contains(rule) {
+                out.perturbations.fault_specs.push(rule.clone());
+            }
+        }
+    }
+    out
+}
+
 fn build_request_from_record(rec: &RunRecord, cfg: &ProveConfig) -> RunRequest {
     let tmpl = cfg.template_req.as_ref();
+    let effective_rec = effective_fail_record(rec, cfg);
     RunRequest {
         runtime: rec.runtime,
         target: rec.target.clone(),
@@ -687,7 +800,7 @@ fn build_request_from_record(rec: &RunRecord, cfg: &ProveConfig) -> RunRequest {
         } else {
             rec.locale.clone()
         },
-        perturbations: rec.perturbations.clone(),
+        perturbations: effective_rec.perturbations,
         pct_horizon: tmpl.and_then(|t| t.pct_horizon),
         conflict_sites: Vec::new(),
         first_concurrent_step: None,
@@ -698,6 +811,15 @@ fn build_request_from_record(rec: &RunRecord, cfg: &ProveConfig) -> RunRequest {
         forced_step: None,
         forced_tid: None,
         record_branch_points: false,
+        port_isolation: tmpl.is_some_and(|t| t.port_isolation),
+        port_range_base: tmpl.and_then(|t| t.port_range_base),
+        port_range_size: tmpl.and_then(|t| t.port_range_size),
+        netns: tmpl.is_some_and(|t| t.netns),
+        snapshot: if cfg.snapshot != crate::snapshot::SnapshotRunConfig::default() {
+            cfg.snapshot.clone()
+        } else {
+            tmpl.map(|t| t.snapshot.clone()).unwrap_or_default()
+        },
     }
 }
 
@@ -920,6 +1042,7 @@ fn build_inconclusive_proof(
         factor: None,
         build_evidence: None,
         probes_executed,
+        outcome_breakdown: OutcomeBreakdown::default(),
     }
 }
 
@@ -955,21 +1078,13 @@ pub fn prove_schedule_causation(
     }
 
     let proof_path = default_proof_path(&fail_dir, config);
-    if !fail_rec.is_replayable() {
-        let proof = build_inconclusive_proof(
-            "non_replayable",
-            format!(
-                "Run '{}' is marked non-replayable (unmanaged concurrency or external non-determinism), so a counterfactual schedule proof cannot be constructed.",
-                fail_rec.run_id
-            ),
-            Some(fail_rec.run_id.clone()),
-            Some(fail_rec.target.clone()),
-            Some(fail_rec.seed),
-            0,
-        );
+    if let Some(proof) = check_non_provable_outcome(&fail_rec, "a counterfactual schedule proof") {
         proof.write_proof_file(&proof_path)?;
         return Ok(proof);
     }
+
+    let mut outcome_breakdown = OutcomeBreakdown::default();
+    outcome_breakdown.add_outcome(classify_outcome(&fail_rec));
 
     let base_req = build_request_from_record(&fail_rec, config);
     let mut probes_executed = 0usize;
@@ -990,12 +1105,13 @@ pub fn prove_schedule_causation(
         replay_req.no_cache = true;
         probes_executed += 1;
         let replay_rec = execute_single_run(store, adapter, &replay_req)?;
+        outcome_breakdown.add_outcome(classify_outcome(&replay_rec));
         let replay_dir = store.root().join(&replay_rec.run_id);
         created_runs.push(replay_rec.run_id.clone());
 
         if replay_rec.status == RunStatus::Divergence {
             cleanup_ephemeral_runs(store, &created_runs, &[]);
-            let proof = build_inconclusive_proof(
+            let mut proof = build_inconclusive_proof(
                 "non_deterministic_replay",
                 format!(
                     "Replaying run '{}' to record branch points diverged ({}), indicating uncaptured non-determinism.",
@@ -1011,6 +1127,7 @@ pub fn prove_schedule_causation(
                 Some(fail_rec.seed),
                 probes_executed,
             );
+            proof.outcome_breakdown = outcome_breakdown;
             proof.write_proof_file(&proof_path)?;
             return Ok(proof);
         }
@@ -1060,7 +1177,8 @@ pub fn prove_schedule_causation(
 
     let mut try_probe_idx = |idx: usize,
                              best_ref: &mut Option<ScheduleWitness>,
-                             probes_executed: &mut usize|
+                             probes_executed: &mut usize,
+                             outcome_breakdown: &mut OutcomeBreakdown|
      -> Result<bool> {
         if let Some(&cached) = probed_cache.get(&idx) {
             return Ok(cached);
@@ -1093,7 +1211,8 @@ pub fn prove_schedule_causation(
             *probes_executed += 1;
 
             let cand_pass = execute_single_run(store, adapter, &pass_req)?;
-            if !cand_pass.status.is_pass() {
+            outcome_breakdown.add_outcome(classify_outcome(&cand_pass));
+            if classify_outcome(&cand_pass) != OutcomeClass::TargetPass {
                 let _ = store.delete_run(&cand_pass.run_id);
                 continue;
             }
@@ -1103,7 +1222,10 @@ pub fn prove_schedule_causation(
             let cand_fail = if *probes_executed < config.max_probes {
                 *probes_executed += 1;
                 let probed_fail = execute_single_run(store, adapter, &fail_req)?;
-                if is_matching_failure(fail_rec.status, probed_fail.status) {
+                outcome_breakdown.add_outcome(classify_outcome(&probed_fail));
+                if classify_outcome(&probed_fail) == OutcomeClass::TargetFailure
+                    && is_matching_failure(fail_rec.status, probed_fail.status)
+                {
                     probed_fail
                 } else {
                     let _ = store.delete_run(&probed_fail.run_id);
@@ -1244,28 +1366,58 @@ pub fn prove_schedule_causation(
     if !branch_points.is_empty() && probes_executed < config.max_probes {
         let len = branch_points.len();
 
-        // Phase 1: Prioritize actual thread-switch branch points and their immediate
-        // neighbors (latest first), since concurrency bugs trigger at preemptions/handoffs.
-        let mut switch_indices: Vec<usize> = Vec::new();
-        for i in 1..len {
-            if branch_points[i].chosen_tid != branch_points[i - 1].chosen_tid {
-                if i + 1 < len {
-                    switch_indices.push(i + 1);
+        let mut found_in_hint = false;
+        if let Some(ds) = config.deciding_step {
+            let prev_step = ds.saturating_sub(1);
+            let hint_indices: Vec<usize> = branch_points
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, bp)| (bp.step == prev_step || bp.step == ds).then_some(idx))
+                .collect();
+            for idx in hint_indices {
+                if probes_executed >= config.max_probes {
+                    break;
                 }
-                switch_indices.push(i);
-                switch_indices.push(i - 1);
+                if try_probe_idx(
+                    idx,
+                    &mut best_witness,
+                    &mut probes_executed,
+                    &mut outcome_breakdown,
+                )? {
+                    found_in_hint = true;
+                }
             }
         }
-        switch_indices.sort_unstable();
-        switch_indices.dedup();
-        let mut found_in_switches = false;
-        for &idx in switch_indices.iter().rev() {
-            if probes_executed >= config.max_probes {
-                break;
+
+        // Phase 1: Prioritize actual thread-switch branch points and their immediate
+        // neighbors (latest first), since concurrency bugs trigger at preemptions/handoffs.
+        let mut found_in_switches = found_in_hint;
+        if !found_in_switches {
+            let mut switch_indices: Vec<usize> = Vec::new();
+            for i in 1..len {
+                if branch_points[i].chosen_tid != branch_points[i - 1].chosen_tid {
+                    if i + 1 < len {
+                        switch_indices.push(i + 1);
+                    }
+                    switch_indices.push(i);
+                    switch_indices.push(i - 1);
+                }
             }
-            if try_probe_idx(idx, &mut best_witness, &mut probes_executed)? {
-                found_in_switches = true;
-                break;
+            switch_indices.sort_unstable();
+            switch_indices.dedup();
+            for &idx in switch_indices.iter().rev() {
+                if probes_executed >= config.max_probes {
+                    break;
+                }
+                if try_probe_idx(
+                    idx,
+                    &mut best_witness,
+                    &mut probes_executed,
+                    &mut outcome_breakdown,
+                )? {
+                    found_in_switches = true;
+                    break;
+                }
             }
         }
 
@@ -1276,7 +1428,12 @@ pub fn prove_schedule_causation(
                 if probes_executed >= config.max_probes {
                     break;
                 }
-                if try_probe_idx(idx, &mut best_witness, &mut probes_executed)? {
+                if try_probe_idx(
+                    idx,
+                    &mut best_witness,
+                    &mut probes_executed,
+                    &mut outcome_breakdown,
+                )? {
                     found_in_tail = true;
                     break;
                 }
@@ -1284,12 +1441,24 @@ pub fn prove_schedule_causation(
         }
 
         if !found_in_tail && tail_start > 0 && probes_executed < config.max_probes {
-            if len > 8 && try_probe_idx(0, &mut best_witness, &mut probes_executed)? {
+            if len > 8
+                && try_probe_idx(
+                    0,
+                    &mut best_witness,
+                    &mut probes_executed,
+                    &mut outcome_breakdown,
+                )?
+            {
                 let mut lo = 0usize;
                 let mut hi = tail_start;
                 while lo + 1 < hi && probes_executed < config.max_probes {
                     let mid = lo + (hi - lo) / 2;
-                    if try_probe_idx(mid, &mut best_witness, &mut probes_executed)? {
+                    if try_probe_idx(
+                        mid,
+                        &mut best_witness,
+                        &mut probes_executed,
+                        &mut outcome_breakdown,
+                    )? {
                         lo = mid;
                     } else {
                         hi = mid;
@@ -1300,7 +1469,12 @@ pub fn prove_schedule_causation(
                     if probes_executed >= config.max_probes {
                         break;
                     }
-                    if try_probe_idx(idx, &mut best_witness, &mut probes_executed)? {
+                    if try_probe_idx(
+                        idx,
+                        &mut best_witness,
+                        &mut probes_executed,
+                        &mut outcome_breakdown,
+                    )? {
                         break;
                     }
                 }
@@ -1343,6 +1517,7 @@ pub fn prove_schedule_causation(
             factor: None,
             build_evidence: None,
             probes_executed,
+            outcome_breakdown,
         };
         proof.write_proof_file(&proof_path)?;
         return Ok(proof);
@@ -1360,7 +1535,10 @@ pub fn prove_schedule_causation(
         probes_executed += 1;
 
         let det_rec = execute_single_run(store, adapter, &det_req)?;
-        if is_matching_failure(fail_rec.status, det_rec.status) {
+        outcome_breakdown.add_outcome(classify_outcome(&det_rec));
+        if classify_outcome(&det_rec) == OutcomeClass::TargetFailure
+            && is_matching_failure(fail_rec.status, det_rec.status)
+        {
             let det_replayed =
                 replay_run_and_verify(store, adapter, &det_rec, &det_req, &mut probes_executed)?;
             if det_replayed {
@@ -1393,6 +1571,7 @@ pub fn prove_schedule_causation(
                     factor: None,
                     build_evidence: None,
                     probes_executed,
+                    outcome_breakdown,
                 };
                 proof.write_proof_file(&proof_path)?;
                 return Ok(proof);
@@ -1406,7 +1585,7 @@ pub fn prove_schedule_causation(
     } else {
         "no_single_switch_witness"
     };
-    let proof = build_inconclusive_proof(
+    let mut proof = build_inconclusive_proof(
         cause_kind,
         format!(
             "No single scheduling branch-point flip turned '{}' into PASS within {} probes (candidate branch points: {}).",
@@ -1419,6 +1598,7 @@ pub fn prove_schedule_causation(
         Some(fail_rec.seed),
         probes_executed,
     );
+    proof.outcome_breakdown = outcome_breakdown;
     proof.write_proof_file(&proof_path)?;
     Ok(proof)
 }
@@ -1455,6 +1635,10 @@ enum ActivePerturbation {
     FailOnUnmanaged,
     FailOnExternalIo,
     FaultInject(String),
+    UnmanagedPolicy(crate::schema::UnmanagedPolicy),
+    ExecutorDescriptors(String),
+    QueueDelayMaxMs(u64),
+    FaultSpec(crate::fault_spec::FaultRule),
 }
 
 impl ActivePerturbation {
@@ -1490,6 +1674,10 @@ impl ActivePerturbation {
             ActivePerturbation::FailOnUnmanaged => "failOnUnmanaged",
             ActivePerturbation::FailOnExternalIo => "failOnExternalIo",
             ActivePerturbation::FaultInject(_) => "faultInject",
+            ActivePerturbation::UnmanagedPolicy(_) => "unmanagedPolicy",
+            ActivePerturbation::ExecutorDescriptors(_) => "executorDescriptors",
+            ActivePerturbation::QueueDelayMaxMs(_) => "queueDelayMaxMs",
+            ActivePerturbation::FaultSpec(_) => "faultSpecs",
         }
     }
 
@@ -1499,7 +1687,11 @@ impl ActivePerturbation {
             | ActivePerturbation::TestOrderSeed(_)
             | ActivePerturbation::StepCostNs(_)
             | ActivePerturbation::SleepJitterPct(_)
-            | ActivePerturbation::FaultInject(_) => "none".to_string(),
+            | ActivePerturbation::FaultInject(_)
+            | ActivePerturbation::UnmanagedPolicy(_)
+            | ActivePerturbation::ExecutorDescriptors(_)
+            | ActivePerturbation::QueueDelayMaxMs(_)
+            | ActivePerturbation::FaultSpec(_) => "none".to_string(),
             _ => "false".to_string(),
         }
     }
@@ -1511,6 +1703,10 @@ impl ActivePerturbation {
             ActivePerturbation::StepCostNs(ns) => ns.to_string(),
             ActivePerturbation::SleepJitterPct(pct) => pct.to_string(),
             ActivePerturbation::FaultInject(spec) => spec.clone(),
+            ActivePerturbation::UnmanagedPolicy(p) => p.as_str().to_string(),
+            ActivePerturbation::ExecutorDescriptors(path) => path.clone(),
+            ActivePerturbation::QueueDelayMaxMs(ms) => ms.to_string(),
+            ActivePerturbation::FaultSpec(rule) => rule.to_inline_string(),
             _ => "true".to_string(),
         }
     }
@@ -1558,8 +1754,122 @@ impl ActivePerturbation {
                     req.fault_inject.retain(|f| f != spec);
                 }
             }
+            ActivePerturbation::UnmanagedPolicy(policy) => {
+                p.unmanaged_policy = enabled.then_some(*policy);
+            }
+            ActivePerturbation::ExecutorDescriptors(path) => {
+                p.executor_descriptors = enabled.then(|| path.clone());
+            }
+            ActivePerturbation::QueueDelayMaxMs(ms) => {
+                p.queue_delay_max_ms = enabled.then_some(*ms);
+            }
+            ActivePerturbation::FaultSpec(rule) => {
+                if enabled {
+                    if !p.fault_specs.contains(rule) {
+                        p.fault_specs.push(rule.clone());
+                    }
+                } else {
+                    p.fault_specs.retain(|r| r != rule);
+                }
+            }
         }
     }
+}
+
+fn preferred_perturbation_for_failure(rec: &RunRecord) -> Option<ActivePerturbation> {
+    let kind_lower = rec
+        .failure
+        .as_ref()
+        .map(|f| f.kind.to_ascii_lowercase())
+        .unwrap_or_default();
+    let msg_lower = rec
+        .failure
+        .as_ref()
+        .map(|f| f.message.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let is_port_leak = matches!(kind_lower.as_str(), "port_leak" | "portleak")
+        || [
+            "port leak",
+            "port_leak",
+            "leaked port",
+            "unclosed port",
+            "unclosed socket",
+            "address already in use",
+            "eaddrinuse",
+            "bindexception",
+        ]
+        .iter()
+        .any(|pat| msg_lower.contains(pat));
+    if is_port_leak {
+        return Some(ActivePerturbation::DetectPortLeaks);
+    }
+
+    let is_static_mutation = matches!(kind_lower.as_str(), "static_mutation" | "staticmutation")
+        || msg_lower.contains("static mutation")
+        || msg_lower.contains("static_mutation");
+    if is_static_mutation {
+        return Some(ActivePerturbation::CheckStaticMutation);
+    }
+
+    let is_state_leak = matches!(kind_lower.as_str(), "state_leak" | "stateleak")
+        || msg_lower.contains("state leak")
+        || msg_lower.contains("state_leak");
+    if is_state_leak {
+        return Some(ActivePerturbation::CheckStateLeak);
+    }
+
+    let is_lock_cycle = rec.status == RunStatus::Deadlock
+        || matches!(kind_lower.as_str(), "lock_cycle" | "lockcycle" | "deadlock")
+        || msg_lower.contains("lock cycle")
+        || msg_lower.contains("lock_cycle");
+    if is_lock_cycle {
+        return Some(ActivePerturbation::DetectLockCycles);
+    }
+
+    let is_data_race = matches!(kind_lower.as_str(), "data_race" | "datarace" | "race")
+        || msg_lower.contains("data race")
+        || msg_lower.contains("data_race");
+    if is_data_race {
+        return Some(ActivePerturbation::DetectRaces);
+    }
+
+    if let Some(first_rule) = rec.perturbations.fault_specs.first() {
+        let is_fault_spec_failure = [
+            "rst_stream",
+            "stream_reset",
+            "protocol_error",
+            "statusruntimeexception",
+            "unavailable",
+            "connection refused",
+            "connection_refused",
+            "503",
+            "fault_spec",
+            "fault_inject",
+            "injected fault",
+        ]
+        .iter()
+        .any(|pat| kind_lower.contains(pat) || msg_lower.contains(pat));
+        if is_fault_spec_failure {
+            return Some(ActivePerturbation::FaultSpec(first_rule.clone()));
+        }
+    }
+
+    if let Some(ms) = rec.perturbations.queue_delay_max_ms {
+        let is_assertion_or_timeout = rec.status == RunStatus::Timeout
+            || matches!(
+                kind_lower.as_str(),
+                "assertion" | "assertionerror" | "timeout" | "timed_out" | "virtual_timeout"
+            )
+            || msg_lower.contains("timeout")
+            || msg_lower.contains("timed out")
+            || msg_lower.contains("assertion");
+        if is_assertion_or_timeout {
+            return Some(ActivePerturbation::QueueDelayMaxMs(ms));
+        }
+    }
+
+    None
 }
 
 fn enumerate_active_perturbations(rec: &RunRecord) -> Vec<ActivePerturbation> {
@@ -1624,6 +1934,26 @@ fn enumerate_active_perturbations(rec: &RunRecord) -> Vec<ActivePerturbation> {
     for spec in &rec.fault_inject {
         active.push(ActivePerturbation::FaultInject(spec.clone()));
     }
+    if let Some(policy) = p.unmanaged_policy {
+        active.push(ActivePerturbation::UnmanagedPolicy(policy));
+    }
+    if let Some(ref path) = p.executor_descriptors {
+        active.push(ActivePerturbation::ExecutorDescriptors(path.clone()));
+    }
+    if let Some(ms) = p.queue_delay_max_ms {
+        active.push(ActivePerturbation::QueueDelayMaxMs(ms));
+    }
+    for rule in &p.fault_specs {
+        active.push(ActivePerturbation::FaultSpec(rule.clone()));
+    }
+    if let Some(pref) = preferred_perturbation_for_failure(rec) {
+        if let Some(pos) = active.iter().position(|item| *item == pref) {
+            if pos > 0 {
+                let item = active.remove(pos);
+                active.insert(0, item);
+            }
+        }
+    }
     active
 }
 
@@ -1635,7 +1965,8 @@ pub fn prove_perturbation_causation(
     fail_run_id: &str,
     config: &ProveConfig,
 ) -> Result<CausalProof> {
-    let (fail_rec, fail_dir) = store.read_run_record(fail_run_id)?;
+    let (raw_fail_rec, fail_dir) = store.read_run_record(fail_run_id)?;
+    let fail_rec = effective_fail_record(&raw_fail_rec, config);
     if fail_rec.status.is_pass() {
         bail!(
             "run '{}' has status '{}'; expected a failing run",
@@ -1645,25 +1976,17 @@ pub fn prove_perturbation_causation(
     }
 
     let proof_path = default_proof_path(&fail_dir, config);
-    if !fail_rec.is_replayable() {
-        let proof = build_inconclusive_proof(
-            "non_replayable",
-            format!(
-                "Run '{}' is marked non-replayable, so perturbation causation cannot be verified.",
-                fail_rec.run_id
-            ),
-            Some(fail_rec.run_id.clone()),
-            Some(fail_rec.target.clone()),
-            Some(fail_rec.seed),
-            0,
-        );
+    if let Some(proof) = check_non_provable_outcome(&fail_rec, "perturbation causation") {
         proof.write_proof_file(&proof_path)?;
         return Ok(proof);
     }
 
+    let mut outcome_breakdown = OutcomeBreakdown::default();
+    outcome_breakdown.add_outcome(classify_outcome(&fail_rec));
+
     let active = enumerate_active_perturbations(&fail_rec);
     if active.is_empty() {
-        let proof = build_inconclusive_proof(
+        let mut proof = build_inconclusive_proof(
             "no_active_perturbations",
             format!(
                 "Run '{}' has no active perturbation flags to bisect.",
@@ -1674,21 +1997,25 @@ pub fn prove_perturbation_causation(
             Some(fail_rec.seed),
             0,
         );
+        proof.outcome_breakdown = outcome_breakdown;
         proof.write_proof_file(&proof_path)?;
         return Ok(proof);
     }
 
-    let full_req = build_request_from_record(&fail_rec, config);
+    let mut full_req = build_request_from_record(&fail_rec, config);
+    full_req.seed = fail_rec.seed;
     let mut clean_req = full_req.clone();
+    clean_req.seed = fail_rec.seed;
     clean_req.perturbations = PerturbationConfig::default();
     clean_req.fail_on_external_io = false;
     clean_req.fault_inject.clear();
 
     let mut probes_executed = 1usize;
     let base_rec = execute_single_run(store, adapter, &clean_req)?;
+    outcome_breakdown.add_outcome(classify_outcome(&base_rec));
     let _ = store.delete_run(&base_rec.run_id);
-    if !base_rec.status.is_pass() {
-        let proof = build_inconclusive_proof(
+    if classify_outcome(&base_rec) != OutcomeClass::TargetPass {
+        let mut proof = build_inconclusive_proof(
             "baseline_also_fails",
             format!(
                 "Clean baseline (all perturbations disabled, seed={}) also failed with '{}', so failure is not solely perturbation-caused.",
@@ -1699,6 +2026,7 @@ pub fn prove_perturbation_causation(
             Some(fail_rec.seed),
             probes_executed,
         );
+        proof.outcome_breakdown = outcome_breakdown;
         proof.write_proof_file(&proof_path)?;
         return Ok(proof);
     }
@@ -1709,10 +2037,12 @@ pub fn prove_perturbation_causation(
         }
         // Necessity: leave-one-out (`all - {pert}`) must pass.
         let mut loo_req = full_req.clone();
+        loo_req.seed = fail_rec.seed;
         pert.set_enabled(&mut loo_req, false);
         probes_executed += 1;
         let loo_rec = execute_single_run(store, adapter, &loo_req)?;
-        if !loo_rec.status.is_pass() {
+        outcome_breakdown.add_outcome(classify_outcome(&loo_rec));
+        if classify_outcome(&loo_rec) != OutcomeClass::TargetPass {
             let _ = store.delete_run(&loo_rec.run_id);
             continue;
         }
@@ -1724,10 +2054,12 @@ pub fn prove_perturbation_causation(
 
         // Sufficiency: single-factor (`base + {pert}`) must fail.
         let mut single_req = clean_req.clone();
+        single_req.seed = fail_rec.seed;
         pert.set_enabled(&mut single_req, true);
         probes_executed += 1;
         let single_rec = execute_single_run(store, adapter, &single_req)?;
-        if single_rec.status.is_pass() {
+        outcome_breakdown.add_outcome(classify_outcome(&single_rec));
+        if classify_outcome(&single_rec) != OutcomeClass::TargetFailure {
             let _ = store.delete_run(&loo_rec.run_id);
             let _ = store.delete_run(&single_rec.run_id);
             continue;
@@ -1787,6 +2119,7 @@ pub fn prove_perturbation_causation(
             }),
             build_evidence: None,
             probes_executed,
+            outcome_breakdown,
         };
         proof.write_proof_file(&proof_path)?;
         return Ok(proof);
@@ -1797,7 +2130,7 @@ pub fn prove_perturbation_causation(
     } else {
         "no_single_perturbation_witness"
     };
-    let proof = build_inconclusive_proof(
+    let mut proof = build_inconclusive_proof(
         cause_kind,
         format!(
             "No single perturbation out of {} active flags was both necessary and sufficient to explain '{}'.",
@@ -1809,6 +2142,7 @@ pub fn prove_perturbation_causation(
         Some(fail_rec.seed),
         probes_executed,
     );
+    proof.outcome_breakdown = outcome_breakdown;
     proof.write_proof_file(&proof_path)?;
     Ok(proof)
 }
@@ -1914,6 +2248,7 @@ pub fn prove_env_factor_causation(
     config: &ProveConfig,
 ) -> Result<CausalProof> {
     let mut probes_executed = 0usize;
+    let mut outcome_breakdown = OutcomeBreakdown::default();
     let (pass_rec, pass_replayed) = execute_and_replay_env_override(
         store,
         adapter,
@@ -1921,10 +2256,11 @@ pub fn prove_env_factor_causation(
         &pass_override,
         &mut probes_executed,
     )?;
+    outcome_breakdown.add_outcome(classify_outcome(&pass_rec));
 
-    if !pass_rec.status.is_pass() {
+    if classify_outcome(&pass_rec) != OutcomeClass::TargetPass {
         let _ = store.delete_run(&pass_rec.run_id);
-        let proof = build_inconclusive_proof(
+        let mut proof = build_inconclusive_proof(
             "baseline_also_fails",
             format!(
                 "Baseline with {}='{}' failed ({}), so factor '{}' alone could not be proved causal.",
@@ -1935,6 +2271,7 @@ pub fn prove_env_factor_causation(
             Some(baseline_req.seed),
             probes_executed,
         );
+        proof.outcome_breakdown = outcome_breakdown;
         persist_if_requested(&proof, config.out_path.as_deref())?;
         return Ok(proof);
     }
@@ -1946,21 +2283,23 @@ pub fn prove_env_factor_causation(
         &fail_override,
         &mut probes_executed,
     )?;
+    outcome_breakdown.add_outcome(classify_outcome(&fail_rec));
 
-    if fail_rec.status.is_pass() {
+    if classify_outcome(&fail_rec) != OutcomeClass::TargetFailure {
         let _ = store.delete_run(&pass_rec.run_id);
         let _ = store.delete_run(&fail_rec.run_id);
-        let proof = build_inconclusive_proof(
+        let mut proof = build_inconclusive_proof(
             "env_factor_did_not_flip",
             format!(
-                "Applying {}='{}' did not reproduce a failure (status remained PASS).",
-                factor_name, fail_override.value_label
+                "Applying {}='{}' did not reproduce a target failure (status={}).",
+                factor_name, fail_override.value_label, fail_rec.status
             ),
             None,
             Some(baseline_req.target.clone()),
             Some(baseline_req.seed),
             probes_executed,
         );
+        proof.outcome_breakdown = outcome_breakdown;
         persist_if_requested(&proof, config.out_path.as_deref())?;
         return Ok(proof);
     }
@@ -1968,7 +2307,7 @@ pub fn prove_env_factor_causation(
     if !pass_replayed || !fail_replayed {
         let _ = store.delete_run(&pass_rec.run_id);
         let _ = store.delete_run(&fail_rec.run_id);
-        let proof = build_inconclusive_proof(
+        let mut proof = build_inconclusive_proof(
             "non_deterministic_replay",
             format!(
                 "Environment/input intervention on '{}' did not replay deterministically.",
@@ -1979,6 +2318,7 @@ pub fn prove_env_factor_causation(
             Some(baseline_req.seed),
             probes_executed,
         );
+        proof.outcome_breakdown = outcome_breakdown;
         persist_if_requested(&proof, config.out_path.as_deref())?;
         return Ok(proof);
     }
@@ -2043,6 +2383,7 @@ pub fn prove_env_factor_causation(
         }),
         build_evidence: None,
         probes_executed,
+        outcome_breakdown,
     };
     persist_if_requested(&proof, config.out_path.as_deref())?;
     Ok(proof)
@@ -2182,21 +2523,13 @@ pub fn prove_env_causation(
     }
 
     let proof_path = default_proof_path(&fail_dir, config);
-    if !fail_rec.is_replayable() {
-        let proof = build_inconclusive_proof(
-            "non_replayable",
-            format!(
-                "Run '{}' is marked non-replayable, so environment causation cannot be verified.",
-                fail_rec.run_id
-            ),
-            Some(fail_rec.run_id.clone()),
-            Some(fail_rec.target.clone()),
-            Some(fail_rec.seed),
-            0,
-        );
+    if let Some(proof) = check_non_provable_outcome(&fail_rec, "environment causation") {
         proof.write_proof_file(&proof_path)?;
         return Ok(proof);
     }
+
+    let mut outcome_breakdown = OutcomeBreakdown::default();
+    outcome_breakdown.add_outcome(classify_outcome(&fail_rec));
 
     let full_req = build_request_from_record(&fail_rec, config);
     let clean_req = clean_env_request(&full_req);
@@ -2215,10 +2548,11 @@ pub fn prove_env_causation(
             },
             &mut probes_executed,
         )?;
+        outcome_breakdown.add_outcome(classify_outcome(&base_rec));
         let _ = store.delete_run(&base_rec.run_id);
 
-        if !base_rec.status.is_pass() {
-            let proof = build_inconclusive_proof(
+        if classify_outcome(&base_rec) != OutcomeClass::TargetPass {
+            let mut proof = build_inconclusive_proof(
                 "baseline_also_fails",
                 format!(
                     "Default-environment baseline also failed ({}), so non-default env flags alone did not cause the failure.",
@@ -2229,6 +2563,7 @@ pub fn prove_env_causation(
                 Some(fail_rec.seed),
                 probes_executed,
             );
+            proof.outcome_breakdown = outcome_breakdown;
             proof.write_proof_file(&proof_path)?;
             return Ok(proof);
         }
@@ -2247,7 +2582,8 @@ pub fn prove_env_causation(
                 &pass_ov,
                 &mut probes_executed,
             )?;
-            if !loo_rec.status.is_pass() || !loo_replayed {
+            outcome_breakdown.add_outcome(classify_outcome(&loo_rec));
+            if classify_outcome(&loo_rec) != OutcomeClass::TargetPass || !loo_replayed {
                 let _ = store.delete_run(&loo_rec.run_id);
                 continue;
             }
@@ -2265,7 +2601,8 @@ pub fn prove_env_causation(
                 &fail_ov,
                 &mut probes_executed,
             )?;
-            if single_rec.status.is_pass() || !single_replayed {
+            outcome_breakdown.add_outcome(classify_outcome(&single_rec));
+            if classify_outcome(&single_rec) != OutcomeClass::TargetFailure || !single_replayed {
                 let _ = store.delete_run(&loo_rec.run_id);
                 let _ = store.delete_run(&single_rec.run_id);
                 continue;
@@ -2318,6 +2655,7 @@ pub fn prove_env_causation(
                 }),
                 build_evidence: None,
                 probes_executed,
+                outcome_breakdown,
             };
             proof.write_proof_file(&proof_path)?;
             return Ok(proof);
@@ -2382,6 +2720,7 @@ pub fn prove_env_causation(
                 proof.probes_executed += probes_executed;
                 if proof.verdict == ProofVerdict::ProvenInputCausal {
                     proof.original_run_id = Some(fail_rec.run_id.clone());
+                    proof.outcome_breakdown.add_outcome(classify_outcome(&fail_rec));
                     proof.write_proof_file(&proof_path)?;
                     return Ok(proof);
                 }
@@ -2389,7 +2728,7 @@ pub fn prove_env_causation(
         }
     }
 
-    let proof = build_inconclusive_proof(
+    let mut proof = build_inconclusive_proof(
         "no_single_env_factor",
         format!(
             "No single environment factor was proven both necessary and sufficient for '{}'.",
@@ -2400,6 +2739,7 @@ pub fn prove_env_causation(
         Some(fail_rec.seed),
         probes_executed,
     );
+    proof.outcome_breakdown = outcome_breakdown;
     proof.write_proof_file(&proof_path)?;
     Ok(proof)
 }
@@ -2435,6 +2775,8 @@ pub struct ProveBuildConfig {
     pub max_probes: usize,
     #[serde(default)]
     pub out_path: Option<PathBuf>,
+    #[serde(default)]
+    pub snapshot: crate::snapshot::SnapshotRunConfig,
 }
 
 impl Default for ProveBuildConfig {
@@ -2450,6 +2792,7 @@ impl Default for ProveBuildConfig {
             check_seeds: default_build_check_seeds(),
             max_probes: default_build_max_probes(),
             out_path: None,
+            snapshot: crate::snapshot::SnapshotRunConfig::default(),
         }
     }
 }
@@ -2525,6 +2868,7 @@ where
                             .or(report.failure_excerpt),
                     }),
                     probes_executed: probes,
+                    outcome_breakdown: OutcomeBreakdown::default(),
                 };
                 persist_if_requested(&proof, cfg.out_path.as_deref())?;
                 return Ok(proof);
@@ -2660,6 +3004,7 @@ where
                     failure_excerpt,
                 }),
                 probes_executed: probes,
+                outcome_breakdown: OutcomeBreakdown::default(),
             };
             persist_if_requested(&proof, cfg.out_path.as_deref())?;
             Ok(proof)
@@ -2677,6 +3022,49 @@ where
             Ok(proof)
         }
     }
+}
+
+/// Isolate and verify a single adjacent task swap `(TaskA, TaskB)` with optional
+/// CoW prefix snapshot acceleration.
+///
+/// When `cfg.snapshot.mode == SnapshotMode::None`, behaves identically to
+/// [`prove_build_causation_with_eval`] and returns `None` for snapshot stats.
+pub fn prove_build_causation_with_eval_and_snapshots<F>(
+    passing_order: &[String],
+    failing_order: &[String],
+    cfg: &ProveBuildConfig,
+    mut eval: F,
+) -> Result<(CausalProof, Option<BuildSnapshotStats>)>
+where
+    F: FnMut(&[String], bool) -> Result<TaskOrderEval>,
+{
+    if cfg.snapshot.mode == crate::snapshot::SnapshotMode::None {
+        let proof = prove_build_causation_with_eval(passing_order, failing_order, cfg, |order| {
+            eval(order, true)
+        })?;
+        return Ok((proof, None));
+    }
+
+    let project_dir = Path::new(&cfg.project_dir);
+    let mut cache = BuildPrefixSnapshotCache::new_temp("prove-build-prefix")?;
+    let mut stats = BuildSnapshotStats::default();
+    let proof = prove_build_causation_with_eval(passing_order, failing_order, cfg, |order| {
+        let req = AcceleratedEvalRequest {
+            project_dir,
+            tasks: &cfg.tasks,
+            gradle_args: &cfg.gradle_args,
+            output_files: &cfg.output_files,
+            order,
+            snapshot: &cfg.snapshot,
+        };
+        evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &req,
+            |tasks_to_run, reset_clean_before_run| eval(tasks_to_run, reset_clean_before_run),
+        )
+    })?;
+    Ok((proof, Some(stats)))
 }
 
 /// Discover passing and failing Gradle task orders (if omitted) and prove the minimal
@@ -2708,6 +3096,7 @@ pub fn prove_build_causation(cfg: &ProveBuildConfig) -> Result<CausalProof> {
         check_seeds: cfg.check_seeds,
         base_seed: cfg.task_order_seed.unwrap_or(0),
         max_runs: cfg.max_probes.max(1),
+        snapshot: cfg.snapshot.clone(),
     };
 
     let (passing_order, failing_order) = match (&cfg.passing_order, &cfg.failing_order) {
@@ -2727,6 +3116,8 @@ pub fn prove_build_causation(cfg: &ProveBuildConfig) -> Result<CausalProof> {
                 pairwise: true,
                 parallel_clones: false,
                 jobs: None,
+                snapshot: cfg.snapshot.clone(),
+                vm_offline: false,
             })?;
 
             let p_opt = cfg
@@ -2803,6 +3194,7 @@ pub fn prove_build_causation(cfg: &ProveBuildConfig) -> Result<CausalProof> {
                                     .then(|| recheck.excerpt.trim().to_string()),
                             }),
                             probes_executed: check_report.total_seeds + 1,
+                            outcome_breakdown: OutcomeBreakdown::default(),
                         };
                         persist_if_requested(&proof, effective_out.as_deref())?;
                         return Ok(proof);
@@ -2837,9 +3229,27 @@ pub fn prove_build_causation(cfg: &ProveBuildConfig) -> Result<CausalProof> {
     let mut eval_cfg = cfg.clone();
     eval_cfg.project_dir = project_dir.to_string_lossy().into_owned();
     eval_cfg.out_path = effective_out.clone();
-    let proof = prove_build_causation_with_eval(&passing_order, &failing_order, &eval_cfg, |order| {
-        execute_gradle_task_order(&project_dir, &gradlew, &bisect_cfg, order)
-    })?;
+    let proof = if cfg.snapshot.mode == crate::snapshot::SnapshotMode::None {
+        prove_build_causation_with_eval(&passing_order, &failing_order, &eval_cfg, |order| {
+            execute_gradle_task_order(&project_dir, &gradlew, &bisect_cfg, order)
+        })?
+    } else {
+        let (proof, _stats) = prove_build_causation_with_eval_and_snapshots(
+            &passing_order,
+            &failing_order,
+            &eval_cfg,
+            |tasks_to_run, reset_clean_before_run| {
+                execute_gradle_task_order_with_snapshot_control(
+                    &project_dir,
+                    &gradlew,
+                    &bisect_cfg,
+                    tasks_to_run,
+                    reset_clean_before_run,
+                )
+            },
+        )?;
+        proof
+    };
     persist_if_requested(&proof, effective_out.as_deref())?;
     Ok(proof)
 }
@@ -2852,7 +3262,8 @@ pub fn prove_auto(
     fail_run_id: &str,
     config: &ProveConfig,
 ) -> Result<CausalProof> {
-    let (fail_rec, fail_dir) = store.read_run_record(fail_run_id)?;
+    let (raw_fail_rec, fail_dir) = store.read_run_record(fail_run_id)?;
+    let fail_rec = effective_fail_record(&raw_fail_rec, config);
     if fail_rec.status.is_pass() {
         bail!(
             "run '{}' has status '{}'; expected a failing run",
@@ -2862,18 +3273,7 @@ pub fn prove_auto(
     }
 
     let proof_path = default_proof_path(&fail_dir, config);
-    if !fail_rec.is_replayable() {
-        let proof = build_inconclusive_proof(
-            "non_replayable",
-            format!(
-                "Run '{}' is marked non-replayable, so causal proof cannot be constructed.",
-                fail_rec.run_id
-            ),
-            Some(fail_rec.run_id.clone()),
-            Some(fail_rec.target.clone()),
-            Some(fail_rec.seed),
-            0,
-        );
+    if let Some(proof) = check_non_provable_outcome(&fail_rec, "a causal proof") {
         proof.write_proof_file(&proof_path)?;
         return Ok(proof);
     }
@@ -2909,7 +3309,11 @@ fn fallback_request_for_proof(
         .flatten()
         {
             if let Ok((rec, _)) = store.read_run_record(candidate_id) {
-                return Ok(build_request_from_record(&rec, &ProveConfig::default()));
+                let mut req = build_request_from_record(&rec, &ProveConfig::default());
+                if let Some(seed) = proof.seed {
+                    req.seed = seed;
+                }
+                return Ok(req);
             }
         }
     }
@@ -2951,7 +3355,18 @@ fn fallback_request_for_proof(
         forced_step: None,
         forced_tid: None,
         record_branch_points: false,
+        port_isolation: false,
+        port_range_base: None,
+        port_range_size: None,
+        netns: false,
+        snapshot: crate::snapshot::SnapshotRunConfig::default(),
     })
+}
+
+fn parse_fault_rule_for_factor(raw: &str) -> Option<crate::fault_spec::FaultRule> {
+    crate::fault_spec::parse_inline_fault_rule(raw)
+        .ok()
+        .or_else(|| serde_json::from_str::<crate::fault_spec::FaultRule>(raw).ok())
 }
 
 fn apply_factor_value(req: &mut RunRequest, factor: &FactorIntervention, is_fail: bool) -> Vec<(String, String)> {
@@ -2994,6 +3409,14 @@ fn apply_factor_value(req: &mut RunRequest, factor: &FactorIntervention, is_fail
             "failOnUnmanaged" => Some(ActivePerturbation::FailOnUnmanaged),
             "failOnExternalIo" => Some(ActivePerturbation::FailOnExternalIo),
             "faultInject" => Some(ActivePerturbation::FaultInject(factor.fail_value.clone())),
+            "unmanagedPolicy" => crate::schema::UnmanagedPolicy::from_str_name(val)
+                .map(ActivePerturbation::UnmanagedPolicy),
+            "executorDescriptors" => {
+                enabled.then(|| ActivePerturbation::ExecutorDescriptors(val.clone()))
+            }
+            "queueDelayMaxMs" => val.parse::<u64>().ok().map(ActivePerturbation::QueueDelayMaxMs),
+            "faultSpecs" => parse_fault_rule_for_factor(&factor.fail_value)
+                .map(ActivePerturbation::FaultSpec),
             _ => None,
         };
         if let Some(p) = pert {
@@ -3006,6 +3429,10 @@ fn apply_factor_value(req: &mut RunRequest, factor: &FactorIntervention, is_fail
                 "stepCostNs" => req.perturbations.step_cost_ns = None,
                 "sleepJitterPct" => req.perturbations.sleep_jitter_pct = None,
                 "faultInject" => req.fault_inject.clear(),
+                "unmanagedPolicy" => req.perturbations.unmanaged_policy = None,
+                "executorDescriptors" => req.perturbations.executor_descriptors = None,
+                "queueDelayMaxMs" => req.perturbations.queue_delay_max_ms = None,
+                "faultSpecs" => req.perturbations.fault_specs.clear(),
                 _ => {}
             }
         }
@@ -3124,15 +3551,23 @@ pub fn verify_proof(
             let fail_cand = execute_single_run(store, adapter, &fail_req)?;
             let _ = store.delete_run(&fail_cand.run_id);
 
-            if pass_cand.status.is_pass() && fail_cand.status.is_pass() {
+            let pass_oc = classify_outcome(&pass_cand);
+            let fail_oc = classify_outcome(&fail_cand);
+            let mut bd = OutcomeBreakdown::default();
+            bd.add_outcome(pass_oc);
+            bd.add_outcome(fail_oc);
+
+            if pass_oc == OutcomeClass::TargetPass && fail_oc == OutcomeClass::TargetPass {
                 let mut unforced_req = base_req;
                 unforced_req.mode = RunMode::Check;
                 unforced_req.no_cache = true;
                 probes += 1;
                 let unforced = execute_single_run(store, adapter, &unforced_req)?;
                 let _ = store.delete_run(&unforced.run_id);
+                let unforced_oc = classify_outcome(&unforced);
+                bd.add_outcome(unforced_oc);
 
-                if unforced.status.is_pass() {
+                if unforced_oc == OutcomeClass::TargetPass {
                     let mut out = proof.clone();
                     out.verdict = ProofVerdict::Fixed;
                     out.cause_kind = "fixed".to_string();
@@ -3141,14 +3576,16 @@ pub fn verify_proof(
                         pivot.pass_tid, pivot.fail_tid, pivot.step
                     );
                     out.probes_executed = probes;
+                    out.outcome_breakdown = bd;
                     return Ok(out);
                 }
             }
 
-            if pass_cand.status.is_pass() && !fail_cand.status.is_pass() {
+            if pass_oc == OutcomeClass::TargetPass && fail_oc == OutcomeClass::TargetFailure {
                 let mut out = proof.clone();
                 out.verdict = ProofVerdict::ProvenCausal;
                 out.probes_executed = probes;
+                out.outcome_breakdown = bd;
                 return Ok(out);
             }
 
@@ -3156,10 +3593,11 @@ pub fn verify_proof(
             out.verdict = ProofVerdict::Inconclusive;
             out.cause_kind = "verification_unexpected_failure".to_string();
             out.explanation = format!(
-                "Previously passing schedule ({} at step {}) failed during verification ({}).",
-                pivot.pass_tid, pivot.step, pass_cand.status
+                "Schedule verification produced unexpected outcomes (pass_probe={}, fail_probe={}).",
+                pass_oc, fail_oc
             );
             out.probes_executed = probes;
+            out.outcome_breakdown = bd;
             Ok(out)
         }
         ProofVerdict::ProvenPerturbationCausal | ProofVerdict::ProvenInputCausal => {
@@ -3184,6 +3622,9 @@ pub fn verify_proof(
             let pass_env = apply_factor_value(&mut pass_req, factor, false);
             pass_req.mode = RunMode::Check;
             pass_req.no_cache = true;
+            if let Some(seed) = proof.seed {
+                pass_req.seed = seed;
+            }
 
             let mut fail_req = if let Some(ft) = &proof.fail_twin {
                 if let Ok((rec, _)) = store.read_run_record(&ft.run_id) {
@@ -3197,6 +3638,9 @@ pub fn verify_proof(
             let fail_env = apply_factor_value(&mut fail_req, factor, true);
             fail_req.mode = RunMode::Check;
             fail_req.no_cache = true;
+            if let Some(seed) = proof.seed {
+                fail_req.seed = seed;
+            }
 
             let pass_overlay = EnvOverlayAdapter {
                 inner: adapter,
@@ -3212,16 +3656,23 @@ pub fn verify_proof(
             let fail_cand = execute_single_run(store, &fail_overlay, &fail_req)?;
             let _ = store.delete_run(&fail_cand.run_id);
 
+            let pass_oc = classify_outcome(&pass_cand);
+            let fail_oc = classify_outcome(&fail_cand);
+            let mut bd = OutcomeBreakdown::default();
+            bd.add_outcome(pass_oc);
+            bd.add_outcome(fail_oc);
+
             let mut out = proof.clone();
             out.probes_executed = 2;
-            if pass_cand.status.is_pass() && fail_cand.status.is_pass() {
+            out.outcome_breakdown = bd;
+            if pass_oc == OutcomeClass::TargetPass && fail_oc == OutcomeClass::TargetPass {
                 out.verdict = ProofVerdict::Fixed;
                 out.cause_kind = "fixed".to_string();
                 out.explanation = format!(
                     "Both {}='{}' and {}='{}' now PASS; the causal factor bug is fixed.",
                     factor.name, factor.pass_value, factor.name, factor.fail_value
                 );
-            } else if pass_cand.status.is_pass() && !fail_cand.status.is_pass() {
+            } else if pass_oc == OutcomeClass::TargetPass && fail_oc == OutcomeClass::TargetFailure {
                 out.verdict = proof.verdict;
             } else {
                 out.verdict = ProofVerdict::Inconclusive;
@@ -3249,6 +3700,7 @@ pub fn verify_proof(
                     check_seeds: 2,
                     base_seed: 0,
                     max_runs: 10,
+                    snapshot: Default::default(),
                 };
                 execute_gradle_task_order(project_dir, &gradlew, &bisect_cfg, order)
             };
@@ -3296,6 +3748,7 @@ pub fn verify_proof(
                         check_seeds: 2,
                         base_seed: 0,
                         max_runs: 10,
+                        snapshot: Default::default(),
                     };
                     execute_gradle_task_order(project_dir, &gradlew, &bisect_cfg, order)
                 };
@@ -3324,10 +3777,14 @@ pub fn verify_proof(
             req.no_cache = true;
             let cand = execute_single_run(store, adapter, &req)?;
             let _ = store.delete_run(&cand.run_id);
+            let oc = classify_outcome(&cand);
+            let mut bd = OutcomeBreakdown::default();
+            bd.add_outcome(oc);
 
             let mut out = proof.clone();
             out.probes_executed = 1;
-            if cand.status.is_pass() {
+            out.outcome_breakdown = bd;
+            if oc == OutcomeClass::TargetPass {
                 out.verdict = ProofVerdict::Fixed;
                 out.cause_kind = "fixed".to_string();
                 out.explanation = "Deterministic baseline run now PASSES; the bug is fixed.".to_string();
@@ -3425,6 +3882,10 @@ mod tests {
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
             replayable,
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
             perturbations: PerturbationConfig::default(),
         };
         store.write_run_record(&dir, &rec).unwrap();
@@ -4058,6 +4519,141 @@ exit 0
         assert_eq!(loaded, proof);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn prove_build_config_legacy_json_compat_and_snapshot_forwarding() {
+        use crate::snapshot::{SnapshotMode, SnapshotRunConfig};
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. Legacy JSON without `snapshot` deserializes cleanly.
+        let legacy_json = r#"{"projectDir": "/tmp/proj", "tasks": ["build"]}"#;
+        let parsed: ProveBuildConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.snapshot, SnapshotRunConfig::default());
+
+        // 2. Explicit `snapshot` JSON deserializes cleanly.
+        let snap_json = r#"{
+            "projectDir": "/tmp/proj",
+            "tasks": ["build"],
+            "snapshot": {"mode": "turbo", "thresholdSteps": 1}
+        }"#;
+        let snap_parsed: ProveBuildConfig = serde_json::from_str(snap_json).unwrap();
+        assert_eq!(snap_parsed.snapshot.mode, SnapshotMode::Turbo);
+        assert_eq!(snap_parsed.snapshot.threshold_steps, Some(1));
+
+        // 3. `prove_build_causation_with_eval_and_snapshots` hits CoW prefix cache while proving swap.
+        let dir = tempdir().unwrap();
+        let proj = dir.path();
+        let cfg = ProveBuildConfig {
+            project_dir: proj.to_string_lossy().into_owned(),
+            tasks: vec![":p1".into(), ":p2".into(), ":gen".into(), ":use".into(), ":post".into()],
+            snapshot: SnapshotRunConfig {
+                mode: SnapshotMode::Turbo,
+                threshold_steps: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let passing: Vec<String> = vec![":p1", ":p2", ":gen", ":use", ":post"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let failing: Vec<String> = vec![":p1", ":p2", ":post", ":use", ":gen"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        let (proof, stats_opt) = prove_build_causation_with_eval_and_snapshots(
+            &passing,
+            &failing,
+            &cfg,
+            |tasks_to_run, reset_clean| {
+                let marker = proj.join("build/prefix.txt");
+                if reset_clean {
+                    let b = proj.join("build");
+                    if b.exists() {
+                        fs::remove_dir_all(&b).unwrap();
+                    }
+                    if tasks_to_run.iter().any(|t| t == ":p1") {
+                        fs::create_dir_all(&b).unwrap();
+                        fs::write(&marker, "warm").unwrap();
+                    }
+                }
+                let u = tasks_to_run.iter().position(|t| t == ":use");
+                let g = tasks_to_run.iter().position(|t| t == ":gen");
+                let ok = match (g, u) {
+                    (Some(gi), Some(ui)) => gi < ui,
+                    _ => true,
+                };
+                Ok(TaskOrderEval {
+                    passed: ok,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: if ok {
+                        String::new()
+                    } else {
+                        "gen after use".to_string()
+                    },
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(proof.verdict, ProofVerdict::ProvenBuildCausal);
+        assert_eq!(
+            proof.build_evidence.as_ref().unwrap().swapped_pair,
+            (":gen".to_string(), ":use".to_string())
+        );
+        let stats = stats_opt.expect("expected snapshot stats");
+        assert!(stats.prefix_hits > 0, "expected prefix_hits > 0, got {stats:?}");
+        assert!(
+            stats.suffix_only_runs > 0,
+            "expected suffix_only_runs > 0, got {stats:?}"
+        );
+
+        // 4. End-to-end `prove_build_causation` forwards `snapshot` to `./gradlew`.
+        let gw_dir = tempdir().unwrap();
+        let gw_proj = gw_dir.path();
+        let gw = gw_proj.join("gradlew");
+        let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+order=""
+for arg in "$@"; do
+  case "$arg" in
+    -Prewind.taskOrder=*) order="${arg#-Prewind.taskOrder=}" ;;
+  esac
+done
+case ",$order," in
+  *",:p1,"*) mkdir -p build; printf "ok" > build/p.txt ;;
+esac
+if [[ "$order" == *":use"*":gen"* ]]; then
+  echo "Task :use failed because :gen ran later" >&2
+  exit 1
+fi
+exit 0
+"#;
+        fs::write(&gw, script).unwrap();
+        let mut perms = fs::metadata(&gw).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&gw, perms).unwrap();
+
+        let e2e_cfg = ProveBuildConfig {
+            project_dir: gw_proj.to_string_lossy().into_owned(),
+            tasks: vec![":p1".into(), ":p2".into(), ":gen".into(), ":use".into(), ":post".into()],
+            passing_order: Some(passing),
+            failing_order: Some(failing),
+            snapshot: SnapshotRunConfig {
+                mode: SnapshotMode::Turbo,
+                threshold_steps: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let e2e_proof = prove_build_causation(&e2e_cfg).unwrap();
+        assert_eq!(e2e_proof.verdict, ProofVerdict::ProvenBuildCausal);
+        assert_eq!(
+            e2e_proof.build_evidence.as_ref().unwrap().swapped_pair,
+            (":gen".to_string(), ":use".to_string())
+        );
+    }
+
     #[test]
     fn prove_schedule_causation_binary_searches_long_branch_list_to_latest_pivot() {
         let tmp = tempdir().unwrap();
@@ -4181,5 +4777,724 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
         })
         .unwrap();
         assert_eq!(inc.verdict, ProofVerdict::Inconclusive);
+    }
+
+    #[test]
+    fn prove_schedule_causation_prioritizes_deciding_step_hint() {
+        let tmp = tempdir().unwrap();
+        let store = RunStore::new(tmp.path().join("runs"));
+        let mut events = vec![
+            make_event(0, "T0", EventKind::RunStart, "start", "", ""),
+            make_event(1, "T0", EventKind::ThreadCreate, "thread.start", "long.py:1", "T1"),
+        ];
+        let mut sched_steps = vec![ScheduleStep {
+            thread_id: 0,
+            kind: DecisionKind::Run,
+            clock_advance_ns: None,
+        }];
+        let mut points = Vec::new();
+        for step in 2..=13u64 {
+            events.push(make_event(step, "T0", EventKind::Step, "work", "long.py:5", "res"));
+            sched_steps.push(ScheduleStep {
+                thread_id: 0,
+                kind: DecisionKind::Run,
+                clock_advance_ns: None,
+            });
+            points.push(BranchPoint {
+                step,
+                chosen_tid: 0,
+                alternatives: vec![1],
+                loc: "long.py:5".to_string(),
+                op: "work".to_string(),
+            });
+        }
+        let sched = Schedule::new(7, sched_steps);
+        let fail_dir = write_mock_run(
+            &store,
+            "long_fail_hint",
+            RunStatus::Fail,
+            13,
+            &events,
+            Some(&sched),
+            Some(true),
+        );
+        let bp_file = BranchPointsFile {
+            schema_version: BRANCH_POINTS_SCHEMA_VERSION.to_string(),
+            points,
+        };
+        fs::write(
+            fail_dir.join("branch_points.json"),
+            serde_json::to_string_pretty(&bp_file).unwrap(),
+        )
+        .unwrap();
+
+        struct HintLongBinaryAdapter;
+        impl WorkerAdapter for HintLongBinaryAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+import json, os, sys
+with open(sys.argv[1]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+mode = cfg["mode"]
+if mode == "replay":
+    with open(cfg["parentEventsPath"], "r") as pf:
+        lines = [json.loads(line) for line in pf if line.strip()]
+    with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+        for ev in lines:
+            out.write(json.dumps(ev, separators=(",", ":")) + "\n")
+    is_pass = any(ev.get("detail") == "pass_branch" for ev in lines)
+    res = {"status": "pass" if is_pass else "fail", "exitCode": 0 if is_pass else 1, "steps": 13, "virtualTimeNs": 13000}
+else:
+    fs_step = cfg.get("forcedStep")
+    ft = cfg.get("forcedTid")
+    passed = (fs_step is not None and fs_step <= 7 and ft == 1)
+    events = [
+        {"step": 0, "t": 0, "tid": "T0", "kind": "RUN_START", "op": "start", "loc": "", "res": "", "detail": ""},
+        {"step": 1, "t": 1000, "tid": "T0", "kind": "THREAD_CREATE", "op": "thread.start", "loc": "long.py:1", "res": "T1", "detail": ""},
+    ]
+    for s in range(2, 14):
+        if fs_step == s and ft == 1:
+            events.append({"step": s, "t": s*1000, "tid": "T1", "kind": "STEP", "op": "work", "loc": "long.py:5", "res": "res", "detail": "pass_branch" if passed else "too_late"})
+        else:
+            events.append({"step": s, "t": s*1000, "tid": "T0", "kind": "STEP", "op": "work", "loc": "long.py:5", "res": "res", "detail": ""})
+    with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+        for ev in events:
+            out.write(json.dumps(ev, separators=(",", ":")) + "\n")
+    data = bytearray(b"RWND") + (1).to_bytes(2, "little") + (0).to_bytes(2, "little") + int(cfg["seed"]).to_bytes(8, "little")
+    for s in range(1, 14):
+        tid = 1 if (fs_step == s and ft == 1) else 0
+        data += bytes([tid, 0])
+    with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
+        f.write(data)
+    res = {"status": "pass" if passed else "fail", "exitCode": 0 if passed else 1, "steps": 13, "virtualTimeNs": 13000}
+
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump(res, out)
+"#;
+                Ok(WorkerCommand {
+                    program: "python3".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script.to_string(),
+                        config_path.to_string_lossy().into_owned(),
+                    ],
+                    env: Vec::new(),
+                    cwd: Some(run_dir.to_path_buf()),
+                })
+            }
+        }
+
+        // Compare probe count with deciding_step hint = Some(7): checks ds-1 (6) and ds (7),
+        // picks latest witness (step 7), and stops immediately!
+        let baseline_proof = prove_schedule_causation(
+            &store,
+            &HintLongBinaryAdapter,
+            "long_fail_hint",
+            &ProveConfig::default(),
+        )
+        .unwrap();
+        let hinted_proof = prove_schedule_causation(
+            &store,
+            &HintLongBinaryAdapter,
+            "long_fail_hint",
+            &ProveConfig {
+                deciding_step: Some(7),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(hinted_proof.verdict, ProofVerdict::ProvenCausal);
+        assert_eq!(hinted_proof.pivot.as_ref().unwrap().step, 7);
+        assert!(
+            hinted_proof.probes_executed <= baseline_proof.probes_executed,
+            "hinted probes ({}) should not exceed baseline ({})",
+            hinted_proof.probes_executed,
+            baseline_proof.probes_executed
+        );
+        // Step 6 hits (4 probes: pass, fail, replay pass, replay fail) + Step 7 hits (4 probes) = 8 probes total
+        assert_eq!(hinted_proof.probes_executed, 8);
+    }
+
+    #[test]
+    fn prove_perturbation_and_verify_preserve_nonzero_seed_42() {
+        let tmp = tempdir().unwrap();
+        let store = RunStore::new(tmp.path().join("runs"));
+        let events = vec![
+            make_event(0, "T0", EventKind::RunStart, "start", "", ""),
+            make_event(1, "T0", EventKind::Step, "work", "app.py:10", "x"),
+        ];
+        let fail_dir = write_mock_run(
+            &store,
+            "pert_seed42",
+            RunStatus::Fail,
+            1,
+            &events,
+            None,
+            Some(true),
+        );
+        let (mut rec, _) = store.read_run_record("pert_seed42").unwrap();
+        rec.seed = 42;
+        rec.perturbations.gc_chaos = true;
+        store.write_run_record(&fail_dir, &rec).unwrap();
+
+        struct SeedCheckedPertAdapter {
+            fixed: Arc<AtomicBool>,
+        }
+        impl WorkerAdapter for SeedCheckedPertAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let fixed_flag = if self.fixed.load(Ordering::Acquire) {
+                    "True"
+                } else {
+                    "False"
+                };
+                let script = format!(
+                    r#"
+import json, os, sys
+FIXED = {fixed_flag}
+with open(sys.argv[1]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+seed = int(cfg["seed"])
+# Fail ONLY when seed == 42 AND gcChaos == True AND not FIXED.
+# If seed is accidentally reset to 0, fail unconditionally to catch the bug!
+if seed != 42:
+    passed = False
+else:
+    passed = FIXED or (not cfg.get("gcChaos", False))
+events = [
+    {{"step": 0, "t": 0, "tid": "T0", "kind": "RUN_START", "op": "start", "loc": "", "res": "", "detail": ""}},
+    {{"step": 1, "t": 1000, "tid": "T0", "kind": "STEP", "op": "work", "loc": "app.py:10", "res": "x", "detail": "pass" if passed else "fail"}},
+]
+with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+    for ev in events:
+        out.write(json.dumps(ev, separators=(",", ":")) + "\n")
+data = bytearray(b"RWND") + (1).to_bytes(2, "little") + (0).to_bytes(2, "little") + seed.to_bytes(8, "little") + bytes([0, 0])
+with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
+    f.write(data)
+res = {{"status": "pass" if passed else "fail", "exitCode": 0 if passed else 1, "steps": 1, "virtualTimeNs": 1000}}
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump(res, out)
+"#
+                );
+                Ok(WorkerCommand {
+                    program: "python3".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script,
+                        config_path.to_string_lossy().into_owned(),
+                    ],
+                    env: Vec::new(),
+                    cwd: Some(run_dir.to_path_buf()),
+                })
+            }
+        }
+
+        let fixed = Arc::new(AtomicBool::new(false));
+        let adapter = SeedCheckedPertAdapter {
+            fixed: fixed.clone(),
+        };
+        let proof = prove_perturbation_causation(
+            &store,
+            &adapter,
+            "pert_seed42",
+            &ProveConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(proof.verdict, ProofVerdict::ProvenPerturbationCausal);
+        assert_eq!(proof.seed, Some(42));
+        assert_eq!(proof.factor.as_ref().unwrap().name, "gcChaos");
+
+        // Remove twin records from store so verify_proof exercises fallback_request_for_proof + proof.seed
+        if let Some(pt) = &proof.pass_twin {
+            let _ = store.delete_run(&pt.run_id);
+        }
+        if let Some(ft) = &proof.fail_twin {
+            let _ = store.delete_run(&ft.run_id);
+        }
+        let _ = store.delete_run("pert_seed42");
+
+        let still_causal = verify_proof(Some(&store), Some(&adapter), &proof, None).unwrap();
+        assert_eq!(still_causal.verdict, ProofVerdict::ProvenPerturbationCausal);
+
+        fixed.store(true, Ordering::Release);
+        let now_fixed = verify_proof(Some(&store), Some(&adapter), &proof, None).unwrap();
+        assert_eq!(now_fixed.verdict, ProofVerdict::Fixed);
+    }
+
+    #[test]
+    fn enumerate_active_perturbations_prioritizes_detect_port_leaks_and_harness_error_short_circuits() {
+        let tmp = tempdir().unwrap();
+        let store = RunStore::new(tmp.path().join("runs"));
+        let events = vec![make_event(0, "T0", EventKind::RunStart, "start", "", "")];
+        let dir = write_mock_run(
+            &store,
+            "port_leak_run",
+            RunStatus::Fail,
+            0,
+            &events,
+            None,
+            Some(true),
+        );
+        let (mut rec, _) = store.read_run_record("port_leak_run").unwrap();
+        rec.perturbations.clock_chaos = true;
+        rec.perturbations.gc_chaos = true;
+        rec.perturbations.detect_port_leaks = true;
+        rec.failure = Some(FailureInfo {
+            kind: "port_leak".to_string(),
+            message: "java.net.BindException: Address already in use (unclosed socket)".to_string(),
+            step: None,
+            thread: None,
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        let active = enumerate_active_perturbations(&rec);
+        assert_eq!(active.first(), Some(&ActivePerturbation::DetectPortLeaks));
+
+        // HarnessError short-circuits to INCONCLUSIVE (cause_kind = "harness_error")
+        rec.status = RunStatus::HarnessError;
+        rec.failure = Some(FailureInfo {
+            kind: "harness_spawn_failed".to_string(),
+            message: "No module named 'rewindpy'".to_string(),
+            step: None,
+            thread: None,
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        store.write_run_record(&dir, &rec).unwrap();
+
+        struct NeverCalledAdapter;
+        impl WorkerAdapter for NeverCalledAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                panic!("WorkerAdapter should not be invoked for HarnessError");
+            }
+        }
+
+        for proof in [
+            prove_auto(&store, &NeverCalledAdapter, "port_leak_run", &ProveConfig::default()).unwrap(),
+            prove_schedule_causation(&store, &NeverCalledAdapter, "port_leak_run", &ProveConfig::default()).unwrap(),
+            prove_perturbation_causation(&store, &NeverCalledAdapter, "port_leak_run", &ProveConfig::default()).unwrap(),
+            prove_env_causation(&store, &NeverCalledAdapter, "port_leak_run", &ProveConfig::default()).unwrap(),
+        ] {
+            assert_eq!(proof.verdict, ProofVerdict::Inconclusive);
+            assert_eq!(proof.cause_kind, "harness_error");
+            assert_eq!(proof.probes_executed, 0);
+        }
+    }
+
+    #[test]
+    fn prove_entry_and_counterfactual_probes_respect_all_six_outcome_classes() {
+        struct NeverCalledAdapter;
+        impl WorkerAdapter for NeverCalledAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                panic!("WorkerAdapter should not be invoked for non-provable outcome");
+            }
+        }
+
+        let tmp = tempdir().unwrap();
+        let store = RunStore::new(tmp.path().join("runs"));
+        let events = vec![
+            make_event(0, "T0", EventKind::RunStart, "start", "", ""),
+            make_event(1, "T0", EventKind::Step, "work", "app.py:1", ""),
+        ];
+
+        // 1) TargetPass -> bails (expects a failing run)
+        write_mock_run(&store, "oc_pass", RunStatus::Pass, 1, &events, None, Some(true));
+        assert!(prove_schedule_causation(&store, &NeverCalledAdapter, "oc_pass", &ProveConfig::default()).is_err());
+
+        // 2) HarnessError -> "harness_error"
+        write_mock_run(&store, "oc_harn", RunStatus::HarnessError, 0, &events, None, Some(true));
+        let p_h = prove_auto(&store, &NeverCalledAdapter, "oc_harn", &ProveConfig::default()).unwrap();
+        assert_eq!(p_h.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(p_h.cause_kind, "harness_error");
+        assert_eq!(p_h.outcome_breakdown.harness_error, 1);
+
+        // 3) EnvironmentFailure -> "environment_failure"
+        let env_dir = write_mock_run(&store, "oc_env", RunStatus::Fail, 1, &events, None, Some(true));
+        let (mut env_rec, _) = store.read_run_record("oc_env").unwrap();
+        env_rec.failure = Some(FailureInfo {
+            kind: "bind_collision".to_string(),
+            message: "Address already in use".to_string(),
+            step: Some(1),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        store.write_run_record(&env_dir, &env_rec).unwrap();
+        let p_e = prove_schedule_causation(&store, &NeverCalledAdapter, "oc_env", &ProveConfig::default()).unwrap();
+        assert_eq!(p_e.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(p_e.cause_kind, "environment_failure");
+        assert_eq!(p_e.probes_executed, 0);
+        assert_eq!(p_e.outcome_breakdown.environment_failure, 1);
+
+        // 4) InstrumentationAbort (replayable=true, status=UnmanagedError) -> "instrumentation_abort"
+        write_mock_run(&store, "oc_abort", RunStatus::UnmanagedError, 1, &events, None, Some(true));
+        let p_a = prove_auto(&store, &NeverCalledAdapter, "oc_abort", &ProveConfig::default()).unwrap();
+        assert_eq!(p_a.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(p_a.cause_kind, "instrumentation_abort");
+        assert_eq!(p_a.probes_executed, 0);
+        assert_eq!(p_a.outcome_breakdown.instrumentation_abort, 1);
+
+        // 5) TargetNotReached -> "target_not_reached"
+        let tnr_dir = write_mock_run(&store, "oc_tnr", RunStatus::Fail, 0, &events, None, Some(true));
+        let (mut tnr_rec, _) = store.read_run_record("oc_tnr").unwrap();
+        tnr_rec.target_reached = Some(false);
+        store.write_run_record(&tnr_dir, &tnr_rec).unwrap();
+        let p_tnr = prove_perturbation_causation(&store, &NeverCalledAdapter, "oc_tnr", &ProveConfig::default()).unwrap();
+        assert_eq!(p_tnr.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(p_tnr.cause_kind, "target_not_reached");
+        assert_eq!(p_tnr.outcome_breakdown.target_not_reached, 1);
+
+        // 6) TargetFailure where counterfactual pass probe returns TargetNotReached (status=pass, targetReached=false):
+        // must NOT accept TargetNotReached as a passing twin!
+        let tf_events = vec![
+            make_event(0, "T0", EventKind::RunStart, "start", "", ""),
+            make_event(1, "T0", EventKind::ThreadCreate, "spawn", "app.py:2", "T1"),
+            make_event(2, "T0", EventKind::MemRead, "read", "app.py:4", "x"),
+            make_event(3, "T1", EventKind::MemWrite, "write", "app.py:8", "x"),
+        ];
+        let tf_sched = Schedule::new(
+            7,
+            vec![
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 1, kind: DecisionKind::Run, clock_advance_ns: None },
+            ],
+        );
+        let tf_dir = write_mock_run(&store, "oc_tf", RunStatus::Fail, 3, &tf_events, Some(&tf_sched), Some(true));
+        let (mut tf_rec, _) = store.read_run_record("oc_tf").unwrap();
+        tf_rec.failure = Some(FailureInfo {
+            kind: "assertion".to_string(),
+            message: "race".to_string(),
+            step: Some(3),
+            thread: Some("T1".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        store.write_run_record(&tf_dir, &tf_rec).unwrap();
+
+        struct TargetNotReachedPassProbeAdapter;
+        impl WorkerAdapter for TargetNotReachedPassProbeAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+mode=$(sed -n 's/.*"mode": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":1000,"tid":"T0","kind":"THREAD_CREATE","op":"spawn","loc":"app.py:2","res":"T1","detail":""}
+{"step":2,"t":2000,"tid":"T0","kind":"MEM_READ","op":"read","loc":"app.py:4","res":"x","detail":""}
+{"step":3,"t":3000,"tid":"T1","kind":"MEM_WRITE","op":"write","loc":"app.py:8","res":"x","detail":""}
+EOF
+if [ "$mode" = "fork" ]; then
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":0,"virtualTimeNs":0,"targetReached":false,"failure":null}
+EOF
+  exit 0
+else
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":3,"virtualTimeNs":3000,"failure":{"kind":"assertion","message":"race","step":3,"thread":"T1","location":null,"deadlock":null,"divergence":null}}
+EOF
+  exit 1
+fi
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let p_tf = prove_schedule_causation(
+            &store,
+            &TargetNotReachedPassProbeAdapter,
+            "oc_tf",
+            &ProveConfig {
+                max_probes: 8,
+                record_branch_points: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_ne!(p_tf.verdict, ProofVerdict::ProvenCausal);
+        assert!(p_tf.outcome_breakdown.target_failure >= 1);
+        assert!(p_tf.outcome_breakdown.target_not_reached >= 1);
+    }
+
+    #[test]
+    fn prove_perturbation_causation_isolates_fault_spec_and_verifies() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let rule =
+            crate::fault_spec::parse_inline_fault_rule("http:api.example.com:/v1/orders:1=stream_reset")
+                .unwrap();
+
+        let mut fail_req = RunRequest {
+            runtime: RuntimeKind::Jvm,
+            target: "com.example.OrderClientTest#testRetry".to_string(),
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 4,
+            depth: 2,
+            max_steps: 500,
+            timeout_virtual_ns: 10_000_000_000,
+            debug: false,
+            inputs_hash: "sha256:faultspec".to_string(),
+            runtime_version: "21".to_string(),
+            unmanaged_block_ms: 2000,
+            target_kind: "junit".to_string(),
+            preempt_on: "line".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig {
+                clock_chaos: true,
+                fault_specs: vec![rule.clone()],
+                ..PerturbationConfig::default()
+            },
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: true,
+            wall_timeout_ms: DEFAULT_WALL_TIMEOUT_MS,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: crate::snapshot::SnapshotRunConfig::default(),
+        };
+
+        struct FaultSpecMockAdapter;
+        impl WorkerAdapter for FaultSpecMockAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":1000,"tid":"T0","kind":"STEP","op":"line","loc":"OrderClientTest.java:15","res":"","detail":""}
+EOF
+printf 'RWND\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00' > "$run_dir/schedule.bin"
+if grep -q '"stream_reset"' "$cfg"; then
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":1000,"failure":{"kind":"exception","message":"HTTP/2 stream_reset RST_STREAM on /v1/orders","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+  exit 1
+else
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":1000,"failure":null}
+EOF
+  exit 0
+fi
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let fail_rec = execute_single_run(&store, &FaultSpecMockAdapter, &fail_req).unwrap();
+        assert_eq!(fail_rec.status, RunStatus::Fail);
+
+        fail_req.seed = 4;
+        let proof = prove_perturbation_causation(
+            &store,
+            &FaultSpecMockAdapter,
+            &fail_rec.run_id,
+            &ProveConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(proof.verdict, ProofVerdict::ProvenPerturbationCausal);
+        let factor = proof.factor.as_ref().unwrap();
+        assert_eq!(factor.name, "faultSpecs");
+        assert_eq!(factor.pass_value, "none");
+        assert_eq!(factor.fail_value, rule.to_inline_string());
+
+        let verified = verify_proof(Some(&store), Some(&FaultSpecMockAdapter), &proof, None).unwrap();
+        assert_eq!(verified.verdict, ProofVerdict::ProvenPerturbationCausal);
+    }
+
+    #[test]
+    fn prove_perturbation_causation_isolates_queue_delay_and_verifies() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+
+        let fail_req = RunRequest {
+            runtime: RuntimeKind::Jvm,
+            target: "com.example.ExecutorTest#testOrdering".to_string(),
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 9,
+            depth: 2,
+            max_steps: 500,
+            timeout_virtual_ns: 10_000_000_000,
+            debug: false,
+            inputs_hash: "sha256:qdelay".to_string(),
+            runtime_version: "21".to_string(),
+            unmanaged_block_ms: 2000,
+            target_kind: "junit".to_string(),
+            preempt_on: "line".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig {
+                clock_chaos: true,
+                queue_delay_max_ms: Some(250),
+                ..PerturbationConfig::default()
+            },
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: true,
+            wall_timeout_ms: DEFAULT_WALL_TIMEOUT_MS,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: crate::snapshot::SnapshotRunConfig::default(),
+        };
+
+        struct QueueDelayMockAdapter;
+        impl WorkerAdapter for QueueDelayMockAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+cat > "$run_dir/events.jsonl" <<EOF
+{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}
+{"step":1,"t":1000,"tid":"T0","kind":"STEP","op":"line","loc":"ExecutorTest.java:22","res":"","detail":""}
+EOF
+printf 'RWND\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00' > "$run_dir/schedule.bin"
+delay="${REWIND_QUEUE_DELAY_MAX_MS:-0}"
+if [ "$delay" -ge 200 ]; then
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"fail","exitCode":1,"steps":1,"virtualTimeNs":1000,"failure":{"kind":"assertion","message":"timed out waiting for async task (queueDelay=$delay)","step":1,"thread":"T0","location":null,"deadlock":null,"divergence":null}}
+EOF
+  exit 1
+else
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":1000,"failure":null}
+EOF
+  exit 0
+fi
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let fail_rec = execute_single_run(&store, &QueueDelayMockAdapter, &fail_req).unwrap();
+        assert_eq!(fail_rec.status, RunStatus::Fail);
+
+        let proof = prove_perturbation_causation(
+            &store,
+            &QueueDelayMockAdapter,
+            &fail_rec.run_id,
+            &ProveConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(proof.verdict, ProofVerdict::ProvenPerturbationCausal);
+        let factor = proof.factor.as_ref().unwrap();
+        assert_eq!(factor.name, "queueDelayMaxMs");
+        assert_eq!(factor.pass_value, "none");
+        assert_eq!(factor.fail_value, "250");
+
+        let verified = verify_proof(Some(&store), Some(&QueueDelayMockAdapter), &proof, None).unwrap();
+        assert_eq!(verified.verdict, ProofVerdict::ProvenPerturbationCausal);
+    }
+
+    #[test]
+    fn prove_config_forwards_snapshot_in_build_request_from_record() {
+        let tmp = tempdir().unwrap();
+        let store = RunStore::new(tmp.path().join("runs"));
+        let events = vec![
+            make_event(0, "T0", EventKind::RunStart, "start", "", ""),
+            make_event(1, "T0", EventKind::Step, "work", "app.py:1", ""),
+        ];
+        write_mock_run(&store, "prov_snap", RunStatus::Fail, 1, &events, None, Some(true));
+        let (rec, _) = store.read_run_record("prov_snap").unwrap();
+
+        let default_req = build_request_from_record(&rec, &ProveConfig::default());
+        assert_eq!(default_req.snapshot.mode, crate::snapshot::SnapshotMode::None);
+
+        let turbo_cfg = ProveConfig {
+            snapshot: crate::snapshot::SnapshotRunConfig {
+                mode: crate::snapshot::SnapshotMode::Turbo,
+                threshold_steps: Some(25),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let turbo_req = build_request_from_record(&rec, &turbo_cfg);
+        assert_eq!(turbo_req.snapshot.mode, crate::snapshot::SnapshotMode::Turbo);
+        assert_eq!(turbo_req.snapshot.threshold_steps, Some(25));
     }
 }

@@ -2,6 +2,7 @@ use crate::commands::RuntimeChoice;
 use crate::pointers::{attach_next_json, print_next_pointers, store_flag};
 use anyhow::Result;
 use clap::Args;
+use rewind_cli_common::cli::SnapshotCliArgs;
 use rewind_cli_common::commands::{
     flush_ignoring_broken_pipe, write_line_ignoring_broken_pipe, CliBackend,
 };
@@ -76,6 +77,9 @@ pub struct MinimizeArgs {
 
     #[command(flatten)]
     pub python: PythonCliExtra,
+
+    #[command(flatten)]
+    pub snapshot: SnapshotCliArgs,
 }
 
 fn unmanaged_block_ms_from_env() -> u64 {
@@ -338,6 +342,7 @@ fn build_minimize_config(
         unmanaged_block_ms: unmanaged_block_ms_from_env(),
         debug: args.debug,
         jobs: args.jobs,
+        snapshot: args.snapshot.to_run_config(),
     }
 }
 
@@ -552,6 +557,10 @@ mod tests {
                 had_unmanaged: false,
                 had_external_io: false,
                 replayable: Some(true),
+                unmanaged_threads_observed: None,
+                unmanaged_thread_names: None,
+                target_reached: None,
+                target_name: None,
             };
             fs::write(
                 run_dir.join(".worker_result.json"),
@@ -666,6 +675,10 @@ mod tests {
             timezone: DEFAULT_TIMEZONE.to_string(),
             locale: DEFAULT_LOCALE.to_string(),
             replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: None,
+            target_name: None,
             perturbations: PerturbationConfig::default(),
         };
         store.write_run_record(&orig_dir, &orig_rec).unwrap();
@@ -680,6 +693,7 @@ mod tests {
             jobs: None,
             jvm: JvmCliExtra::default(),
             python: PythonCliExtra::default(),
+            snapshot: SnapshotCliArgs::default(),
         };
 
         let report =
@@ -727,5 +741,33 @@ mod tests {
             "sync".to_string(),
         );
         assert_eq!(cfg_default.jobs, None);
+    }
+
+    #[test]
+    fn minimize_args_parses_snapshot_mode_turbo_and_forwards_to_config() {
+        use clap::Parser;
+        use rewind_core::snapshot::SnapshotMode;
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: MinimizeArgs,
+        }
+
+        let parsed = Wrap::try_parse_from([
+            "minimize",
+            "run1234",
+            "--snapshot-mode",
+            "turbo",
+            "--criu-vm",
+            "rewind-criu",
+            "--snapshot-threshold-steps",
+            "42",
+        ])
+        .unwrap();
+        let cfg = build_minimize_config(&parsed.args, "junit".to_string(), "sync".to_string());
+        assert_eq!(cfg.snapshot.mode, SnapshotMode::Turbo);
+        assert_eq!(cfg.snapshot.criu_vm.as_deref(), Some("rewind-criu"));
+        assert_eq!(cfg.snapshot.threshold_steps, Some(42));
     }
 }

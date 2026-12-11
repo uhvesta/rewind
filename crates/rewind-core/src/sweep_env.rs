@@ -206,7 +206,7 @@ pub fn select_factors_from_manifest(
     out
 }
 
-/// Run a seed-0 baseline, inspect `manifest_override` or `<baseline_run_dir>/manifest.json`,
+/// Run a `template_req.seed` baseline, inspect `manifest_override` or `<baseline_run_dir>/manifest.json`,
 /// execute single-factor perturbations one at a time, retain flipped runs, and clean up passing runs.
 pub fn execute_sweep_env(
     store: &RunStore,
@@ -217,7 +217,7 @@ pub fn execute_sweep_env(
 ) -> Result<SweepEnvReport> {
     let mut baseline_req = template_req.clone();
     baseline_req.mode = RunMode::Check;
-    baseline_req.seed = 0;
+    baseline_req.seed = template_req.seed;
     baseline_req.pass_fast = false;
     baseline_req.no_cache = true;
 
@@ -245,7 +245,7 @@ pub fn execute_sweep_env(
     for (factor, value, observed_in_manifest) in planned {
         let mut req = template_req.clone();
         req.mode = RunMode::Check;
-        req.seed = 0;
+        req.seed = template_req.seed;
         req.pass_fast = false;
         req.no_cache = true;
 
@@ -414,6 +414,11 @@ exit 0
             forced_step: None,
             forced_tid: None,
             record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: crate::snapshot::SnapshotRunConfig::default(),
         }
     }
 
@@ -497,5 +502,62 @@ exit 0
         assert_eq!(report.flipping_factors.len(), 1);
         assert_eq!(report.flipping_factors[0].factor, EnvFactorKind::Locale);
         assert_eq!(report.flipping_factors[0].value, "tr_TR.UTF-8");
+    }
+
+    #[test]
+    fn execute_sweep_env_preserves_nonzero_template_seed() {
+        use std::sync::Mutex;
+
+        struct SeedRecordingAdapter {
+            inner: LocaleMockAdapter,
+            recorded_seeds: Mutex<Vec<u64>>,
+        }
+
+        impl WorkerAdapter for SeedRecordingAdapter {
+            fn build_command(
+                &self,
+                req: &RunRequest,
+                run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                self.recorded_seeds.lock().unwrap().push(req.seed);
+                self.inner.build_command(req, run_dir, config_path)
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let mut req = base_req();
+        req.seed = 42;
+
+        let adapter = SeedRecordingAdapter {
+            inner: LocaleMockAdapter {
+                write_manifest: true,
+            },
+            recorded_seeds: Mutex::new(Vec::new()),
+        };
+
+        let report = execute_sweep_env(&store, &adapter, &req, None, false).unwrap();
+
+        let seeds = adapter.recorded_seeds.lock().unwrap().clone();
+        // 1 baseline + 2 Locale probes.
+        assert_eq!(seeds, vec![42, 42, 42]);
+        assert_eq!(
+            store
+                .read_run_record(&report.baseline_run_id)
+                .unwrap()
+                .0
+                .seed,
+            42
+        );
+        assert_eq!(report.flipping_factors.len(), 1);
+        assert_eq!(
+            store
+                .read_run_record(&report.flipping_factors[0].run_id)
+                .unwrap()
+                .0
+                .seed,
+            42
+        );
     }
 }

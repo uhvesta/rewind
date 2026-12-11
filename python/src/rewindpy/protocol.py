@@ -15,9 +15,14 @@ SCHEDULE_MAGIC = b"RWND"
 SCHEDULE_VERSION = 1
 SCHEDULE_HEADER_FMT = "<4sHHQ"
 SCHEDULE_HEADER_SIZE = struct.calcsize(SCHEDULE_HEADER_FMT)
+SUPPORTED_CLI_PROTOCOL_VERSION = 1
 
 VALID_STRATEGIES = ("pct", "pct-sync", "wakeup", "random", "conflict", "starve", "exhaustive", "guided")
 VALID_PREEMPT_ON = ("shared-op", "line", "instruction")
+
+
+class HarnessConfigError(ValueError):
+    """Raised when worker configuration or CLI protocol version is invalid or unsupported."""
 
 DECISION_YIELD = 0
 DECISION_CLOCK_JUMP = 1
@@ -301,6 +306,7 @@ class WorkerConfig:
     forced_step: int | None = None
     forced_tid: int | None = None
     record_branch_points: bool = False
+    protocol_version: int | None = None
 
 
 def normalize_preempt_on(raw: Any) -> str:
@@ -328,10 +334,50 @@ def _parse_optional_nonneg_int(raw: dict[str, Any], key: str) -> int | None:
     return parsed
 
 
+def _parse_protocol_version(raw: dict[str, Any]) -> int | None:
+    """Parse and validate protocolVersion from config or REWIND_CLI_PROTOCOL_VERSION."""
+    raw_pv = raw.get("protocolVersion")
+    if raw_pv is None:
+        raw_pv = os.environ.get("REWIND_CLI_PROTOCOL_VERSION")
+    if raw_pv is None or (isinstance(raw_pv, str) and not raw_pv.strip()):
+        return None
+    if isinstance(raw_pv, (bool, float)):
+        raise HarnessConfigError(f"Invalid CLI protocol version: {raw_pv!r}")
+    try:
+        pv = int(raw_pv)
+    except (TypeError, ValueError) as exc:
+        raise HarnessConfigError(f"Invalid CLI protocol version {raw_pv!r}: {exc}") from exc
+    if pv != SUPPORTED_CLI_PROTOCOL_VERSION:
+        raise HarnessConfigError(
+            f"Unsupported CLI protocol version {pv}; expected {SUPPORTED_CLI_PROTOCOL_VERSION}"
+        )
+    return pv
+
+
 def read_worker_config(path: str | Path) -> WorkerConfig:
     """Load .worker_config.json produced by rewindpy CLI."""
-    raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    run_dir = Path(raw["runDir"])
+    cfg_path = Path(path)
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise HarnessConfigError(f"Failed to read worker config {cfg_path}: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise HarnessConfigError(f"Invalid worker config JSON in {cfg_path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise HarnessConfigError(f"Worker config in {cfg_path} must be a JSON object")
+
+    run_dir_raw = raw.get("runDir")
+    if not isinstance(run_dir_raw, str) or not run_dir_raw.strip():
+        raise HarnessConfigError("Worker config missing or invalid required key 'runDir'")
+    run_id_raw = raw.get("runId")
+    if run_id_raw is None or isinstance(run_id_raw, (bool, dict, list)) or not str(run_id_raw).strip():
+        raise HarnessConfigError("Worker config missing or invalid required key 'runId'")
+    target_raw = raw.get("target")
+    if not isinstance(target_raw, str) or not target_raw.strip():
+        raise HarnessConfigError("Worker config missing or invalid required key 'target'")
+
+    protocol_version = _parse_protocol_version(raw)
+    run_dir = Path(run_dir_raw)
     parent_sched = raw.get("parentSchedulePath")
     parent_ev = raw.get("parentEventsPath")
     proj_root = raw.get("projectRoot")
@@ -481,6 +527,7 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
         forced_step=forced_step,
         forced_tid=forced_tid,
         record_branch_points=record_branch_points,
+        protocol_version=protocol_version,
     )
 
 
@@ -522,13 +569,47 @@ class DivergenceInfo:
         return {"step": self.step, "expected": self.expected, "actual": self.actual}
 
 
+def _normalize_location(loc: Any) -> dict[str, Any] | None:
+    """Normalize location to None or {'file': str, 'line': int | None, 'function': str}."""
+    if loc is None:
+        return None
+    if isinstance(loc, LocationInfo):
+        return loc.to_dict()
+    if isinstance(loc, dict):
+        raw_file = loc.get("file", "")
+        raw_line = loc.get("line")
+        line_val: int | None
+        if raw_line is None or isinstance(raw_line, bool):
+            line_val = None
+        else:
+            try:
+                line_val = int(raw_line)
+            except (TypeError, ValueError):
+                line_val = None
+        raw_fn = loc.get("function", "")
+        return {
+            "file": "" if raw_file is None else str(raw_file),
+            "line": line_val,
+            "function": "" if raw_fn is None else str(raw_fn),
+        }
+    if isinstance(loc, str):
+        s = loc.strip()
+        if not s:
+            return None
+        head, sep, tail = s.rpartition(":")
+        if sep and head and tail.isdigit():
+            return {"file": head, "line": int(tail), "function": ""}
+        return {"file": s, "line": None, "function": ""}
+    return None
+
+
 @dataclass(slots=True)
 class FailureInfo:
     kind: str
     message: str
     step: int | None = None
     thread: str | None = None
-    location: LocationInfo | None = None
+    location: LocationInfo | dict[str, Any] | str | None = None
     deadlock: DeadlockInfo | None = None
     divergence: DivergenceInfo | None = None
     detail: str | None = None
@@ -540,7 +621,7 @@ class FailureInfo:
             "message": self.message,
             "step": self.step,
             "thread": self.thread,
-            "location": self.location.to_dict() if self.location is not None else None,
+            "location": _normalize_location(self.location),
             "deadlock": self.deadlock.to_dict() if self.deadlock is not None else None,
             "divergence": self.divergence.to_dict() if self.divergence is not None else None,
         }
@@ -553,7 +634,7 @@ class FailureInfo:
 
 @dataclass(slots=True)
 class WorkerResult:
-    status: str  # "pass" | "fail" | "deadlock" | "timeout" | "divergence" | "unmanaged_error" | "error"
+    status: str  # "pass" | "fail" | "deadlock" | "timeout" | "divergence" | "unmanaged_error" | "harness_error" | "error"
     exit_code: int
     steps: int
     virtual_time_ns: int
@@ -564,9 +645,13 @@ class WorkerResult:
     last_concurrent_step: int | None = None
     had_unmanaged: bool = False
     replayable: bool = True
+    unmanaged_threads_observed: int | None = None
+    unmanaged_thread_names: list[str] | None = None
+    target_reached: bool | None = None
+    target_name: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "status": self.status,
             "exitCode": self.exit_code,
             "steps": self.steps,
@@ -579,6 +664,15 @@ class WorkerResult:
             "hadUnmanaged": self.had_unmanaged,
             "replayable": self.replayable,
         }
+        if self.unmanaged_threads_observed is not None:
+            out["unmanagedThreadsObserved"] = self.unmanaged_threads_observed
+        if self.unmanaged_thread_names is not None:
+            out["unmanagedThreadNames"] = list(self.unmanaged_thread_names)
+        if self.target_reached is not None:
+            out["targetReached"] = self.target_reached
+        if self.target_name is not None:
+            out["targetName"] = self.target_name
+        return out
 
 
 def write_worker_result(path: str | Path, result: WorkerResult) -> None:

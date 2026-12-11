@@ -1,0 +1,434 @@
+package dev.rewind.agent;
+
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.Opcodes;
+
+import java.io.InputStream;
+import java.net.URI;
+import java.net.URL;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.security.CodeSource;
+import java.security.ProtectionDomain;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * Lightweight class-exclusion and bytecode-header type hierarchy helper shared by
+ * {@link RewindClassTransformer} and {@link RewindSyncSketchTransformer}.
+ *
+ * <p>Kept independent of {@link RewindClassTransformer} so Tier 2 profiling never
+ * triggers {@code RewindClassTransformer.<clinit>()}.
+ */
+final class RewindTypeFilter {
+
+    private static final String REWIND_THREAD = "dev/rewind/rt/RewindThread";
+
+    private static final String[] EXCLUDED_PREFIXES = {
+            "dev/rewind/rt/",
+            "dev/rewind/agent/",
+            "dev/rewind/junit/",
+            "dev/rewind/junit4/",
+            "dev/rewind/testng/",
+            "dev/rewind/shaded/",
+            "dev/rewind/gradle/",
+            "java/",
+            "javax/",
+            "jdk/",
+            "sun/",
+            "com/sun/",
+            "org/junit/",
+            "junit/",
+            "org/testng/",
+            "com/beust/",
+            "org/hamcrest/",
+            "org/opentest4j/",
+            "org/mockito/",
+            "net/bytebuddy/",
+            "org/objenesis/",
+            "worker/org/gradle/",
+            "com/gradle/",
+            "org/gradle/",
+            "kotlin/",
+            "com/intellij/rt/coverage/",
+            "org/jacoco/",
+            "com/vladium/emma/",
+            "org/apache/logging/log4j/",
+            "ch/qos/logback/",
+            "org/slf4j/",
+            "org/apache/log4j/",
+            "java/util/logging/"
+    };
+
+    static class TypeInfo {
+        final String superName;
+        final String[] interfaces;
+        final boolean isInterface;
+
+        TypeInfo(String superName, String[] interfaces, boolean isInterface) {
+            this.superName = superName;
+            this.interfaces = interfaces != null ? interfaces : new String[0];
+            this.isInterface = isInterface;
+        }
+    }
+
+    private static final ConcurrentHashMap<String, TypeInfo> TYPE_INFO_CACHE =
+            new ConcurrentHashMap<String, TypeInfo>();
+
+    private RewindTypeFilter() {
+    }
+
+    static boolean isRewindInternal(String internalName) {
+        return internalName.startsWith("dev/rewind/rt/")
+                || internalName.startsWith("dev/rewind/agent/")
+                || internalName.startsWith("dev/rewind/junit/")
+                || internalName.startsWith("dev/rewind/junit4/")
+                || internalName.startsWith("dev/rewind/testng/")
+                || internalName.startsWith("dev/rewind/shaded/")
+                || internalName.startsWith("dev/rewind/gradle/");
+    }
+
+    static boolean isJdkCore(String internalName) {
+        return internalName.startsWith("java/")
+                || internalName.startsWith("javax/")
+                || internalName.startsWith("jdk/")
+                || internalName.startsWith("sun/")
+                || internalName.startsWith("com/sun/");
+    }
+
+    static boolean isExcluded(String internalName) {
+        return isExcludedWithRules(
+                internalName,
+                null,
+                Collections.<String>emptySet(),
+                null,
+                parsePrefixList(RewindAgent.getAgentIncludeArg()),
+                parsePrefixList(RewindAgent.getAgentExcludeArg())
+        );
+    }
+
+    static boolean isExcludedWithRules(
+            String internalName,
+            ProtectionDomain pd,
+            Set<String> foreignLocations,
+            ConcurrentHashMap<String, Boolean> foreignCache,
+            List<String> agentIncludes,
+            List<String> agentExcludes
+    ) {
+        if (internalName == null) {
+            return true;
+        }
+        if (isRewindInternal(internalName) || isJdkCore(internalName)) {
+            return true;
+        }
+        if (isForeignAgentProtectionDomain(pd, foreignLocations, foreignCache)) {
+            return true;
+        }
+
+        int includeLen = longestPrefixMatch(internalName, agentIncludes);
+        String sysInclude = System.getProperty("rewind.include");
+        if (sysInclude != null && !sysInclude.isEmpty()) {
+            includeLen = Math.max(includeLen, longestPrefixMatch(internalName, parsePrefixList(sysInclude)));
+        }
+
+        int excludeLen = longestPrefixMatch(internalName, agentExcludes);
+        String sysExclude = System.getProperty("rewind.exclude");
+        if (sysExclude != null && !sysExclude.isEmpty()) {
+            excludeLen = Math.max(excludeLen, longestPrefixMatch(internalName, parsePrefixList(sysExclude)));
+        }
+
+        if (includeLen > excludeLen) {
+            return false;
+        }
+        if (excludeLen > 0) {
+            return true;
+        }
+        return isExcludedByDefaultRules(internalName);
+    }
+
+    private static boolean isExcludedByDefaultRules(String internalName) {
+        if ("org/junit/internal/runners/statements/FailOnTimeout".equals(internalName)
+                || internalName.startsWith("org/junit/internal/runners/statements/FailOnTimeout$")) {
+            return false;
+        }
+        if ("org/junit/jupiter/api/AssertTimeoutPreemptively".equals(internalName)
+                || internalName.startsWith("org/junit/jupiter/api/AssertTimeoutPreemptively$")) {
+            return false;
+        }
+        if ("org/codehaus/groovy/util/ReferenceManager".equals(internalName)
+                || internalName.startsWith("org/codehaus/groovy/util/ReferenceManager$")) {
+            return true;
+        }
+        if ("org/mockito/internal/verification/VerificationOverTimeImpl".equals(internalName)
+                || internalName.startsWith("org/mockito/internal/verification/VerificationOverTimeImpl$")
+                || "org/mockito/internal/util/Timer".equals(internalName)
+                || internalName.startsWith("org/mockito/internal/util/Timer$")) {
+            return false;
+        }
+        if (internalName.startsWith("kotlin/concurrent/")
+                || internalName.startsWith("kotlin/time/")) {
+            return false;
+        }
+        if (internalName.contains("$MockitoMock$")
+                || internalName.contains("$ByteBuddy$")
+                || internalName.contains("$$EnhancerBy")
+                || internalName.contains("$$FastClassBy")) {
+            return true;
+        }
+        for (String prefix : EXCLUDED_PREFIXES) {
+            if (internalName.startsWith(prefix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static List<String> parsePrefixList(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return Collections.emptyList();
+        }
+        String[] parts = raw.split("[,;]");
+        List<String> out = new ArrayList<String>(parts.length);
+        for (String part : parts) {
+            String p = part.trim().replace('.', '/');
+            while (p.startsWith("/")) {
+                p = p.substring(1);
+            }
+            if (p.endsWith("/*")) {
+                p = p.substring(0, p.length() - 1);
+            }
+            if (!p.isEmpty()) {
+                out.add(p);
+            }
+        }
+        return out.isEmpty() ? Collections.<String>emptyList() : out;
+    }
+
+    private static int longestPrefixMatch(String internalName, List<String> prefixes) {
+        if (prefixes == null || prefixes.isEmpty()) {
+            return 0;
+        }
+        int best = 0;
+        for (String p : prefixes) {
+            boolean matches;
+            int len;
+            if (p.endsWith("/")) {
+                matches = internalName.startsWith(p);
+                len = p.length() - 1;
+            } else {
+                matches = internalName.equals(p)
+                        || internalName.startsWith(p + "/")
+                        || internalName.startsWith(p + "$");
+                len = p.length();
+            }
+            if (matches && len > best) {
+                best = len;
+            }
+        }
+        return best;
+    }
+
+    static boolean isForeignAgentProtectionDomain(
+            ProtectionDomain pd,
+            Set<String> foreignLocations,
+            ConcurrentHashMap<String, Boolean> foreignCache
+    ) {
+        if (foreignLocations == null || foreignLocations.isEmpty() || pd == null) {
+            return false;
+        }
+        CodeSource cs = pd.getCodeSource();
+        if (cs == null || cs.getLocation() == null) {
+            return false;
+        }
+        URL locUrl = cs.getLocation();
+        String key = locUrl.toExternalForm();
+        if (foreignCache != null) {
+            Boolean cached = foreignCache.get(key);
+            if (cached != null) {
+                return cached.booleanValue();
+            }
+        }
+        boolean matched = matchesForeignAgentLocation(locUrl, foreignLocations);
+        if (foreignCache != null) {
+            foreignCache.putIfAbsent(key, Boolean.valueOf(matched));
+        }
+        return matched;
+    }
+
+    private static boolean matchesForeignAgentLocation(URL locUrl, Set<String> foreignLocations) {
+        String spec = locUrl.toExternalForm();
+        if (foreignLocations.contains(spec)) {
+            return true;
+        }
+        if (spec.startsWith("jar:")) {
+            int bang = spec.indexOf("!/");
+            spec = bang >= 0 ? spec.substring(4, bang) : spec.substring(4);
+        }
+        try {
+            URI uri = new URI(spec);
+            if (foreignLocations.contains(uri.toString())) {
+                return true;
+            }
+            if ("file".equalsIgnoreCase(uri.getScheme())) {
+                Path p = Paths.get(uri);
+                Path norm;
+                try {
+                    norm = p.toRealPath().normalize();
+                } catch (Throwable ignored) {
+                    norm = p.toAbsolutePath().normalize();
+                }
+                return foreignLocations.contains(norm.toString())
+                        || foreignLocations.contains(norm.toUri().toString());
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    static void cacheTypeInfo(String name, String superName, String[] interfaces, boolean isInterface) {
+        if (name != null) {
+            TYPE_INFO_CACHE.put(name, new TypeInfo(superName, interfaces, isInterface));
+        }
+    }
+
+    static TypeInfo readTypeInfo(ClassLoader loader, String internalName) {
+        if (internalName == null) {
+            return null;
+        }
+        TypeInfo cached = TYPE_INFO_CACHE.get(internalName);
+        if (cached != null) {
+            return cached;
+        }
+        String resource = internalName + ".class";
+        InputStream in = null;
+        if (loader != null) {
+            try {
+                in = loader.getResourceAsStream(resource);
+            } catch (Throwable ignored) {
+                in = null;
+            }
+        }
+        if (in == null) {
+            try {
+                in = ClassLoader.getSystemResourceAsStream(resource);
+            } catch (Throwable ignored) {
+                in = null;
+            }
+        }
+        if (in != null) {
+            try (InputStream stream = in) {
+                ClassReader reader = new ClassReader(stream);
+                TypeInfo info = new TypeInfo(
+                        reader.getSuperName(),
+                        reader.getInterfaces(),
+                        (reader.getAccess() & Opcodes.ACC_INTERFACE) != 0
+                );
+                TYPE_INFO_CACHE.put(internalName, info);
+                return info;
+            } catch (Throwable ignored) {
+                // Fall through to bootstrap fallback if eligible
+            }
+        }
+        if (internalName.startsWith("java/")
+                || internalName.startsWith("javax/")
+                || internalName.startsWith("jdk/")) {
+            TypeInfo info = readBootstrapTypeInfo(internalName);
+            if (info != null) {
+                TYPE_INFO_CACHE.put(internalName, info);
+                return info;
+            }
+        }
+        return null;
+    }
+
+    static TypeInfo readBootstrapTypeInfo(String internalName) {
+        try {
+            Class<?> cls = Class.forName(internalName.replace('/', '.'), false, null);
+            Class<?> superCls = cls.getSuperclass();
+            String superName = cls.isInterface()
+                    ? "java/lang/Object"
+                    : (superCls != null ? superCls.getName().replace('.', '/') : null);
+            Class<?>[] ifaces = cls.getInterfaces();
+            String[] ifaceNames = new String[ifaces.length];
+            for (int i = 0; i < ifaces.length; i++) {
+                ifaceNames[i] = ifaces[i].getName().replace('.', '/');
+            }
+            return new TypeInfo(superName, ifaceNames, cls.isInterface());
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    static boolean isThreadSubclass(ClassLoader loader, String superName) {
+        String cur = superName;
+        int depth = 0;
+        while (cur != null && !"java/lang/Object".equals(cur) && depth < 64) {
+            if ("java/lang/Thread".equals(cur) || REWIND_THREAD.equals(cur)) {
+                return true;
+            }
+            TypeInfo info = readTypeInfo(loader, cur);
+            if (info == null) {
+                return false;
+            }
+            cur = info.superName;
+            depth++;
+        }
+        return false;
+    }
+
+    static boolean isAssignableType(ClassLoader loader, String candidateInternalName, String targetInternalName) {
+        return isAssignableType(loader, candidateInternalName, targetInternalName, null);
+    }
+
+    static boolean isAssignableType(
+            ClassLoader loader,
+            String candidateInternalName,
+            String targetInternalName,
+            Map<String, String> reverseTypeRewrites
+    ) {
+        if (candidateInternalName == null || targetInternalName == null) {
+            return false;
+        }
+        String mappedCandidate = reverseTypeRewrites != null ? reverseTypeRewrites.get(candidateInternalName) : null;
+        String candidate = mappedCandidate != null ? mappedCandidate : candidateInternalName;
+        String mappedTarget = reverseTypeRewrites != null ? reverseTypeRewrites.get(targetInternalName) : null;
+        String target = mappedTarget != null ? mappedTarget : targetInternalName;
+        if (target.equals(candidate) || "java/lang/Object".equals(target)) {
+            return true;
+        }
+        ArrayDeque<String> queue = new ArrayDeque<String>();
+        HashSet<String> visited = new HashSet<String>();
+        queue.add(candidate);
+        visited.add(candidate);
+        while (!queue.isEmpty()) {
+            String cur = queue.poll();
+            TypeInfo info = readTypeInfo(loader, cur);
+            if (info == null) {
+                continue;
+            }
+            if (info.superName != null) {
+                if (target.equals(info.superName)) {
+                    return true;
+                }
+                if (visited.add(info.superName)) {
+                    queue.add(info.superName);
+                }
+            }
+            for (String iface : info.interfaces) {
+                if (target.equals(iface)) {
+                    return true;
+                }
+                if (visited.add(iface)) {
+                    queue.add(iface);
+                }
+            }
+        }
+        return false;
+    }
+}

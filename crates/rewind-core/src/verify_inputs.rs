@@ -9,6 +9,15 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::build_snapshot::{
+    build_vm_offline_plan_for_host, build_vm_verify_inputs_plan_for_host,
+    execute_offline_build_with,
+};
+use crate::gradle::apply_snapshot_command_spec;
+use crate::jdk_toolchain::{default_toolchains_root, JdkArch};
+use crate::snapshot::{
+    CapabilityProber, HostCapabilityProber, SnapshotCommandSpec, DEFAULT_VM_WORKSPACE,
+};
 use crate::verify_cache::{
     resolve_gradlew, GradleInvocation, GradleInvocationOutput, TempDirGuard,
 };
@@ -42,6 +51,12 @@ pub struct VerifyInputsConfig {
     pub gradle_args: Vec<String>,
     #[serde(default)]
     pub extra_allowed_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub use_vm: bool,
+    #[serde(default)]
+    pub vm_offline: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub criu_vm: Option<String>,
 }
 
 impl Default for VerifyInputsConfig {
@@ -53,6 +68,9 @@ impl Default for VerifyInputsConfig {
             sandbox_mode: SandboxMode::Auto,
             gradle_args: Vec::new(),
             extra_allowed_paths: Vec::new(),
+            use_vm: false,
+            vm_offline: false,
+            criu_vm: None,
         }
     }
 }
@@ -86,6 +104,8 @@ pub struct VerifyInputsReport {
     pub stdout_excerpt: String,
     pub stderr_excerpt: String,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_isolation_note: Option<String>,
 }
 
 /// Per-file change in task inputs between two fingerprint snapshots.
@@ -879,14 +899,248 @@ fn map_missing_inputs(
         .collect()
 }
 
+fn run_snapshot_spec_output(spec: &SnapshotCommandSpec) -> Result<GradleInvocationOutput> {
+    let mut cmd = Command::new(&spec.program);
+    apply_snapshot_command_spec(&mut cmd, spec);
+    let output = cmd.output().with_context(|| {
+        format!(
+            "failed to execute '{}' with args {:?}",
+            spec.program, spec.args
+        )
+    })?;
+    Ok(GradleInvocationOutput {
+        exit_code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_verify_inputs_report(
+    cfg: &VerifyInputsConfig,
+    canonical_project: &Path,
+    sandbox_dir: &Path,
+    canonical_sandbox: &Path,
+    mode_used: SandboxMode,
+    manifest_path: &Path,
+    declared_inputs: Vec<String>,
+    symlinked_inputs: Vec<String>,
+    symlinked_scaffolding: Vec<String>,
+    out: GradleInvocationOutput,
+    vm_isolation_note: Option<String>,
+) -> VerifyInputsReport {
+    let passed = out.exit_code == 0;
+    let missing_inputs = if passed {
+        Vec::new()
+    } else {
+        map_missing_inputs(
+            &cfg.project_dir,
+            canonical_project,
+            sandbox_dir,
+            canonical_sandbox,
+            &cfg.task,
+            &out.stdout,
+            &out.stderr,
+        )
+    };
+    let suggested_fixes: Vec<String> = missing_inputs
+        .iter()
+        .map(|m| m.suggested_fix.clone())
+        .collect();
+
+    let summary = if passed {
+        format!(
+            "Task '{}' succeeded in isolated {:?} allowlist sandbox ({} declared input(s) linked).",
+            cfg.task,
+            mode_used,
+            symlinked_inputs.len()
+        )
+    } else if missing_inputs.is_empty() {
+        format!(
+            "Task '{}' failed in isolated {:?} allowlist sandbox (exit code {}), no specific missing path matched.",
+            cfg.task, mode_used, out.exit_code
+        )
+    } else {
+        format!(
+            "Task '{}' failed due to {} undeclared missing input(s) in isolated {:?} sandbox.",
+            cfg.task,
+            missing_inputs.len(),
+            mode_used
+        )
+    };
+
+    VerifyInputsReport {
+        task: cfg.task.clone(),
+        sandbox_mode_requested: cfg.sandbox_mode,
+        sandbox_mode_used: mode_used,
+        manifest_source: manifest_path.to_string_lossy().into_owned(),
+        declared_inputs,
+        symlinked_inputs,
+        symlinked_scaffolding,
+        passed,
+        exit_code: out.exit_code,
+        missing_inputs,
+        suggested_fixes,
+        stdout_excerpt: tail_excerpt(&out.stdout),
+        stderr_excerpt: tail_excerpt(&out.stderr),
+        summary,
+        vm_isolation_note,
+    }
+}
+
 /// Verify a task's declared inputs in an isolated allowlist sandbox using `gradlew`.
 pub fn verify_task_inputs(cfg: &VerifyInputsConfig) -> Result<VerifyInputsReport> {
-    let canonical_project = fs::canonicalize(&cfg.project_dir)
-        .unwrap_or_else(|_| cfg.project_dir.clone());
-    let mode_used = resolve_sandbox_mode(cfg.sandbox_mode)?;
+    if !cfg.use_vm && !cfg.vm_offline {
+        let canonical_project = fs::canonicalize(&cfg.project_dir)
+            .unwrap_or_else(|_| cfg.project_dir.clone());
+        let mode_used = resolve_sandbox_mode(cfg.sandbox_mode)?;
 
-    verify_task_inputs_inner(cfg, mode_used, |inv, allowlisted_real_paths| {
-        run_sandboxed_gradlew(inv, mode_used, &canonical_project, allowlisted_real_paths)
+        return verify_task_inputs_inner(cfg, mode_used, |inv, allowlisted_real_paths| {
+            run_sandboxed_gradlew(inv, mode_used, &canonical_project, allowlisted_real_paths)
+        });
+    }
+
+    let toolchains_root = default_toolchains_root();
+    let host_os = if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        std::env::consts::OS
+    };
+    verify_task_inputs_vm_with(
+        cfg,
+        &HostCapabilityProber,
+        &toolchains_root,
+        host_os,
+        JdkArch::host_default(),
+        run_snapshot_spec_output,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_task_inputs_vm_with<F>(
+    cfg: &VerifyInputsConfig,
+    prober: &dyn CapabilityProber,
+    toolchains_root: &Path,
+    host_os: &str,
+    host_arch: JdkArch,
+    mut spec_runner: F,
+) -> Result<VerifyInputsReport>
+where
+    F: FnMut(&SnapshotCommandSpec) -> Result<GradleInvocationOutput>,
+{
+    if cfg.task.trim().is_empty() {
+        bail!("verify_task_inputs requires a non-empty task name");
+    }
+    if !cfg.project_dir.is_dir() {
+        bail!(
+            "project_dir '{}' is not a directory",
+            cfg.project_dir.display()
+        );
+    }
+
+    let canonical_project =
+        fs::canonicalize(&cfg.project_dir).unwrap_or_else(|_| cfg.project_dir.clone());
+    let (manifest_path, declared_inputs) = load_declared_inputs_for_task(
+        &cfg.project_dir,
+        &cfg.task,
+        cfg.fingerprints_path.as_deref(),
+    )?;
+
+    if cfg.use_vm && !cfg.vm_offline {
+        let mut gradle_args = vec!["--no-build-cache".to_string()];
+        gradle_args.extend(cfg.gradle_args.iter().cloned());
+        let plan = build_vm_verify_inputs_plan_for_host(
+            &canonical_project,
+            &cfg.task,
+            &declared_inputs,
+            &gradle_args,
+            cfg.criu_vm.as_deref(),
+            prober,
+            toolchains_root,
+            host_os,
+            host_arch,
+        )?;
+        let out = spec_runner(&plan.command)?;
+        let vm_sandbox = Path::new(DEFAULT_VM_WORKSPACE);
+        let mode_used = if plan.vm_runtime.is_some() {
+            SandboxMode::Bwrap
+        } else {
+            resolve_sandbox_mode(cfg.sandbox_mode).unwrap_or(SandboxMode::Symlink)
+        };
+        return Ok(build_verify_inputs_report(
+            cfg,
+            &canonical_project,
+            vm_sandbox,
+            &canonical_project,
+            mode_used,
+            &manifest_path,
+            declared_inputs.clone(),
+            declared_inputs,
+            Vec::new(),
+            out,
+            Some("Executed inside VM allowlist isolation (scaffold + declared inputs read-only, build/ read-write).".to_string()),
+        ));
+    }
+
+    if cfg.use_vm && cfg.vm_offline {
+        let mut offline_args = vec![cfg.task.clone(), "--no-build-cache".to_string()];
+        offline_args.extend(cfg.gradle_args.iter().cloned());
+        let (warmup, offline) = build_vm_offline_plan_for_host(
+            &canonical_project,
+            "gradlew",
+            &offline_args,
+            true,
+            cfg.criu_vm.as_deref(),
+            prober,
+            toolchains_root,
+            host_os,
+            host_arch,
+        )?;
+        let out = execute_offline_build_with(&warmup, &offline, |phase| {
+            spec_runner(&phase.command)
+        })?;
+        let vm_sandbox = Path::new(DEFAULT_VM_WORKSPACE);
+        return Ok(build_verify_inputs_report(
+            cfg,
+            &canonical_project,
+            vm_sandbox,
+            &canonical_project,
+            SandboxMode::Bwrap,
+            &manifest_path,
+            declared_inputs.clone(),
+            declared_inputs,
+            Vec::new(),
+            out,
+            Some("Executed inside VM allowlist/network-isolated offline namespace (warmup + unshare -rn --offline).".to_string()),
+        ));
+    }
+
+    // cfg.vm_offline == true && cfg.use_vm == false
+    let mode_used = resolve_sandbox_mode(cfg.sandbox_mode)?;
+    verify_task_inputs_inner(cfg, mode_used, |inv, _| {
+        let mut offline_args = inv.args.clone();
+        if !offline_args.iter().any(|a| a == "--no-build-cache") {
+            offline_args.push("--no-build-cache".to_string());
+        }
+        let (warmup, offline) = build_vm_offline_plan_for_host(
+            &inv.work_dir,
+            "gradlew",
+            &offline_args,
+            false,
+            cfg.criu_vm.as_deref(),
+            prober,
+            toolchains_root,
+            host_os,
+            host_arch,
+        )?;
+        execute_offline_build_with(&warmup, &offline, |phase| spec_runner(&phase.command))
+    })
+    .map(|mut report| {
+        report.vm_isolation_note = Some(
+            "Executed in two-phase network-isolated offline mode (warmup + unshare -rn --offline)."
+                .to_string(),
+        );
+        report
     })
 }
 
@@ -898,6 +1152,31 @@ pub fn verify_task_inputs_with_runner<F>(
 where
     F: FnMut(&GradleInvocation) -> Result<GradleInvocationOutput>,
 {
+    if cfg.use_vm || cfg.vm_offline {
+        let toolchains_root = default_toolchains_root();
+        let host_os = if cfg!(target_os = "macos") {
+            "macos"
+        } else {
+            std::env::consts::OS
+        };
+        return verify_task_inputs_vm_with(
+            cfg,
+            &HostCapabilityProber,
+            &toolchains_root,
+            host_os,
+            JdkArch::host_default(),
+            |cmd| {
+                runner(&GradleInvocation {
+                    work_dir: cmd
+                        .cwd
+                        .clone()
+                        .unwrap_or_else(|| cfg.project_dir.clone()),
+                    args: cmd.args.clone(),
+                })
+            },
+        );
+    }
+
     let mode_used = match cfg.sandbox_mode {
         SandboxMode::Auto => SandboxMode::Symlink,
         other => other,
@@ -972,62 +1251,19 @@ where
         &allowlisted_real_paths,
     )?;
 
-    let passed = out.exit_code == 0;
-    let missing_inputs = if passed {
-        Vec::new()
-    } else {
-        map_missing_inputs(
-            &cfg.project_dir,
-            &canonical_project,
-            &sandbox_dir,
-            &canonical_sandbox,
-            &cfg.task,
-            &out.stdout,
-            &out.stderr,
-        )
-    };
-    let suggested_fixes: Vec<String> = missing_inputs
-        .iter()
-        .map(|m| m.suggested_fix.clone())
-        .collect();
-
-    let summary = if passed {
-        format!(
-            "Task '{}' succeeded in isolated {:?} allowlist sandbox ({} declared input(s) linked).",
-            cfg.task,
-            mode_used,
-            symlinked_inputs.len()
-        )
-    } else if missing_inputs.is_empty() {
-        format!(
-            "Task '{}' failed in isolated {:?} allowlist sandbox (exit code {}), no specific missing path matched.",
-            cfg.task, mode_used, out.exit_code
-        )
-    } else {
-        format!(
-            "Task '{}' failed due to {} undeclared missing input(s) in isolated {:?} sandbox.",
-            cfg.task,
-            missing_inputs.len(),
-            mode_used
-        )
-    };
-
-    Ok(VerifyInputsReport {
-        task: cfg.task.clone(),
-        sandbox_mode_requested: cfg.sandbox_mode,
-        sandbox_mode_used: mode_used,
-        manifest_source: manifest_path.to_string_lossy().into_owned(),
+    Ok(build_verify_inputs_report(
+        cfg,
+        &canonical_project,
+        &sandbox_dir,
+        &canonical_sandbox,
+        mode_used,
+        &manifest_path,
         declared_inputs,
-        symlinked_inputs: symlinked_inputs.into_iter().collect(),
-        symlinked_scaffolding: symlinked_scaffolding.into_iter().collect(),
-        passed,
-        exit_code: out.exit_code,
-        missing_inputs,
-        suggested_fixes,
-        stdout_excerpt: tail_excerpt(&out.stdout),
-        stderr_excerpt: tail_excerpt(&out.stderr),
-        summary,
-    })
+        symlinked_inputs.into_iter().collect(),
+        symlinked_scaffolding.into_iter().collect(),
+        out,
+        None,
+    ))
 }
 
 fn tail_excerpt(s: &str) -> String {
@@ -1809,6 +2045,7 @@ mod tests {
             sandbox_mode: SandboxMode::Symlink,
             gradle_args: Vec::new(),
             extra_allowed_paths: Vec::new(),
+            ..Default::default()
         };
 
         let report = verify_task_inputs_with_runner(&cfg, |inv| {
@@ -1895,6 +2132,7 @@ mod tests {
             sandbox_mode: SandboxMode::Auto,
             gradle_args: Vec::new(),
             extra_allowed_paths: Vec::new(),
+            ..Default::default()
         };
 
         let report = verify_task_inputs_with_runner(&cfg, |inv| {
@@ -2139,5 +2377,126 @@ mod tests {
             .unwrap();
         assert!(fp_sugg.kotlin_snippet.contains(".withPropertyName(\":subproject:test\")"));
         assert!(fp_sugg.groovy_snippet.contains(".withPropertyName(':subproject:test')"));
+    }
+
+    #[test]
+    fn verify_inputs_config_vm_and_offline_defaults_and_missing_runtime_errors() {
+        use crate::snapshot::{CapabilityProber, ToolProbeStatus};
+
+        struct EmptyProber;
+        impl CapabilityProber for EmptyProber {
+            fn probe_tool(&self, tool: &str) -> ToolProbeStatus {
+                ToolProbeStatus {
+                    name: tool.to_string(),
+                    available: false,
+                    version: None,
+                    path: None,
+                    license: None,
+                    note: None,
+                }
+            }
+
+            fn list_lima_instances(&self) -> Vec<String> {
+                Vec::new()
+            }
+
+            fn probe_cow_fs(&self, _path: &Path) -> bool {
+                false
+            }
+        }
+
+        // 1. Legacy JSON deserializes with use_vm = false, vm_offline = false, criu_vm = None.
+        let legacy_json = r#"{"projectDir": "/tmp/proj", "task": ":compileJava"}"#;
+        let legacy: VerifyInputsConfig = serde_json::from_str(legacy_json).unwrap();
+        assert!(!legacy.use_vm);
+        assert!(!legacy.vm_offline);
+        assert_eq!(legacy.criu_vm, None);
+
+        // 2. Explicit VM/offline flags deserialize properly.
+        let vm_json = r#"{
+            "projectDir": "/tmp/proj",
+            "task": ":compileJava",
+            "useVm": true,
+            "vmOffline": true,
+            "criuVm": "rewind-vm"
+        }"#;
+        let vm_cfg: VerifyInputsConfig = serde_json::from_str(vm_json).unwrap();
+        assert!(vm_cfg.use_vm);
+        assert!(vm_cfg.vm_offline);
+        assert_eq!(vm_cfg.criu_vm.as_deref(), Some("rewind-vm"));
+
+        // 3. Missing VM runtime on macOS fails explicitly when use_vm = true.
+        let proj = tempfile::tempdir().unwrap();
+        write_test_project(proj.path());
+        let tc_root = tempfile::tempdir().unwrap();
+
+        let use_vm_cfg = VerifyInputsConfig {
+            project_dir: proj.path().to_path_buf(),
+            task: ":processCustom".to_string(),
+            use_vm: true,
+            ..Default::default()
+        };
+        let vm_err = verify_task_inputs_vm_with(
+            &use_vm_cfg,
+            &EmptyProber,
+            tc_root.path(),
+            "macos",
+            JdkArch::Arm64,
+            |_| unreachable!(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            vm_err.contains("Lima") || vm_err.contains("VM runtime"),
+            "unexpected missing VM runtime error: {vm_err}"
+        );
+
+        // 4. vm_offline = true without use_vm on macOS fails explicitly when unshare is absent.
+        let offline_cfg = VerifyInputsConfig {
+            project_dir: proj.path().to_path_buf(),
+            task: ":processCustom".to_string(),
+            vm_offline: true,
+            ..Default::default()
+        };
+        let off_err = verify_task_inputs_vm_with(
+            &offline_cfg,
+            &EmptyProber,
+            tc_root.path(),
+            "macos",
+            JdkArch::Arm64,
+            |_| unreachable!(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            off_err.contains("--vm") || off_err.contains("unshare"),
+            "unexpected offline error: {off_err}"
+        );
+
+        // 5. On Linux with empty prober (bwrap absent), use_vm = true falls back to gradlew and maps missing inputs.
+        let report = verify_task_inputs_vm_with(
+            &use_vm_cfg,
+            &EmptyProber,
+            tc_root.path(),
+            "linux",
+            JdkArch::X64,
+            |cmd| {
+                assert!(cmd.args.contains(&":processCustom".to_string()));
+                Ok(GradleInvocationOutput {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: "NoSuchFileException: /workspace/src/main/resources/undeclared.txt"
+                        .to_string(),
+                })
+            },
+        )
+        .unwrap();
+        assert!(!report.passed);
+        assert!(report.vm_isolation_note.is_some());
+        assert_eq!(report.missing_inputs.len(), 1);
+        assert_eq!(
+            report.missing_inputs[0].missing_path,
+            "src/main/resources/undeclared.txt"
+        );
     }
 }

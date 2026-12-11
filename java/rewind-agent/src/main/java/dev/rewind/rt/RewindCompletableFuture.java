@@ -9,6 +9,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -33,7 +34,41 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
     private boolean attaching = false;
     private List<Runnable> pendingCallbacks;
     private volatile boolean hasPendingCallbacks;
+    private List<ScheduledFuture<?>> timeoutFutures;
+    private volatile boolean hasTimeoutFutures;
     private volatile Throwable recordedEx;
+    private volatile String chainId;
+    private volatile String completeTid;
+    private final AtomicBoolean completeEmitted = new AtomicBoolean(false);
+
+    private static final class CallbackMeta {
+        final String chainId;
+        final String regLoc;
+        final String regTid;
+        final RewindCompletableFuture<?> source;
+
+        CallbackMeta(String chainId, String regLoc, String regTid, RewindCompletableFuture<?> source) {
+            this.chainId = chainId != null ? chainId : "";
+            this.regLoc = regLoc != null ? regLoc : "";
+            this.regTid = regTid != null ? regTid : "";
+            this.source = source;
+        }
+    }
+
+    @FunctionalInterface
+    private interface ThrowingRunnable {
+        void run() throws Throwable;
+    }
+
+    @FunctionalInterface
+    private interface BothRunner<A, B, V> {
+        void run(CompletableFuture<V> child, A a, B b) throws Throwable;
+    }
+
+    @FunctionalInterface
+    private interface EitherRunner<A, V> {
+        void run(CompletableFuture<V> child, A val) throws Throwable;
+    }
 
     public RewindCompletableFuture() {
         if (getClass() == RewindCompletableFuture.class) {
@@ -67,16 +102,88 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         }
     }
 
+    private String getOrAssignChainId(RewindScheduler sched) {
+        String existing = this.chainId;
+        if (existing != null) {
+            return existing;
+        }
+        if (sched == null) {
+            return "";
+        }
+        lock.lock();
+        try {
+            if (this.chainId == null) {
+                this.chainId = sched.nextCfChainId();
+            }
+            return this.chainId;
+        } finally {
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+        }
+    }
+
+    private CallbackMeta registerStage(String stageOp) {
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null || !RewindScheduler.isActive()) {
+            return new CallbackMeta("", "", "", this);
+        }
+        String cId = getOrAssignChainId(sched);
+        String regLoc = RewindHooks.captureUserCallerLoc();
+        String regTid = sched.getCurrentTid();
+        String detail = "reg_tid=" + regTid + (stageOp != null && !stageOp.isEmpty() ? " op=" + stageOp : "");
+        sched.emitCfEvent("CF_REGISTER", cId, regLoc, detail, false);
+        return new CallbackMeta(cId, regLoc, regTid, this);
+    }
+
+    private static void emitCallbackStart(CallbackMeta meta) {
+        if (meta == null || meta.chainId.isEmpty() || !RewindScheduler.isActive()) {
+            return;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) {
+            return;
+        }
+        String cTid = meta.source != null ? meta.source.completeTid : null;
+        if (cTid == null || cTid.isEmpty()) {
+            cTid = sched.getCurrentTid();
+        }
+        String execTid = sched.getCurrentTid();
+        String detail = "reg_tid=" + meta.regTid
+                + " complete_tid=" + cTid
+                + " exec_tid=" + execTid;
+        sched.emitCfEvent("CF_CALLBACK_START", meta.chainId, meta.regLoc, detail, true);
+    }
+
+    private static void emitCallbackEnd(CallbackMeta meta) {
+        if (meta == null || meta.chainId.isEmpty() || !RewindScheduler.isActive()) {
+            return;
+        }
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null) {
+            return;
+        }
+        String execTid = sched.getCurrentTid();
+        sched.emitCfEvent("CF_CALLBACK_END", meta.chainId, meta.regLoc, "exec_tid=" + execTid, true);
+    }
+
     private void signalDone() {
         RewindScheduler sched = RewindScheduler.current();
         if (sched != null && sched.isAborted()) {
             return;
         }
         boolean active = sched != null && RewindScheduler.isActive();
-        if (!active && !hasPendingCallbacks) {
+        if (active && completeEmitted.compareAndSet(false, true)) {
+            String cTid = sched.getCurrentTid();
+            this.completeTid = cTid;
+            String cId = getOrAssignChainId(sched);
+            sched.emitCfEvent("CF_COMPLETE", cId, "", "complete_tid=" + cTid, false);
+        }
+        if (!active && !hasPendingCallbacks && !hasTimeoutFutures) {
             return;
         }
         List<Runnable> toRun = null;
+        List<ScheduledFuture<?>> toCancel = null;
         lock.lock();
         try {
             if (active) {
@@ -87,9 +194,19 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
                 pendingCallbacks = null;
                 hasPendingCallbacks = false;
             }
+            if (timeoutFutures != null && !timeoutFutures.isEmpty()) {
+                toCancel = timeoutFutures;
+                timeoutFutures = null;
+                hasTimeoutFutures = false;
+            }
         } finally {
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
+            }
+        }
+        if (toCancel != null) {
+            for (int i = 0; i < toCancel.size(); i++) {
+                toCancel.get(i).cancel(false);
             }
         }
         if (toRun != null) {
@@ -146,6 +263,8 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
     @Override
     public void obtrudeValue(T value) {
         this.recordedEx = null;
+        this.completeTid = null;
+        completeEmitted.set(false);
         super.obtrudeValue(value);
         signalDone();
     }
@@ -153,33 +272,75 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
     @Override
     public void obtrudeException(Throwable ex) {
         this.recordedEx = ex;
+        this.completeTid = null;
+        completeEmitted.set(false);
         super.obtrudeException(ex);
         signalDone();
     }
 
     private boolean shouldInterceptStage() {
-        return !attaching && RewindScheduler.isActive() && !isDone();
+        return !attaching && RewindScheduler.isActive();
     }
 
-    private <U> CompletableFuture<U> enqueueCallback(Function<CompletableFuture<U>, Runnable> actionFactory) {
-        CompletableFuture<U> child = newIncompleteFuture();
-        Runnable action = actionFactory.apply(child);
+    private void onCompleteInternal(Runnable action) {
+        boolean runNow = false;
         lock.lock();
         try {
             if (isDone()) {
-                return null;
+                runNow = true;
+            } else {
+                if (pendingCallbacks == null) {
+                    pendingCallbacks = new ArrayList<>();
+                }
+                pendingCallbacks.add(action);
+                hasPendingCallbacks = true;
             }
-            if (pendingCallbacks == null) {
-                pendingCallbacks = new ArrayList<>();
-            }
-            pendingCallbacks.add(action);
-            hasPendingCallbacks = true;
-            return child;
         } finally {
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
             }
         }
+        if (runNow) {
+            action.run();
+        }
+    }
+
+    private <U> CompletableFuture<U> enqueueOrRunStage(
+            String stageOp,
+            BiFunction<CompletableFuture<U>, CallbackMeta, Runnable> actionFactory) {
+        CallbackMeta meta = registerStage(stageOp);
+        CompletableFuture<U> child = newIncompleteFuture();
+        Runnable action = actionFactory.apply(child, meta);
+        onCompleteInternal(action);
+        return child;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <X> void attachCompletionConsumer(
+            CompletionStage<X> stage, BiConsumer<? super X, ? super Throwable> consumer) {
+        if (stage instanceof RewindCompletableFuture<?>) {
+            RewindCompletableFuture<X> rcf = (RewindCompletableFuture<X>) stage;
+            rcf.onCompleteInternal(() -> {
+                if (rcf.isCompletedExceptionally()) {
+                    Throwable ex = rcf.readExceptionOutcome();
+                    consumer.accept(null, ex != null ? ex : new CompletionException(new IllegalStateException()));
+                } else {
+                    consumer.accept(rcf.getNow(null), null);
+                }
+            });
+            return;
+        }
+        stage.whenComplete(consumer);
+    }
+
+    private static <X> void attachStageToChild(CompletionStage<X> stage, CompletableFuture<X> child) {
+        attachCompletionConsumer(stage, (u, ex) -> {
+            if (ex != null) {
+                child.completeExceptionally(wrapCompletionException(ex));
+            } else {
+                child.complete(u);
+            }
+        });
     }
 
     private static Throwable wrapCompletionException(Throwable t) {
@@ -202,12 +363,18 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
     }
 
     private static void runWithExecutor(CompletableFuture<?> child, Executor executor, Runnable task) {
+        runWithExecutor(child, executor, "", task);
+    }
+
+    private static void runWithExecutor(
+            CompletableFuture<?> child, Executor executor, String loc, Runnable task) {
         if (executor == null) {
             task.run();
             return;
         }
+        Runnable wrapped = RewindAsyncBoundary.wrapInternalAsyncTask(executor, task, "cf.callback", loc);
         try {
-            executor.execute(task);
+            executor.execute(wrapped);
         } catch (RewindAbortError err) {
             child.completeExceptionally(err);
             throw err;
@@ -216,70 +383,73 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         }
     }
 
+    private static void runStageAction(CompletableFuture<?> child, CallbackMeta meta, ThrowingRunnable action) {
+        boolean started = false;
+        try {
+            emitCallbackStart(meta);
+            started = true;
+            action.run();
+        } catch (RewindAbortError err) {
+            child.completeExceptionally(err);
+            throw err;
+        } catch (Throwable t) {
+            child.completeExceptionally(wrapCompletionException(t));
+        } finally {
+            if (started) {
+                emitCallbackEnd(meta);
+            }
+        }
+    }
+
     private <U> void completeApply(
-            CompletableFuture<U> child, Function<? super T, ? extends U> fn, Executor executor) {
+            CompletableFuture<U> child, Function<? super T, ? extends U> fn, Executor executor, CallbackMeta meta) {
         if (isCompletedExceptionally()) {
             child.completeExceptionally(wrapCompletionException(readExceptionOutcome()));
             return;
         }
         final T val = getNow(null);
-        runWithExecutor(child, executor, () -> {
-            try {
-                child.complete(fn.apply(val));
-            } catch (RewindAbortError err) {
-                child.completeExceptionally(err);
-                throw err;
-            } catch (Throwable t) {
-                child.completeExceptionally(wrapCompletionException(t));
-            }
-        });
+        runWithExecutor(child, executor, meta.regLoc,
+                () -> runStageAction(child, meta, () -> child.complete(fn.apply(val))));
     }
 
     private void completeAccept(
-            CompletableFuture<Void> child, Consumer<? super T> action, Executor executor) {
+            CompletableFuture<Void> child, Consumer<? super T> action, Executor executor, CallbackMeta meta) {
         if (isCompletedExceptionally()) {
             child.completeExceptionally(wrapCompletionException(readExceptionOutcome()));
             return;
         }
         final T val = getNow(null);
-        runWithExecutor(child, executor, () -> {
-            try {
-                action.accept(val);
-                child.complete(null);
-            } catch (RewindAbortError err) {
-                child.completeExceptionally(err);
-                throw err;
-            } catch (Throwable t) {
-                child.completeExceptionally(wrapCompletionException(t));
-            }
-        });
+        runWithExecutor(child, executor, meta.regLoc, () -> runStageAction(child, meta, () -> {
+            action.accept(val);
+            child.complete(null);
+        }));
     }
 
-    private void completeRun(CompletableFuture<Void> child, Runnable action, Executor executor) {
+    private void completeRun(
+            CompletableFuture<Void> child, Runnable action, Executor executor, CallbackMeta meta) {
         if (isCompletedExceptionally()) {
             child.completeExceptionally(wrapCompletionException(readExceptionOutcome()));
             return;
         }
-        runWithExecutor(child, executor, () -> {
-            try {
-                action.run();
-                child.complete(null);
-            } catch (RewindAbortError err) {
-                child.completeExceptionally(err);
-                throw err;
-            } catch (Throwable t) {
-                child.completeExceptionally(wrapCompletionException(t));
-            }
-        });
+        runWithExecutor(child, executor, meta.regLoc, () -> runStageAction(child, meta, () -> {
+            action.run();
+            child.complete(null);
+        }));
     }
 
     private void completeWhenComplete(
-            CompletableFuture<T> child, BiConsumer<? super T, ? super Throwable> action, Executor executor) {
+            CompletableFuture<T> child,
+            BiConsumer<? super T, ? super Throwable> action,
+            Executor executor,
+            CallbackMeta meta) {
         final boolean failed = isCompletedExceptionally();
         final Throwable rawEx = failed ? readExceptionOutcome() : null;
         final T val = failed ? null : getNow(null);
-        runWithExecutor(child, executor, () -> {
+        runWithExecutor(child, executor, meta.regLoc, () -> {
+            boolean started = false;
             try {
+                emitCallbackStart(meta);
+                started = true;
                 action.accept(val, rawEx);
                 if (failed) {
                     child.completeExceptionally(wrapCompletionException(rawEx));
@@ -291,68 +461,214 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
                 throw err;
             } catch (Throwable t) {
                 child.completeExceptionally(wrapCompletionException(failed ? rawEx : t));
+            } finally {
+                if (started) {
+                    emitCallbackEnd(meta);
+                }
             }
         });
     }
 
     private <U> void completeHandle(
-            CompletableFuture<U> child, BiFunction<? super T, Throwable, ? extends U> fn, Executor executor) {
+            CompletableFuture<U> child,
+            BiFunction<? super T, Throwable, ? extends U> fn,
+            Executor executor,
+            CallbackMeta meta) {
         final boolean failed = isCompletedExceptionally();
         final Throwable rawEx = failed ? readExceptionOutcome() : null;
         final T val = failed ? null : getNow(null);
-        runWithExecutor(child, executor, () -> {
-            try {
-                child.complete(fn.apply(val, rawEx));
-            } catch (RewindAbortError err) {
-                child.completeExceptionally(err);
-                throw err;
-            } catch (Throwable t) {
-                child.completeExceptionally(wrapCompletionException(t));
-            }
-        });
+        runWithExecutor(child, executor, meta.regLoc,
+                () -> runStageAction(child, meta, () -> child.complete(fn.apply(val, rawEx))));
     }
 
     private <U> void completeCompose(
             CompletableFuture<U> child,
             Function<? super T, ? extends CompletionStage<U>> fn,
-            Executor executor) {
+            Executor executor,
+            CallbackMeta meta) {
         if (isCompletedExceptionally()) {
             child.completeExceptionally(wrapCompletionException(readExceptionOutcome()));
             return;
         }
         final T val = getNow(null);
-        runWithExecutor(child, executor, () -> {
+        runWithExecutor(child, executor, meta.regLoc, () -> {
+            CompletionStage<U> stage;
+            boolean started = false;
             try {
-                CompletionStage<U> stage = fn.apply(val);
-                if (stage == null) {
-                    child.completeExceptionally(new CompletionException(new NullPointerException()));
-                    return;
-                }
-                CompletableFuture<U> dep = stage.toCompletableFuture();
-                dep.whenComplete((u, ex) -> {
-                    if (ex != null) {
-                        child.completeExceptionally(wrapCompletionException(ex));
-                    } else {
-                        child.complete(u);
-                    }
-                });
+                emitCallbackStart(meta);
+                started = true;
+                stage = fn.apply(val);
             } catch (RewindAbortError err) {
                 child.completeExceptionally(err);
                 throw err;
             } catch (Throwable t) {
                 child.completeExceptionally(wrapCompletionException(t));
+                return;
+            } finally {
+                if (started) {
+                    emitCallbackEnd(meta);
+                }
             }
+            if (stage == null) {
+                child.completeExceptionally(new CompletionException(new NullPointerException()));
+                return;
+            }
+            attachStageToChild(stage, child);
         });
+    }
+
+    private void completeExceptionallyStage(
+            CompletableFuture<T> child,
+            Function<Throwable, ? extends T> fn,
+            Executor executor,
+            CallbackMeta meta) {
+        if (!isCompletedExceptionally()) {
+            child.complete(getNow(null));
+            return;
+        }
+        final Throwable rawEx = readExceptionOutcome();
+        runWithExecutor(child, executor, meta.regLoc,
+                () -> runStageAction(child, meta, () -> child.complete(fn.apply(rawEx))));
+    }
+
+    private void completeExceptionallyComposeStage(
+            CompletableFuture<T> child,
+            Function<Throwable, ? extends CompletionStage<T>> fn,
+            Executor executor,
+            CallbackMeta meta) {
+        if (!isCompletedExceptionally()) {
+            child.complete(getNow(null));
+            return;
+        }
+        final Throwable rawEx = readExceptionOutcome();
+        runWithExecutor(child, executor, meta.regLoc, () -> {
+            CompletionStage<T> stage;
+            boolean started = false;
+            try {
+                emitCallbackStart(meta);
+                started = true;
+                stage = fn.apply(rawEx);
+            } catch (RewindAbortError err) {
+                child.completeExceptionally(err);
+                throw err;
+            } catch (Throwable t) {
+                child.completeExceptionally(wrapCompletionException(t));
+                return;
+            } finally {
+                if (started) {
+                    emitCallbackEnd(meta);
+                }
+            }
+            if (stage == null) {
+                child.completeExceptionally(new CompletionException(new NullPointerException()));
+                return;
+            }
+            attachStageToChild(stage, child);
+        });
+    }
+
+    private <U, V> CompletableFuture<V> registerBothStage(
+            String stageOp,
+            CompletionStage<? extends U> other,
+            Executor executor,
+            BothRunner<T, U, V> runner) {
+        CallbackMeta meta = registerStage(stageOp);
+        CompletableFuture<V> child = newIncompleteFuture();
+        final AtomicInteger remaining = new AtomicInteger(2);
+        final AtomicReference<T> valA = new AtomicReference<>();
+        final AtomicReference<Throwable> errA = new AtomicReference<>();
+        final AtomicReference<U> valB = new AtomicReference<>();
+        final AtomicReference<Throwable> errB = new AtomicReference<>();
+
+        Runnable onOneDone = () -> {
+            if (remaining.decrementAndGet() == 0) {
+                Throwable exA = errA.get();
+                if (exA != null) {
+                    child.completeExceptionally(wrapCompletionException(exA));
+                    return;
+                }
+                Throwable exB = errB.get();
+                if (exB != null) {
+                    child.completeExceptionally(wrapCompletionException(exB));
+                    return;
+                }
+                final T a = valA.get();
+                final U b = valB.get();
+                runWithExecutor(child, executor, meta.regLoc,
+                        () -> runStageAction(child, meta, () -> runner.run(child, a, b)));
+            }
+        };
+
+        onCompleteInternal(() -> {
+            if (isCompletedExceptionally()) {
+                Throwable ex = readExceptionOutcome();
+                errA.set(ex != null ? ex : new CompletionException(new IllegalStateException()));
+            } else {
+                valA.set(getNow(null));
+            }
+            onOneDone.run();
+        });
+
+        attachCompletionConsumer(other, (u, ex) -> {
+            if (ex != null) {
+                errB.set(ex);
+            } else {
+                valB.set(u);
+            }
+            onOneDone.run();
+        });
+
+        return child;
+    }
+
+    @SuppressWarnings("unchecked")
+    private <U, V> CompletableFuture<V> registerEitherStage(
+            String stageOp,
+            CompletionStage<U> other,
+            Executor executor,
+            EitherRunner<Object, V> runner) {
+        CallbackMeta meta = registerStage(stageOp);
+        CompletableFuture<V> child = newIncompleteFuture();
+        final AtomicBoolean won = new AtomicBoolean(false);
+
+        BiConsumer<Object, Throwable> onWinner = (val, ex) -> {
+            if (!won.compareAndSet(false, true)) {
+                return;
+            }
+            if (ex != null) {
+                child.completeExceptionally(wrapCompletionException(ex));
+                return;
+            }
+            runWithExecutor(child, executor, meta.regLoc,
+                    () -> runStageAction(child, meta, () -> runner.run(child, val)));
+        };
+
+        List<Runnable> registrations = new ArrayList<>(2);
+        registrations.add(() -> onCompleteInternal(() -> {
+            if (isCompletedExceptionally()) {
+                Throwable ex = readExceptionOutcome();
+                onWinner.accept(null, ex != null ? ex : new CompletionException(new IllegalStateException()));
+            } else {
+                onWinner.accept(getNow(null), null);
+            }
+        }));
+        registrations.add(() -> attachCompletionConsumer(other, (u, ex) -> onWinner.accept(u, ex)));
+
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null && RewindScheduler.isActive()) {
+            sched.shuffleCompletionCallbacks(registrations);
+        }
+        for (int i = 0; i < registrations.size(); i++) {
+            registrations.get(i).run();
+        }
+        return child;
     }
 
     @Override
     public <U> CompletableFuture<U> thenApply(Function<? super T, ? extends U> fn) {
         if (shouldInterceptStage()) {
             Objects.requireNonNull(fn);
-            CompletableFuture<U> child = enqueueCallback(c -> () -> completeApply(c, fn, null));
-            if (child != null) {
-                return child;
-            }
+            return enqueueOrRunStage("thenApply", (c, meta) -> () -> completeApply(c, fn, null, meta));
         }
         return super.thenApply(fn);
     }
@@ -371,10 +687,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         if (shouldInterceptStage()) {
             Objects.requireNonNull(fn);
             Objects.requireNonNull(executor);
-            CompletableFuture<U> child = enqueueCallback(c -> () -> completeApply(c, fn, executor));
-            if (child != null) {
-                return child;
-            }
+            return enqueueOrRunStage("thenApplyAsync", (c, meta) -> () -> completeApply(c, fn, executor, meta));
         }
         return super.thenApplyAsync(fn, executor);
     }
@@ -383,10 +696,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
     public CompletableFuture<Void> thenAccept(Consumer<? super T> action) {
         if (shouldInterceptStage()) {
             Objects.requireNonNull(action);
-            CompletableFuture<Void> child = enqueueCallback(c -> () -> completeAccept(c, action, null));
-            if (child != null) {
-                return child;
-            }
+            return enqueueOrRunStage("thenAccept", (c, meta) -> () -> completeAccept(c, action, null, meta));
         }
         return super.thenAccept(action);
     }
@@ -405,10 +715,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         if (shouldInterceptStage()) {
             Objects.requireNonNull(action);
             Objects.requireNonNull(executor);
-            CompletableFuture<Void> child = enqueueCallback(c -> () -> completeAccept(c, action, executor));
-            if (child != null) {
-                return child;
-            }
+            return enqueueOrRunStage("thenAcceptAsync", (c, meta) -> () -> completeAccept(c, action, executor, meta));
         }
         return super.thenAcceptAsync(action, executor);
     }
@@ -417,10 +724,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
     public CompletableFuture<Void> thenRun(Runnable action) {
         if (shouldInterceptStage()) {
             Objects.requireNonNull(action);
-            CompletableFuture<Void> child = enqueueCallback(c -> () -> completeRun(c, action, null));
-            if (child != null) {
-                return child;
-            }
+            return enqueueOrRunStage("thenRun", (c, meta) -> () -> completeRun(c, action, null, meta));
         }
         return super.thenRun(action);
     }
@@ -439,10 +743,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         if (shouldInterceptStage()) {
             Objects.requireNonNull(action);
             Objects.requireNonNull(executor);
-            CompletableFuture<Void> child = enqueueCallback(c -> () -> completeRun(c, action, executor));
-            if (child != null) {
-                return child;
-            }
+            return enqueueOrRunStage("thenRunAsync", (c, meta) -> () -> completeRun(c, action, executor, meta));
         }
         return super.thenRunAsync(action, executor);
     }
@@ -451,10 +752,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
     public CompletableFuture<T> whenComplete(BiConsumer<? super T, ? super Throwable> action) {
         if (shouldInterceptStage()) {
             Objects.requireNonNull(action);
-            CompletableFuture<T> child = enqueueCallback(c -> () -> completeWhenComplete(c, action, null));
-            if (child != null) {
-                return child;
-            }
+            return enqueueOrRunStage("whenComplete", (c, meta) -> () -> completeWhenComplete(c, action, null, meta));
         }
         return super.whenComplete(action);
     }
@@ -474,10 +772,8 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         if (shouldInterceptStage()) {
             Objects.requireNonNull(action);
             Objects.requireNonNull(executor);
-            CompletableFuture<T> child = enqueueCallback(c -> () -> completeWhenComplete(c, action, executor));
-            if (child != null) {
-                return child;
-            }
+            return enqueueOrRunStage(
+                    "whenCompleteAsync", (c, meta) -> () -> completeWhenComplete(c, action, executor, meta));
         }
         return super.whenCompleteAsync(action, executor);
     }
@@ -486,10 +782,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
     public <U> CompletableFuture<U> handle(BiFunction<? super T, Throwable, ? extends U> fn) {
         if (shouldInterceptStage()) {
             Objects.requireNonNull(fn);
-            CompletableFuture<U> child = enqueueCallback(c -> () -> completeHandle(c, fn, null));
-            if (child != null) {
-                return child;
-            }
+            return enqueueOrRunStage("handle", (c, meta) -> () -> completeHandle(c, fn, null, meta));
         }
         return super.handle(fn);
     }
@@ -509,10 +802,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         if (shouldInterceptStage()) {
             Objects.requireNonNull(fn);
             Objects.requireNonNull(executor);
-            CompletableFuture<U> child = enqueueCallback(c -> () -> completeHandle(c, fn, executor));
-            if (child != null) {
-                return child;
-            }
+            return enqueueOrRunStage("handleAsync", (c, meta) -> () -> completeHandle(c, fn, executor, meta));
         }
         return super.handleAsync(fn, executor);
     }
@@ -521,10 +811,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
     public <U> CompletableFuture<U> thenCompose(Function<? super T, ? extends CompletionStage<U>> fn) {
         if (shouldInterceptStage()) {
             Objects.requireNonNull(fn);
-            CompletableFuture<U> child = enqueueCallback(c -> () -> completeCompose(c, fn, null));
-            if (child != null) {
-                return child;
-            }
+            return enqueueOrRunStage("thenCompose", (c, meta) -> () -> completeCompose(c, fn, null, meta));
         }
         return super.thenCompose(fn);
     }
@@ -544,12 +831,368 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
         if (shouldInterceptStage()) {
             Objects.requireNonNull(fn);
             Objects.requireNonNull(executor);
-            CompletableFuture<U> child = enqueueCallback(c -> () -> completeCompose(c, fn, executor));
-            if (child != null) {
-                return child;
-            }
+            return enqueueOrRunStage("thenComposeAsync", (c, meta) -> () -> completeCompose(c, fn, executor, meta));
         }
         return super.thenComposeAsync(fn, executor);
+    }
+
+    @Override
+    public CompletableFuture<T> exceptionally(Function<Throwable, ? extends T> fn) {
+        if (shouldInterceptStage()) {
+            Objects.requireNonNull(fn);
+            return enqueueOrRunStage(
+                    "exceptionally", (c, meta) -> () -> completeExceptionallyStage(c, fn, null, meta));
+        }
+        return super.exceptionally(fn);
+    }
+
+    public CompletableFuture<T> exceptionallyAsync(Function<Throwable, ? extends T> fn) {
+        Objects.requireNonNull(fn);
+        if (shouldInterceptStage()) {
+            return exceptionallyAsync(fn, defaultExecutor());
+        }
+        return super.handleAsync((v, ex) -> ex != null ? fn.apply(ex) : v);
+    }
+
+    public CompletableFuture<T> exceptionallyAsync(
+            Function<Throwable, ? extends T> fn, Executor executor) {
+        Objects.requireNonNull(fn);
+        Objects.requireNonNull(executor);
+        if (shouldInterceptStage()) {
+            return enqueueOrRunStage(
+                    "exceptionallyAsync", (c, meta) -> () -> completeExceptionallyStage(c, fn, executor, meta));
+        }
+        return super.handleAsync((v, ex) -> ex != null ? fn.apply(ex) : v, executor);
+    }
+
+    public CompletableFuture<T> exceptionallyCompose(
+            Function<Throwable, ? extends CompletionStage<T>> fn) {
+        Objects.requireNonNull(fn);
+        if (shouldInterceptStage()) {
+            return enqueueOrRunStage(
+                    "exceptionallyCompose",
+                    (c, meta) -> () -> completeExceptionallyComposeStage(c, fn, null, meta));
+        }
+        return super.handle((v, ex) -> ex != null ? fn.apply(ex) : CompletableFuture.completedFuture(v))
+                .thenCompose(Function.identity());
+    }
+
+    public CompletableFuture<T> exceptionallyComposeAsync(
+            Function<Throwable, ? extends CompletionStage<T>> fn) {
+        Objects.requireNonNull(fn);
+        if (shouldInterceptStage()) {
+            return exceptionallyComposeAsync(fn, defaultExecutor());
+        }
+        return super.handleAsync((v, ex) -> ex != null ? fn.apply(ex) : CompletableFuture.completedFuture(v))
+                .thenCompose(Function.identity());
+    }
+
+    public CompletableFuture<T> exceptionallyComposeAsync(
+            Function<Throwable, ? extends CompletionStage<T>> fn, Executor executor) {
+        Objects.requireNonNull(fn);
+        Objects.requireNonNull(executor);
+        if (shouldInterceptStage()) {
+            return enqueueOrRunStage(
+                    "exceptionallyComposeAsync",
+                    (c, meta) -> () -> completeExceptionallyComposeStage(c, fn, executor, meta));
+        }
+        return super.handleAsync(
+                        (v, ex) -> ex != null ? fn.apply(ex) : CompletableFuture.completedFuture(v), executor)
+                .thenCompose(Function.identity());
+    }
+
+    @Override
+    public <U, V> CompletableFuture<V> thenCombine(
+            CompletionStage<? extends U> other, BiFunction<? super T, ? super U, ? extends V> fn) {
+        if (shouldInterceptStage()) {
+            Objects.requireNonNull(other);
+            Objects.requireNonNull(fn);
+            return registerBothStage("thenCombine", other, null, (c, a, b) -> c.complete(fn.apply(a, b)));
+        }
+        return super.thenCombine(other, fn);
+    }
+
+    @Override
+    public <U, V> CompletableFuture<V> thenCombineAsync(
+            CompletionStage<? extends U> other, BiFunction<? super T, ? super U, ? extends V> fn) {
+        if (shouldInterceptStage()) {
+            Objects.requireNonNull(other);
+            Objects.requireNonNull(fn);
+            return thenCombineAsync(other, fn, defaultExecutor());
+        }
+        return super.thenCombineAsync(other, fn);
+    }
+
+    @Override
+    public <U, V> CompletableFuture<V> thenCombineAsync(
+            CompletionStage<? extends U> other,
+            BiFunction<? super T, ? super U, ? extends V> fn,
+            Executor executor) {
+        if (shouldInterceptStage()) {
+            Objects.requireNonNull(other);
+            Objects.requireNonNull(fn);
+            Objects.requireNonNull(executor);
+            return registerBothStage(
+                    "thenCombineAsync", other, executor, (c, a, b) -> c.complete(fn.apply(a, b)));
+        }
+        return super.thenCombineAsync(other, fn, executor);
+    }
+
+    @Override
+    public <U> CompletableFuture<Void> thenAcceptBoth(
+            CompletionStage<? extends U> other, BiConsumer<? super T, ? super U> action) {
+        if (shouldInterceptStage()) {
+            Objects.requireNonNull(other);
+            Objects.requireNonNull(action);
+            return registerBothStage("thenAcceptBoth", other, null, (c, a, b) -> {
+                action.accept(a, b);
+                c.complete(null);
+            });
+        }
+        return super.thenAcceptBoth(other, action);
+    }
+
+    @Override
+    public <U> CompletableFuture<Void> thenAcceptBothAsync(
+            CompletionStage<? extends U> other, BiConsumer<? super T, ? super U> action) {
+        if (shouldInterceptStage()) {
+            Objects.requireNonNull(other);
+            Objects.requireNonNull(action);
+            return thenAcceptBothAsync(other, action, defaultExecutor());
+        }
+        return super.thenAcceptBothAsync(other, action);
+    }
+
+    @Override
+    public <U> CompletableFuture<Void> thenAcceptBothAsync(
+            CompletionStage<? extends U> other,
+            BiConsumer<? super T, ? super U> action,
+            Executor executor) {
+        if (shouldInterceptStage()) {
+            Objects.requireNonNull(other);
+            Objects.requireNonNull(action);
+            Objects.requireNonNull(executor);
+            return registerBothStage("thenAcceptBothAsync", other, executor, (c, a, b) -> {
+                action.accept(a, b);
+                c.complete(null);
+            });
+        }
+        return super.thenAcceptBothAsync(other, action, executor);
+    }
+
+    @Override
+    public CompletableFuture<Void> runAfterBoth(CompletionStage<?> other, Runnable action) {
+        if (shouldInterceptStage()) {
+            Objects.requireNonNull(other);
+            Objects.requireNonNull(action);
+            return registerBothStage("runAfterBoth", other, null, (c, a, b) -> {
+                action.run();
+                c.complete(null);
+            });
+        }
+        return super.runAfterBoth(other, action);
+    }
+
+    @Override
+    public CompletableFuture<Void> runAfterBothAsync(CompletionStage<?> other, Runnable action) {
+        if (shouldInterceptStage()) {
+            Objects.requireNonNull(other);
+            Objects.requireNonNull(action);
+            return runAfterBothAsync(other, action, defaultExecutor());
+        }
+        return super.runAfterBothAsync(other, action);
+    }
+
+    @Override
+    public CompletableFuture<Void> runAfterBothAsync(
+            CompletionStage<?> other, Runnable action, Executor executor) {
+        if (shouldInterceptStage()) {
+            Objects.requireNonNull(other);
+            Objects.requireNonNull(action);
+            Objects.requireNonNull(executor);
+            return registerBothStage("runAfterBothAsync", other, executor, (c, a, b) -> {
+                action.run();
+                c.complete(null);
+            });
+        }
+        return super.runAfterBothAsync(other, action, executor);
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public <U> CompletableFuture<U> applyToEither(
+            CompletionStage<? extends T> other, Function<? super T, U> fn) {
+        if (shouldInterceptStage()) {
+            Objects.requireNonNull(other);
+            Objects.requireNonNull(fn);
+            return registerEitherStage("applyToEither", other, null, (c, v) -> c.complete(fn.apply((T) v)));
+        }
+        return super.applyToEither(other, fn);
+    }
+
+    @Override
+    public <U> CompletableFuture<U> applyToEitherAsync(
+            CompletionStage<? extends T> other, Function<? super T, U> fn) {
+        if (shouldInterceptStage()) {
+            Objects.requireNonNull(other);
+            Objects.requireNonNull(fn);
+            return applyToEitherAsync(other, fn, defaultExecutor());
+        }
+        return super.applyToEitherAsync(other, fn);
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public <U> CompletableFuture<U> applyToEitherAsync(
+            CompletionStage<? extends T> other, Function<? super T, U> fn, Executor executor) {
+        if (shouldInterceptStage()) {
+            Objects.requireNonNull(other);
+            Objects.requireNonNull(fn);
+            Objects.requireNonNull(executor);
+            return registerEitherStage(
+                    "applyToEitherAsync", other, executor, (c, v) -> c.complete(fn.apply((T) v)));
+        }
+        return super.applyToEitherAsync(other, fn, executor);
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public CompletableFuture<Void> acceptEither(
+            CompletionStage<? extends T> other, Consumer<? super T> action) {
+        if (shouldInterceptStage()) {
+            Objects.requireNonNull(other);
+            Objects.requireNonNull(action);
+            return registerEitherStage("acceptEither", other, null, (c, v) -> {
+                action.accept((T) v);
+                c.complete(null);
+            });
+        }
+        return super.acceptEither(other, action);
+    }
+
+    @Override
+    public CompletableFuture<Void> acceptEitherAsync(
+            CompletionStage<? extends T> other, Consumer<? super T> action) {
+        if (shouldInterceptStage()) {
+            Objects.requireNonNull(other);
+            Objects.requireNonNull(action);
+            return acceptEitherAsync(other, action, defaultExecutor());
+        }
+        return super.acceptEitherAsync(other, action);
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public CompletableFuture<Void> acceptEitherAsync(
+            CompletionStage<? extends T> other, Consumer<? super T> action, Executor executor) {
+        if (shouldInterceptStage()) {
+            Objects.requireNonNull(other);
+            Objects.requireNonNull(action);
+            Objects.requireNonNull(executor);
+            return registerEitherStage("acceptEitherAsync", other, executor, (c, v) -> {
+                action.accept((T) v);
+                c.complete(null);
+            });
+        }
+        return super.acceptEitherAsync(other, action, executor);
+    }
+
+    @Override
+    public CompletableFuture<Void> runAfterEither(CompletionStage<?> other, Runnable action) {
+        if (shouldInterceptStage()) {
+            Objects.requireNonNull(other);
+            Objects.requireNonNull(action);
+            return registerEitherStage("runAfterEither", other, null, (c, v) -> {
+                action.run();
+                c.complete(null);
+            });
+        }
+        return super.runAfterEither(other, action);
+    }
+
+    @Override
+    public CompletableFuture<Void> runAfterEitherAsync(CompletionStage<?> other, Runnable action) {
+        if (shouldInterceptStage()) {
+            Objects.requireNonNull(other);
+            Objects.requireNonNull(action);
+            return runAfterEitherAsync(other, action, defaultExecutor());
+        }
+        return super.runAfterEitherAsync(other, action);
+    }
+
+    @Override
+    public CompletableFuture<Void> runAfterEitherAsync(
+            CompletionStage<?> other, Runnable action, Executor executor) {
+        if (shouldInterceptStage()) {
+            Objects.requireNonNull(other);
+            Objects.requireNonNull(action);
+            Objects.requireNonNull(executor);
+            return registerEitherStage("runAfterEitherAsync", other, executor, (c, v) -> {
+                action.run();
+                c.complete(null);
+            });
+        }
+        return super.runAfterEitherAsync(other, action, executor);
+    }
+
+    public CompletableFuture<T> orTimeout(long timeout, TimeUnit unit) {
+        Objects.requireNonNull(unit);
+        if (isDone()) {
+            return this;
+        }
+        return scheduleTimeoutAction("orTimeout", timeout, unit,
+                () -> completeExceptionally(new TimeoutException()));
+    }
+
+    public CompletableFuture<T> completeOnTimeout(T value, long timeout, TimeUnit unit) {
+        Objects.requireNonNull(unit);
+        if (isDone()) {
+            return this;
+        }
+        return scheduleTimeoutAction("completeOnTimeout", timeout, unit,
+                () -> complete(value));
+    }
+
+    private CompletableFuture<T> scheduleTimeoutAction(
+            String stageOp, long timeout, TimeUnit unit, Runnable onExpire) {
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched == null || !RewindScheduler.isActive()) {
+            Executor delayed = RewindJava9Support.delayedExecutor(Math.max(0L, timeout), unit);
+            delayed.execute(() -> {
+                if (!isDone()) {
+                    onExpire.run();
+                }
+            });
+            return this;
+        }
+        registerStage(stageOp);
+        long delayNs = Math.max(0L, unit.toNanos(timeout));
+        ScheduledFuture<?> sf = sched.getOrCreateDelayPool().schedule(() -> {
+            if (!isDone()) {
+                onExpire.run();
+            }
+        }, delayNs, TimeUnit.NANOSECONDS);
+        boolean cancelNow = false;
+        lock.lock();
+        try {
+            if (isDone()) {
+                cancelNow = true;
+            } else {
+                if (timeoutFutures == null) {
+                    timeoutFutures = new ArrayList<>(2);
+                }
+                timeoutFutures.add(sf);
+                hasTimeoutFutures = true;
+            }
+        } finally {
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+        }
+        if (cancelNow) {
+            sf.cancel(false);
+        }
+        return this;
     }
 
     /**
@@ -641,7 +1284,7 @@ public class RewindCompletableFuture<T> extends CompletableFuture<T> {
             }
         }
         if (cfs.length == 0) {
-            return CompletableFuture.completedFuture(null);
+            return RewindHooks.cfCompletedFuture(null);
         }
         RewindCompletableFuture<Void> result = new RewindCompletableFuture<>();
         final AtomicInteger remaining = new AtomicInteger(cfs.length);

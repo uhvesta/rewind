@@ -1,6 +1,7 @@
 package dev.rewind.agent;
 
 import dev.rewind.rt.EventLog;
+import dev.rewind.rt.RewindNetworkBoundary;
 import dev.rewind.rt.RewindProcessSupport;
 import dev.rewind.rt.RewindScheduler;
 import dev.rewind.rt.RewindScheduler.Mode;
@@ -50,11 +51,23 @@ import java.util.TimeZone;
  * Supports `--server` persistent warm-worker JSON-RPC mode over stdin/stdout.
  */
 public final class RewindRunner {
+    private static final int EXPECTED_PROTOCOL_VERSION = 1;
     private static final long CLASSPATH_SHUFFLE_SALT = 0x524557494E444350L;
     private static final long DEFAULT_WALL_TIMEOUT_MS = 120_000L;
     private static final long PARENT_GUARD_POLL_MS = 500L;
     private static volatile long activeWarmRunStartNs = 0L;
     private static volatile long activeWarmRunWallTimeoutMs = -1L;
+
+    private static final class TrackCCliDefaults {
+        Boolean portIsolation;
+        Integer portRangeBase;
+        Integer portRangeSize;
+        Integer portRangeStart;
+        Integer portRangeEnd;
+        Long netIdleTimeoutMs;
+        final List<String> faultSpecs = new ArrayList<>();
+        Long turboPrefixUntilStep;
+    }
 
     private static final String[] PARENT_FIRST_PREFIXES = {
             "java.",
@@ -98,9 +111,15 @@ public final class RewindRunner {
         Long cliStepCostNs = null;
         Integer cliSleepJitterPct = null;
         boolean cliFailOnUnmanaged = false;
+        String cliUnmanagedPolicy = null;
+        String cliExecutorDescriptors = null;
+        Long cliQueueDelayMaxMs = null;
+        Long cliQueueDelayMs = null;
+        Long cliQueueDelaySeed = null;
         Long cliForcedStep = null;
         Integer cliForcedTid = null;
         Boolean cliRecordBranchPoints = null;
+        TrackCCliDefaults cliTrackC = new TrackCCliDefaults();
 
         for (int i = 0; i < args.length; i++) {
             String arg = args[i];
@@ -157,6 +176,26 @@ public final class RewindRunner {
                 cliSleepJitterPct = Integer.parseInt(arg.substring("--sleep-jitter-pct=".length()));
             } else if ("--fail-on-unmanaged".equals(arg)) {
                 cliFailOnUnmanaged = true;
+            } else if ("--unmanaged".equals(arg) && i + 1 < args.length) {
+                cliUnmanagedPolicy = args[++i];
+            } else if (arg.startsWith("--unmanaged=")) {
+                cliUnmanagedPolicy = arg.substring("--unmanaged=".length());
+            } else if ("--executors".equals(arg) && i + 1 < args.length) {
+                cliExecutorDescriptors = args[++i];
+            } else if (arg.startsWith("--executors=")) {
+                cliExecutorDescriptors = arg.substring("--executors=".length());
+            } else if ("--queue-delay-max-ms".equals(arg) && i + 1 < args.length) {
+                cliQueueDelayMaxMs = Long.parseLong(args[++i].trim());
+            } else if (arg.startsWith("--queue-delay-max-ms=")) {
+                cliQueueDelayMaxMs = Long.parseLong(arg.substring("--queue-delay-max-ms=".length()).trim());
+            } else if ("--queue-delay-ms".equals(arg) && i + 1 < args.length) {
+                cliQueueDelayMs = Long.parseLong(args[++i].trim());
+            } else if (arg.startsWith("--queue-delay-ms=")) {
+                cliQueueDelayMs = Long.parseLong(arg.substring("--queue-delay-ms=".length()).trim());
+            } else if ("--queue-delay-seed".equals(arg) && i + 1 < args.length) {
+                cliQueueDelaySeed = parseSeedLong(args[++i].trim());
+            } else if (arg.startsWith("--queue-delay-seed=")) {
+                cliQueueDelaySeed = parseSeedLong(arg.substring("--queue-delay-seed=".length()).trim());
             } else if ("--forced-step".equals(arg) && i + 1 < args.length) {
                 cliForcedStep = Long.parseLong(args[++i].trim());
             } else if (arg.startsWith("--forced-step=")) {
@@ -173,6 +212,48 @@ public final class RewindRunner {
                     throw new IllegalArgumentException("Invalid --record-branch-points value: " + arg);
                 }
                 cliRecordBranchPoints = b;
+            } else if ("--port-isolation".equals(arg)) {
+                cliTrackC.portIsolation = Boolean.TRUE;
+            } else if (arg.startsWith("--port-isolation=")) {
+                Boolean b = parseBoolOrNull(arg.substring("--port-isolation=".length()));
+                if (b == null) {
+                    throw new IllegalArgumentException("Invalid --port-isolation value: " + arg);
+                }
+                cliTrackC.portIsolation = b;
+            } else if ("--port-range-base".equals(arg) && i + 1 < args.length) {
+                cliTrackC.portRangeBase = Integer.valueOf(Integer.parseInt(args[++i].trim()));
+            } else if (arg.startsWith("--port-range-base=")) {
+                cliTrackC.portRangeBase = Integer.valueOf(
+                        Integer.parseInt(arg.substring("--port-range-base=".length()).trim()));
+            } else if ("--port-range-size".equals(arg) && i + 1 < args.length) {
+                cliTrackC.portRangeSize = Integer.valueOf(Integer.parseInt(args[++i].trim()));
+            } else if (arg.startsWith("--port-range-size=")) {
+                cliTrackC.portRangeSize = Integer.valueOf(
+                        Integer.parseInt(arg.substring("--port-range-size=".length()).trim()));
+            } else if ("--port-range-start".equals(arg) && i + 1 < args.length) {
+                cliTrackC.portRangeStart = Integer.valueOf(Integer.parseInt(args[++i].trim()));
+            } else if (arg.startsWith("--port-range-start=")) {
+                cliTrackC.portRangeStart = Integer.valueOf(
+                        Integer.parseInt(arg.substring("--port-range-start=".length()).trim()));
+            } else if ("--port-range-end".equals(arg) && i + 1 < args.length) {
+                cliTrackC.portRangeEnd = Integer.valueOf(Integer.parseInt(args[++i].trim()));
+            } else if (arg.startsWith("--port-range-end=")) {
+                cliTrackC.portRangeEnd = Integer.valueOf(
+                        Integer.parseInt(arg.substring("--port-range-end=".length()).trim()));
+            } else if ("--net-idle-timeout-ms".equals(arg) && i + 1 < args.length) {
+                cliTrackC.netIdleTimeoutMs = Long.valueOf(Long.parseLong(args[++i].trim()));
+            } else if (arg.startsWith("--net-idle-timeout-ms=")) {
+                cliTrackC.netIdleTimeoutMs = Long.valueOf(
+                        Long.parseLong(arg.substring("--net-idle-timeout-ms=".length()).trim()));
+            } else if ("--fault-spec".equals(arg) && i + 1 < args.length) {
+                cliTrackC.faultSpecs.add(args[++i]);
+            } else if (arg.startsWith("--fault-spec=")) {
+                cliTrackC.faultSpecs.add(arg.substring("--fault-spec=".length()));
+            } else if ("--turbo-prefix-until-step".equals(arg) && i + 1 < args.length) {
+                cliTrackC.turboPrefixUntilStep = Long.valueOf(Long.parseLong(args[++i].trim()));
+            } else if (arg.startsWith("--turbo-prefix-until-step=")) {
+                cliTrackC.turboPrefixUntilStep = Long.valueOf(
+                        Long.parseLong(arg.substring("--turbo-prefix-until-step=".length()).trim()));
             } else if (!arg.startsWith("--") && cliTarget == null) {
                 cliTarget = arg;
                 hasOneShotArg = true;
@@ -187,33 +268,45 @@ public final class RewindRunner {
         if (serverFlag || (!hasOneShotArg && !hasEnvConfig
                 && (parseEnvBool("REWIND_WARM_WORKER") || parseEnvBool("REWIND_JVM_WARM_WORKER")))) {
             startParentGuard(parentPid, wallTimeoutMs, true);
-            int code = runWarmWorkerLoop();
+            int code = runWarmWorkerLoop(cliTrackC);
             System.exit(code);
             return;
         }
 
         SessionConfig config;
-        String target;
+        String target = null;
         String targetKind = forceJunit ? "junit" : (cliTargetKind != null ? cliTargetKind : "auto");
+        String effectiveConfigPath = !isBlank(cliConfigPath)
+                ? cliConfigPath
+                : (hasEnvConfig ? configPathEnv : null);
+        String rawConfigJson = null;
+        Map<String, Object> configMap = null;
         try {
-            String effectiveConfigPath = !isBlank(cliConfigPath)
-                    ? cliConfigPath
-                    : (hasEnvConfig ? configPathEnv : null);
             if (effectiveConfigPath != null) {
-                String json = readUtf8(Paths.get(effectiveConfigPath));
-                Map<String, Object> map = parseJsonObject(json);
-                config = buildConfig(map);
-                target = strVal(map.get("target"));
+                rawConfigJson = readUtf8(Paths.get(effectiveConfigPath));
+                configMap = parseJsonObject(rawConfigJson);
+                config = buildConfig(configMap);
+                target = strVal(configMap.get("target"));
                 if (target == null && cliTarget != null) {
                     target = cliTarget;
                 }
-                String tk = strVal(map.get("targetKind"));
+                String tk = strVal(configMap.get("targetKind"));
                 if (tk != null && !forceJunit && cliTargetKind == null) {
                     targetKind = tk;
                 }
             } else {
                 config = buildEnvConfig();
                 target = cliTarget;
+            }
+            if (target != null) {
+                config.targetName = target;
+            }
+            if (config.runDir == null) {
+                Path fallbackRd = resolveFallbackRunDir(configMap, rawConfigJson, effectiveConfigPath);
+                if (fallbackRd != null) {
+                    config.runDir = fallbackRd;
+                    config.workerResultPath = fallbackRd.resolve(".worker_result.json");
+                }
             }
             if (cliCollectionShuffle) config.collectionShuffle = true;
             if (cliCheckStaticMutation) config.checkStaticMutation = true;
@@ -229,10 +322,36 @@ public final class RewindRunner {
             if (!isBlank(propStepCost)) config.stepCostNs = Long.parseLong(propStepCost.trim());
             String propSleepJitter = System.getProperty("rewind.sleepJitterPct");
             if (!isBlank(propSleepJitter)) config.sleepJitterPct = Integer.parseInt(propSleepJitter.trim());
+            String propUnmanaged = System.getProperty("rewind.unmanaged");
+            if (!isBlank(propUnmanaged)) {
+                config.unmanagedPolicy = RewindScheduler.UnmanagedThreadPolicy.parse(propUnmanaged.trim());
+                if (config.unmanagedPolicy == RewindScheduler.UnmanagedThreadPolicy.FAIL) {
+                    config.failOnUnmanaged = true;
+                }
+            }
             String propFailUnmanaged = System.getProperty("rewind.failOnUnmanaged");
             if (!isBlank(propFailUnmanaged)) {
                 config.failOnUnmanaged = "true".equalsIgnoreCase(propFailUnmanaged.trim())
                         || "1".equals(propFailUnmanaged.trim());
+                if (config.failOnUnmanaged) {
+                    config.unmanagedPolicy = RewindScheduler.UnmanagedThreadPolicy.FAIL;
+                }
+            }
+            String propExecutors = System.getProperty("rewind.executors");
+            if (!isBlank(propExecutors)) {
+                config.executorDescriptors = propExecutors.trim();
+            }
+            String propQueueDelayMaxMs = System.getProperty("rewind.queueDelayMaxMs");
+            if (!isBlank(propQueueDelayMaxMs)) {
+                config.queueDelayMaxMs = Long.parseLong(propQueueDelayMaxMs.trim());
+            }
+            String propQueueDelayMs = System.getProperty("rewind.queueDelayMs");
+            if (!isBlank(propQueueDelayMs)) {
+                config.queueDelayMs = Long.parseLong(propQueueDelayMs.trim());
+            }
+            String propQueueDelaySeed = System.getProperty("rewind.queueDelaySeed");
+            if (!isBlank(propQueueDelaySeed)) {
+                config.queueDelaySeed = parseSeedLong(propQueueDelaySeed.trim());
             }
             String propScaleSite = System.getProperty("rewind.sleepScaleSite");
             if (isBlank(propScaleSite)) propScaleSite = System.getProperty("rewind.sleepSite");
@@ -265,23 +384,75 @@ public final class RewindRunner {
                     config.recordBranchPoints = b;
                 }
             }
+            applyTrackCSyspropFallbacks(config, null, null);
 
             if (cliStepCostNs != null) config.stepCostNs = cliStepCostNs;
             if (cliSleepJitterPct != null) config.sleepJitterPct = cliSleepJitterPct;
-            if (cliFailOnUnmanaged) config.failOnUnmanaged = true;
+            if (!isBlank(cliUnmanagedPolicy)) {
+                config.unmanagedPolicy = RewindScheduler.UnmanagedThreadPolicy.parse(cliUnmanagedPolicy);
+                if (config.unmanagedPolicy == RewindScheduler.UnmanagedThreadPolicy.FAIL) {
+                    config.failOnUnmanaged = true;
+                }
+            }
+            if (cliFailOnUnmanaged) {
+                config.failOnUnmanaged = true;
+                config.unmanagedPolicy = RewindScheduler.UnmanagedThreadPolicy.FAIL;
+            }
+            if (!isBlank(cliExecutorDescriptors)) {
+                config.executorDescriptors = cliExecutorDescriptors.trim();
+            }
+            if (!isBlank(config.executorDescriptors)) {
+                System.setProperty("rewind.executors", config.executorDescriptors);
+            }
+            if (cliQueueDelayMaxMs != null) config.queueDelayMaxMs = cliQueueDelayMaxMs;
+            if (cliQueueDelayMs != null) config.queueDelayMs = cliQueueDelayMs;
+            if (cliQueueDelaySeed != null) config.queueDelaySeed = cliQueueDelaySeed;
             if (cliForcedStep != null) config.forcedStep = cliForcedStep;
             if (cliForcedTid != null) config.forcedTid = cliForcedTid;
             if (cliRecordBranchPoints != null) config.recordBranchPoints = cliRecordBranchPoints;
+            applyTrackCCliOverrides(config, cliTrackC, null, null);
         } catch (Throwable t) {
             System.err.println("[rewind-runner] Configuration error: " + t.getMessage());
             t.printStackTrace(System.err);
-            System.exit(1);
+            Path fallbackRunDir = resolveFallbackRunDir(configMap, rawConfigJson, effectiveConfigPath);
+            String fallbackTarget = target != null
+                    ? target
+                    : resolveFallbackTarget(configMap, rawConfigJson, cliTarget);
+            String msg = t.getMessage() != null ? t.getMessage() : t.toString();
+            writeHarnessError(fallbackRunDir, null, fallbackTarget, "config_error", msg, 2);
+            System.err.flush();
+            System.out.flush();
+            System.exit(2);
+            return;
+        }
+
+        String bootstrapCause = RewindAgent.getBootstrapConflictCause();
+        if (bootstrapCause != null) {
+            String bootstrapMsg = RewindAgent.getBootstrapConflictMessage();
+            System.err.println("[rewind-runner] Bootstrap conflict (" + bootstrapCause + "): " + bootstrapMsg);
+            writeHarnessError(config.runDir, config.workerResultPath, target, bootstrapCause, bootstrapMsg, 2);
+            System.err.flush();
+            System.out.flush();
+            System.exit(2);
+            return;
+        }
+
+        String mismatchMsg = checkProtocolMismatch(configMap, null);
+        if (mismatchMsg != null) {
+            System.err.println("[rewind-runner] " + mismatchMsg);
+            writeHarnessError(config.runDir, config.workerResultPath, target, "protocol_mismatch", mismatchMsg, 2);
+            System.err.flush();
+            System.out.flush();
+            System.exit(2);
             return;
         }
 
         if (isBlank(target)) {
             System.err.println("[rewind-runner] Missing target");
-            System.exit(1);
+            writeHarnessError(config.runDir, config.workerResultPath, target, "config_error", "Missing target", 2);
+            System.err.flush();
+            System.out.flush();
+            System.exit(2);
             return;
         }
         config.haltOnUnwindTimeout = true;
@@ -293,21 +464,56 @@ public final class RewindRunner {
 
         RewindScheduler sched = null;
         Throwable failure = null;
+        int exitCode = 0;
         try {
-            sched = RewindScheduler.startSession(config);
-            runTarget(target, targetKind);
-        } catch (Throwable t) {
-            failure = unwrap(t);
-            failure.printStackTrace(System.err);
+            try {
+                sched = RewindScheduler.startSession(config);
+            } catch (Throwable t) {
+                Throwable unwrapped = unwrap(t);
+                System.err.println("[rewind-runner] Harness setup error: " + unwrapped.getMessage());
+                unwrapped.printStackTrace(System.err);
+                String msg = unwrapped.getMessage() != null ? unwrapped.getMessage() : unwrapped.toString();
+                writeHarnessError(config.runDir, config.workerResultPath, target, "harness_setup_error", msg, 2);
+                exitCode = 2;
+                return;
+            }
+            try {
+                runTarget(target, targetKind);
+            } catch (Throwable t) {
+                failure = unwrap(t);
+                failure.printStackTrace(System.err);
+            }
         } finally {
-            int exitCode = endSessionSafely(sched, failure);
+            if (sched != null) {
+                exitCode = endSessionSafely(sched, failure);
+            }
             System.out.flush();
             System.err.flush();
-            Runtime.getRuntime().halt(exitCode);
+            exitProcess(exitCode);
         }
     }
 
-    private static int runWarmWorkerLoop() {
+    private static void exitProcess(final int exitCode) {
+        if (!RewindAgent.getForeignAgentLocations().isEmpty()) {
+            Thread exitGuard = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Thread.sleep(5000L);
+                    } catch (InterruptedException ignored) {
+                    }
+                    Runtime.getRuntime().halt(exitCode);
+                }
+            }, "rewind-exit-guard");
+            exitGuard.setDaemon(true);
+            exitGuard.start();
+            System.exit(exitCode);
+            return;
+        }
+        Runtime.getRuntime().halt(exitCode);
+    }
+
+    private static int runWarmWorkerLoop(TrackCCliDefaults cliTrackC) {
         PrintStream rpcOut = System.out;
         PrintStream rpcErr = System.err;
         InputStream rpcIn = System.in;
@@ -327,14 +533,14 @@ public final class RewindRunner {
                 }
                 String op = strVal(req.get("op"));
                 if ("ping".equalsIgnoreCase(op)) {
-                    rpcOut.print("{\"op\":\"pong\",\"ok\":true}\n");
+                    rpcOut.print("{\"op\":\"pong\",\"ok\":true,\"agentProtocolVersion\":1}\n");
                     rpcOut.flush();
                 } else if ("shutdown".equalsIgnoreCase(op)) {
                     rpcOut.print("{\"op\":\"shutdown\",\"ok\":true}\n");
                     rpcOut.flush();
                     return 0;
                 } else if ("run".equalsIgnoreCase(op)) {
-                    executeWarmRun(req, rpcOut, rpcErr);
+                    executeWarmRun(req, rpcOut, rpcErr, cliTrackC);
                 } else {
                     writeRpcError(rpcOut, "Unsupported warm worker op: " + op);
                 }
@@ -347,7 +553,11 @@ public final class RewindRunner {
     }
 
     @SuppressWarnings("unchecked")
-    private static void executeWarmRun(Map<String, Object> req, PrintStream rpcOut, PrintStream rpcErr) {
+    private static void executeWarmRun(
+            Map<String, Object> req,
+            PrintStream rpcOut,
+            PrintStream rpcErr,
+            TrackCCliDefaults cliTrackC) {
         Properties savedProps = new Properties();
         savedProps.putAll(System.getProperties());
         TimeZone savedTz = TimeZone.getDefault();
@@ -359,28 +569,49 @@ public final class RewindRunner {
         SessionResult result = null;
         Throwable failure = null;
         String internalError = null;
+        Path fallbackRunDir = null;
+        String fallbackTarget = null;
+        Map<String, Object> configMap = null;
+        Map<String, Object> envMap = null;
+        String rawConfigJson = null;
+        String cfgPath = strVal(req.get("configPath"));
+        boolean startSessionAttempted = false;
 
         try {
-            Map<String, Object> configMap;
             Object cfgObj = req.get("config");
             if (cfgObj instanceof Map<?, ?>) {
                 configMap = (Map<String, Object>) cfgObj;
+            } else if (!isBlank(cfgPath)) {
+                rawConfigJson = readUtf8(Paths.get(cfgPath));
+                configMap = parseJsonObject(rawConfigJson);
             } else {
-                String cfgPath = strVal(req.get("configPath"));
-                if (!isBlank(cfgPath)) {
-                    String json = readUtf8(Paths.get(cfgPath));
-                    configMap = parseJsonObject(json);
-                } else {
-                    configMap = req;
+                configMap = req;
+            }
+
+            if (configMap != null) {
+                String rd = strVal(configMap.get("runDir"));
+                if (!isBlank(rd)) {
+                    fallbackRunDir = Paths.get(rd.trim());
+                }
+                fallbackTarget = strVal(configMap.get("target"));
+            }
+
+            envMap = req.get("env") instanceof Map<?, ?>
+                    ? (Map<String, Object>) req.get("env")
+                    : null;
+            if (fallbackRunDir == null && envMap != null) {
+                String envRd = strVal(envMap.get("REWIND_RUN_DIR"));
+                if (!isBlank(envRd)) {
+                    fallbackRunDir = Paths.get(envRd.trim());
                 }
             }
 
-            Map<String, Object> envMap = req.get("env") instanceof Map<?, ?>
-                    ? (Map<String, Object>) req.get("env")
-                    : null;
-
             SessionConfig config = buildConfig(configMap);
             config.haltOnUnwindTimeout = false;
+            if (config.runDir == null && fallbackRunDir != null) {
+                config.runDir = fallbackRunDir;
+                config.workerResultPath = config.runDir.resolve(".worker_result.json");
+            }
 
             if (envMap != null) {
                 if (configMap.get("unmanagedBlockMs") == null) {
@@ -411,6 +642,15 @@ public final class RewindRunner {
                         config.sleepJitterPct = Integer.parseInt(jitterEnv.trim());
                     }
                 }
+                if (configMap.get("unmanagedPolicy") == null && configMap.get("unmanaged_policy") == null) {
+                    String unmanagedEnv = strVal(envMap.get("REWIND_UNMANAGED"));
+                    if (!isBlank(unmanagedEnv)) {
+                        config.unmanagedPolicy = RewindScheduler.UnmanagedThreadPolicy.parse(unmanagedEnv);
+                        if (config.unmanagedPolicy == RewindScheduler.UnmanagedThreadPolicy.FAIL) {
+                            config.failOnUnmanaged = true;
+                        }
+                    }
+                }
                 if (configMap.get("failOnUnmanaged") == null) {
                     Object fuObj = envMap.get("REWIND_FAIL_ON_UNMANAGED");
                     if (fuObj instanceof Boolean) {
@@ -420,6 +660,33 @@ public final class RewindRunner {
                         if (!isBlank(fuEnv)) {
                             config.failOnUnmanaged = "true".equalsIgnoreCase(fuEnv.trim()) || "1".equals(fuEnv.trim());
                         }
+                    }
+                    if (config.failOnUnmanaged) {
+                        config.unmanagedPolicy = RewindScheduler.UnmanagedThreadPolicy.FAIL;
+                    }
+                }
+                if (configMap.get("executorDescriptors") == null) {
+                    String executorsEnv = strVal(envMap.get("REWIND_EXECUTORS"));
+                    if (!isBlank(executorsEnv)) {
+                        config.executorDescriptors = executorsEnv.trim();
+                    }
+                }
+                if (configMap.get("queueDelayMaxMs") == null) {
+                    Long qdMaxEnv = parseLongOrNull(envMap.get("REWIND_QUEUE_DELAY_MAX_MS"));
+                    if (qdMaxEnv != null) {
+                        config.queueDelayMaxMs = qdMaxEnv;
+                    }
+                }
+                if (configMap.get("queueDelayMs") == null) {
+                    Long qdEnv = parseLongOrNull(envMap.get("REWIND_QUEUE_DELAY_MS"));
+                    if (qdEnv != null) {
+                        config.queueDelayMs = qdEnv;
+                    }
+                }
+                if (configMap.get("queueDelaySeed") == null) {
+                    Long qdSeedEnv = parseSeedLongOrNull(envMap.get("REWIND_QUEUE_DELAY_SEED"));
+                    if (qdSeedEnv != null) {
+                        config.queueDelaySeed = qdSeedEnv;
                     }
                 }
                 if (configMap.get("sleepScaleSite") == null && configMap.get("sleepSite") == null) {
@@ -476,7 +743,49 @@ public final class RewindRunner {
                         config.recordBranchPoints = rbpEnv;
                     }
                 }
+                if (configMap.get("portIsolation") == null) {
+                    Boolean piEnv = parseBoolOrNull(envMap.get("REWIND_PORT_ISOLATION"));
+                    if (piEnv != null) {
+                        config.portIsolation = piEnv;
+                    }
+                }
+                if (configMap.get("portRangeStart") == null) {
+                    Long prsEnv = parseLongOrNull(envMap.get("REWIND_PORT_RANGE_START"));
+                    if (prsEnv != null) {
+                        config.portRangeStart = Integer.valueOf(clampPort(prsEnv.longValue()));
+                    }
+                }
+                if (configMap.get("portRangeEnd") == null) {
+                    Long preEnv = parseLongOrNull(envMap.get("REWIND_PORT_RANGE_END"));
+                    if (preEnv != null) {
+                        config.portRangeEnd = Integer.valueOf(clampPort(preEnv.longValue()));
+                    }
+                }
+                if (configMap.get("netIdleTimeoutMs") == null) {
+                    Long nitEnv = parseLongOrNull(envMap.get("REWIND_NET_IDLE_TIMEOUT_MS"));
+                    if (nitEnv != null && nitEnv.longValue() >= 0L) {
+                        config.netIdleTimeoutNs = msToNs(nitEnv.longValue());
+                    }
+                }
+                if (configMap.get("faultSpecs") == null && configMap.get("faultSpec") == null) {
+                    String fsEnv = strVal(envMap.get("REWIND_FAULT_SPEC"));
+                    if (isBlank(fsEnv)) {
+                        fsEnv = strVal(envMap.get("REWIND_FAULT_SPECS"));
+                    }
+                    if (!isBlank(fsEnv)) {
+                        config.faultSpecs.clear();
+                        config.faultSpecs.addAll(RewindNetworkBoundary.parseFaultSpecString(fsEnv));
+                    }
+                }
+                if (configMap.get("turboPrefixUntilStep") == null) {
+                    Long tpEnv = parseLongOrNull(envMap.get("REWIND_TURBO_PREFIX_UNTIL_STEP"));
+                    if (tpEnv != null && tpEnv.longValue() >= 0L) {
+                        config.turboPrefixUntilStep = tpEnv.longValue();
+                    }
+                }
             }
+            applyTrackCSyspropFallbacks(config, configMap, envMap);
+            applyTrackCCliOverrides(config, cliTrackC, configMap, envMap);
 
             long perRunWallTimeoutMs = -1L;
             Long cfgWallTimeout = longVal(configMap.get("wallTimeoutMs"));
@@ -495,39 +804,75 @@ public final class RewindRunner {
                 System.setProperty("rewind.granularity", gran.trim());
             }
             System.setProperty("rewind.staleReads", Boolean.toString(config.staleReads));
+            if (!isBlank(config.executorDescriptors)) {
+                System.setProperty("rewind.executors", config.executorDescriptors);
+            } else if (configMap != null && configMap.get("executorDescriptors") != null) {
+                System.setProperty("rewind.executors", "");
+            }
 
             String target = strVal(configMap.get("target"));
-            if (isBlank(target)) {
-                throw new IllegalArgumentException("Missing target in warm run request");
+            if (target != null) {
+                config.targetName = target;
+                fallbackTarget = target;
             }
-            String tk = strVal(configMap.get("targetKind"));
-            String targetKind = !isBlank(tk) ? tk : "auto";
 
-            boolean shuffleCp = Boolean.TRUE.equals(boolVal(configMap.get("shuffleClasspath")));
-            runLoader = new ParentLastUserClassLoader(
-                    RewindRunner.class.getClassLoader(),
-                    shuffleCp ? config.seed : null);
+            String bootstrapCause = RewindAgent.getBootstrapConflictCause();
+            String mismatchMsg = bootstrapCause == null ? checkProtocolMismatch(configMap, envMap) : null;
+            if (bootstrapCause != null) {
+                result = writeHarnessError(
+                        config.runDir,
+                        config.workerResultPath,
+                        target,
+                        bootstrapCause,
+                        RewindAgent.getBootstrapConflictMessage(),
+                        2);
+            } else if (mismatchMsg != null) {
+                result = writeHarnessError(
+                        config.runDir,
+                        config.workerResultPath,
+                        target,
+                        "protocol_mismatch",
+                        mismatchMsg,
+                        2);
+            } else if (isBlank(target)) {
+                result = writeHarnessError(
+                        config.runDir,
+                        config.workerResultPath,
+                        null,
+                        "config_error",
+                        "Missing target in warm run request",
+                        2);
+            } else {
+                String tk = strVal(configMap.get("targetKind"));
+                String targetKind = !isBlank(tk) ? tk : "auto";
 
-            OutputStream nullOut = new OutputStream() {
-                @Override
-                public void write(int b) {}
+                boolean shuffleCp = Boolean.TRUE.equals(boolVal(configMap.get("shuffleClasspath")));
+                runLoader = new ParentLastUserClassLoader(
+                        RewindRunner.class.getClassLoader(),
+                        shuffleCp ? config.seed : null);
 
-                @Override
-                public void write(byte[] b, int off, int len) {}
-            };
-            PrintStream sink = new PrintStream(nullOut, false, StandardCharsets.UTF_8.name());
-            System.setOut(sink);
-            System.setErr(sink);
-            Thread.currentThread().setContextClassLoader(runLoader);
+                OutputStream nullOut = new OutputStream() {
+                    @Override
+                    public void write(int b) {}
 
-            activeWarmRunWallTimeoutMs = perRunWallTimeoutMs;
-            long warmStartNs = System.nanoTime();
-            activeWarmRunStartNs = warmStartNs == 0L ? 1L : warmStartNs;
-            sched = RewindScheduler.startSession(config);
-            try {
-                runTarget(target, targetKind);
-            } catch (Throwable t) {
-                failure = unwrap(t);
+                    @Override
+                    public void write(byte[] b, int off, int len) {}
+                };
+                PrintStream sink = new PrintStream(nullOut, false, StandardCharsets.UTF_8.name());
+                System.setOut(sink);
+                System.setErr(sink);
+                Thread.currentThread().setContextClassLoader(runLoader);
+
+                activeWarmRunWallTimeoutMs = perRunWallTimeoutMs;
+                long warmStartNs = System.nanoTime();
+                activeWarmRunStartNs = warmStartNs == 0L ? 1L : warmStartNs;
+                startSessionAttempted = true;
+                sched = RewindScheduler.startSession(config);
+                try {
+                    runTarget(target, targetKind);
+                } catch (Throwable t) {
+                    failure = unwrap(t);
+                }
             }
         } catch (Throwable t) {
             Throwable unwrapped = unwrap(t);
@@ -535,6 +880,18 @@ public final class RewindRunner {
                 failure = unwrapped;
             } else {
                 internalError = unwrapped.getMessage() != null ? unwrapped.getMessage() : unwrapped.toString();
+                if (fallbackRunDir == null) {
+                    fallbackRunDir = resolveFallbackRunDir(configMap, rawConfigJson, cfgPath);
+                }
+                if (fallbackTarget == null) {
+                    fallbackTarget = resolveFallbackTarget(configMap, rawConfigJson, null);
+                }
+                String cause = startSessionAttempted ? "harness_setup_error" : "config_error";
+                if (fallbackRunDir != null) {
+                    result = writeHarnessError(fallbackRunDir, null, fallbackTarget, cause, internalError, 2);
+                } else if (startSessionAttempted) {
+                    result = RewindScheduler.harnessErrorResult(null, fallbackTarget, cause, internalError, 2);
+                }
             }
         } finally {
             activeWarmRunStartNs = 0L;
@@ -771,6 +1128,8 @@ public final class RewindRunner {
                 }
             }
         }
+        boolean startedHere = sched != null && sched.markTargetStart(testId, "main");
+        boolean ok = false;
         try {
             if ("org.testng.TestNG".equals(clazz.getName())) {
                 Class<?> listenerCls = Class.forName("org.testng.ITestListener", false, clazz.getClassLoader());
@@ -780,12 +1139,17 @@ public final class RewindRunner {
                 if (status != 0) {
                     throw new AssertionError("org.testng.TestNG exited with status " + status);
                 }
+                ok = true;
                 return;
             }
             mainMethod.invoke(null, (Object) args);
+            ok = true;
         } catch (InvocationTargetException ite) {
             throw unwrap(ite);
         } finally {
+            if (startedHere) {
+                sched.markTargetEnd(testId, ok);
+            }
             if (sched != null && staticBefore != null && RewindScheduler.isCheckStaticMutationActive()) {
                 List<String> mutations = RewindStaticMutationTracker.diff(
                         staticBefore, RewindStaticMutationTracker.captureSnapshot(), testId);
@@ -988,6 +1352,7 @@ public final class RewindRunner {
         }
         StateSnapshot before = checkStateLeak ? StateSnapshot.capture() : null;
         Throwable primaryFailure = null;
+        boolean startedHere = sched != null && sched.markTargetStart(testId, "method");
         try {
             for (Method bm : beforeEach) {
                 tryMakeAccessible(bm);
@@ -997,18 +1362,24 @@ public final class RewindRunner {
         } catch (Throwable t) {
             primaryFailure = unwrap(t);
         } finally {
-            for (int i = afterEach.size() - 1; i >= 0; i--) {
-                Method am = afterEach.get(i);
-                try {
-                    tryMakeAccessible(am);
-                    am.invoke(Modifier.isStatic(am.getModifiers()) ? null : instance);
-                } catch (Throwable t) {
-                    Throwable unwrapped = unwrap(t);
-                    if (primaryFailure == null) {
-                        primaryFailure = unwrapped;
-                    } else {
-                        primaryFailure.addSuppressed(unwrapped);
+            try {
+                for (int i = afterEach.size() - 1; i >= 0; i--) {
+                    Method am = afterEach.get(i);
+                    try {
+                        tryMakeAccessible(am);
+                        am.invoke(Modifier.isStatic(am.getModifiers()) ? null : instance);
+                    } catch (Throwable t) {
+                        Throwable unwrapped = unwrap(t);
+                        if (primaryFailure == null) {
+                            primaryFailure = unwrapped;
+                        } else {
+                            primaryFailure.addSuppressed(unwrapped);
+                        }
                     }
+                }
+            } finally {
+                if (startedHere) {
+                    sched.markTargetEnd(testId, primaryFailure == null);
                 }
             }
         }
@@ -1114,6 +1485,11 @@ public final class RewindRunner {
         if (runDir != null) {
             cfg.runDir = Paths.get(runDir);
             cfg.workerResultPath = cfg.runDir.resolve(".worker_result.json");
+        }
+
+        String target = strVal(m.get("target"));
+        if (!isBlank(target)) {
+            cfg.targetName = target;
         }
 
         String mode = strVal(m.get("mode"));
@@ -1273,8 +1649,37 @@ public final class RewindRunner {
         Long sleepJitterPct = longVal(m.get("sleepJitterPct"));
         if (sleepJitterPct != null) cfg.sleepJitterPct = sleepJitterPct.intValue();
 
+        String unmanagedPolicy = strVal(m.get("unmanagedPolicy"));
+        if (isBlank(unmanagedPolicy)) {
+            unmanagedPolicy = strVal(m.get("unmanaged_policy"));
+        }
+        if (!isBlank(unmanagedPolicy)) {
+            cfg.unmanagedPolicy = RewindScheduler.UnmanagedThreadPolicy.parse(unmanagedPolicy);
+            if (cfg.unmanagedPolicy == RewindScheduler.UnmanagedThreadPolicy.FAIL) {
+                cfg.failOnUnmanaged = true;
+            }
+        }
+
         Boolean failOnUnmanaged = boolVal(m.get("failOnUnmanaged"));
-        if (failOnUnmanaged != null) cfg.failOnUnmanaged = failOnUnmanaged;
+        if (failOnUnmanaged != null) {
+            cfg.failOnUnmanaged = failOnUnmanaged;
+            if (failOnUnmanaged) {
+                cfg.unmanagedPolicy = RewindScheduler.UnmanagedThreadPolicy.FAIL;
+            }
+        }
+
+        String executorDescriptors = strVal(m.get("executorDescriptors"));
+        if (!isBlank(executorDescriptors)) {
+            cfg.executorDescriptors = executorDescriptors.trim();
+        }
+
+        Long queueDelayMaxMs = parseLongOrNull(m.get("queueDelayMaxMs"));
+        if (queueDelayMaxMs != null) cfg.queueDelayMaxMs = queueDelayMaxMs;
+
+        Long queueDelayMs = parseLongOrNull(m.get("queueDelayMs"));
+        if (queueDelayMs != null) cfg.queueDelayMs = queueDelayMs;
+
+        cfg.queueDelaySeed = parseSeedLongOrNull(m.get("queueDelaySeed"));
 
         String sleepScaleSite = strVal(m.get("sleepScaleSite"));
         if (isBlank(sleepScaleSite)) {
@@ -1292,7 +1697,201 @@ public final class RewindRunner {
         cfg.forcedTid = parseTidIntOrNull(m.get("forcedTid"));
         Boolean recordBranchPoints = parseBoolOrNull(m.get("recordBranchPoints"));
         if (recordBranchPoints != null) cfg.recordBranchPoints = recordBranchPoints;
+
+        Boolean portIsolation = parseBoolOrNull(m.get("portIsolation"));
+        if (portIsolation != null) cfg.portIsolation = portIsolation;
+
+        Long portRangeStart = parseLongOrNull(m.get("portRangeStart"));
+        if (portRangeStart != null) {
+            cfg.portRangeStart = Integer.valueOf(clampPort(portRangeStart.longValue()));
+        }
+        Long portRangeEnd = parseLongOrNull(m.get("portRangeEnd"));
+        if (portRangeEnd != null) {
+            cfg.portRangeEnd = Integer.valueOf(clampPort(portRangeEnd.longValue()));
+        }
+
+        Long netIdleTimeoutMs = parseLongOrNull(m.get("netIdleTimeoutMs"));
+        if (netIdleTimeoutMs != null && netIdleTimeoutMs.longValue() >= 0L) {
+            cfg.netIdleTimeoutNs = msToNs(netIdleTimeoutMs.longValue());
+        }
+
+        Object faultSpecsObj = m.get("faultSpecs");
+        if (faultSpecsObj instanceof List<?>) {
+            cfg.faultSpecs.clear();
+            cfg.faultSpecs.addAll(RewindNetworkBoundary.parseFaultSpecsFromJsonList((List<?>) faultSpecsObj));
+        } else {
+            String faultSpecStr = strVal(faultSpecsObj);
+            if (isBlank(faultSpecStr)) {
+                faultSpecStr = strVal(m.get("faultSpec"));
+            }
+            if (!isBlank(faultSpecStr)) {
+                cfg.faultSpecs.clear();
+                cfg.faultSpecs.addAll(RewindNetworkBoundary.parseFaultSpecString(faultSpecStr));
+            }
+        }
+
+        Long turboPrefixUntilStep = parseLongOrNull(m.get("turboPrefixUntilStep"));
+        if (turboPrefixUntilStep != null && turboPrefixUntilStep.longValue() >= 0L) {
+            cfg.turboPrefixUntilStep = turboPrefixUntilStep.longValue();
+        }
         return cfg;
+    }
+
+    private static int clampPort(long port) {
+        if (port < 1L) {
+            return 1;
+        }
+        if (port > 65535L) {
+            return 65535;
+        }
+        return (int) port;
+    }
+
+    private static long msToNs(long ms) {
+        if (ms <= 0L) {
+            return 0L;
+        }
+        return ms > Long.MAX_VALUE / 1_000_000L ? Long.MAX_VALUE : ms * 1_000_000L;
+    }
+
+    private static boolean hasConfigOrEnvKey(
+            Map<String, Object> configMap,
+            Map<String, Object> envMap,
+            String configKey,
+            String envKey) {
+        if (configMap != null && configMap.get(configKey) != null) {
+            return true;
+        }
+        return envMap != null && envMap.get(envKey) != null;
+    }
+
+    private static void applyTrackCSyspropFallbacks(
+            SessionConfig config,
+            Map<String, Object> configMap,
+            Map<String, Object> envMap) {
+        if (!hasConfigOrEnvKey(configMap, envMap, "portIsolation", "REWIND_PORT_ISOLATION")) {
+            String prop = System.getProperty("rewind.portIsolation");
+            if (!isBlank(prop)) {
+                Boolean b = parseBoolOrNull(prop);
+                if (b != null) {
+                    config.portIsolation = b.booleanValue();
+                }
+            }
+        }
+        if (!hasConfigOrEnvKey(configMap, envMap, "portRangeStart", "REWIND_PORT_RANGE_START")) {
+            String prop = System.getProperty("rewind.portRangeStart");
+            if (!isBlank(prop)) {
+                config.portRangeStart = Integer.valueOf(clampPort(Long.parseLong(prop.trim())));
+            }
+        }
+        if (!hasConfigOrEnvKey(configMap, envMap, "portRangeEnd", "REWIND_PORT_RANGE_END")) {
+            String prop = System.getProperty("rewind.portRangeEnd");
+            if (!isBlank(prop)) {
+                config.portRangeEnd = Integer.valueOf(clampPort(Long.parseLong(prop.trim())));
+            }
+        }
+        if (!hasConfigOrEnvKey(configMap, envMap, "netIdleTimeoutMs", "REWIND_NET_IDLE_TIMEOUT_MS")) {
+            String prop = System.getProperty("rewind.netIdleTimeoutMs");
+            if (!isBlank(prop)) {
+                long ms = Long.parseLong(prop.trim());
+                if (ms >= 0L) {
+                    config.netIdleTimeoutNs = msToNs(ms);
+                }
+            }
+        }
+        boolean hasFaultSpec = (configMap != null && (configMap.get("faultSpecs") != null || configMap.get("faultSpec") != null))
+                || (envMap != null && (envMap.get("REWIND_FAULT_SPEC") != null || envMap.get("REWIND_FAULT_SPECS") != null));
+        if (!hasFaultSpec) {
+            String prop = System.getProperty("rewind.faultSpec");
+            if (isBlank(prop)) {
+                prop = System.getProperty("rewind.faultSpecs");
+            }
+            if (!isBlank(prop)) {
+                config.faultSpecs.clear();
+                config.faultSpecs.addAll(RewindNetworkBoundary.parseFaultSpecString(prop));
+            }
+        }
+        if (!hasConfigOrEnvKey(configMap, envMap, "turboPrefixUntilStep", "REWIND_TURBO_PREFIX_UNTIL_STEP")) {
+            String prop = System.getProperty("rewind.turboPrefixUntilStep");
+            if (!isBlank(prop)) {
+                long v = Long.parseLong(prop.trim());
+                if (v >= 0L) {
+                    config.turboPrefixUntilStep = v;
+                }
+            }
+        }
+    }
+
+    private static void applyTrackCCliOverrides(
+            SessionConfig config,
+            TrackCCliDefaults cli,
+            Map<String, Object> configMap,
+            Map<String, Object> envMap) {
+        if (cli == null) {
+            return;
+        }
+        if (cli.portIsolation != null
+                && !hasConfigOrEnvKey(configMap, envMap, "portIsolation", "REWIND_PORT_ISOLATION")) {
+            config.portIsolation = cli.portIsolation.booleanValue();
+        }
+        boolean hasStart = hasConfigOrEnvKey(configMap, envMap, "portRangeStart", "REWIND_PORT_RANGE_START");
+        boolean hasEnd = hasConfigOrEnvKey(configMap, envMap, "portRangeEnd", "REWIND_PORT_RANGE_END");
+        if (!hasStart && !hasEnd) {
+            if (cli.portRangeBase != null) {
+                int base = clampPort(cli.portRangeBase.intValue());
+                if (cli.portRangeStart == null) {
+                    config.portRangeStart = Integer.valueOf(base);
+                }
+                if (cli.portRangeEnd == null && cli.portRangeSize != null && cli.portRangeSize.intValue() > 0) {
+                    config.portRangeEnd = Integer.valueOf(clampPort((long) base + cli.portRangeSize.intValue() - 1L));
+                }
+            }
+            if (cli.portRangeStart != null) {
+                int start = clampPort(cli.portRangeStart.intValue());
+                config.portRangeStart = Integer.valueOf(start);
+                if (cli.portRangeEnd == null && cli.portRangeBase == null
+                        && cli.portRangeSize != null && cli.portRangeSize.intValue() > 0) {
+                    config.portRangeEnd = Integer.valueOf(clampPort((long) start + cli.portRangeSize.intValue() - 1L));
+                }
+            }
+            if (cli.portRangeEnd != null) {
+                config.portRangeEnd = Integer.valueOf(clampPort(cli.portRangeEnd.intValue()));
+            }
+        } else {
+            if (!hasStart) {
+                if (cli.portRangeStart != null) {
+                    config.portRangeStart = Integer.valueOf(clampPort(cli.portRangeStart.intValue()));
+                } else if (cli.portRangeBase != null) {
+                    config.portRangeStart = Integer.valueOf(clampPort(cli.portRangeBase.intValue()));
+                }
+            }
+            if (!hasEnd) {
+                if (cli.portRangeEnd != null) {
+                    config.portRangeEnd = Integer.valueOf(clampPort(cli.portRangeEnd.intValue()));
+                } else if (cli.portRangeSize != null && cli.portRangeSize.intValue() > 0 && config.portRangeStart != null) {
+                    config.portRangeEnd = Integer.valueOf(
+                            clampPort((long) config.portRangeStart.intValue() + cli.portRangeSize.intValue() - 1L));
+                }
+            }
+        }
+        if (cli.netIdleTimeoutMs != null
+                && cli.netIdleTimeoutMs.longValue() >= 0L
+                && !hasConfigOrEnvKey(configMap, envMap, "netIdleTimeoutMs", "REWIND_NET_IDLE_TIMEOUT_MS")) {
+            config.netIdleTimeoutNs = msToNs(cli.netIdleTimeoutMs.longValue());
+        }
+        boolean hasFaultSpec = (configMap != null && (configMap.get("faultSpecs") != null || configMap.get("faultSpec") != null))
+                || (envMap != null && (envMap.get("REWIND_FAULT_SPEC") != null || envMap.get("REWIND_FAULT_SPECS") != null));
+        if (!cli.faultSpecs.isEmpty() && !hasFaultSpec) {
+            config.faultSpecs.clear();
+            for (int i = 0; i < cli.faultSpecs.size(); i++) {
+                config.faultSpecs.addAll(RewindNetworkBoundary.parseFaultSpecString(cli.faultSpecs.get(i)));
+            }
+        }
+        if (cli.turboPrefixUntilStep != null
+                && cli.turboPrefixUntilStep.longValue() >= 0L
+                && !hasConfigOrEnvKey(configMap, envMap, "turboPrefixUntilStep", "REWIND_TURBO_PREFIX_UNTIL_STEP")) {
+            config.turboPrefixUntilStep = cli.turboPrefixUntilStep.longValue();
+        }
     }
 
     private static boolean parseEnvBool(String name) {
@@ -1424,7 +2023,33 @@ public final class RewindRunner {
         if (!isBlank(sleepJitterEnv)) {
             cfg.sleepJitterPct = Integer.parseInt(sleepJitterEnv.trim());
         }
-        if (parseEnvBool("REWIND_FAIL_ON_UNMANAGED")) cfg.failOnUnmanaged = true;
+        String unmanagedEnv = System.getenv("REWIND_UNMANAGED");
+        if (!isBlank(unmanagedEnv)) {
+            cfg.unmanagedPolicy = RewindScheduler.UnmanagedThreadPolicy.parse(unmanagedEnv);
+            if (cfg.unmanagedPolicy == RewindScheduler.UnmanagedThreadPolicy.FAIL) {
+                cfg.failOnUnmanaged = true;
+            }
+        }
+        if (parseEnvBool("REWIND_FAIL_ON_UNMANAGED")) {
+            cfg.failOnUnmanaged = true;
+            cfg.unmanagedPolicy = RewindScheduler.UnmanagedThreadPolicy.FAIL;
+        }
+        String executorsEnv = System.getenv("REWIND_EXECUTORS");
+        if (!isBlank(executorsEnv)) {
+            cfg.executorDescriptors = executorsEnv.trim();
+        }
+        String qdMaxEnv = System.getenv("REWIND_QUEUE_DELAY_MAX_MS");
+        if (!isBlank(qdMaxEnv)) {
+            cfg.queueDelayMaxMs = Long.parseLong(qdMaxEnv.trim());
+        }
+        String qdEnv = System.getenv("REWIND_QUEUE_DELAY_MS");
+        if (!isBlank(qdEnv)) {
+            cfg.queueDelayMs = Long.parseLong(qdEnv.trim());
+        }
+        String qdSeedEnv = System.getenv("REWIND_QUEUE_DELAY_SEED");
+        if (!isBlank(qdSeedEnv)) {
+            cfg.queueDelaySeed = parseSeedLong(qdSeedEnv.trim());
+        }
         String sleepSiteEnv = System.getenv("REWIND_SLEEP_SCALE_SITE");
         if (isBlank(sleepSiteEnv)) {
             sleepSiteEnv = System.getenv("REWIND_SLEEP_SITE");
@@ -1451,7 +2076,218 @@ public final class RewindRunner {
         if (rbpEnv != null) {
             cfg.recordBranchPoints = rbpEnv;
         }
+        if (parseEnvBool("REWIND_PORT_ISOLATION")) {
+            cfg.portIsolation = true;
+        }
+        String portStartEnv = System.getenv("REWIND_PORT_RANGE_START");
+        if (!isBlank(portStartEnv)) {
+            cfg.portRangeStart = Integer.valueOf(clampPort(Long.parseLong(portStartEnv.trim())));
+        }
+        String portEndEnv = System.getenv("REWIND_PORT_RANGE_END");
+        if (!isBlank(portEndEnv)) {
+            cfg.portRangeEnd = Integer.valueOf(clampPort(Long.parseLong(portEndEnv.trim())));
+        }
+        String netIdleEnv = System.getenv("REWIND_NET_IDLE_TIMEOUT_MS");
+        if (!isBlank(netIdleEnv)) {
+            long ms = Long.parseLong(netIdleEnv.trim());
+            if (ms >= 0L) {
+                cfg.netIdleTimeoutNs = msToNs(ms);
+            }
+        }
+        String faultSpecEnv = System.getenv("REWIND_FAULT_SPEC");
+        if (isBlank(faultSpecEnv)) {
+            faultSpecEnv = System.getenv("REWIND_FAULT_SPECS");
+        }
+        if (!isBlank(faultSpecEnv)) {
+            cfg.faultSpecs.clear();
+            cfg.faultSpecs.addAll(RewindNetworkBoundary.parseFaultSpecString(faultSpecEnv));
+        }
+        String turboPrefixEnv = System.getenv("REWIND_TURBO_PREFIX_UNTIL_STEP");
+        if (!isBlank(turboPrefixEnv)) {
+            long v = Long.parseLong(turboPrefixEnv.trim());
+            if (v >= 0L) {
+                cfg.turboPrefixUntilStep = v;
+            }
+        }
+        String targetProp = System.getProperty("rewind.target");
+        if (!isBlank(targetProp)) {
+            cfg.targetName = targetProp.trim();
+        } else {
+            String targetEnv = System.getenv("REWIND_TARGET");
+            if (!isBlank(targetEnv)) {
+                cfg.targetName = targetEnv.trim();
+            }
+        }
+        String runDirProp = System.getProperty("rewind.runDir");
+        if (!isBlank(runDirProp)) {
+            cfg.runDir = Paths.get(runDirProp.trim());
+            cfg.workerResultPath = cfg.runDir.resolve(".worker_result.json");
+        } else {
+            String runDirEnv = System.getenv("REWIND_RUN_DIR");
+            if (!isBlank(runDirEnv)) {
+                cfg.runDir = Paths.get(runDirEnv.trim());
+                cfg.workerResultPath = cfg.runDir.resolve(".worker_result.json");
+            }
+        }
         return cfg;
+    }
+
+    private static String checkProtocolMismatch(Map<String, Object> configMap, Map<String, Object> envMap) {
+        Object cfgProto = configMap != null ? configMap.get("protocolVersion") : null;
+        String cfgMsg = checkSingleProtocolValue(cfgProto);
+        if (cfgMsg != null) {
+            return cfgMsg;
+        }
+        Object envProto = envMap != null
+                ? envMap.get("REWIND_CLI_PROTOCOL_VERSION")
+                : System.getenv("REWIND_CLI_PROTOCOL_VERSION");
+        String envMsg = checkSingleProtocolValue(envProto);
+        if (envMsg != null) {
+            return envMsg;
+        }
+        return checkSingleProtocolValue(System.getProperty("rewind.protocolVersion"));
+    }
+
+    private static String checkSingleProtocolValue(Object rawObj) {
+        if (rawObj == null) {
+            return null;
+        }
+        if (rawObj instanceof Long || rawObj instanceof Integer) {
+            long v = ((Number) rawObj).longValue();
+            if (v != EXPECTED_PROTOCOL_VERSION) {
+                return "protocol version mismatch: expected " + EXPECTED_PROTOCOL_VERSION + ", got " + v;
+            }
+            return null;
+        }
+        if (rawObj instanceof Number) {
+            double d = ((Number) rawObj).doubleValue();
+            if (d != EXPECTED_PROTOCOL_VERSION) {
+                return "protocol version mismatch: expected " + EXPECTED_PROTOCOL_VERSION + ", got " + rawObj;
+            }
+            return null;
+        }
+        String raw = rawObj.toString().trim();
+        if (raw.isEmpty()) {
+            return null;
+        }
+        try {
+            long v = Long.parseLong(raw);
+            if (v != EXPECTED_PROTOCOL_VERSION) {
+                return "protocol version mismatch: expected " + EXPECTED_PROTOCOL_VERSION + ", got " + raw;
+            }
+            return null;
+        } catch (NumberFormatException e) {
+            return "protocol version mismatch: expected " + EXPECTED_PROTOCOL_VERSION + ", got " + raw;
+        }
+    }
+
+    private static SessionResult writeHarnessError(
+            Path runDir,
+            Path workerResultPath,
+            String targetName,
+            String conflictCause,
+            String message,
+            int exitCode
+    ) {
+        SessionResult errResult = RewindScheduler.harnessErrorResult(
+                runDir, targetName, conflictCause, message, exitCode);
+        Path outPath = workerResultPath != null
+                ? workerResultPath
+                : (runDir != null ? runDir.resolve(".worker_result.json") : null);
+        if (outPath != null) {
+            RewindScheduler.writeWorkerResultQuietly(outPath, errResult);
+        }
+        return errResult;
+    }
+
+    private static Path resolveFallbackRunDir(
+            Map<String, Object> configMap,
+            String rawConfigJson,
+            String effectiveConfigPath
+    ) {
+        if (configMap != null) {
+            String rd = strVal(configMap.get("runDir"));
+            if (!isBlank(rd)) {
+                return Paths.get(rd.trim());
+            }
+        }
+        String json = rawConfigJson;
+        if (json == null && !isBlank(effectiveConfigPath)) {
+            try {
+                json = readUtf8(Paths.get(effectiveConfigPath));
+            } catch (Throwable ignored) {
+            }
+        }
+        if (!isBlank(json)) {
+            String extracted = extractJsonStringField(json, "runDir");
+            if (!isBlank(extracted)) {
+                return Paths.get(extracted.trim());
+            }
+        }
+        String propRd = System.getProperty("rewind.runDir");
+        if (!isBlank(propRd)) {
+            return Paths.get(propRd.trim());
+        }
+        String envRd = System.getenv("REWIND_RUN_DIR");
+        if (!isBlank(envRd)) {
+            return Paths.get(envRd.trim());
+        }
+        return null;
+    }
+
+    private static String resolveFallbackTarget(
+            Map<String, Object> configMap,
+            String rawConfigJson,
+            String cliTarget
+    ) {
+        if (configMap != null) {
+            String t = strVal(configMap.get("target"));
+            if (!isBlank(t)) {
+                return t;
+            }
+        }
+        if (!isBlank(rawConfigJson)) {
+            String extracted = extractJsonStringField(rawConfigJson, "target");
+            if (!isBlank(extracted)) {
+                return extracted;
+            }
+        }
+        return cliTarget;
+    }
+
+    private static String extractJsonStringField(String json, String fieldName) {
+        if (isBlank(json) || isBlank(fieldName)) {
+            return null;
+        }
+        String needle = "\"" + fieldName + "\"";
+        int idx = 0;
+        while ((idx = json.indexOf(needle, idx)) >= 0) {
+            int before = idx - 1;
+            while (before >= 0 && Character.isWhitespace(json.charAt(before))) {
+                before--;
+            }
+            if (before >= 0 && (json.charAt(before) == '{' || json.charAt(before) == ',')) {
+                int p = idx + needle.length();
+                while (p < json.length() && Character.isWhitespace(json.charAt(p))) {
+                    p++;
+                }
+                if (p < json.length() && json.charAt(p) == ':') {
+                    p++;
+                    while (p < json.length() && Character.isWhitespace(json.charAt(p))) {
+                        p++;
+                    }
+                    if (p < json.length() && json.charAt(p) == '"') {
+                        try {
+                            return parseString(json, new int[]{p});
+                        } catch (IOException ignored) {
+                            return null;
+                        }
+                    }
+                }
+            }
+            idx += needle.length();
+        }
+        return null;
     }
 
     private static String envOrProp(String envName, String propName) {
@@ -1586,6 +2422,22 @@ public final class RewindRunner {
         String s = strOrNumVal(o);
         if (!isBlank(s)) {
             return Long.parseLong(s.trim());
+        }
+        return null;
+    }
+
+    private static long parseSeedLong(String s) {
+        return s.startsWith("-") ? Long.parseLong(s) : Long.parseUnsignedLong(s);
+    }
+
+    private static Long parseSeedLongOrNull(Object o) {
+        Long v = longVal(o);
+        if (v != null) {
+            return v;
+        }
+        String s = strOrNumVal(o);
+        if (!isBlank(s)) {
+            return parseSeedLong(s.trim());
         }
         return null;
     }
