@@ -379,6 +379,7 @@ public class DeterministicToolsAndWarmWorkerAgentTest {
                 "--server"
         );
         ProcessBuilder pb = new ProcessBuilder(serverCmd);
+        pb.redirectError(dir.resolve("warm-server-1.stderr.log").toFile());
         pb.environment().put("REWIND_HOME", warmHome.toAbsolutePath().toString());
         Process proc = pb.start();
 
@@ -489,6 +490,7 @@ public class DeterministicToolsAndWarmWorkerAgentTest {
                 "-cp", cp,
                 "dev.rewind.agent.RewindRunner"
         );
+        envServerPb.redirectError(dir.resolve("warm-server-env.stderr.log").toFile());
         envServerPb.environment().put("REWIND_HOME", warmHome.toAbsolutePath().toString());
         envServerPb.environment().put("REWIND_WARM_WORKER", "1");
         Process envServer = envServerPb.start();
@@ -1753,6 +1755,7 @@ public class DeterministicToolsAndWarmWorkerAgentTest {
                 "dev.rewind.agent.RewindRunner",
                 "--server"
         );
+        serverPb.redirectError(dir.resolve("warm-fork-server.stderr.log").toFile());
         serverPb.environment().put("REWIND_HOME", warmHome.toAbsolutePath().toString());
         Process serverProc = serverPb.start();
 

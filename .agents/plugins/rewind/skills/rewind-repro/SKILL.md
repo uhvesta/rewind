@@ -1,41 +1,37 @@
 ---
 name: rewind-repro
 description: >-
-  Reproduce failed Gradle builds or tests from failure-only profile capsules
-  (`rewind-capsule/v1`), separate proven from candidate culprit source ranges,
-  diagnose all-pass runs (`why-no-repro`), and manage the always-on Gradle
-  profile (`install-gradle --always-on`).
+  Manage failure-only always-on Gradle profiling (`install-gradle --always-on`),
+  reproduce failed Gradle builds or tests from `rewind-capsule/v1` capsules,
+  separate `[PROVEN]` from `[candidate]` culprit source ranges, and diagnose
+  all-pass runs (`why-no-repro`). Route direct single-suite test debugging
+  without a capsule to `rewind-debug`, Gradle build/task/cache diagnosis to
+  `rewind-gradle-build`, and opt-in boundary controls to `rewind-boundary`.
 compatibility: "Requires rewind / rewind-mcp on PATH; Gradle capsules require ./gradlew and Java 17+."
 ---
 
 # Rewind Failure Capsule Reproduction & No-Repro Diagnosis
 
-## Intent & Outcome
+## Goal & Proof Bar
 
-Turn a CI or local Gradle failure into a deterministic reproduction with localized culprit code ranges—or explain why all local runs pass—without manually reconstructing classpaths, JVM args, or schedule seeds. A successful outcome requires:
+Reproduce failed CI or local Gradle builds and tests directly from captured `rewind-capsule/v1` snapshots—or explain why local reruns stay green—without manually reconstructing classpaths, JVM flags, or schedule seeds.
 
-1. **Clear verdict**: `repro` classifies the capsule as `deterministic_failure`, `flake_proven` (`schedule`, `order`, `environment`, `time`), `flake_suspected`, `infrastructure`, or `inconclusive`—with explicit local vs. capsule OS/JDK/CPU/classpath mismatch reporting.
-2. **Ranked culprit localization**: `[PROVEN]` vs. `[candidate]` source ranges (`culpritRanges`) backed by counterfactual proof (`rewind-proof/v1`) before editing source code.
-3. **Explained non-reproduction**: When all runs pass, `why-no-repro` pinpoints which of the 7 control-plane checks (`target_executed`, `threads`, `callbacks`, `external_boundaries`, `clock`, `environment`, `schedule_diversity`) blocked reproduction.
+- **Clear verdict & mismatch visibility**: `repro` / `rewind_repro` runs a 6-stage pipeline reporting cross-machine `envMismatches` (OS, JDK, CPU, classpath) and a structured verdict: `deterministic_failure`, `flake_proven` (`schedule` | `order` | `environment` | `time`), `flake_suspected`, `infrastructure`, or `inconclusive`.
+- **Ranked culprit ranges**: Separate `[PROVEN]` (`rewind-proof/v1`) from `[candidate]` `culpritRanges`, and inspect `where` / `rewind_where` before editing source code.
+- **No-repro explanation & proof bar**: When reruns stay green, `why-no-repro` / `rewind_why_no_repro` audits all 7 control-plane checks. After fixing the culprit, pass **`seeds >= 200`** (`failed == 0` over `valid_runs`), `prove --verify` -> `FIXED`, plus the uninstrumented suite.
 
-## How Rewind Works (Brief Overview)
+## Mental Model & Decision Flow
 
-**Always-on failure-only capture** (`rewind install-gradle --always-on`) installs an init script that incurs zero disk writes on green Gradle builds and writes `build/reports/rewind/capsule-v1.json` (`rewind-capsule/v1`) only when a task or test fails, capturing launch metadata, log signatures, and synchronization sketches (`rewind-sync-sketch/v1`).
+**Always-on failure-only profiling** (`install-gradle --always-on`) keeps green Gradle builds at zero disk writes via in-memory ring buffers and persists `build/reports/rewind/capsule-v1.json` only on failure across Tier 0 (metadata/launch), Tier 1 (lightweight events), and Tier 2 (`rewind-sync-sketch/v1`). Disable per build with `-Prewind.profile=off` / `REWIND_PROFILE=off` or remove cleanly with `--uninstall`. **Capsule reproduction** (`repro`) replays that snapshot through environment validation, infrastructure classification, baseline/order probing, sketch-guided schedule search, and counterfactual proof (`prove`).
 
-**6-stage capsule reproduction** (`repro` / `rewind_repro`) validates local OS/JDK/CPU/classpath compatibility, classifies known infrastructure signatures, runs uninstrumented baselines, probes test-order dependencies (`triage`), searches `SyncSketchV1`-guided schedules, and drives counterfactual proof (`prove`) to separate `[PROVEN]` from `[candidate]` culprit ranges. When local reruns stay green, `why-no-repro` / `rewind_why_no_repro` audits target execution, unmanaged threads/callbacks, I/O/clock escapes, and schedule diversity (optionally against `--capsule`).
+1. **Ensure capture (optional)**: Enable failure-only capture once with `rewind install-gradle --always-on` (use `-Prewind.profile=off` or `REWIND_PROFILE=off` to skip a single build, or `--uninstall` to remove).
+2. **Reproduce from capsule**: Run `repro --last`, `repro <capsule-path>`, or `rewind_repro`, and check `envMismatches` first when crossing machines or CI runners.
+3. **Follow the verdict**:
+   - `flake_proven` / `deterministic_failure`: Inspect `[PROVEN]` vs `[candidate]` `culpritRanges` via `where` / `rewind_where` before editing; apply the fix, confirm `prove --verify` -> `FIXED`, and pass **`seeds >= 200`** (`failed == 0` over `valid_runs`) plus the uninstrumented suite.
+   - `infrastructure`: Resolve the flagged environment/tooling issue (`triage`) before blaming test logic (or use `rewind-boundary` for `--port-isolation` or hermetic JDKs).
+   - All-pass / `flake_suspected` / `inconclusive`: Run `why-no-repro` / `rewind_why_no_repro` (with optional `--capsule` comparison) across the 7 control-plane checks and close any unmanaged boundary or environment mismatch.
 
-## Workflow & Proof Bar
+## SOT Pointers
 
-1. **Enable or remove always-on capture**: Install the lightweight failure-only Gradle profile once with `rewind install-gradle --always-on` (disable per build via `-Prewind.profile=off` / `REWIND_PROFILE=off`, or remove cleanly via `rewind install-gradle --uninstall`).
-2. **Reproduce from capsule**: After any failure, run `rewind repro --last` (or `rewind repro <capsule-path>`, or `rewind_repro`) rather than manual seed sweeps. Inspect `envMismatches` first when reproducing a CI or cross-machine capsule.
-3. **Follow the verdict & proof bar**:
-   - `flake_proven` / `deterministic_failure`: Inspect `failingRunId` via `where` / `rewind_where` at the proven pivot step before editing; fix the root cause and prove with **`seeds >= 200`** on `check` / `rewind_check` (`failed == 0` over `valid_runs`) plus the uninstrumented suite.
-   - `infrastructure` / `triage`: Resolve the flagged environment, bind, or OOM/tooling failure before blaming test logic.
-   - All-pass / `flake_suspected` / `inconclusive`: Run `rewind why-no-repro` / `rewind_why_no_repro` (passing `--capsule` when comparing against CI) and close any unmanaged boundary or environment gap exposed.
-
-## Where to Learn Exact Tool Usage
-
-Discover flags, profile tiers, and output schemas directly from the tools rather than memorizing flag tables:
-
-- **CLI self-help**: `rewind repro --help`, `rewind why-no-repro --help`, `rewind install-gradle --help`, and `rewind triage --help`.
-- **MCP tool schemas**: Inspect `rewind_repro` and `rewind_why_no_repro` (plus `rewind_where`, `rewind_check`, and `rewind_prove`) on the `rewind` MCP server.
+- **CLI self-help**: `rewind <cmd> --help` for `repro`, `why-no-repro`, `install-gradle`, `triage`, `where`, `prove`, and `check`.
+- **MCP tool schemas**: `rewind_repro`, `rewind_why_no_repro`, `rewind_where`, `rewind_prove`, and `rewind_check`.

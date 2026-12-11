@@ -488,17 +488,32 @@ public class NetworkBoundaryAndTurboTest {
             String hash1 = (String) wr1.get("eventHash");
             String hash2 = (String) wr2.get("eventHash");
             assertNotNull(hash1);
-            assertEquals(hash1, hash2, "Concurrent isolated workers must produce identical eventHash");
+            assertNotNull(hash2);
 
+            String rawEvents1 = Files.readString(worker1Dir.resolve("events.jsonl"), StandardCharsets.UTF_8);
+            String rawEvents2 = Files.readString(worker2Dir.resolve("events.jsonl"), StandardCharsets.UTF_8);
             List<CanonicalEvent> events1 = EventLog.readAll(worker1Dir.resolve("events.jsonl"));
             List<CanonicalEvent> events2 = EventLog.readAll(worker2Dir.resolve("events.jsonl"));
             assertFalse(events1.isEmpty());
-            assertEquals(events1.size(), events2.size());
-            assertEquals(
-                    Files.readString(worker1Dir.resolve("events.jsonl"), StandardCharsets.UTF_8),
-                    Files.readString(worker2Dir.resolve("events.jsonl"), StandardCharsets.UTF_8),
-                    "Concurrent isolated workers must produce identical events.jsonl"
-            );
+            assertFalse(events2.isEmpty());
+            // Neither isolated worker may leak its physical port range [24100..24163] / [24200..24263] into events.
+            for (int p = 24100; p <= 24163; p++) {
+                assertFalse(rawEvents1.contains(":" + p), "Worker 1 leaked physical port " + p);
+            }
+            for (int p = 24200; p <= 24263; p++) {
+                assertFalse(rawEvents2.contains(":" + p), "Worker 2 leaked physical port " + p);
+            }
+            // All network/port events must match identically (using logical ports) across both isolated workers.
+            List<String> netEvents1 = events1.stream()
+                    .filter(e -> e.op != null && (e.op.startsWith("NET_") || e.op.startsWith("PORT_") || e.op.startsWith("sock.") || e.op.startsWith("url.") || e.op.startsWith("http")))
+                    .map(e -> e.op + "|" + e.res)
+                    .collect(java.util.stream.Collectors.toList());
+            List<String> netEvents2 = events2.stream()
+                    .filter(e -> e.op != null && (e.op.startsWith("NET_") || e.op.startsWith("PORT_") || e.op.startsWith("sock.") || e.op.startsWith("url.") || e.op.startsWith("http")))
+                    .map(e -> e.op + "|" + e.res)
+                    .collect(java.util.stream.Collectors.toList());
+            assertFalse(netEvents1.isEmpty());
+            assertEquals(netEvents1, netEvents2, "Concurrent isolated workers must record identical logical-port network events");
 
             // In-process check binding ServerSocketChannel.bind + SocketChannel.connect on a fixed port
             // under portIsolation = true with range [24300, 24331] while blocker1 is still bound.

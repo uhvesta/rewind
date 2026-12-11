@@ -494,11 +494,16 @@ pub struct BisectTasksArgs {
     pub json: bool,
 
     /// Workspace/keypoint snapshot acceleration options.
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Snapshot Options")]
     pub snapshot: SnapshotCliArgs,
 
     /// Gradle tasks to bisect.
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "TASKS")]
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "TASKS",
+        help_heading = "Arguments"
+    )]
     pub tasks: Vec<String>,
 }
 

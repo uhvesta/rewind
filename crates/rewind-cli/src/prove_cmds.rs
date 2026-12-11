@@ -97,23 +97,23 @@ pub struct ProveArgs {
     pub json: bool,
 
     /// JVM runtime options when proving or verifying a JVM run.
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "JVM Options")]
     pub jvm: JvmCliExtra,
 
     /// Python runtime options when proving or verifying a Python run.
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Python Options")]
     pub python: PythonCliExtra,
 
     /// Maximum parallel probe workers for schedule causation (`1` disables parallel probing).
-    #[arg(long, value_name = "N")]
+    #[arg(long, value_name = "N", help_heading = "Worker & Snapshot Options")]
     pub jobs: Option<usize>,
 
     /// Disable reusing persistent warm worker processes across counterfactual probes.
-    #[arg(long)]
+    #[arg(long, help_heading = "Worker & Snapshot Options")]
     pub no_warm_pool: bool,
 
     /// Keypoint snapshot acceleration options.
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Worker & Snapshot Options")]
     pub snapshot: SnapshotCliArgs,
 }
 
@@ -165,11 +165,16 @@ pub struct ProveBuildArgs {
     pub targeted: bool,
 
     /// Keypoint snapshot acceleration options.
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Snapshot Options")]
     pub snapshot: SnapshotCliArgs,
 
     /// Gradle tasks to prove (`:sub-a:gen :sub-b:use` or `check`).
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "TASKS")]
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "TASKS",
+        help_heading = "Arguments"
+    )]
     pub tasks: Vec<String>,
 }
 

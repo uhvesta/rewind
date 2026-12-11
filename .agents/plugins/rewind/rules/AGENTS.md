@@ -1,24 +1,20 @@
 # Rewind Flakiness & Concurrency Debugging Rules
 
-Whenever diagnosing or fixing a flaky test, race condition, deadlock, virtual-time
-timeout, or flaky Gradle build in a Java/JVM/Gradle or Python/`uv` project, use
-the `rewind` MCP server (`rewind_check`, `rewind_why_no_repro`, `rewind_where`,
-`rewind_events`, `rewind_replay`, `rewind_fork`, `rewind_ls`,
-`rewind_gradle_check_build`) instead of ad-hoc sleep loops or guesswork:
+Whenever diagnosing or fixing a flaky test, race condition, deadlock, virtual-clock timeout, or flaky Gradle build in a JVM/Gradle or Python/`uv` project, use the `rewind` MCP server (`rewind_check`, `rewind_why_no_repro`, `rewind_repro`, `rewind_where`, `rewind_events`, `rewind_replay`, `rewind_fork`, `rewind_prove`, `rewind_ls`, `rewind_gradle_diagnose`, `rewind_gradle_check_build`) instead of ad-hoc sleep loops or guesswork. Treat `rewind --help`, `rewind <cmd> --help`, and the MCP tool schemas as the Single Source of Truth (SOT) for flags and syntax.
 
 1. **Activate the matching skill first**:
-   - `rewind-debug` for flaky concurrent tests, data races, deadlocks, virtual-time timeouts, or nondeterministic ordering.
-   - `rewind-gradle-build` for flaky Gradle task ordering, missing `dependsOn` / `mustRunAfter` edges, or nondeterministic build outputs.
-   - `rewind-repro` for reproducing CI/local Gradle failures from `rewind-capsule/v1` snapshots, diagnosing all-pass runs (`rewind_why_no_repro`), or managing `rewind install-gradle --always-on`.
-   - `rewind-boundary` for async executor boundaries, CI queue delays, `--port-isolation`, `--fault-spec` HTTP/gRPC faults, `--snapshot-mode` (`turbo`/`criu`/`vm`), or `jdk-fetch` hermetic toolchains.
+   - `rewind-debug`: in-process/single-suite test races, deadlocks, sleep/virtual-clock timing, order pollution, unseeded randomness, or statistical flakes.
+   - `rewind-gradle-build`: Gradle task failures, classpath ABI conflicts, task-order dependencies, undeclared I/O, cache relocatability, or artifact nondeterminism.
+   - `rewind-repro`: reproducing `rewind-capsule/v1` snapshots (`capsule-v1.json`), `[PROVEN]` vs `[candidate]` culprit ranges, `why-no-repro` all-pass diagnosis, and `install-gradle --always-on`.
+   - `rewind-boundary`: composable opt-in controls for async executors, queue delays, `--port-isolation`, `--fault-spec`, `--snapshot-mode` (`turbo`/`criu`/`vm`), and `jdk-fetch` hermetic JDKs.
 2. **Mandatory diagnosis order**:
-   - Reproduce or discover a failing `run_id` via `rewind_check` or `rewind_ls`. If `rewind_check` passes without reproducing or reports `target_not_reached`, call `rewind_why_no_repro` to inspect `target_reached`, threads/callbacks, external boundaries, virtual clock, and schedule diversity.
-   - Use `rewind triage` early: for `statistical_hypothesis` (statistical/tolerance failures with entropy reads), pin RNG seeds or adjust alpha rather than running schedule seed sweeps; for `environment_failure` (`bind_collision`, wall timeout, infra/OOM), resolve the environment collision before blaming schedule ordering.
-   - **Always call `rewind_where` at `decidingStep` before editing source code.**
-   - Do not dump raw `events.jsonl` or `schedule.txt` files directly; use `rewind_where` first and narrow `rewind_events` queries (`<= 30` steps) only if needed.
-3. **Rule out deterministic bugs early**: `decidingStep == 0` indicates a deterministic single-threaded bug **only** when `steps > 0`, `replayable == true`, and `unmanaged_threads_observed` is 0/absent (then stop running schedule seeds and debug as deterministic single-threaded logic). If `steps == 0`, `replayable == false`, or unmanaged threads were observed, threads ran outside Rewind's managed boundary—do **not** conclude it is single-threaded (check `unmanaged_threads_observed`, `-javaagent` / `--preempt-on line`, `rewind triage`, or `rewind audit-blindspots`).
-4. **Store locations**: `rewindpy` / `rewindjvm` write to `.rewind-rt/runs`; Gradle `rewindCheck` writes to `.rewind/runs`.
+   - Triage or reproduce first via `rewind triage`, `rewind_gradle_diagnose`, `rewind_repro`, `rewind_check`, or `rewind_ls`. If `rewind_check` passes without reproducing or reports `target_not_reached`, call `rewind_why_no_repro` to inspect `target_reached`, threads/callbacks, external boundaries, virtual clock, and schedule diversity.
+   - Route by triage class: treat `statistical_hypothesis` with RNG seed pinning or alpha adjustments rather than schedule sweeps; resolve `environment_failure` (port/file collisions, wall timeouts, OOM/infra) before blaming schedule ordering.
+   - **Always call `rewind_where` at `decidingStep` before editing source code.** Never dump raw `events.jsonl` or `schedule.txt` directly; keep follow-up `rewind_events` queries bounded (`<= 30` steps).
+3. **Rule out deterministic bugs early**: `decidingStep == 0` indicates a deterministic single-threaded bug **only** when `steps > 0`, `replayable == true`, and `unmanaged_threads_observed` is 0/absent (then stop sweeping schedules and debug single-threaded logic). Otherwise execution escaped Rewind's managed boundary—inspect unmanaged threads/callbacks, instrumentation boundaries, or `rewind_why_no_repro`.
+4. **Store locations**: `.rewind-rt/runs` (CLI) and `.rewind/runs` / `build/reports/rewind/runs` (Gradle).
 5. **Proof bar before concluding**:
-   - Concurrency / test flakiness: re-run `rewind_check` with **`seeds >= 200`** (`failed == 0`, guided by 95% confidence bounds computed strictly over `OutcomeBreakdown` `valid_runs = target_pass + target_failure`—never counting `target_not_reached`, `instrumentation_abort`, `environment_failure`, or `harness_error` as valid passing schedules—plus adaptive seed scaling when pre-fix failure rates are low) and the standard uninstrumented test suite.
-   - Gradle build flakiness: re-run `rewind_gradle_check_build` with **`seeds >= 10`** (`failed == 0`, `output_variants <= 1`).
-6. **Do not suppress determinism errors**: treat `unmanaged_error` (raw OS threads, blocking syscalls) and `divergence` (leaked wall clock / external state) as real bugs to fix. Note that `harness_error`, `instrumentation_abort`, `environment_failure`, and `target_not_reached` are non-passing outcomes excluded from `valid_runs` (`harness_error` means the agent/worker failed before the test ran, not a test bug).
+   - Concurrency / test flakiness: re-run `rewind_check` with **`seeds >= 200`** (`failed == 0`, 95% CI strictly over 6-class `OutcomeBreakdown` `valid_runs = target_pass + target_failure`—never counting `target_not_reached`, `instrumentation_abort`, `environment_failure`, or `harness_error` as valid passes) plus the uninstrumented test suite.
+   - Gradle builds: re-run `rewind_gradle_check_build` with **`seeds >= 10`** (`failed == 0`, `output_variants <= 1`).
+   - Counterfactual proofs: re-verify any saved `proof.json` via `rewind_prove(verify=...)` expecting `FIXED`.
+6. **Do not suppress determinism errors**: treat `unmanaged_error` and `divergence` as real bugs to fix; treat `harness_error` as an agent/worker failure before the test ran rather than a test bug.

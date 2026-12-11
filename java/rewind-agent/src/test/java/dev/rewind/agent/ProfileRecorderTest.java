@@ -179,21 +179,24 @@ public class ProfileRecorderTest {
             pb.directory(workDir.toFile());
         }
         pb.redirectErrorStream(true);
+        Path outFile = Files.createTempFile("rewind-profile-test-", ".log");
+        pb.redirectOutput(outFile.toFile());
         if (env != null) {
             pb.environment().putAll(env);
         }
         Process proc = pb.start();
-        byte[] bytes;
-        try (InputStream in = proc.getInputStream()) {
-            bytes = in.readAllBytes();
+        try {
+            boolean finished = proc.waitFor(60, TimeUnit.SECONDS);
+            String out = Files.exists(outFile) ? Files.readString(outFile, StandardCharsets.UTF_8) : "";
+            if (!finished) {
+                proc.destroyForcibly();
+                proc.waitFor(5, TimeUnit.SECONDS);
+                fail("Subprocess timed out: " + String.join(" ", cmd) + "\nOutput:\n" + out);
+            }
+            return new ProcessResult(proc.exitValue(), out);
+        } finally {
+            Files.deleteIfExists(outFile);
         }
-        boolean finished = proc.waitFor(90, TimeUnit.SECONDS);
-        if (!finished) {
-            proc.destroyForcibly();
-            fail("Subprocess timed out: " + String.join(" ", cmd) + "\nOutput:\n"
-                    + new String(bytes, StandardCharsets.UTF_8));
-        }
-        return new ProcessResult(proc.exitValue(), new String(bytes, StandardCharsets.UTF_8));
     }
 
     @SuppressWarnings("unchecked")

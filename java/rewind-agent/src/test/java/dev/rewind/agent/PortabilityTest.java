@@ -290,6 +290,8 @@ class PortabilityTest {
 
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.redirectErrorStream(true);
+        Path outFile = runDir.resolve("portability-worker.log");
+        pb.redirectOutput(outFile.toFile());
         Map<String, String> env = pb.environment();
         env.put("REWIND_CONFIG", cfgPath.toAbsolutePath().toString());
         env.put("REWIND_HOME", runDir.resolve("rewind-home").toAbsolutePath().toString());
@@ -298,11 +300,14 @@ class PortabilityTest {
         env.put("LC_ALL", langEnv);
 
         Process p = pb.start();
-        String procOutput;
-        try (InputStream is = p.getInputStream()) {
-            procOutput = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+        boolean finished = p.waitFor(60, java.util.concurrent.TimeUnit.SECONDS);
+        String procOutput = Files.exists(outFile) ? Files.readString(outFile, StandardCharsets.UTF_8) : "";
+        if (!finished) {
+            p.destroyForcibly();
+            p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS);
+            fail("PortabilityTest worker timed out:\n" + procOutput);
         }
-        int code = p.waitFor();
+        int code = p.exitValue();
 
         Path resultFile = runDir.resolve(".worker_result.json");
         assertTrue(Files.isRegularFile(resultFile),

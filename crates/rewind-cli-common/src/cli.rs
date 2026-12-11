@@ -548,15 +548,19 @@ pub enum CliCommand {
 
 #[derive(Clone, Debug, Args)]
 pub struct CheckArgs {
+    /// Number of schedule seeds to execute.
     #[arg(long, default_value_t = 50, value_name = "N")]
     pub seeds: u64,
 
+    /// Base deterministic scheduler seed.
     #[arg(long, default_value_t = 0, env = "REWIND_SEED", value_name = "U64")]
     pub seed: u64,
 
+    /// Scheduling strategy (`pct`, `random`, `wakeup`, `pct-sync`, `conflict`, `starve`, `exhaustive`, `guided`, `all`).
     #[arg(long, value_enum, default_value_t = CliStrategy::Pct, env = "REWIND_STRATEGY")]
     pub strategy: CliStrategy,
 
+    /// PCT preemption depth bound.
     #[arg(long, default_value_t = 3, env = "REWIND_DEPTH", value_name = "U32")]
     pub depth: u32,
 
@@ -564,9 +568,11 @@ pub struct CheckArgs {
     #[arg(long, default_value_t = 2, value_name = "K")]
     pub max_preemptions: u32,
 
+    /// Maximum scheduler steps per run.
     #[arg(long, default_value_t = 100_000, value_name = "U64")]
     pub max_steps: u64,
 
+    /// Virtual-clock timeout per run (e.g. `30s`, `500ms`).
     #[arg(long, default_value = "30s", value_name = "DUR")]
     pub timeout_virtual: String,
 
@@ -574,27 +580,35 @@ pub struct CheckArgs {
     #[arg(long, env = "REWIND_WALL_TIMEOUT_MS", value_name = "MS_OR_DUR")]
     pub wall_timeout: Option<String>,
 
+    /// Preemption granularity (`full` memory/sync or `sync`-only).
     #[arg(long, value_enum, default_value_t = CliGranularity::Full, env = "REWIND_GRANULARITY")]
     pub granularity: CliGranularity,
 
+    /// Number of passing runs to retain in the store.
     #[arg(long, default_value_t = 1, value_name = "K")]
     pub keep_passing: usize,
 
+    /// Parallel worker job count (defaults to available CPUs).
     #[arg(long, value_name = "N")]
     pub jobs: Option<usize>,
 
+    /// Write human-readable `schedule.txt` debug artifacts.
     #[arg(long)]
     pub debug: bool,
 
+    /// Override Rewind run store directory.
     #[arg(long, value_name = "PATH")]
     pub store: Option<PathBuf>,
 
+    /// Emit machine-readable JSON including `"next"` pointers.
     #[arg(long)]
     pub json: bool,
 
+    /// Write JUnit XML summary report to this path.
     #[arg(long, value_name = "PATH")]
     pub junit_xml: Option<PathBuf>,
 
+    /// Skip post-run root-cause analysis and failure clustering.
     #[arg(long)]
     pub no_analyze: bool,
 
@@ -606,16 +620,19 @@ pub struct CheckArgs {
     #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
     pub replay_failures_first: Option<bool>,
 
+    /// Record unmanaged external I/O events without failing.
     #[arg(long)]
     pub detect_external_io: bool,
 
+    /// Fail runs that perform unmanaged external I/O.
     #[arg(long)]
     pub fail_on_external_io: bool,
 
+    /// Legacy comma-separated fault injection modes (prefer `--fault-spec`).
     #[arg(long, value_delimiter = ',', value_name = "MODES")]
     pub fault_inject: Vec<String>,
 
-    /// Enable all zero-false-positive deterministic strategies (`pct`, `wakeup`, `pct-sync`, `conflict`, `starve`) and spec-legal detectors (`--spurious-wakeups`, `--stale-reads`, `--listdir-shuffle`, `--detect-lock-cycles`, `--detect-races`, `--check-state-leak`, `--collection-shuffle`, `--check-static-mutation`, `--detect-port-leaks`, `--detect-check-then-act`), excluding opt-in/adversarial modes (`--detect-fragile-asserts`, `--shuffle-classpath`, fault injection).
+    /// Enable the deterministic strategy portfolio (`pct`, `wakeup`, `pct-sync`, `conflict`, `starve`) and all zero-false-positive spec-legal detectors.
     #[arg(long, alias = "deterministic-all")]
     pub all_deterministic: bool,
 
@@ -639,10 +656,11 @@ pub struct CheckArgs {
     #[arg(long)]
     pub no_warm_pool: bool,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Perturbations & Detectors")]
     pub perturbations: PerturbationArgs,
 
-    #[arg(trailing_var_arg = true, value_name = "TARGET")]
+    /// Target test(s) or script to execute (passed after `--`).
+    #[arg(trailing_var_arg = true, value_name = "TARGET", help_heading = "Arguments")]
     pub target: Vec<String>,
 }
 
@@ -706,17 +724,22 @@ impl CheckArgs {
 
 #[derive(Clone, Debug, Args)]
 pub struct ReplayArgs {
+    /// Run ID or unique prefix (>= 4 chars).
     pub run_id: String,
 
+    /// Override Rewind run store directory.
     #[arg(long, value_name = "PATH")]
     pub store: Option<PathBuf>,
 
+    /// Write human-readable `schedule.txt` debug artifacts.
     #[arg(long)]
     pub debug: bool,
 
+    /// Override maximum scheduler steps (defaults to parent run).
     #[arg(long, value_name = "U64")]
     pub max_steps: Option<u64>,
 
+    /// Override virtual-clock timeout (e.g. `30s`, `500ms`).
     #[arg(long, value_name = "DUR")]
     pub timeout_virtual: Option<String>,
 
@@ -724,15 +747,18 @@ pub struct ReplayArgs {
     #[arg(long, env = "REWIND_WALL_TIMEOUT_MS", value_name = "MS_OR_DUR")]
     pub wall_timeout: Option<String>,
 
+    /// Override preemption granularity (`full` or `sync`).
     #[arg(long, value_enum)]
     pub granularity: Option<CliGranularity>,
 
+    /// Emit machine-readable JSON including `"next"` pointers.
     #[arg(long)]
     pub json: bool,
 }
 
 #[derive(Clone, Debug, Args)]
 pub struct ForkArgs {
+    /// Parent run ID or unique prefix (>= 4 chars).
     pub run_id: String,
 
     /// Optional positional step (`fork <RUN_ID> <STEP> --seed <X>`).
@@ -743,18 +769,23 @@ pub struct ForkArgs {
     #[arg(long = "from", value_name = "STEP")]
     pub from_flag: Option<u64>,
 
+    /// Scheduling seed from `<STEP> + 1`.
     #[arg(long, value_name = "U64")]
     pub seed: Option<u64>,
 
+    /// Scheduling strategy from `<STEP> + 1` (`pct`, `pct-sync`, `wakeup`, `conflict`, `starve`, `random`).
     #[arg(long, value_enum)]
     pub strategy: Option<CliStrategy>,
 
+    /// Override PCT preemption depth bound (defaults to parent run).
     #[arg(long, value_name = "U32")]
     pub depth: Option<u32>,
 
+    /// Override maximum scheduler steps (defaults to parent run).
     #[arg(long, value_name = "U64")]
     pub max_steps: Option<u64>,
 
+    /// Override virtual-clock timeout (defaults to parent run).
     #[arg(long, value_name = "DUR")]
     pub timeout_virtual: Option<String>,
 
@@ -762,19 +793,23 @@ pub struct ForkArgs {
     #[arg(long, env = "REWIND_WALL_TIMEOUT_MS", value_name = "MS_OR_DUR")]
     pub wall_timeout: Option<String>,
 
+    /// Override preemption granularity (`full` or `sync`).
     #[arg(long, value_enum)]
     pub granularity: Option<CliGranularity>,
 
+    /// Write human-readable `schedule.txt` debug artifacts.
     #[arg(long)]
     pub debug: bool,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Snapshot Options")]
     pub snapshot: SnapshotCliArgs,
 
-    #[arg(long, value_name = "PATH")]
+    /// Override Rewind run store directory.
+    #[arg(long, value_name = "PATH", help_heading = "Output & Store Options")]
     pub store: Option<PathBuf>,
 
-    #[arg(long)]
+    /// Emit machine-readable JSON including `"next"` pointers.
+    #[arg(long, help_heading = "Output & Store Options")]
     pub json: bool,
 }
 
@@ -861,55 +896,67 @@ pub struct ForkSweepArgs {
     pub no_warm_pool: bool,
 
     /// Keypoint snapshot acceleration options.
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Snapshot Options")]
     pub snapshot: SnapshotCliArgs,
 
     /// Override run store directory.
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", help_heading = "Output & Store Options")]
     pub store: Option<PathBuf>,
 
     /// Emit machine-readable JSON output.
-    #[arg(long)]
+    #[arg(long, help_heading = "Output & Store Options")]
     pub json: bool,
 }
 
 #[derive(Clone, Debug, Args)]
 pub struct EventsArgs {
+    /// Run ID or unique prefix (>= 4 chars).
     pub run_id: String,
 
+    /// First step to include (inclusive).
     #[arg(long, value_name = "STEP")]
     pub from: Option<u64>,
 
+    /// Last step to include (inclusive).
     #[arg(long, value_name = "STEP")]
     pub to: Option<u64>,
 
+    /// Filter events by thread ID (e.g. `T0` or `T1`).
     #[arg(long, visible_alias = "tid", value_name = "TID")]
     pub thread: Option<String>,
 
+    /// Filter events by canonical kind (e.g. `MEM_READ`, `MEM_WRITE`, `SYNC_BLOCK`, `LOCK_ACQUIRE`, `SLEEP`).
     #[arg(long, value_name = "KIND")]
     pub kind: Option<String>,
 
+    /// Emit machine-readable JSON including `"next"` pointers.
     #[arg(long)]
     pub json: bool,
 
+    /// Override Rewind run store directory.
     #[arg(long, value_name = "PATH")]
     pub store: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Args)]
 pub struct LsArgs {
+    /// Filter runs by status (`pass`, `fail`, `deadlock`, `timeout`, `unmanaged_error`, `divergence`, `harness_error`).
     #[arg(long, value_name = "STATUS")]
     pub status: Option<String>,
 
+    /// Filter runs whose target contains this substring.
     #[arg(long, value_name = "SUBSTR")]
     pub target: Option<String>,
 
+    /// Maximum number of runs to list.
     #[arg(long, default_value_t = 50, value_name = "N")]
     pub limit: usize,
 
+    /// Emit machine-readable JSON.
     #[arg(long)]
     pub json: bool,
 
+    /// Override Rewind run store directory.
     #[arg(long, value_name = "PATH")]
     pub store: Option<PathBuf>,
 }

@@ -76,13 +76,13 @@ pub struct MinimizeArgs {
     #[arg(long)]
     pub no_warm_pool: bool,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "JVM Options")]
     pub jvm: JvmCliExtra,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Python Options")]
     pub python: PythonCliExtra,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Snapshot Options")]
     pub snapshot: SnapshotCliArgs,
 }
 

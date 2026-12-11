@@ -68,10 +68,10 @@ pub struct UnifiedCheckArgs {
     #[command(flatten)]
     pub check: CheckArgs,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "JVM Options")]
     pub jvm: JvmCliExtra,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Python Options")]
     pub python: PythonCliExtra,
 }
 
@@ -128,10 +128,10 @@ pub struct UnifiedReplayArgs {
     #[command(flatten)]
     pub replay: ReplayArgs,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "JVM Options")]
     pub jvm: JvmCliExtra,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Python Options")]
     pub python: PythonCliExtra,
 }
 
@@ -144,10 +144,10 @@ pub struct UnifiedForkArgs {
     #[command(flatten)]
     pub fork: ForkArgs,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "JVM Options")]
     pub jvm: JvmCliExtra,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Python Options")]
     pub python: PythonCliExtra,
 }
 
@@ -160,10 +160,10 @@ pub struct UnifiedForkSweepArgs {
     #[command(flatten)]
     pub sweep: ForkSweepArgs,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "JVM Options")]
     pub jvm: JvmCliExtra,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Python Options")]
     pub python: PythonCliExtra,
 }
 
@@ -210,27 +210,32 @@ pub struct CheckBuildArgs {
     pub jobs: Option<usize>,
 
     /// Keypoint snapshot acceleration options.
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Snapshot Options")]
     pub snapshot: SnapshotCliArgs,
 
     /// Drop non-loopback network in VM/netns after dependency warmup.
-    #[arg(long)]
+    #[arg(long, help_heading = "Toolchain & Output Options")]
     pub vm_offline: bool,
 
     /// Hermetic GPLv2+CE JDK vendor cached via `rewind jdk-fetch`.
-    #[arg(long, value_enum, value_name = "VENDOR")]
+    #[arg(long, value_enum, value_name = "VENDOR", help_heading = "Toolchain & Output Options")]
     pub jdk_vendor: Option<CliJdkVendor>,
 
     /// Hermetic JDK major version (`8`, `11`, `17`, `19`, `21`, `25`) cached via `rewind jdk-fetch`.
-    #[arg(long, value_name = "VER")]
+    #[arg(long, value_name = "VER", help_heading = "Toolchain & Output Options")]
     pub jdk_version: Option<u16>,
 
     /// Emit machine-readable JSON including `"next"` pointers.
-    #[arg(long)]
+    #[arg(long, help_heading = "Toolchain & Output Options")]
     pub json: bool,
 
     /// Gradle task(s) to execute (e.g. `check` or `:sub-a:gen :sub-b:use`).
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "TASKS")]
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "TASKS",
+        help_heading = "Arguments"
+    )]
     pub tasks: Vec<String>,
 }
 
@@ -255,18 +260,25 @@ pub struct PyNamespaceArgs {
 #[derive(Clone, Debug, Subcommand)]
 pub enum RuntimeSubcommand {
     /// Run deterministic schedules and analyze any failure.
+    #[command(after_help = "See Also:\n  rewind check --help   Full unified command documentation, flags, and examples")]
     Check(CheckArgs),
     /// Replay a recorded run and verify exact eventHash parity.
+    #[command(after_help = "See Also:\n  rewind replay --help   Full unified command documentation, flags, and examples")]
     Replay(ReplayArgs),
     /// Replay through a step, then explore a new schedule from there.
+    #[command(after_help = "See Also:\n  rewind fork --help   Full unified command documentation, flags, and examples")]
     Fork(ForkArgs),
     /// Sweep fork steps across `[from, to]` to surface suffix failures.
+    #[command(after_help = "See Also:\n  rewind fork-sweep --help   Full unified command documentation, flags, and examples")]
     ForkSweep(ForkSweepArgs),
     /// Reconstruct thread/lock/blocked/sleeping state at a step.
+    #[command(after_help = "See Also:\n  rewind where --help   Full unified command documentation, flags, and examples")]
     Where(WhereArgs),
     /// Inspect canonical events recorded for a run.
+    #[command(after_help = "See Also:\n  rewind events --help   Full unified command documentation, flags, and examples")]
     Events(EventsArgs),
     /// List recorded runs across Rewind stores.
+    #[command(after_help = "See Also:\n  rewind ls --help   Full unified command documentation, flags, and examples")]
     Ls(LsArgs),
 }
 

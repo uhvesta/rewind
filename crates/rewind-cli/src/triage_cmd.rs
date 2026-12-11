@@ -75,15 +75,20 @@ pub struct TriageArgs {
     pub json: bool,
 
     /// JVM runtime options when probing a JVM target.
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "JVM Options")]
     pub jvm: JvmCliExtra,
 
     /// Python runtime options when probing a Python target.
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Python Options")]
     pub python: PythonCliExtra,
 
     /// Test target(s) to probe and classify.
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "TARGET")]
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "TARGET",
+        help_heading = "Arguments"
+    )]
     pub target: Vec<String>,
 }
 

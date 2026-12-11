@@ -62,10 +62,10 @@ pub struct ConfirmArgs {
     #[arg(long)]
     pub json: bool,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "JVM Options")]
     pub jvm: JvmCliExtra,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Python Options")]
     pub python: PythonCliExtra,
 }
 
@@ -92,14 +92,19 @@ pub struct SleepSweepArgs {
     #[arg(long)]
     pub json: bool,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "JVM Options")]
     pub jvm: JvmCliExtra,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Python Options")]
     pub python: PythonCliExtra,
 
     /// Target test or command to sweep.
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "TARGET")]
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "TARGET",
+        help_heading = "Arguments"
+    )]
     pub target: Vec<String>,
 }
 
@@ -150,14 +155,19 @@ pub struct BisectTimeArgs {
     #[arg(long)]
     pub json: bool,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "JVM Options")]
     pub jvm: JvmCliExtra,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Python Options")]
     pub python: PythonCliExtra,
 
     /// Target test or command to bisect across virtual time.
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "TARGET")]
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "TARGET",
+        help_heading = "Arguments"
+    )]
     pub target: Vec<String>,
 }
 
@@ -192,14 +202,19 @@ pub struct QueueDelaySweepArgs {
     #[arg(long)]
     pub json: bool,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "JVM Options")]
     pub jvm: JvmCliExtra,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Python Options")]
     pub python: PythonCliExtra,
 
     /// Target test or command to sweep across queue-dispatch delays.
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "TARGET")]
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "TARGET",
+        help_heading = "Arguments"
+    )]
     pub target: Vec<String>,
 }
 
@@ -226,14 +241,19 @@ pub struct SweepEnvArgs {
     #[arg(long)]
     pub json: bool,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "JVM Options")]
     pub jvm: JvmCliExtra,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Python Options")]
     pub python: PythonCliExtra,
 
     /// Target test or command to sweep.
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "TARGET")]
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "TARGET",
+        help_heading = "Arguments"
+    )]
     pub target: Vec<String>,
 }
 
@@ -268,7 +288,7 @@ pub struct ReplayForkArgs {
     #[arg(long)]
     pub json: bool,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "JVM Options")]
     pub jvm: JvmCliExtra,
 }
 
@@ -343,14 +363,19 @@ pub struct AuditBlindspotsArgs {
     #[arg(long)]
     pub json: bool,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "JVM Options")]
     pub jvm: JvmCliExtra,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Python Options")]
     pub python: PythonCliExtra,
 
     /// Target test or command to run and audit when `--syscall-log` is omitted.
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "TARGET")]
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "TARGET",
+        help_heading = "Arguments"
+    )]
     pub target: Vec<String>,
 }
 

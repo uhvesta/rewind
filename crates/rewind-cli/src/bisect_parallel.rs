@@ -85,17 +85,22 @@ pub struct BisectParallelArgs {
     #[arg(long, value_delimiter = ',', value_name = "MODES")]
     pub fault_inject: Vec<String>,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Perturbations & Detectors")]
     pub perturbations: PerturbationArgs,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "JVM Options")]
     pub jvm: JvmCliExtra,
 
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Python Options")]
     pub python: PythonCliExtra,
 
     /// Candidate tests to delta-debug concurrently (at least 1 test).
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "TESTS")]
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "TESTS",
+        help_heading = "Arguments"
+    )]
     pub tests: Vec<String>,
 }
 

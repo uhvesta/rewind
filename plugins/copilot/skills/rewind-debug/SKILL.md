@@ -1,41 +1,42 @@
 ---
 name: rewind-debug
 description: >-
-  Diagnose and fix flaky multi-threaded tests, race conditions, deadlocks,
-  virtual-clock timing bugs, test-order pollution, and unseeded randomness in
-  Java/JVM and Python projects using Rewind. Use whenever a test fails
-  intermittently, deadlocks, depends on sleep timing, or exhibits
-  non-deterministic ordering.
+  Diagnose and fix in-process and single-suite JVM and Python test flakiness
+  (data races, deadlocks, sleep/virtual-clock timing, test-order pollution,
+  unseeded randomness, and statistical/environment classification). Route
+  captured `capsule-v1.json` failures to `rewind-repro`, Gradle build/task/cache
+  flakes to `rewind-gradle-build`, and async executor, port-isolation, RPC
+  fault, snapshot, or hermetic JDK boundaries to `rewind-boundary`.
 compatibility: "Requires rewind / rewind-mcp on PATH with rewindjvm, rewindpy, and rewind-agent-all.jar."
 ---
 
 # Rewind Deterministic Concurrency Debugging
 
-## Intent & Outcome
+## Goal & Proof Bar
 
-Turn intermittent concurrency, timing, and ordering bugs into deterministic, localized root causes and verified fixes—never guesswork or sleep retries. A successful outcome requires:
+Turn intermittent in-process concurrency, timing, and ordering flakes into localized root causes and counterfactual fixes—never guesswork or sleep retries.
 
-1. **Reproduced failure** with a recorded `run_id` (or `decidingStep == 0` with `steps > 0`, `replayable == true`, and `unmanaged_threads_observed` 0/absent confirming a deterministic single-threaded bug).
-2. **Localized root cause** inspected via `where` / `rewind_where` at `decidingStep` (or `failure.step` / `divergence.step`) *before* editing source code.
-3. **Verified fix** meeting the proof bar with zero suppressed determinism errors (`unmanaged_error` or `divergence`).
+- **Localization & counterfactual proof**: Capture a failing `run_id`, inspect `where` / `rewind_where` at `decidingStep` before editing source code, and prove/re-verify fixes with `prove` (`rewind-proof/v1`) and `prove --verify <proof.json>` -> `FIXED`.
+- **Outcome integrity**: Verify the 6-class `OutcomeBreakdown` (`target_pass`, `target_failure`, `instrumentation_abort`, `environment_failure`, `harness_error`, `target_not_reached`). 95% confidence bounds apply strictly over `valid_runs = target_pass + target_failure`—never count the other 4 non-passing outcomes as valid passes, and never suppress `unmanaged_error` or `divergence`.
+- **Proof bar**: Re-run `check` / `rewind_check` for **`seeds >= 200`** (`failed == 0`, using adaptive seed scaling when pre-fix failure rates are low) plus the standard uninstrumented test suite.
 
-## How Rewind Works (Brief Overview)
+## Mental Model & Decision Flow
 
-Rewind separates diagnosis into two layers. **Layer 0 (passive observation)** surfaces latent hazards without perturbing execution order—including Goodlock lock-order cycles (`--detect-lock-cycles`), lockset data races (`--detect-races`), port leaks (`--detect-port-leaks`), static mutation (`--check-static-mutation`), check-then-act patterns (`--detect-check-then-act`), static/classpath audits (`scan`, `audit-blindspots`, `audit-classpath`), and post-failure triage (`triage`, `diagnose`).
+Rewind executes managed threads under a single deterministic scheduler token (`check`), pairs schedule exploration with passive hazard/triage classification, and tracks exact causal pivots via canonical `events.jsonl` / `schedule.bin` artifacts. A persistent warm-worker pool accelerates sweeps and proofs with automatic sampled `eventHash` verification and fresh-process fallback (`--no-warm-pool` disables reuse when debugging process-global state); `--strategy exhaustive` applies DPOR pruning on provably independent disjoint memory steps while keeping conflicting or unknown steps; Python uses per-offset `sys.monitoring.DISABLE` (alongside lock-free JVM fast paths) to skip pure-local lines without hiding shared-state interleavings.
 
-**Layer 1 (seeded perturbation & cooperative scheduling)** executes threads under a single deterministic scheduler token across interleaving strategies (`pct`, `pct-sync`, `wakeup`, `conflict`, `random`, `exhaustive` bounded-preemption BFS, `guided` causal-edge feedback, `all` portfolio) plus `--all-deterministic` virtual clocks/PRNG/entropy, `--shuffle-classpath`, `--collection-shuffle`, and `--detect-fragile-asserts`. Every run records canonical `events.jsonl` and `schedule.bin` artifacts hashed with SHA-256 (`eventHash`), enabling exact replay (`replay`, `replay-fork`), `decidingStep` localization, delta-debugging/bisection, and `next:` pointers.
+1. **Triage first** (`triage`, plus `ls`, `cluster`, `scan`, `audit-blindspots`):
+   - `statistical_hypothesis` -> pin RNG seeds or adjust alpha instead of running schedule sweeps.
+   - `environment_failure` (`bind_collision`, timeouts, OOM) -> resolve environment collisions before blaming schedules.
+   - `order_dependency` -> isolate with `bisect-order` / `replay-fork` (or `bisect-parallel` for parallel worker interference).
+   - `harness_error` -> worker/agent failed before the test ran; fix the launch/harness, not test logic.
+   - `outside_managed_boundary` -> run `why-no-repro` / `audit-blindspots` or route to `rewind-boundary`.
+2. **Reproduce & verify coverage** (`check` / `rewind_check`, `confirm`, `sleep-sweep`, `bisect-time`, `sweep-env`):
+   - `decidingStep == 0` indicates a deterministic single-threaded bug **only** when `steps > 0`, `replayable == true`, and `unmanaged_threads_observed` is 0/absent; otherwise threads ran outside Rewind's managed boundary.
+   - If runs pass without reproducing or report `target_not_reached`, run `why-no-repro` / `rewind_why_no_repro` (7 control-plane checks) before concluding the bug is fixed.
+3. **Localize before editing**: Always call `where` / `rewind_where` at `decidingStep` before editing source code. Never dump raw `events.jsonl`; keep `events` / `rewind_events` queries bounded (`<= 30` steps). Use `replay`, `fork` / `fork-sweep` / `replay-fork`, `minimize`, `diff-runs`, and `prove` to isolate the minimal switch.
+4. **Fix & prove**: Fix the underlying synchronization, ordering, or clock/RNG bug, re-verify any saved proof with `prove --verify <proof.json>` -> `FIXED`, and satisfy **`seeds >= 200`** (`failed == 0` over `valid_runs`) plus the uninstrumented suite.
 
-## Workflow & Proof Bar
+## SOT Pointers
 
-1. **Triage & Scan**: Run `rewind triage` first (or `rewind repro --last` / `rewind_repro` when a Gradle build captured `build/reports/rewind/capsule-v1.json`) to classify order dependencies, `environment_failure` (including `bind_collision`, wall timeouts, or OOM/infra crashes), `statistical_hypothesis` (statistical/tolerance failures with entropy reads—pin RNG seeds or adjust alpha rather than running schedule seed sweeps), `harness_error` (agent/worker failed before the test ran, not a test bug), or zero-step boundary escapes before spending 200 schedule seeds; inspect existing runs (`ls`), cluster failures (`cluster`), or run passive checks (`diagnose`, `scan`, `audit-blindspots`, `audit-classpath`).
-2. **Reproduce & Isolate**: Search schedules (`check` / `rewind_check`), confirm or sweep timing/env/order/history (`confirm`, `sleep-sweep`, `bisect-time`, `sweep-env`, `bisect-order`, `bisect-parallel`, `bisect-change`). `decidingStep == 0` indicates a deterministic single-threaded bug **only** when `steps > 0`, `replayable == true`, and `unmanaged_threads_observed` is 0/absent—if so, stop schedule exploration and debug as single-threaded logic. If `steps == 0`, `replayable == false`, or unmanaged threads were observed, threads ran outside Rewind's managed boundary: do **not** conclude it is single-threaded (check `unmanaged_threads_observed`, `-javaagent` / `--preempt-on line`, `rewind triage`, or `rewind audit-blindspots`). When `rewind check` passes without reproducing (or reports `target_not_reached`), inspect its all-pass control footer and run `rewind why-no-repro` / `rewind_why_no_repro` (optionally with `--capsule` comparison) to verify target execution (`target_reached`), managed/adopted/unmanaged threads, controlled vs. uncontrolled callbacks, external boundaries, virtual clock usage, and schedule diversity.
-3. **Localize**: Inspect `where` / `rewind_where` at `decidingStep` *before* editing code (never dump raw `events.jsonl`); use bounded `events` / `rewind_events` queries (`<= 30` steps) only if wider context is needed.
-4. **Minimize, Diff & Counterfactual Proof**: Use `replay` (`identical=true`), `fork` / `fork-sweep` / `replay-fork`, `minimize` (`ddmin`), `diff-runs`, or `rewind prove <run_id>` to verify single-step counterfactual Necessity & Sufficiency via `branch_points.json` (and re-verify saved proofs with `rewind prove --verify <proof.json>`).
-5. **Fix & Prove**: Fix the root cause (canonical locks, explicit completion signals, deterministic seeding/assertions)—never suppress `unmanaged_error` or `divergence`, and treat `harness_error` as an agent/worker failure before the test ran rather than a test bug. Re-run `check` / `rewind_check` with **`seeds >= 200`** (`failed == 0`)—guided by 95% confidence bounds and adaptive seed scaling when pre-fix failure rates are low—plus the standard uninstrumented test suite (`./gradlew test`, `uv run pytest`, or `bazel test`). Verify the 6-class `OutcomeBreakdown` (`target_pass`, `target_failure`, `instrumentation_abort`, `environment_failure`, `harness_error`, `target_not_reached`): confidence bounds are computed strictly over `valid_runs = target_pass + target_failure`, never counting `target_not_reached`, `instrumentation_abort`, `environment_failure`, or `harness_error` as valid passing schedules.
-
-## Where to Learn Exact Tool Usage
-
-Discover flags, algorithms, and concrete examples directly from the tools rather than memorizing flag tables:
-
-- **CLI self-help**: `rewind --help` and `rewind <subcommand> --help` for `repro`, `triage`, `diagnose`, `scan`, `audit-blindspots`, `audit-classpath`, `check`, `why-no-repro`, `confirm`, `cluster`, `sleep-sweep`, `bisect-time`, `sweep-env`, `where`, `events`, `replay`, `replay-fork`, `fork`, `fork-sweep`, `diff-runs`, `minimize`, `prove`, `bisect-order`, `bisect-parallel`, `bisect-change`, and `ls`.
-- **MCP tool schemas**: Inspect the `rewind` MCP server schemas (`rewind_repro`, `rewind_ls`, `rewind_check`, `rewind_why_no_repro`, `rewind_where`, `rewind_events`, `rewind_replay`, `rewind_fork`, `rewind_prove`, `rewind_gradle_diagnose`, `rewind_gradle_check_build`).
+- **CLI self-help**: `rewind --help` and `rewind <subcommand> --help` for `triage`, `check`, `where`, `why-no-repro`, `events`, `replay`, `fork`, `fork-sweep`, `prove`, `confirm`, `minimize`, `diff-runs`, `cluster`, `scan`, `audit-blindspots`, `sleep-sweep`, `bisect-time`, `sweep-env`, `bisect-order`, `bisect-parallel`, `replay-fork`, `ls`, `jvm`, and `py`.
+- **MCP tool schemas**: `rewind_check`, `rewind_why_no_repro`, `rewind_where`, `rewind_events`, `rewind_replay`, `rewind_fork`, `rewind_prove`, and `rewind_ls`.

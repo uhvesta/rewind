@@ -402,6 +402,7 @@ class ManagedAsyncBoundaryTest {
                 "--server"
         );
         ProcessBuilder pb = new ProcessBuilder(serverCmd);
+        pb.redirectError(dir.resolve("warm-server.stderr.log").toFile());
         pb.environment().put("REWIND_HOME", warmHome.toAbsolutePath().toString());
         Process proc = pb.start();
 

@@ -1,41 +1,39 @@
 ---
 name: rewind-boundary
 description: >-
-  Debug flakes across async executor/framework boundaries, CI load pressure,
-  fixed-port parallel test collisions, HTTP keep-alive/connection-reuse bugs,
-  and remote HTTP/gRPC stream resets, or accelerate deep-prefix proofs and
-  Gradle auto-bisect with snapshots (`turbo`/`criu`/`vm`) and hermetic JDKs.
+  Layer composable opt-in boundary controls onto `check`, `prove`, `fork`,
+  `fork-sweep`, `minimize`, and Gradle build commands when flakes escape default
+  scheduling, hit parallel fixed-port collisions or HTTP/gRPC faults, need
+  deep-prefix snapshot acceleration, or require hermetic JDKs. Route pure
+  in-process scheduling/timing/order flakes to `rewind-debug`, Gradle
+  build/task/cache diagnosis to `rewind-gradle-build`, and `capsule-v1.json`
+  reproduction to `rewind-repro`.
 compatibility: "Requires rewind / rewind-mcp on PATH; CRIU/VM modes require supported Linux/Lima hosts probed via rewind snapshot-doctor."
 ---
 
 # Rewind Boundary Perturbation, Snapshots & Hermetic Toolchains
 
-## Intent & Outcome
+## Goal & Proof Bar
 
-Expose and prove concurrency, network, port, and build-hermeticity flakes that hide behind framework executors, remote endpoints, or slow prefixes by composing opt-in boundary controls onto `check`, `prove`, and `bisect-tasks`. A successful outcome requires:
+Expose and prove concurrency, queue-delay, fixed-port, RPC/HTTP fault, and toolchain/OS boundary flakes by layering opt-in controls orthogonally onto scheduling and build commands without altering target semantics.
 
-1. **Controlled boundary**: Every async queue, unmanaged thread, ephemeral port range, or RPC/HTTP fault boundary relevant to the flake is deterministically instrumented or isolated (`--unmanaged`, `--executor-descriptors`, `--queue-delay-max-ms`, `--port-isolation`, `--fault-spec`).
-2. **Accelerated proof & isolation**: Deep prefixes, cross-OS/filesystem build audits, and Gradle task bisection reuse keypoint snapshots (`--snapshot-mode turbo|criu|vm`) and hermetic GPLv2+CE JDKs (`jdk-fetch`) without altering target semantics.
-3. **Verified fix**: Re-run the same boundary configuration across **`seeds >= 200`** (`failed == 0` over `valid_runs`) for test flakes or **`seeds >= 10`** (`failed == 0`, `output_variants <= 1`) for Gradle build checks, plus the uninstrumented suite.
+- **Causal localization & proof**: Isolate the failure under the matching boundary flags, inspect `where` / `rewind_where` at `decidingStep` before editing source code, and verify fixes with `prove` -> `prove --verify` (`FIXED`).
+- **Proof bar**: Re-run under the active boundary flags for **`seeds >= 200`** (`failed == 0` over `valid_runs`, zero suppressed `unmanaged_error` or `divergence`) plus the uninstrumented suite for test flakes, or **`seeds >= 10`** (`failed == 0`, `output_variants <= 1`) for Gradle builds.
 
-## How Rewind Works (Brief Overview)
+## Mental Model & Decision Flow
 
-**Execution & network boundary controls** compose orthogonally on `rewind check` and `rewind prove`: `--unmanaged` (`adopt`/`ignore`/`fail`) and `--executor-descriptors` pull custom thread pools into the cooperative scheduler; `--queue-delay-max-ms` (paired with `sweep-queue-delay`) injects bounded dispatch delays to expose short-timeout CI load races; `--port-isolation` assigns per-worker ephemeral port ranges to eliminate parallel bind collisions; and `--fault-spec` (extracted from logs/capsules via `rewind fault-spec`) deterministically triggers HTTP/gRPC/socket stream resets, connection reuse/keep-alive closures, or status errors.
+Boundary controls compose orthogonally onto `check`, `prove`, `fork`, `fork-sweep`, `minimize`, and Gradle build commands across 4 opt-in families:
 
-**Snapshots, hermetic JDKs & build sandboxes** accelerate deep-prefix replay and cross-environment audits: `snapshot-doctor` checks CoW (`turbo`), `criu`, and open-source Linux VM (`vm`) readiness; `jdk-fetch` caches SHA-256-verified GPLv2+CE JDKs for deterministic offline `--jdk-vendor`/`--jdk-version` runs; and `verify-inputs --vm`, `audit-relocatability --vm-matrix`, and `audit-build-syscalls` catch undeclared inputs and OS/case-sensitivity leaks.
+- **Async/executor boundaries**: `--unmanaged`, `--executor-descriptors`, `--queue-delay-max-ms`, and `sweep-queue-delay` bring custom pools into cooperative scheduling and expose short-timeout CI dispatch races.
+- **Network boundaries**: `--port-isolation`, `--fault-spec`, and `fault-spec` isolate per-worker ephemeral port blocks and deterministically inject HTTP/gRPC stream resets or connection-reuse faults.
+- **Snapshots**: `--snapshot-mode turbo|criu|vm` and `snapshot-doctor` accelerate deep-prefix replays, proofs, and task bisection via CoW/CRIU/VM checkpoints.
+- **Hermetic GPLv2+CE JDKs**: `jdk-fetch` (paired with `--jdk-vendor` / `--jdk-version`) pins deterministic, offline-cached toolchains.
 
-## Workflow & Proof Bar
+1. **Match boundary flags to symptom**: Select only the boundary family matching the symptom (async pool/delay, port/fault injection, probed snapshot mode, or hermetic JDK) and compose it onto `check`, `prove`, `fork`, `fork-sweep`, `minimize`, or Gradle build commands (`check-build`, `prove-build`, `bisect-tasks`).
+2. **Localize & prove**: Inspect `where` / `rewind_where` at `decidingStep` before editing source code, then construct and re-verify counterfactual proof (`prove` and `prove --verify` -> `FIXED`).
+3. **Verify under boundary**: Pass **`seeds >= 200`** (`failed == 0` over `valid_runs`) + uninstrumented suite for tests, or **`seeds >= 10`** (`failed == 0`, `output_variants <= 1`) for Gradle builds, keeping the same boundary flags active.
 
-1. **Match the boundary to the symptom**:
-   - Async/pool or CI-load timeout flakes: add `--unmanaged adopt`, `--executor-descriptors <json>`, or `--queue-delay-max-ms <ms>` (use `rewind sweep-queue-delay` to binary-search the delay threshold).
-   - Fixed-port parallel test collisions: enable `--port-isolation` on `check` / `prove` to isolate per-worker port blocks.
-   - HTTP keep-alive/connection-reuse or remote HTTP/gRPC stream resets: extract `rewind-fault-spec/v1` rules with `rewind fault-spec` and replay via `check --fault-spec` / `prove --fault-spec`.
-   - Deep prefixes, Gradle task bisection, or cross-OS build drift: run `rewind snapshot-doctor` and `rewind jdk-fetch`, then pass `--snapshot-mode turbo|criu|vm` to `check` / `prove` / `bisect-tasks`, or run `verify-inputs --vm`, `audit-relocatability --vm-matrix`, and `audit-build-syscalls`.
-2. **Localize & prove**: Inspect `where` / `rewind_where` at `decidingStep` before editing, and verify counterfactual necessity/sufficiency with `rewind prove` (re-verifying after the fix with `rewind prove --verify`).
-3. **Meet the proof bar**: Pass **`seeds >= 200`** under the matching boundary flags (`failed == 0` over `valid_runs`, zero suppressed `unmanaged_error`/`divergence`) plus the uninstrumented test suite (`seeds >= 10`, `output_variants <= 1` for Gradle builds).
+## SOT Pointers
 
-## Where to Learn Exact Tool Usage
-
-Discover flags, inline fault-spec syntax, snapshot capabilities, and JDK matrices directly from the tools:
-
-- **CLI self-help**: `rewind check --help`, `rewind fault-spec --help`, `rewind sweep-queue-delay --help`, `rewind snapshot-doctor --help`, `rewind jdk-fetch --help`, `rewind prove --help`, `rewind bisect-tasks --help`, `rewind verify-inputs --help`, `rewind audit-relocatability --help`, and `rewind audit-build-syscalls --help`.
+- **CLI self-help**: `rewind <cmd> --help` for `check`, `prove`, `sweep-queue-delay`, `fault-spec`, `snapshot-doctor`, `jdk-fetch`, `fork`, `fork-sweep`, `minimize`, `check-build`, `prove-build`, and `bisect-tasks`.
+- **MCP tool schemas**: `rewind_check`, `rewind_prove`, `rewind_why_no_repro`, and `rewind_where`.
