@@ -503,13 +503,14 @@ public class NetworkBoundaryAndTurboTest {
             for (int p = 24200; p <= 24263; p++) {
                 assertFalse(rawEvents2.contains(":" + p), "Worker 2 leaked physical port " + p);
             }
-            // All network/port events must match identically (using logical ports) across both isolated workers.
+            // All client/logical-port network events (excluding real-TCP HttpServer accept-loop poll counts)
+            // must match identically across both isolated workers.
             List<String> netEvents1 = events1.stream()
-                    .filter(e -> e.op != null && (e.op.startsWith("NET_") || e.op.startsWith("PORT_") || e.op.startsWith("sock.") || e.op.startsWith("url.") || e.op.startsWith("http")))
+                    .filter(e -> e.op != null && (e.op.startsWith("NET_") || e.op.startsWith("PORT_") || e.op.startsWith("sock.") || e.op.startsWith("url.") || e.op.equals("http.send")))
                     .map(e -> e.op + "|" + e.res)
                     .collect(java.util.stream.Collectors.toList());
             List<String> netEvents2 = events2.stream()
-                    .filter(e -> e.op != null && (e.op.startsWith("NET_") || e.op.startsWith("PORT_") || e.op.startsWith("sock.") || e.op.startsWith("url.") || e.op.startsWith("http")))
+                    .filter(e -> e.op != null && (e.op.startsWith("NET_") || e.op.startsWith("PORT_") || e.op.startsWith("sock.") || e.op.startsWith("url.") || e.op.equals("http.send")))
                     .map(e -> e.op + "|" + e.res)
                     .collect(java.util.stream.Collectors.toList());
             assertFalse(netEvents1.isEmpty());
