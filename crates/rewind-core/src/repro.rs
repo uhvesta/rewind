@@ -1731,6 +1731,7 @@ mod tests {
             build_evidence: None,
             probes_executed: 4,
             outcome_breakdown: OutcomeBreakdown::default(),
+            snapshot_stats: None,
         }
     }
 

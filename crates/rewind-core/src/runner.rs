@@ -1874,6 +1874,16 @@ pub fn execute_check_batch(
             warm_pool.as_ref(),
             port_allocator.as_ref(),
         )?;
+        if matches!(
+            classify_outcome(&first_outcome.record),
+            OutcomeClass::HarnessError | OutcomeClass::TargetNotReached
+        ) {
+            return Ok(finalize_batch_records(
+                store,
+                vec![first_outcome.record],
+                keep_passing,
+            ));
+        }
 
         let calibrated_horizon = calibrate_horizon_from_first(template_req, &first_outcome.record);
         let calibrated_sites = if matches!(
@@ -2002,6 +2012,16 @@ pub fn execute_check_batch_portfolio(
         warm_pool.as_ref(),
         port_allocator.as_ref(),
     )?;
+    if matches!(
+        classify_outcome(&first_outcome.record),
+        OutcomeClass::HarnessError | OutcomeClass::TargetNotReached
+    ) {
+        return Ok(finalize_batch_records(
+            store,
+            vec![first_outcome.record],
+            keep_passing,
+        ));
+    }
 
     let calibrated_horizon = calibrate_horizon_from_first(template_req, &first_outcome.record);
     let calibrated_sites =
@@ -2203,6 +2223,18 @@ pub fn execute_check_batch_with_prior(
             warm_pool.as_ref(),
             port_allocator.as_ref(),
         )?;
+        if !first_is_prior
+            && matches!(
+                classify_outcome(&first_outcome.record),
+                OutcomeClass::HarnessError | OutcomeClass::TargetNotReached
+            )
+        {
+            return Ok(finalize_batch_records(
+                store,
+                vec![first_outcome.record],
+                keep_passing,
+            ));
+        }
 
         let calibrated_horizon = calibrate_horizon_from_first(template_req, &first_outcome.record);
         let calibrated_sites = if active_portfolio.is_some()
@@ -4232,9 +4264,9 @@ exit 1
         let boot_rec = execute_single_run(&store, &BootstrapErrorAdapter, &req2).unwrap();
         assert_eq!(boot_rec.status, RunStatus::HarnessError);
 
-        // Batch excludes HarnessError from failed_runs
+        // Batch fails fast after seed 0 HarnessError and excludes it from failed_runs
         let batch = execute_check_batch(&store, &MissingBinaryAdapter, &req, 2, Some(1), 0).unwrap();
-        assert_eq!(batch.records.len(), 2);
+        assert_eq!(batch.records.len(), 1);
         assert!(batch.failed_runs.is_empty());
     }
 
@@ -4961,5 +4993,127 @@ EOF
             ),
             Ok(rec) => assert_ne!(rec.exit_code, 0),
         }
+    }
+
+    #[test]
+    fn check_batch_fails_fast_on_seed0_harness_error_or_target_not_reached_unless_prior_replayed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingOutcomeAdapter {
+            calls: AtomicUsize,
+            seed0_only_target_not_reached: bool,
+        }
+        impl WorkerAdapter for CountingOutcomeAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let seed0_only = if self.seed0_only_target_not_reached {
+                    "True"
+                } else {
+                    "False"
+                };
+                let script = format!(
+                    r#"
+import json, os, sys
+with open(sys.argv[1]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+seed = int(cfg["seed"])
+seed0_only = {seed0_only}
+with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+    out.write(json.dumps({{"step": 0, "t": 0, "tid": "T0", "kind": "RUN_START", "op": "start", "loc": "", "res": "", "detail": ""}}) + "\n")
+if seed0_only:
+    # Seed 0 passes; seed 1+ reports targetReached=false (mixed outcomes must NOT fail fast).
+    reached = (seed == 0)
+    res = {{"status": "pass", "exitCode": 0, "steps": 1, "virtualTimeNs": 100, "targetReached": reached, "failure": None}}
+else:
+    res = {{"status": "pass", "exitCode": 0, "steps": 0, "virtualTimeNs": 0, "targetReached": False, "failure": None}}
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump(res, out)
+"#
+                );
+                Ok(WorkerCommand {
+                    program: "python3".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script,
+                        config_path.to_string_lossy().into_owned(),
+                    ],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        // 1) execute_check_batch fails fast on seed 0 TargetNotReached.
+        let dir1 = tempdir().unwrap();
+        let store1 = RunStore::new(dir1.path().join("runs"));
+        let adapter1 = CountingOutcomeAdapter {
+            calls: AtomicUsize::new(0),
+            seed0_only_target_not_reached: false,
+        };
+        let mut req = test_req(RunMode::Check, 0);
+        req.no_cache = true;
+        let batch1 = execute_check_batch(&store1, &adapter1, &req, 10, Some(2), 1).unwrap();
+        assert_eq!(batch1.records.len(), 1);
+        assert_eq!(adapter1.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(classify_outcome(&batch1.records[0]), OutcomeClass::TargetNotReached);
+
+        // 2) execute_check_batch_portfolio fails fast on seed 0 TargetNotReached.
+        let dir2 = tempdir().unwrap();
+        let store2 = RunStore::new(dir2.path().join("runs"));
+        let adapter2 = CountingOutcomeAdapter {
+            calls: AtomicUsize::new(0),
+            seed0_only_target_not_reached: false,
+        };
+        let portfolio = [StrategyKind::Pct, StrategyKind::Wakeup];
+        let batch2 = execute_check_batch_portfolio(
+            &store2,
+            &adapter2,
+            &req,
+            10,
+            Some(2),
+            1,
+            Some(&portfolio),
+        )
+        .unwrap();
+        assert_eq!(batch2.records.len(), 1);
+        assert_eq!(adapter2.calls.load(Ordering::Relaxed), 1);
+
+        // 3) Mixed outcomes: seed 0 passes, seed 1+ is TargetNotReached -> runs all seeds.
+        let dir3 = tempdir().unwrap();
+        let store3 = RunStore::new(dir3.path().join("runs"));
+        let adapter3 = CountingOutcomeAdapter {
+            calls: AtomicUsize::new(0),
+            seed0_only_target_not_reached: true,
+        };
+        let batch3 = execute_check_batch(&store3, &adapter3, &req, 3, Some(1), 3).unwrap();
+        assert_eq!(batch3.records.len(), 3);
+        assert_eq!(adapter3.calls.load(Ordering::Relaxed), 3);
+
+        // 4) Prior failing seeds being replayed: does NOT fail fast even if seed 0 is TargetNotReached.
+        let dir4 = tempdir().unwrap();
+        let store4 = RunStore::new(dir4.path().join("runs"));
+        let adapter4 = CountingOutcomeAdapter {
+            calls: AtomicUsize::new(0),
+            seed0_only_target_not_reached: false,
+        };
+        let batch4 = execute_check_batch_with_prior(
+            &store4,
+            &adapter4,
+            &req,
+            3,
+            Some(1),
+            1,
+            None,
+            &[(99, StrategyKind::Pct)],
+        )
+        .unwrap();
+        assert_eq!(batch4.records.len(), 3);
+        assert_eq!(adapter4.calls.load(Ordering::Relaxed), 3);
     }
 }

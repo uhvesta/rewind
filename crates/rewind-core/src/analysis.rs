@@ -1,7 +1,7 @@
 use crate::events::find_schedule_divergence;
 use crate::prng::derive_seed;
 use crate::runner::{execute_single_run, RunMode, RunRequest, WorkerAdapter};
-use crate::schema::{CanonicalEvent, RunRecord, StrategyKind};
+use crate::schema::{CanonicalEvent, RunRecord, RunStatus, StrategyKind};
 use crate::store::RunStore;
 use anyhow::Result;
 use rayon::prelude::*;
@@ -77,6 +77,8 @@ fn compute_confidence_warning(
     failing_events: &[CanonicalEvent],
     deciding_step: Option<u64>,
     deciding_range: Option<(u64, u64)>,
+    divergence_aborted: bool,
+    samples_executed: usize,
 ) -> Option<String> {
     if !failing_run.is_replayable() || failing_run.unmanaged_threads_observed.unwrap_or(0) > 0 {
         return Some(format!(
@@ -95,6 +97,11 @@ fn compute_confidence_warning(
         return Some(format!(
             "Run '{}' recorded 0 steps; no schedule points available for bisection.",
             failing_run.run_id
+        ));
+    }
+    if divergence_aborted {
+        return Some(format!(
+            "Aborted fork binary search early after >= 3 consecutive probe replay divergences ({samples_executed} probe(s) executed); uncaptured non-determinism prevented reliable bisection."
         ));
     }
     if deciding_step == Some(0)
@@ -140,7 +147,7 @@ pub fn analyze_failure(
 ) -> Result<AnalysisResult> {
     if !failing_dir.join("events.jsonl").is_file() {
         let confidence_warning =
-            compute_confidence_warning(failing_run, false, &[], None, None);
+            compute_confidence_warning(failing_run, false, &[], None, None, false, 0);
         return Ok(AnalysisResult {
             failing_run_id: failing_run.run_id.clone(),
             deciding_step: None,
@@ -178,8 +185,18 @@ pub fn analyze_failure(
     let mut passing_candidates: Vec<RunRecord> = Vec::new();
     let mut probe_cache: HashMap<u64, ProbeSummary> = HashMap::new();
     let mut ephemeral_run_ids: Vec<String> = Vec::new();
+    let mut consecutive_divergences = 0usize;
+    let divergence_aborted = std::cell::Cell::new(false);
 
     let mut run_probe = |step: u64, target_samples: usize| -> Result<ProbeSummary> {
+        if divergence_aborted.get() {
+            return Ok(ProbeSummary {
+                all_failed: true,
+                passing_runs: Vec::new(),
+                total_samples: 0,
+                all_run_ids: Vec::new(),
+            });
+        }
         let existing = probe_cache.get(&step).cloned();
         let already = existing.as_ref().map(|p| p.total_samples).unwrap_or(0);
         let mut passing_runs = existing
@@ -281,11 +298,24 @@ pub fn analyze_failure(
                 all_run_ids.push(rec.run_id.clone());
                 ephemeral_run_ids.push(rec.run_id.clone());
 
-                if rec.status.is_pass() {
-                    all_failed = false;
-                    passing_runs.push(rec.clone());
-                    passing_candidates.push(rec);
+                if rec.status == RunStatus::Divergence {
+                    consecutive_divergences += 1;
+                    if consecutive_divergences >= 3 {
+                        divergence_aborted.set(true);
+                        break;
+                    }
+                } else {
+                    consecutive_divergences = 0;
+                    if rec.status.is_pass() {
+                        all_failed = false;
+                        passing_runs.push(rec.clone());
+                        passing_candidates.push(rec);
+                    }
                 }
+            }
+
+            if divergence_aborted.get() {
+                break;
             }
 
             cursor = wave_end;
@@ -309,23 +339,32 @@ pub fn analyze_failure(
         deciding_step = Some(0);
     } else {
         let p0 = run_probe(0, SEARCH_SAMPLES)?;
-        if p0.all_failed {
-            let p0_confirm = run_probe(0, CONFIRM_LO_SAMPLES)?;
-            if p0_confirm.all_failed {
-                deciding_step = Some(0);
-            } else if let Some(pass) = p0_confirm.passing_runs.first() {
+        if !divergence_aborted.get() {
+            if p0.all_failed {
+                let p0_confirm = run_probe(0, CONFIRM_LO_SAMPLES)?;
+                if !divergence_aborted.get() && p0_confirm.all_failed {
+                    deciding_step = Some(0);
+                } else if !divergence_aborted.get() {
+                    if let Some(pass) = p0_confirm.passing_runs.first() {
+                        passing_fork = Some((0, pass.clone()));
+                    }
+                }
+            } else if let Some(pass) = p0.passing_runs.first() {
                 passing_fork = Some((0, pass.clone()));
             }
         }
 
-        if deciding_step.is_none() {
+        if !divergence_aborted.get() && deciding_step.is_none() {
             let pn = run_probe(n_steps, SEARCH_SAMPLES)?;
-            if pn.all_failed {
+            if !divergence_aborted.get() && pn.all_failed {
                 let mut lo: u64 = 0;
                 let mut hi: u64 = n_steps;
-                while hi - lo > 1 {
+                while hi - lo > 1 && !divergence_aborted.get() {
                     let mid = lo + (hi - lo) / 2;
                     let pm = run_probe(mid, SEARCH_SAMPLES)?;
+                    if divergence_aborted.get() {
+                        break;
+                    }
                     if pm.all_failed {
                         hi = mid;
                     } else {
@@ -333,42 +372,63 @@ pub fn analyze_failure(
                     }
                 }
 
-                let lo_confirm = run_probe(lo, CONFIRM_LO_SAMPLES)?;
-                let hi_confirm = run_probe(hi, CONFIRM_HI_SAMPLES)?;
-
-                if !lo_confirm.passing_runs.is_empty() && hi_confirm.all_failed {
-                    deciding_step = Some(hi);
-                    passing_fork = Some((lo, lo_confirm.passing_runs[0].clone()));
-                } else {
-                    // Range fallback when noisy/non-monotonic
-                    let start = lo.saturating_sub(4);
-                    let end = (hi + 4).min(n_steps);
-                    let mut last_pass_step = if !lo_confirm.passing_runs.is_empty() {
-                        Some((lo, lo_confirm.passing_runs[0].clone()))
+                if !divergence_aborted.get() {
+                    let lo_confirm = run_probe(lo, CONFIRM_LO_SAMPLES)?;
+                    let hi_confirm = if !divergence_aborted.get() {
+                        run_probe(hi, CONFIRM_HI_SAMPLES)?
                     } else {
-                        None
+                        ProbeSummary {
+                            all_failed: true,
+                            passing_runs: Vec::new(),
+                            total_samples: 0,
+                            all_run_ids: Vec::new(),
+                        }
                     };
-                    let mut first_fail_step = if hi_confirm.all_failed { Some(hi) } else { None };
 
-                    for s in start..=end {
-                        let ps = run_probe(s, SEARCH_SAMPLES)?;
-                        if !ps.passing_runs.is_empty() {
-                            last_pass_step = Some((s, ps.passing_runs[0].clone()));
-                        } else if ps.all_failed && first_fail_step.is_none() {
-                            first_fail_step = Some(s);
+                    if !divergence_aborted.get()
+                        && !lo_confirm.passing_runs.is_empty()
+                        && hi_confirm.all_failed
+                    {
+                        deciding_step = Some(hi);
+                        passing_fork = Some((lo, lo_confirm.passing_runs[0].clone()));
+                    } else if !divergence_aborted.get() {
+                        // Range fallback when noisy/non-monotonic
+                        let start = lo.saturating_sub(4);
+                        let end = (hi + 4).min(n_steps);
+                        let mut last_pass_step = if !lo_confirm.passing_runs.is_empty() {
+                            Some((lo, lo_confirm.passing_runs[0].clone()))
+                        } else {
+                            None
+                        };
+                        let mut first_fail_step = if hi_confirm.all_failed { Some(hi) } else { None };
+
+                        for s in start..=end {
+                            let ps = run_probe(s, SEARCH_SAMPLES)?;
+                            if divergence_aborted.get() {
+                                break;
+                            }
+                            if !ps.passing_runs.is_empty() {
+                                last_pass_step = Some((s, ps.passing_runs[0].clone()));
+                            } else if ps.all_failed && first_fail_step.is_none() {
+                                first_fail_step = Some(s);
+                            }
+                        }
+
+                        if !divergence_aborted.get() {
+                            if let Some((lp, pass_rec)) = last_pass_step {
+                                passing_fork = Some((lp, pass_rec));
+                                let rf = first_fail_step.unwrap_or(end).max(lp + 1);
+                                deciding_range = Some((lp + 1, rf));
+                            } else {
+                                deciding_range = Some((start.max(1), end));
+                            }
                         }
                     }
-
-                    if let Some((lp, pass_rec)) = last_pass_step {
-                        passing_fork = Some((lp, pass_rec));
-                        let rf = first_fail_step.unwrap_or(end).max(lp + 1);
-                        deciding_range = Some((lp + 1, rf));
-                    } else {
-                        deciding_range = Some((start.max(1), end));
-                    }
                 }
-            } else if let Some(pass) = pn.passing_runs.first() {
-                passing_fork = Some((n_steps, pass.clone()));
+            } else if !divergence_aborted.get() {
+                if let Some(pass) = pn.passing_runs.first() {
+                    passing_fork = Some((n_steps, pass.clone()));
+                }
             }
         }
     }
@@ -453,6 +513,8 @@ pub fn analyze_failure(
         &failing_events,
         deciding_step,
         deciding_range,
+        divergence_aborted.get(),
+        samples_executed,
     );
 
     Ok(AnalysisResult {
@@ -1298,7 +1360,130 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
         // And unmanaged_threads_observed > 0 produces a warning too:
         let mut unmanaged_rec = fail_rec.clone();
         unmanaged_rec.unmanaged_threads_observed = Some(2);
-        let unm_warn = compute_confidence_warning(&unmanaged_rec, true, &[], Some(5), None);
+        let unm_warn = compute_confidence_warning(&unmanaged_rec, true, &[], Some(5), None, false, 0);
         assert!(unm_warn.is_some());
+    }
+
+    #[test]
+    fn analyze_failure_aborts_early_after_three_consecutive_divergences() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        struct DivergingForkAdapter;
+        impl WorkerAdapter for DivergingForkAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+import json, os, sys
+with open(sys.argv[1]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+mode = cfg["mode"]
+events = [
+    {"step": 0, "t": 0, "tid": "T0", "kind": "RUN_START", "op": "start", "loc": "", "res": "", "detail": ""},
+    {"step": 1, "t": 100, "tid": "T0", "kind": "STEP", "op": "work", "loc": "app.py:1", "res": "", "detail": ""},
+    {"step": 2, "t": 200, "tid": "T1", "kind": "STEP", "op": "work", "loc": "app.py:2", "res": "", "detail": ""},
+    {"step": 3, "t": 300, "tid": "T0", "kind": "STEP", "op": "work", "loc": "app.py:3", "res": "", "detail": ""},
+]
+with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+    for ev in events:
+        out.write(json.dumps(ev, separators=(",", ":")) + "\n")
+if mode == "fork":
+    res = {
+        "status": "divergence",
+        "exitCode": 1,
+        "steps": 1,
+        "virtualTimeNs": 100,
+        "failure": {"kind": "divergence", "message": "replay diverged", "step": 1, "thread": "T0", "location": None, "deadlock": None, "divergence": None},
+    }
+else:
+    res = {
+        "status": "fail",
+        "exitCode": 1,
+        "steps": 3,
+        "virtualTimeNs": 300,
+        "failure": {"kind": "assertion", "message": "failed", "step": 3, "thread": "T0", "location": None, "deadlock": None, "divergence": None},
+    }
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump(res, out)
+"#;
+                Ok(WorkerCommand {
+                    program: "python3".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script.to_string(),
+                        config_path.to_string_lossy().into_owned(),
+                    ],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let base_req = RunRequest {
+            runtime: RuntimeKind::Python,
+            target: "app.py::test_div".to_string(),
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 1,
+            depth: 2,
+            max_steps: 100,
+            timeout_virtual_ns: 1_000_000_000,
+            debug: false,
+            inputs_hash: "sha256:div".to_string(),
+            runtime_version: "3.12.0".to_string(),
+            unmanaged_block_ms: 2000,
+            target_kind: "pytest".to_string(),
+            preempt_on: "line".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: false,
+            wall_timeout_ms: crate::schema::DEFAULT_WALL_TIMEOUT_MS,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: crate::snapshot::SnapshotRunConfig::default(),
+        };
+
+        let fail_rec = execute_single_run(&store, &DivergingForkAdapter, &base_req).unwrap();
+        let (_, fail_dir) = store.resolve_run(&fail_rec.run_id).unwrap();
+        let res = analyze_failure(
+            &store,
+            &DivergingForkAdapter,
+            &base_req,
+            &fail_rec,
+            &fail_dir,
+            &[],
+            Some(1),
+        )
+        .unwrap();
+
+        assert_eq!(res.samples_executed, 3);
+        assert_eq!(res.deciding_step, None);
+        assert_eq!(res.deciding_range, None);
+        let warn = res.confidence_warning.expect("expected divergence abort warning");
+        assert!(
+            warn.contains("divergences"),
+            "unexpected warning: {warn}"
+        );
     }
 }

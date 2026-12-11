@@ -470,9 +470,13 @@ where
         return runner(req.order, true);
     }
 
-    let min_prefix_len = req.snapshot.threshold_steps.unwrap_or(1).max(1) as usize;
+    // Splitting into prefix + suffix costs two `--no-daemon` Gradle cold starts, so
+    // unless an explicit lower threshold was configured, only split uncached prefixes
+    // of length >= 3 while still reusing any already-cached prefix snapshot.
+    let min_prefix_len = req.snapshot.threshold_steps.unwrap_or(3).max(1) as usize;
+    let cache_lookup_min_len = req.snapshot.threshold_steps.unwrap_or(1).max(1) as usize;
 
-    if let Some((entry, k)) = cache.find_longest_entry(req.order, min_prefix_len) {
+    if let Some((entry, k)) = cache.find_longest_entry(req.order, cache_lookup_min_len) {
         let snap = entry.snapshot.clone();
         let cached_eval = entry.cached_eval.clone();
         let outcome = cache.restore_prefix_snapshot(&snap, req.project_dir)?;
@@ -2818,9 +2822,153 @@ mod tests {
         // Owned cache drops its backing directory cleanly on Drop.
         let owned_cache = BuildPrefixSnapshotCache::new_temp("owned-prefix-test").unwrap();
         let owned_path = owned_cache.root_dir().to_path_buf();
-        assert!(owned_path.is_dir());
+        fs::create_dir_all(&owned_path).unwrap();
         drop(owned_cache);
         assert!(!owned_path.exists());
+    }
+
+    #[test]
+    fn evaluate_task_order_with_snapshot_cache_skips_uncached_short_prefixes() {
+        let proj = tempdir().unwrap();
+        let cache_dir = tempdir().unwrap();
+        let mut cache = BuildPrefixSnapshotCache::new(cache_dir.path().to_path_buf());
+        let mut stats = BuildSnapshotStats::default();
+        let default_snap_cfg = SnapshotRunConfig {
+            mode: SnapshotMode::Criu,
+            threshold_steps: None,
+            ..Default::default()
+        };
+
+        // 4 tasks -> uncached prefix_len = 2 (< 3) must run as a single combined invocation.
+        let short_order: Vec<String> = vec![":a", ":b", ":c", ":d"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let mut calls: Vec<(Vec<String>, bool)> = Vec::new();
+        let res_short = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &short_order,
+                gradle_args: &[],
+                output_files: &[],
+                order: &short_order,
+                snapshot: &default_snap_cfg,
+            },
+            |tasks, clean| {
+                calls.push((tasks.to_vec(), clean));
+                Ok(TaskOrderEval {
+                    passed: true,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: String::new(),
+                })
+            },
+        )
+        .unwrap();
+        assert!(res_short.passed);
+        assert_eq!(calls, vec![(short_order.clone(), true)]);
+        assert_eq!(stats.full_runs, 1);
+        assert_eq!(stats.cow_clones, 0);
+
+        // 6 tasks -> uncached prefix_len = 3 (>= 3) splits into prefix + suffix and caches prefix.
+        let long_order_1: Vec<String> = vec![":p1", ":p2", ":p3", ":s1", ":s2", ":s3"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        calls.clear();
+        let res_long_1 = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &long_order_1,
+                gradle_args: &[],
+                output_files: &[],
+                order: &long_order_1,
+                snapshot: &default_snap_cfg,
+            },
+            |tasks, clean| {
+                calls.push((tasks.to_vec(), clean));
+                fs::create_dir_all(proj.path().join("build")).unwrap();
+                Ok(TaskOrderEval {
+                    passed: true,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: String::new(),
+                })
+            },
+        )
+        .unwrap();
+        assert!(res_long_1.passed);
+        assert_eq!(
+            calls,
+            vec![
+                (vec![":p1".into(), ":p2".into(), ":p3".into()], true),
+                (vec![":s1".into(), ":s2".into(), ":s3".into()], false),
+            ]
+        );
+        assert_eq!(stats.cow_clones, 1);
+
+        // Second 6-task order sharing the cached 3-task prefix hits cache.
+        let long_order_2: Vec<String> = vec![":p1", ":p2", ":p3", ":s3", ":s2", ":s1"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        calls.clear();
+        let _ = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &long_order_2,
+                gradle_args: &[],
+                output_files: &[],
+                order: &long_order_2,
+                snapshot: &default_snap_cfg,
+            },
+            |tasks, clean| {
+                calls.push((tasks.to_vec(), clean));
+                Ok(TaskOrderEval {
+                    passed: true,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: String::new(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, vec![(vec![":s3".into(), ":s2".into(), ":s1".into()], false)]);
+        assert_eq!(stats.prefix_hits, 1);
+
+        // Pre-cached short prefix (len=2) is still reused even when threshold_steps is None.
+        fs::create_dir_all(proj.path().join("build")).unwrap();
+        let short_snap = cache
+            .capture_prefix_snapshot(&[":a".into(), ":b".into()], &proj.path().join("build"), None)
+            .unwrap();
+        cache.insert_entry(short_snap, None);
+        calls.clear();
+        let _ = evaluate_task_order_with_snapshot_cache(
+            &mut cache,
+            &mut stats,
+            &AcceleratedEvalRequest {
+                project_dir: proj.path(),
+                tasks: &short_order,
+                gradle_args: &[],
+                output_files: &[],
+                order: &short_order,
+                snapshot: &default_snap_cfg,
+            },
+            |tasks, clean| {
+                calls.push((tasks.to_vec(), clean));
+                Ok(TaskOrderEval {
+                    passed: true,
+                    output_hashes: BTreeMap::new(),
+                    excerpt: String::new(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, vec![(vec![":c".into(), ":d".into()], false)]);
+        assert_eq!(stats.prefix_hits, 2);
     }
 
     #[test]

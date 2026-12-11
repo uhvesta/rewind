@@ -708,16 +708,18 @@ fn resolve_zulu(
         JdkArch::X64 => "amd64",
     };
 
+    let is_crac = pkg_type == "jdk_crac";
     let os_candidates: &[&str] = match spec.os {
         JdkOs::Macos => &["macos"],
-        JdkOs::Linux => &["linux-glibc", "linux"],
+        JdkOs::Linux => &["linux"],
     };
 
     let mut last_err: Option<anyhow::Error> = None;
     for os_azul in os_candidates {
+        let crac_param = if is_crac { "&crac_supported=true" } else { "" };
         let api_url = format!(
-            "https://api.azul.com/metadata/v1/zulu/packages/?java_version={}&os={}&arch={}&java_package_type={}&archive_type=tar.gz&release_status=ga&availability_types=CA&latest=true",
-            spec.version, os_azul, arch_azul, pkg_type
+            "https://api.azul.com/metadata/v1/zulu/packages/?java_version={}&os={}&arch={}&java_package_type=jdk{}&archive_type=tar.gz&release_status=ga&availability_types=CA&latest=true",
+            spec.version, os_azul, arch_azul, crac_param
         );
         let body = match transport.fetch_text(&api_url) {
             Ok(b) => b,
@@ -731,13 +733,25 @@ fn resolve_zulu(
         };
         let json: serde_json::Value = serde_json::from_str(&body)
             .with_context(|| format!("failed to parse Azul JSON response from {api_url}"))?;
-        let Some(pkg) = json.as_array().and_then(|arr| arr.first()) else {
+        let Some(arr) = json.as_array().filter(|a| !a.is_empty()) else {
             last_err = Some(anyhow!(
                 "Azul API returned no matching packages at {api_url} for {}",
                 spec.cache_key()
             ));
             continue;
         };
+        // Prefer standard glibc packages over musl on Linux.
+        let pkg = arr
+            .iter()
+            .find(|p| {
+                let name = p
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| p.get("download_url").and_then(|v| v.as_str()))
+                    .unwrap_or("");
+                !name.to_ascii_lowercase().contains("musl")
+            })
+            .unwrap_or(&arr[0]);
 
         let download_url = pkg
             .get("download_url")
@@ -752,17 +766,39 @@ fn resolve_zulu(
             })?
             .to_string();
 
-        let raw_hash = pkg
+        let mut checksum_source = api_url.clone();
+        let raw_hash_owned: Option<String> = pkg
             .get("sha256_hash")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                anyhow!(
-                    "Azul API package missing sha256_hash for {} (fail closed)",
-                    spec.cache_key()
-                )
-            })?;
+            .map(ToString::to_string)
+            .or_else(|| {
+                let uuid = pkg
+                    .get("package_uuid")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                let detail_url = format!(
+                    "https://api.azul.com/metadata/v1/zulu/packages/{uuid}"
+                );
+                let detail_body = transport.fetch_text(&detail_url).ok()?;
+                let detail_json: serde_json::Value = serde_json::from_str(&detail_body).ok()?;
+                checksum_source = detail_url;
+                detail_json
+                    .get("sha256_hash")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            });
+
+        let raw_hash = raw_hash_owned.as_deref().ok_or_else(|| {
+            anyhow!(
+                "Azul API package missing sha256_hash for {} (fail closed)",
+                spec.cache_key()
+            )
+        })?;
 
         let expected_sha256 = parse_sha256_digest(raw_hash).with_context(|| {
             format!("Azul API returned invalid sha256_hash for {}", spec.cache_key())
@@ -772,7 +808,7 @@ fn resolve_zulu(
             spec: *spec,
             download_url,
             expected_sha256,
-            checksum_source: Some(api_url),
+            checksum_source: Some(checksum_source),
         });
     }
 
@@ -1591,15 +1627,18 @@ mod tests {
         assert!(out.toolchain.java_exe.ends_with("bin/java"));
         assert!(!out.toolchain.java_exe.to_string_lossy().contains("Contents/Home"));
 
-        // 3. ZuluCrac (Linux fallback from linux-glibc -> linux)
+        // 3. ZuluCrac (crac_supported=true, skips musl, fetches sha256_hash via package_uuid)
         let (bytes, sha) = create_mock_jdk_tar_gz(false, Some("zulu21-crac"));
-        let crac_primary = "https://api.azul.com/metadata/v1/zulu/packages/?java_version=21&os=linux-glibc&arch=amd64&java_package_type=jdk_crac&archive_type=tar.gz&release_status=ga&availability_types=CA&latest=true";
-        let crac_fallback = "https://api.azul.com/metadata/v1/zulu/packages/?java_version=21&os=linux&arch=amd64&java_package_type=jdk_crac&archive_type=tar.gz&release_status=ga&availability_types=CA&latest=true";
+        let crac_api = "https://api.azul.com/metadata/v1/zulu/packages/?java_version=21&os=linux&arch=amd64&java_package_type=jdk&crac_supported=true&archive_type=tar.gz&release_status=ga&availability_types=CA&latest=true";
+        let crac_detail = "https://api.azul.com/metadata/v1/zulu/packages/uuid-glibc-1";
         let crac_url = "https://cdn.azul.com/zulu/bin/zulu21-crac-linux_x64.tar.gz";
-        let crac_json = format!(r#"[{{"download_url":"{crac_url}","sha256_hash":"{sha}"}}]"#);
+        let crac_list_json = format!(
+            r#"[{{"name":"zulu21-crac-linux_musl_x64.tar.gz","download_url":"https://cdn.azul.com/zulu/bin/musl.tar.gz","package_uuid":"uuid-musl"}},{{"name":"zulu21-crac-linux_x64.tar.gz","download_url":"{crac_url}","package_uuid":"uuid-glibc-1"}}]"#
+        );
+        let crac_detail_json = format!(r#"{{"download_url":"{crac_url}","sha256_hash":"{sha}"}}"#);
         let transport = MockTransport::new()
-            .with_text(crac_primary, "[]")
-            .with_text(crac_fallback, crac_json)
+            .with_text(crac_api, crac_list_json)
+            .with_text(crac_detail, crac_detail_json)
             .with_file(crac_url, bytes);
         let spec_crac = JdkSpec::new(JdkVendor::ZuluCrac, 21, JdkOs::Linux, JdkArch::X64);
         let out = fetch_jdk_with_transport(root, &spec_crac, &transport).unwrap();

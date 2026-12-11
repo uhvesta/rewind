@@ -617,8 +617,16 @@ pub fn compare_capsule_env_with_local(
 
                 match local_hash {
                     None => {
-                        classpath_missing.push(entry.path.clone());
-                        mismatches.push(format!("classpathMissing: {}", entry.path));
+                        let recorded_missing = entry
+                            .kind
+                            .as_deref()
+                            .is_some_and(|k| k.eq_ignore_ascii_case("missing"))
+                            || (entry.sha256.as_deref().is_none_or(str::is_empty)
+                                && entry.size_bytes.unwrap_or(0) == 0);
+                        if !recorded_missing {
+                            classpath_missing.push(entry.path.clone());
+                            mismatches.push(format!("classpathMissing: {}", entry.path));
+                        }
                     }
                     Some(loc_sha) => {
                         if let Some(cap_sha) = entry.sha256.as_deref() {
@@ -1254,6 +1262,74 @@ mod tests {
         assert!(cmp2.mismatches.iter().any(|m| m.starts_with("osMismatch:")));
         assert!(cmp2.mismatches.iter().any(|m| m.starts_with("cpuMismatch:")));
         assert!(cmp2.mismatches.iter().any(|m| m.starts_with("jdkMismatch:")));
+    }
+
+    #[test]
+    fn compare_capsule_env_ignores_recorded_missing_classpath_entries() {
+        let dir = tempdir().unwrap();
+        let jar1 = dir.path().join("a.jar");
+        fs::write(&jar1, b"local-a").unwrap();
+        let jar1_hash = hash_classpath_entry(&jar1).unwrap().unwrap();
+        let no_source_resources = dir.path().join("build/resources/main");
+        let empty_missing_dir = dir.path().join("build/generated/missing");
+
+        let capsule = CapsuleV1 {
+            schema_version: CAPSULE_SCHEMA_VERSION.to_string(),
+            created_at: "2026-12-11T00:00:00Z".to_string(),
+            profile_tier: Some("tier0".to_string()),
+            requested_tasks: vec![":test".to_string()],
+            build_outcome: Some("FAILED".to_string()),
+            host: CapsuleHostInfo {
+                os: "linux".to_string(),
+                os_version: None,
+                arch: None,
+                available_processors: Some(4),
+                jvm_version: Some("17.0.5".to_string()),
+                host_load_average: None,
+            },
+            git: None,
+            tasks: vec![],
+            test_launches: vec![CapsuleTestLaunch {
+                task_path: ":test".to_string(),
+                jdk_version: Some("17".to_string()),
+                classpath: vec![
+                    CapsuleClasspathEntry {
+                        path: jar1.display().to_string(),
+                        kind: Some("file".to_string()),
+                        sha256: Some(jar1_hash),
+                        size_bytes: Some(7),
+                    },
+                    CapsuleClasspathEntry {
+                        path: no_source_resources.display().to_string(),
+                        kind: Some("missing".to_string()),
+                        sha256: None,
+                        size_bytes: None,
+                    },
+                    CapsuleClasspathEntry {
+                        path: empty_missing_dir.display().to_string(),
+                        kind: Some("directory".to_string()),
+                        sha256: Some(String::new()),
+                        size_bytes: Some(0),
+                    },
+                ],
+                ..Default::default()
+            }],
+            test_runs: vec![],
+            failures: vec![],
+            tier1_events_path: None,
+            tier2_sketch_path: None,
+            truncation: None,
+        };
+        let local = LocalEnvSnapshot {
+            os: "linux".to_string(),
+            available_processors: Some(4),
+            jdk_version: Some("17.0.9".to_string()),
+            classpath_hashes: BTreeMap::new(),
+        };
+        let cmp = compare_capsule_env_with_local(&capsule, &local, true);
+        assert!(cmp.matches, "expected match, got mismatches={:?}", cmp.mismatches);
+        assert!(cmp.classpath_missing.is_empty());
+        assert!(cmp.mismatches.is_empty());
     }
 
     #[test]

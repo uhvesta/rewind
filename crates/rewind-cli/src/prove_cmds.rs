@@ -227,7 +227,10 @@ fn build_prove_template_req(
         debug: false,
         inputs_hash: rec.inputs_hash.clone(),
         runtime_version: rec.runtime_version.clone(),
-        unmanaged_block_ms: 2000,
+        unmanaged_block_ms: std::env::var("REWIND_UNMANAGED_BLOCK_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(2000),
         target_kind,
         preempt_on,
         detect_external_io: rec.detect_external_io,
@@ -578,6 +581,13 @@ pub fn render_proof_human(proof: &CausalProof, proof_path: Option<&Path>) -> Str
         }
     }
 
+    if let Some(ref st) = proof.snapshot_stats {
+        lines.push(format!(
+            "snapshotStats: cowClones={} prefixHits={} suffixOnlyRuns={} fullRuns={} totalCloneMs={}",
+            st.cow_clones, st.prefix_hits, st.suffix_only_runs, st.full_runs, st.total_clone_ms
+        ));
+    }
+
     if proof.outcome_breakdown.total_runs() > 0 {
         let bd = &proof.outcome_breakdown;
         lines.push(format!(
@@ -893,6 +903,7 @@ mod tests {
             build_evidence: None,
             probes_executed: 4,
             outcome_breakdown: Default::default(),
+            snapshot_stats: None,
         }
     }
 
@@ -958,6 +969,7 @@ mod tests {
             }),
             probes_executed: 3,
             outcome_breakdown: Default::default(),
+            snapshot_stats: None,
         };
         let build_text = render_proof_human(&build_proof, None);
         for expected in [

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
@@ -10,6 +11,8 @@ import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
+
+from . import _orig
 
 SCHEDULE_MAGIC = b"RWND"
 SCHEDULE_VERSION = 1
@@ -138,15 +141,25 @@ def read_schedule_bin(path: str | Path) -> tuple[ScheduleHeader, list[ScheduleDe
     return ScheduleHeader(version=version, flags=flags, seed=seed), decisions
 
 
+_SPOOL_MEM_LIMIT = 262_144
+
+
 class EventWriter:
     """Streaming canonical events.jsonl writer computing SHA-256 eventHash."""
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, *, defer_write: bool = False) -> None:
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._fp: TextIO = open(self.path, "w", encoding="utf-8", newline="\n")
+        self.defer_write = bool(defer_write)
         self._hasher = hashlib.sha256()
         self.count: int = 0
+        self._closed: bool = False
+        self._spool_mem: io.BytesIO | None = io.BytesIO() if self.defer_write else None
+        self._spool_fp: BinaryIO | None = None
+        self._spool_path: Path | None = None
+        self._fp: TextIO | None = None
+        if not self.defer_write:
+            _orig.orig_os_makedirs(self.path.parent, exist_ok=True)
+            self._fp = _orig.orig_builtins_open(self.path, "w", encoding="utf-8", newline="\n")
 
     def emit(
         self,
@@ -176,18 +189,79 @@ class EventWriter:
             "detail": detail,
         }
         line = json.dumps(record, separators=(",", ":"), ensure_ascii=False) + "\n"
-        self._fp.write(line)
-        self._hasher.update(line.encode("utf-8"))
+        line_bytes = line.encode("utf-8")
+        self._hasher.update(line_bytes)
         self.count += 1
+        if self._closed:
+            return
+        if self._fp is not None and not self._fp.closed:
+            self._fp.write(line)
+        elif self._spool_mem is not None:
+            if self._spool_mem.tell() + len(line_bytes) > _SPOOL_MEM_LIMIT:
+                _orig.orig_os_makedirs(self.path.parent, exist_ok=True)
+                spool_path = self.path.with_name(f".{self.path.name}.spool")
+                sp = _orig.orig_builtins_open(spool_path, "wb")
+                sp.write(self._spool_mem.getvalue())
+                sp.write(line_bytes)
+                self._spool_mem.close()
+                self._spool_mem = None
+                self._spool_fp = sp
+                self._spool_path = spool_path
+            else:
+                self._spool_mem.write(line_bytes)
+        elif self._spool_fp is not None:
+            self._spool_fp.write(line_bytes)
+
+    def materialize(self) -> None:
+        """Materialize spooled events to events.jsonl on disk."""
+        if self._closed or self._fp is not None:
+            return
+        if self._spool_fp is not None:
+            self._spool_fp.flush()
+            self._spool_fp.close()
+            self._spool_fp = None
+            assert self._spool_path is not None
+            _orig.orig_os_replace(self._spool_path, self.path)
+            self._spool_path = None
+            self._fp = _orig.orig_builtins_open(self.path, "a", encoding="utf-8", newline="\n")
+            self.defer_write = False
+        elif self._spool_mem is not None:
+            _orig.orig_os_makedirs(self.path.parent, exist_ok=True)
+            with _orig.orig_builtins_open(self.path, "wb") as out_fp:
+                out_fp.write(self._spool_mem.getvalue())
+            self._spool_mem.close()
+            self._spool_mem = None
+            self._fp = _orig.orig_builtins_open(self.path, "a", encoding="utf-8", newline="\n")
+            self.defer_write = False
 
     def flush(self) -> None:
-        if not self._fp.closed:
+        if self._closed:
+            return
+        if self._spool_mem is not None or self._spool_fp is not None:
+            self.materialize()
+        if self._fp is not None and not self._fp.closed:
             self._fp.flush()
 
-    def close(self) -> str:
-        if not self._fp.closed:
-            self._fp.flush()
-            self._fp.close()
+    def close(self, *, discard: bool = False) -> str:
+        if not self._closed:
+            if not discard and (self._spool_mem is not None or self._spool_fp is not None):
+                self.materialize()
+            if self._spool_mem is not None:
+                self._spool_mem.close()
+                self._spool_mem = None
+            if self._spool_fp is not None:
+                self._spool_fp.close()
+                self._spool_fp = None
+            if self._spool_path is not None:
+                try:
+                    _orig.orig_os_unlink(self._spool_path)
+                except OSError:
+                    pass
+                self._spool_path = None
+            if self._fp is not None and not self._fp.closed:
+                self._fp.flush()
+                self._fp.close()
+            self._closed = True
         return f"sha256:{self._hasher.hexdigest()}"
 
     def current_hash(self) -> str:
@@ -307,6 +381,10 @@ class WorkerConfig:
     forced_tid: int | None = None
     record_branch_points: bool = False
     protocol_version: int | None = None
+    pass_fast: bool = False
+    turbo_prefix_until_step: int = 0
+    snapshot_keypoint_step: int | None = None
+    snapshot_control_pipe: str | None = None
 
 
 def normalize_preempt_on(raw: Any) -> str:
@@ -466,11 +544,47 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
     forced_step = _parse_optional_nonneg_int(raw, "forcedStep")
     forced_tid = _parse_optional_nonneg_int(raw, "forcedTid")
     record_branch_points = bool(raw.get("recordBranchPoints", False))
+    mode = str(raw.get("mode", "run"))
+    pass_fast = bool(raw.get("passFast", False))
+
+    raw_turbo = raw.get("turboPrefixUntilStep")
+    if raw_turbo is None:
+        turbo_prefix_until_step = 0
+        if mode in ("replay", "fork"):
+            env_turbo = os.environ.get("REWIND_TURBO_PREFIX_UNTIL_STEP")
+            if env_turbo is not None and env_turbo.strip():
+                try:
+                    parsed_env_turbo = int(env_turbo.strip())
+                    if parsed_env_turbo >= 0:
+                        turbo_prefix_until_step = parsed_env_turbo
+                except ValueError:
+                    pass
+    else:
+        if isinstance(raw_turbo, bool):
+            raise ValueError("turboPrefixUntilStep must be >= 0")
+        turbo_prefix_until_step = int(raw_turbo)
+        if turbo_prefix_until_step < 0:
+            raise ValueError("turboPrefixUntilStep must be >= 0")
+
+    snapshot_keypoint_step = _parse_optional_nonneg_int(raw, "snapshotKeypointStep")
+    if snapshot_keypoint_step is None:
+        env_kp = os.environ.get("REWIND_SNAPSHOT_KEYPOINT_STEP")
+        if env_kp is not None and env_kp.strip():
+            snapshot_keypoint_step = int(env_kp.strip())
+            if snapshot_keypoint_step < 0:
+                raise ValueError("REWIND_SNAPSHOT_KEYPOINT_STEP must be >= 0")
+
+    raw_pipe = raw.get("snapshotControlPipe")
+    if raw_pipe is None:
+        raw_pipe = os.environ.get("REWIND_SNAPSHOT_CONTROL_PIPE")
+    snapshot_control_pipe = str(raw_pipe).strip() if raw_pipe is not None else None
+    if not snapshot_control_pipe:
+        snapshot_control_pipe = None
 
     return WorkerConfig(
         run_id=str(raw["runId"]),
         run_dir=run_dir,
-        mode=str(raw.get("mode", "run")),
+        mode=mode,
         strategy=strategy,
         seed=int(raw.get("seed", 0)),
         depth=int(raw.get("depth", 3)),
@@ -528,6 +642,10 @@ def read_worker_config(path: str | Path) -> WorkerConfig:
         forced_tid=forced_tid,
         record_branch_points=record_branch_points,
         protocol_version=protocol_version,
+        pass_fast=pass_fast,
+        turbo_prefix_until_step=turbo_prefix_until_step,
+        snapshot_keypoint_step=snapshot_keypoint_step,
+        snapshot_control_pipe=snapshot_control_pipe,
     )
 
 

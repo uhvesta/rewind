@@ -1,7 +1,8 @@
 use anyhow::Result;
 use rewind_core::prng::SplitMix64;
-use rewind_core::runner::{RunRequest, WorkerAdapter, WorkerCommand};
+use rewind_core::runner::{RunMode, RunRequest, WorkerAdapter, WorkerCommand};
 use rewind_core::schema::{DEFAULT_LOCALE, DEFAULT_TIMEZONE};
+use rewind_core::snapshot::SnapshotMode;
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -111,6 +112,26 @@ impl PythonWorker {
     }
 }
 
+fn effective_turbo_prefix_until_step(req: &RunRequest) -> Option<u64> {
+    if req.snapshot.mode != SnapshotMode::Turbo {
+        return None;
+    }
+    match &req.mode {
+        RunMode::Fork { from_step, .. } => {
+            let k = req
+                .forced_step
+                .map_or(*from_step, |fs| (*from_step).min(fs.saturating_sub(1)));
+            if k > 0 && k >= req.snapshot.threshold_steps.unwrap_or(0) {
+                Some(k)
+            } else {
+                req.snapshot.turbo_prefix_until_step.filter(|&v| v > 0)
+            }
+        }
+        RunMode::Replay { .. } => req.snapshot.turbo_prefix_until_step.filter(|&v| v > 0),
+        _ => None,
+    }
+}
+
 impl WorkerAdapter for PythonWorker {
     fn build_command(
         &self,
@@ -118,10 +139,18 @@ impl WorkerAdapter for PythonWorker {
         _run_dir: &Path,
         _config_path: &Path,
     ) -> Result<WorkerCommand> {
-        Ok(self.build_module_command(req, "rewindpy.worker"))
+        let mut cmd = self.build_module_command(req, "rewindpy.worker");
+        if let Some(k) = effective_turbo_prefix_until_step(req) {
+            cmd.env
+                .push(("REWIND_TURBO_PREFIX_UNTIL_STEP".to_string(), k.to_string()));
+        }
+        Ok(cmd)
     }
 
     fn build_server_command(&self, req: &RunRequest) -> Result<Option<WorkerCommand>> {
+        if matches!(req.snapshot.mode, SnapshotMode::Criu | SnapshotMode::Vm) {
+            return Ok(None);
+        }
         if !self.is_fork_server_enabled() {
             return Ok(None);
         }
@@ -132,7 +161,6 @@ impl WorkerAdapter for PythonWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rewind_core::runner::RunMode;
     use rewind_core::schema::{PerturbationConfig, RuntimeKind, StrategyKind, DEFAULT_WALL_TIMEOUT_MS};
     use std::fs;
     use std::sync::Mutex;
@@ -331,6 +359,126 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "REWIND_WARM_WORKER=0 must disable fork server even when fork_server.py exists"
+        );
+    }
+
+    #[test]
+    fn python_worker_forwards_turbo_prefix_until_step_and_snapshot_server_modes() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvVarGuard::new(&["REWIND_FORK_SERVER", "REWIND_WARM_WORKER"]);
+
+        env::remove_var("REWIND_FORK_SERVER");
+        env::remove_var("REWIND_WARM_WORKER");
+        env::set_var("REWIND_FORK_SERVER", "1");
+
+        let worker = sample_worker(vec![PathBuf::from("/tmp/proj")]);
+        let env_lookup = |cmd: &WorkerCommand, key: &str| -> Option<String> {
+            cmd.env
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+        };
+
+        // 1. SnapshotMode::None omits REWIND_TURBO_PREFIX_UNTIL_STEP even for Fork/Replay.
+        let mut req_none = sample_req();
+        req_none.mode = RunMode::Fork {
+            parent_run_id: "parent-1".to_string(),
+            parent_dir: PathBuf::from("/tmp/parent-1"),
+            from_step: 200,
+        };
+        req_none.snapshot.mode = SnapshotMode::None;
+        req_none.snapshot.turbo_prefix_until_step = Some(50);
+        let cmd_none = worker
+            .build_command(&req_none, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .unwrap();
+        assert_eq!(env_lookup(&cmd_none, "REWIND_TURBO_PREFIX_UNTIL_STEP"), None);
+
+        // 2. SnapshotMode::Turbo + Fork forwards from_step when >= threshold_steps.
+        let mut req_fork = sample_req();
+        req_fork.mode = RunMode::Fork {
+            parent_run_id: "parent-1".to_string(),
+            parent_dir: PathBuf::from("/tmp/parent-1"),
+            from_step: 150,
+        };
+        req_fork.snapshot.mode = SnapshotMode::Turbo;
+        req_fork.snapshot.threshold_steps = Some(100);
+        let cmd_fork = worker
+            .build_command(&req_fork, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .unwrap();
+        assert_eq!(
+            env_lookup(&cmd_fork, "REWIND_TURBO_PREFIX_UNTIL_STEP"),
+            Some("150".to_string())
+        );
+
+        // 3. forced_step clamps from_step to min(from_step, forced_step - 1).
+        let mut req_forced = req_fork.clone();
+        req_forced.forced_step = Some(120);
+        let cmd_forced = worker
+            .build_command(&req_forced, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .unwrap();
+        assert_eq!(
+            env_lookup(&cmd_forced, "REWIND_TURBO_PREFIX_UNTIL_STEP"),
+            Some("119".to_string())
+        );
+
+        // 4. Below threshold_steps falls back to snapshot.turbo_prefix_until_step (if > 0), or None.
+        let mut req_below = req_fork.clone();
+        req_below.mode = RunMode::Fork {
+            parent_run_id: "parent-1".to_string(),
+            parent_dir: PathBuf::from("/tmp/parent-1"),
+            from_step: 50,
+        };
+        let cmd_below_none = worker
+            .build_command(&req_below, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .unwrap();
+        assert_eq!(
+            env_lookup(&cmd_below_none, "REWIND_TURBO_PREFIX_UNTIL_STEP"),
+            None
+        );
+        req_below.snapshot.turbo_prefix_until_step = Some(25);
+        let cmd_below_fallback = worker
+            .build_command(&req_below, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .unwrap();
+        assert_eq!(
+            env_lookup(&cmd_below_fallback, "REWIND_TURBO_PREFIX_UNTIL_STEP"),
+            Some("25".to_string())
+        );
+
+        // 5. SnapshotMode::Turbo + Replay forwards snapshot.turbo_prefix_until_step (> 0).
+        let mut req_replay = sample_req();
+        req_replay.mode = RunMode::Replay {
+            parent_run_id: "parent-1".to_string(),
+            parent_dir: PathBuf::from("/tmp/parent-1"),
+        };
+        req_replay.snapshot.mode = SnapshotMode::Turbo;
+        req_replay.snapshot.turbo_prefix_until_step = Some(75);
+        let cmd_replay = worker
+            .build_command(&req_replay, Path::new("/tmp/run"), Path::new("/tmp/run/.worker_config.json"))
+            .unwrap();
+        assert_eq!(
+            env_lookup(&cmd_replay, "REWIND_TURBO_PREFIX_UNTIL_STEP"),
+            Some("75".to_string())
+        );
+
+        // 6. build_server_command enables rewindpy.fork_server for Turbo, returns Ok(None) for Criu and Vm.
+        let mut req_server = sample_req();
+        req_server.snapshot.mode = SnapshotMode::Turbo;
+        let turbo_server = worker
+            .build_server_command(&req_server)
+            .unwrap()
+            .expect("SnapshotMode::Turbo should allow rewindpy.fork_server");
+        assert_eq!(turbo_server.args, vec!["-m", "rewindpy.fork_server"]);
+
+        req_server.snapshot.mode = SnapshotMode::Criu;
+        assert!(
+            worker.build_server_command(&req_server).unwrap().is_none(),
+            "SnapshotMode::Criu must bypass fork_server so prepare_command runs"
+        );
+
+        req_server.snapshot.mode = SnapshotMode::Vm;
+        assert!(
+            worker.build_server_command(&req_server).unwrap().is_none(),
+            "SnapshotMode::Vm must bypass fork_server so prepare_command runs"
         );
     }
 }

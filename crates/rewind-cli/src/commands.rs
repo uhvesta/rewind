@@ -1300,11 +1300,54 @@ fn emit_where_output(
         }
     }
     if !snap.async_chains.is_empty() {
+        const MAX_COMPLETED_ASYNC_CHAINS: usize = 15;
         write_line_ignoring_broken_pipe(
             out,
             format_args!("async chains ({}):", snap.async_chains.len()),
         )?;
-        for (chain_id, ch) in &snap.async_chains {
+
+        let chain_last_step = |ch: &rewind_core::where_state::AsyncChainSnapshot| -> u64 {
+            [
+                ch.callback_end_step,
+                ch.callback_start_step,
+                ch.completed_step,
+                ch.registered_step,
+            ]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(0)
+        };
+
+        let mut active_chains = Vec::new();
+        let mut completed_chains = Vec::new();
+        for ch in snap.async_chains.values() {
+            if matches!(ch.state.as_str(), "completed" | "finished") {
+                completed_chains.push(ch);
+            } else {
+                active_chains.push(ch);
+            }
+        }
+
+        let hidden_completed = completed_chains
+            .len()
+            .saturating_sub(MAX_COMPLETED_ASYNC_CHAINS);
+        if hidden_completed > 0 {
+            completed_chains.sort_by(|a, b| {
+                chain_last_step(b)
+                    .cmp(&chain_last_step(a))
+                    .then_with(|| b.chain_id.cmp(&a.chain_id))
+            });
+            completed_chains.truncate(MAX_COMPLETED_ASYNC_CHAINS);
+            completed_chains.sort_by(|a, b| {
+                chain_last_step(a)
+                    .cmp(&chain_last_step(b))
+                    .then_with(|| a.chain_id.cmp(&b.chain_id))
+            });
+        }
+
+        for ch in active_chains.into_iter().chain(completed_chains) {
+            let chain_id = &ch.chain_id;
             let state = if ch.state.is_empty() {
                 "<unknown>"
             } else {
@@ -1338,6 +1381,12 @@ fn emit_where_output(
                 format_args!(
                     "  {chain_id}: state={state} stage_op={stage_op} registered=({reg}) completed=({comp}) executed=({exec})"
                 ),
+            )?;
+        }
+        if hidden_completed > 0 {
+            write_line_ignoring_broken_pipe(
+                out,
+                format_args!("  ... and {hidden_completed} more completed async chain(s)"),
             )?;
         }
     }
@@ -3026,5 +3075,119 @@ mod tests {
         assert_eq!(val["connections"]["conn-1"]["idleAgeMs"], 42);
         assert_eq!(val["async_chains"]["cf#1"]["stageOp"], "thenApplyAsync");
         assert_eq!(val["async_chains"]["cf#1"]["callbackStartStep"], 5);
+    }
+
+    #[test]
+    fn where_output_caps_completed_async_chains_to_15_most_recent_while_keeping_all_active_and_json() {
+        use rewind_core::where_state::{AsyncChainSnapshot, ThreadSnapshot};
+        use std::collections::BTreeMap;
+
+        let mut async_chains = BTreeMap::new();
+        async_chains.insert(
+            "active-reg".to_string(),
+            AsyncChainSnapshot {
+                chain_id: "active-reg".to_string(),
+                stage_op: "thenApplyAsync".to_string(),
+                registered_at: Some("App.java:10".to_string()),
+                registered_thread: Some("T0".to_string()),
+                registered_step: Some(1),
+                completed_at: None,
+                completed_thread: None,
+                completed_step: None,
+                executed_at: None,
+                executed_thread: None,
+                callback_start_step: None,
+                callback_end_step: None,
+                state: "registered".to_string(),
+            },
+        );
+        async_chains.insert(
+            "active-run".to_string(),
+            AsyncChainSnapshot {
+                chain_id: "active-run".to_string(),
+                stage_op: "thenComposeAsync".to_string(),
+                registered_at: Some("App.java:12".to_string()),
+                registered_thread: Some("T0".to_string()),
+                registered_step: Some(2),
+                completed_at: Some("App.java:15".to_string()),
+                completed_thread: Some("T1".to_string()),
+                completed_step: Some(3),
+                executed_at: Some("App.java:20".to_string()),
+                executed_thread: Some("T2".to_string()),
+                callback_start_step: Some(4),
+                callback_end_step: None,
+                state: "running".to_string(),
+            },
+        );
+
+        for idx in 1..=20u64 {
+            let id = format!("done-{idx:02}");
+            let state = if idx % 2 == 0 { "finished" } else { "completed" };
+            async_chains.insert(
+                id.clone(),
+                AsyncChainSnapshot {
+                    chain_id: id,
+                    stage_op: "thenRunAsync".to_string(),
+                    registered_at: Some("App.java:30".to_string()),
+                    registered_thread: Some("T0".to_string()),
+                    registered_step: Some(idx * 10),
+                    completed_at: Some("App.java:35".to_string()),
+                    completed_thread: Some("T1".to_string()),
+                    completed_step: Some(idx * 10 + 1),
+                    executed_at: (state == "finished").then(|| "App.java:40".to_string()),
+                    executed_thread: (state == "finished").then(|| "T2".to_string()),
+                    callback_start_step: (state == "finished").then_some(idx * 10 + 2),
+                    callback_end_step: (state == "finished").then_some(idx * 10 + 3),
+                    state: state.to_string(),
+                },
+            );
+        }
+
+        let mut threads = BTreeMap::new();
+        threads.insert("T0".to_string(), ThreadSnapshot::default());
+        let snap = WhereSnapshot {
+            run_id: "run_async_cap".to_string(),
+            target: "com.example.AsyncTest#testMany".to_string(),
+            run_status: RunStatus::Fail,
+            max_step: 250,
+            step: 250,
+            active_thread: Some("T0".to_string()),
+            virtual_time_ns: 1000,
+            event_at_step: None,
+            surrounding_events: Vec::new(),
+            threads,
+            connections: BTreeMap::new(),
+            async_chains,
+            failure: None,
+        };
+
+        let mut txt_buf = Vec::new();
+        emit_where_output(&snap, Path::new("/tmp/store"), &[], false, &mut txt_buf).unwrap();
+        let txt = String::from_utf8(txt_buf).unwrap();
+
+        assert!(txt.contains("async chains (22):"), "txt={txt}");
+        assert!(txt.contains("active-reg:"), "txt={txt}");
+        assert!(txt.contains("active-run:"), "txt={txt}");
+        for idx in 1..=5 {
+            assert!(
+                !txt.contains(&format!("done-{idx:02}:")),
+                "oldest completed chain done-{idx:02} should be truncated:\n{txt}"
+            );
+        }
+        for idx in 6..=20 {
+            assert!(
+                txt.contains(&format!("done-{idx:02}:")),
+                "recent completed chain done-{idx:02} should be present:\n{txt}"
+            );
+        }
+        assert!(
+            txt.contains("  ... and 5 more completed async chain(s)"),
+            "expected truncation summary line:\n{txt}"
+        );
+
+        let mut json_buf = Vec::new();
+        emit_where_output(&snap, Path::new("/tmp/store"), &[], true, &mut json_buf).unwrap();
+        let val: Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(val["async_chains"].as_object().unwrap().len(), 22);
     }
 }

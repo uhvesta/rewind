@@ -183,7 +183,9 @@ orig_asyncio_wait_for = _asyncio.wait_for
 orig_asyncio_tasks_wait_for = _asyncio_tasks.wait_for
 orig_asyncio_Lock_wake_up_first = _asyncio_locks.Lock._wake_up_first
 orig_asyncio_Event_set = _asyncio_locks.Event.set
-orig_asyncio_Condition_notify = _asyncio_locks.Condition._notify
+orig_asyncio_Condition_notify = getattr(_asyncio_locks.Condition, "_notify", None) or getattr(
+    _asyncio_locks.Condition, "notify", None
+)
 orig_asyncio_Condition_wait = _asyncio_locks.Condition.wait
 orig_asyncio_Semaphore_wake_up_next = _asyncio_locks.Semaphore._wake_up_next
 orig_asyncio_Barrier_cls = getattr(_asyncio_locks, "Barrier", None)

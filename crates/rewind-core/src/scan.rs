@@ -579,11 +579,11 @@ fn detect_hardcoded_port(line: &str) -> Option<u16> {
     }
 
     if let Some(scheme_idx) = lower.find("http://").or_else(|| lower.find("https://")) {
-        let after_scheme = &lower[scheme_idx..];
-        if let Some(colon_rel) = after_scheme[8.min(after_scheme.len())..].find(':') {
-            let colon_idx = 8.min(after_scheme.len()) + colon_rel + 1;
-            if let Some(port) = parse_leading_port(&after_scheme[colon_idx..]) {
-                return Some(port);
+        if let Some((_, rest)) = lower[scheme_idx..].split_once("://") {
+            if let Some((_, after_colon)) = rest.split_once(':') {
+                if let Some(port) = parse_leading_port(after_colon) {
+                    return Some(port);
+                }
             }
         }
     }

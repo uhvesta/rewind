@@ -748,6 +748,8 @@ class RewindMonitor:
         )
 
     def _can_skip_race_check(self) -> bool:
+        if getattr(self.scheduler, "_in_turbo_prefix", False):
+            return True
         if self.scheduler._next_tid <= 1:
             return True
         return self.scheduler.live_thread_count <= 1 and not getattr(

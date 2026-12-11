@@ -847,16 +847,33 @@ pub fn build_vm_bridge_command(
     vm_workspace: &Path,
     linux_jdk: &CachedJdkToolchain,
 ) -> SnapshotCommandSpec {
-    let host_toolchains_root = linux_jdk
-        .root_dir
-        .parent()
-        .unwrap_or_else(|| Path::new("/"));
-    let vm_toolchains_root = Path::new(DEFAULT_VM_TOOLCHAINS_ROOT);
+    build_vm_bridge_command_inner(
+        runtime,
+        vm_name,
+        inner_cmd,
+        host_workspace,
+        vm_workspace,
+        Some(linux_jdk),
+    )
+}
 
-    let vm_java_home =
-        map_host_toolchain_to_vm(&linux_jdk.java_home, host_toolchains_root, vm_toolchains_root);
-    let vm_java_exe =
-        map_host_toolchain_to_vm(&linux_jdk.java_exe, host_toolchains_root, vm_toolchains_root);
+fn build_vm_bridge_command_inner(
+    runtime: MacosVmRuntime,
+    vm_name: &str,
+    inner_cmd: &SnapshotCommandSpec,
+    host_workspace: &Path,
+    vm_workspace: &Path,
+    linux_jdk: Option<&CachedJdkToolchain>,
+) -> SnapshotCommandSpec {
+    let host_toolchains_root: PathBuf = match linux_jdk {
+        Some(jdk) => jdk
+            .root_dir
+            .parent()
+            .unwrap_or_else(|| Path::new("/"))
+            .to_path_buf(),
+        None => PathBuf::from("/"),
+    };
+    let vm_toolchains_root = Path::new(DEFAULT_VM_TOOLCHAINS_ROOT);
 
     let vm_cwd = inner_cmd
         .cwd
@@ -864,16 +881,45 @@ pub fn build_vm_bridge_command(
         .map(|cwd| map_host_path_to_vm(cwd, host_workspace, vm_workspace))
         .unwrap_or_else(|| vm_workspace.to_path_buf());
 
-    let mapped_program = if is_java_program(&inner_cmd.program) {
-        vm_java_exe.display().to_string()
-    } else {
-        map_string_paths(
-            &inner_cmd.program,
-            host_workspace,
-            vm_workspace,
-            host_toolchains_root,
-            vm_toolchains_root,
-        )
+    let (vm_java_home, mapped_program) = match linux_jdk {
+        Some(jdk) => {
+            let java_home =
+                map_host_toolchain_to_vm(&jdk.java_home, &host_toolchains_root, vm_toolchains_root);
+            let java_exe =
+                map_host_toolchain_to_vm(&jdk.java_exe, &host_toolchains_root, vm_toolchains_root);
+            let prog = if is_java_program(&inner_cmd.program) {
+                java_exe.display().to_string()
+            } else {
+                map_string_paths(
+                    &inner_cmd.program,
+                    host_workspace,
+                    vm_workspace,
+                    &host_toolchains_root,
+                    vm_toolchains_root,
+                )
+            };
+            (Some(java_home), prog)
+        }
+        None => {
+            let vm_python = inner_cmd
+                .env
+                .iter()
+                .find(|(k, _)| k == "REWIND_VM_PYTHON")
+                .map(|(_, v)| v.trim())
+                .filter(|v| !v.is_empty());
+            let prog = if is_python_program(&inner_cmd.program) {
+                vm_python.unwrap_or("python3").to_string()
+            } else {
+                map_string_paths(
+                    &inner_cmd.program,
+                    host_workspace,
+                    vm_workspace,
+                    &host_toolchains_root,
+                    vm_toolchains_root,
+                )
+            };
+            (None, prog)
+        }
     };
 
     let mapped_args: Vec<String> = inner_cmd
@@ -884,7 +930,7 @@ pub fn build_vm_bridge_command(
                 arg,
                 host_workspace,
                 vm_workspace,
-                host_toolchains_root,
+                &host_toolchains_root,
                 vm_toolchains_root,
             )
         })
@@ -892,16 +938,58 @@ pub fn build_vm_bridge_command(
 
     let mut inner_tokens = Vec::with_capacity(4 + inner_cmd.env.len() + mapped_args.len());
     inner_tokens.push("env".to_string());
-    inner_tokens.push(format!("JAVA_HOME={}", vm_java_home.display()));
+    if let Some(ref java_home) = vm_java_home {
+        inner_tokens.push(format!("JAVA_HOME={}", java_home.display()));
+    }
+
+    let host_venv = if linux_jdk.is_none() {
+        inner_cmd
+            .env
+            .iter()
+            .find(|(k, _)| k == "VIRTUAL_ENV")
+            .map(|(_, v)| v.trim().trim_end_matches('/').to_string())
+            .filter(|v| !v.is_empty())
+    } else {
+        None
+    };
+
     for (k, v) in &inner_cmd.env {
         if k == "JAVA_HOME" {
+            continue;
+        }
+        if linux_jdk.is_none() && k == "VIRTUAL_ENV" {
+            continue;
+        }
+        if linux_jdk.is_none() && k == "PATH" {
+            let filtered_entries: Vec<String> = v
+                .split(':')
+                .filter(|entry| !entry.is_empty())
+                .filter(|entry| {
+                    let norm = entry.trim_end_matches('/');
+                    host_venv.as_deref().is_none_or(|venv| {
+                        norm != format!("{venv}/bin") && norm != format!("{venv}/Scripts")
+                    })
+                })
+                .map(|entry| {
+                    map_string_paths(
+                        entry,
+                        host_workspace,
+                        vm_workspace,
+                        &host_toolchains_root,
+                        vm_toolchains_root,
+                    )
+                })
+                .collect();
+            if !filtered_entries.is_empty() {
+                inner_tokens.push(format!("PATH={}", filtered_entries.join(":")));
+            }
             continue;
         }
         let mapped_val = map_string_paths(
             v,
             host_workspace,
             vm_workspace,
-            host_toolchains_root,
+            &host_toolchains_root,
             vm_toolchains_root,
         );
         inner_tokens.push(format!("{k}={mapped_val}"));
@@ -990,6 +1078,27 @@ fn is_java_program(program: &str) -> bool {
             .is_some_and(|n| n == "java")
 }
 
+fn is_python_program(program: &str) -> bool {
+    let name = Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(program);
+    let lower = name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    stem == "python"
+        || stem == "python3"
+        || stem.starts_with("python3.")
+        || stem.starts_with("python2")
+}
+
+fn is_python_command(cmd: &SnapshotCommandSpec) -> bool {
+    is_python_program(&cmd.program)
+        || cmd
+            .args
+            .iter()
+            .any(|arg| arg == "rewindpy.worker" || arg == "rewindpy.fork_server")
+}
+
 fn map_string_paths(
     input: &str,
     host_workspace: &Path,
@@ -1002,14 +1111,16 @@ fn map_string_paths(
     if mapped != as_path {
         return mapped.display().to_string();
     }
-    let mapped_tc = map_host_toolchain_to_vm(as_path, host_toolchains_root, vm_toolchains_root);
-    if mapped_tc != as_path {
-        return mapped_tc.display().to_string();
+    let tc_str = host_toolchains_root.to_string_lossy();
+    if !tc_str.is_empty() && tc_str.as_ref() != "/" {
+        let mapped_tc = map_host_toolchain_to_vm(as_path, host_toolchains_root, vm_toolchains_root);
+        if mapped_tc != as_path {
+            return mapped_tc.display().to_string();
+        }
     }
     // Also support flag prefixes like `-cp=/host/workspace/...` or classpath lists.
     let ws_str = host_workspace.to_string_lossy();
     let vm_ws_str = vm_workspace.to_string_lossy();
-    let tc_str = host_toolchains_root.to_string_lossy();
     let vm_tc_str = vm_toolchains_root.to_string_lossy();
     let mut out = input.to_string();
     if !ws_str.is_empty() && out.contains(ws_str.as_ref()) {
@@ -1112,6 +1223,21 @@ impl CriuSnapshotBackend {
                     "no license-friendly macOS Linux VM runtime found (checked limactl, container, vfkit, colima); install Lima (`brew install lima`) and run `rewind snapshot-doctor`"
                 )
             })?;
+            let vm_name = cfg
+                .criu_vm
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(DEFAULT_CRIU_VM_NAME);
+            if is_python_command(cmd) {
+                return Ok(build_vm_bridge_command_inner(
+                    runtime,
+                    vm_name,
+                    cmd,
+                    workspace_dir,
+                    Path::new(DEFAULT_VM_WORKSPACE),
+                    None,
+                ));
+            }
             let vendor_override = cfg
                 .jdk_vendor
                 .as_deref()
@@ -1123,18 +1249,13 @@ impl CriuSnapshotBackend {
                 vendor_override,
                 cfg.jdk_version,
             )?;
-            let vm_name = cfg
-                .criu_vm
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(DEFAULT_CRIU_VM_NAME);
-            Ok(build_vm_bridge_command(
+            Ok(build_vm_bridge_command_inner(
                 runtime,
                 vm_name,
                 cmd,
                 workspace_dir,
                 Path::new(DEFAULT_VM_WORKSPACE),
-                &linux_jdk,
+                Some(&linux_jdk),
             ))
         } else {
             if !report.criu.available {
@@ -2945,5 +3066,217 @@ mod tests {
 
             fs::set_permissions(&readonly_home, fs::Permissions::from_mode(0o755)).unwrap();
         }
+    }
+
+    #[test]
+    fn criu_and_vm_backends_support_python_without_cached_jdk() {
+        assert!(is_python_program("python"));
+        assert!(is_python_program("python3"));
+        assert!(is_python_program("Python3.12"));
+        assert!(is_python_program("python2.7"));
+        assert!(is_python_program("/Users/dev/project/.venv/bin/python"));
+        assert!(!is_python_program("java"));
+        assert!(!is_python_program("python3-config"));
+
+        let empty_tc_dir = tempdir().unwrap();
+        let host_ws = Path::new("/Users/dev/project");
+        let py_cmd = SnapshotCommandSpec {
+            program: "/Users/dev/project/.venv/bin/python".to_string(),
+            args: vec!["-m".to_string(), "rewindpy.worker".to_string()],
+            env: vec![
+                ("PYTHONHASHSEED".to_string(), "1167460305".to_string()),
+                (
+                    "PYTHONPATH".to_string(),
+                    "/Users/dev/project:/Users/dev/project/python/src".to_string(),
+                ),
+                (
+                    "VIRTUAL_ENV".to_string(),
+                    "/Users/dev/project/.venv".to_string(),
+                ),
+                (
+                    "PATH".to_string(),
+                    "/Users/dev/project/.venv/bin:/Users/dev/project/tools:/usr/local/bin:/usr/bin"
+                        .to_string(),
+                ),
+            ],
+            cwd: Some(host_ws.to_path_buf()),
+        };
+        assert!(is_python_command(&py_cmd));
+
+        let criu_cfg = SnapshotRunConfig {
+            mode: SnapshotMode::Criu,
+            criu_vm: Some("py-criu-vm".to_string()),
+            ..Default::default()
+        };
+
+        // 1. macOS CRIU bridge for Python works with zero cached JDKs.
+        let mac_lima_prober = MockProber::empty()
+            .with_tool("limactl", "limactl version 1.0.0")
+            .with_lima_instances(vec!["py-criu-vm"]);
+        let mac_criu = CriuSnapshotBackend
+            .prepare_command_with(
+                &py_cmd,
+                host_ws,
+                &criu_cfg,
+                empty_tc_dir.path(),
+                &mac_lima_prober,
+                "macos",
+                JdkArch::Arm64,
+            )
+            .unwrap();
+        assert_eq!(mac_criu.program, "limactl");
+        assert!(mac_criu.args.contains(&"py-criu-vm".to_string()));
+        assert!(mac_criu.args.contains(&"python3".to_string()));
+        assert!(mac_criu.args.contains(&"rewindpy.worker".to_string()));
+        assert!(
+            !mac_criu.args.iter().any(|a| a.starts_with("JAVA_HOME=")),
+            "Python VM bridge command must not inject JAVA_HOME: {:?}",
+            mac_criu.args
+        );
+        assert!(
+            !mac_criu.args.iter().any(|a| a.starts_with("VIRTUAL_ENV=")),
+            "Python VM bridge command must skip host VIRTUAL_ENV: {:?}",
+            mac_criu.args
+        );
+        assert!(
+            mac_criu
+                .args
+                .contains(&"PYTHONPATH=/workspace:/workspace/python/src".to_string()),
+            "PYTHONPATH should remap host workspace to /workspace: {:?}",
+            mac_criu.args
+        );
+        assert!(
+            mac_criu
+                .args
+                .contains(&"PATH=/workspace/tools:/usr/local/bin:/usr/bin".to_string()),
+            "PATH should strip host VIRTUAL_ENV/bin and preserve/remap other entries: {:?}",
+            mac_criu.args
+        );
+        assert!(mac_criu
+            .env
+            .contains(&("REWIND_VM_RUNTIME".to_string(), "lima".to_string())));
+        assert!(mac_criu
+            .env
+            .contains(&("REWIND_CRIU_VM".to_string(), "py-criu-vm".to_string())));
+
+        // Verify REWIND_VM_PYTHON override when provided.
+        let mut py_cmd_override = py_cmd.clone();
+        py_cmd_override.env.push((
+            "REWIND_VM_PYTHON".to_string(),
+            "/opt/py312/bin/python3.12".to_string(),
+        ));
+        let mac_criu_override = CriuSnapshotBackend
+            .prepare_command_with(
+                &py_cmd_override,
+                host_ws,
+                &criu_cfg,
+                empty_tc_dir.path(),
+                &mac_lima_prober,
+                "macos",
+                JdkArch::Arm64,
+            )
+            .unwrap();
+        assert!(mac_criu_override
+            .args
+            .contains(&"/opt/py312/bin/python3.12".to_string()));
+
+        // 2. Linux CRIU for Python works with zero cached JDKs.
+        let linux_criu_prober = MockProber::empty().with_tool("criu", "Version: 3.19");
+        let linux_criu = CriuSnapshotBackend
+            .prepare_command_with(
+                &py_cmd,
+                host_ws,
+                &criu_cfg,
+                empty_tc_dir.path(),
+                &linux_criu_prober,
+                "linux",
+                JdkArch::X64,
+            )
+            .unwrap();
+        assert_eq!(linux_criu, py_cmd);
+
+        // 3. VmSnapshotBackend prepare / capture / restore work for Python with zero cached JDKs
+        //    on both macOS (vfkit) and Linux (firecracker).
+        let vm_cfg = SnapshotRunConfig {
+            mode: SnapshotMode::Vm,
+            ..Default::default()
+        };
+        let vm_backend = VmSnapshotBackend;
+
+        let mac_vfkit_prober = MockProber::empty()
+            .with_tool("vfkit", "0.6.0")
+            .with_cow_fs(true);
+        let mac_vm_cmd = vm_backend
+            .prepare_command_with(
+                &py_cmd,
+                host_ws,
+                &vm_cfg,
+                empty_tc_dir.path(),
+                &mac_vfkit_prober,
+                "macos",
+                JdkArch::Arm64,
+            )
+            .unwrap();
+        assert!(mac_vm_cmd
+            .env
+            .contains(&("REWIND_VM_HYPERVISOR".to_string(), "vfkit".to_string())));
+        assert!(!mac_vm_cmd.env.iter().any(|(k, _)| k == "JAVA_HOME"));
+
+        let linux_fc_prober = MockProber::empty()
+            .with_tool("firecracker", "firecracker v1.9.0")
+            .with_cow_fs(true);
+        let linux_vm_cmd = vm_backend
+            .prepare_command_with(
+                &py_cmd,
+                host_ws,
+                &vm_cfg,
+                empty_tc_dir.path(),
+                &linux_fc_prober,
+                "linux",
+                JdkArch::X64,
+            )
+            .unwrap();
+        assert!(linux_vm_cmd
+            .env
+            .contains(&("REWIND_VM_HYPERVISOR".to_string(), "firecracker".to_string())));
+
+        let dir = tempdir().unwrap();
+        let cp_dir = dir.path().join("py-vm-cp");
+        let run_dir = dir.path().join("py-vm-run");
+        let handle = vm_backend
+            .capture_checkpoint_with(
+                &SnapshotCaptureRequest {
+                    pid: None,
+                    step: 120,
+                    checkpoint_dir: cp_dir,
+                    vm_name: Some("py-vm".to_string()),
+                },
+                &mac_vfkit_prober,
+                "macos",
+                JdkArch::Arm64,
+                empty_tc_dir.path(),
+            )
+            .unwrap();
+        assert_eq!(
+            handle.metadata.get("hypervisor").map(String::as_str),
+            Some("vfkit")
+        );
+        let outcome = vm_backend
+            .restore_checkpoint_with(
+                &handle,
+                &SnapshotRestoreRequest {
+                    seed: 9,
+                    forced_tid: None,
+                    run_dir: run_dir.clone(),
+                    vm_name: None,
+                },
+                &mac_vfkit_prober,
+                "macos",
+                JdkArch::Arm64,
+                empty_tc_dir.path(),
+            )
+            .unwrap();
+        assert!(outcome.detail.contains("vfkit"));
+        assert!(run_dir.join("vm-checkpoint.json").is_file());
     }
 }

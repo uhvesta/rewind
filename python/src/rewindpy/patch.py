@@ -187,45 +187,100 @@ def _snapshot_thread_locals() -> dict[int, tuple[Any, str, dict[str, Any]]]:
     return snap
 
 
+_CALLER_LOC_CACHE_LIMIT = 16384
+_STDLIB_FILE_CACHE: dict[str, bool] = {}
+
+
+def _get_frame_at_depth(depth: int) -> Any:
+    if hasattr(sys, "_getframe"):
+        try:
+            return sys._getframe(depth)
+        except ValueError:
+            return None
+    frame = inspect.currentframe()
+    for _ in range(depth):
+        if frame is None:
+            return None
+        frame = frame.f_back
+    return frame
+
+
+def _is_stdlib_filename(fn: str) -> bool:
+    if not fn or fn.startswith("<"):
+        return False
+    cached = _STDLIB_FILE_CACHE.get(fn)
+    if cached is not None:
+        return cached
+    abs_fn = os.path.abspath(fn)
+    res = any(abs_fn == d or abs_fn.startswith(d + os.sep) for d in _STDLIB_DIRS)
+    if len(_STDLIB_FILE_CACHE) < 4096:
+        _STDLIB_FILE_CACHE[fn] = res
+    return res
+
+
+def _cached_frame_loc(sched: Any, frame: Any, *, is_external: bool) -> str:
+    code = frame.f_code
+    lineno = frame.f_lineno
+    cache = getattr(sched, "_caller_loc_cache", None) if sched is not None else None
+    key = (code, lineno, is_external)
+    if cache is not None:
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+    loc = normalize_loc(code.co_filename, lineno, getattr(sched, "project_root", None))
+    if cache is not None and len(cache) < _CALLER_LOC_CACHE_LIMIT:
+        cache[key] = loc
+    return loc
+
+
 def _caller_loc(sched: Any, depth: int = 2) -> str:
+    if (
+        sched is not None
+        and getattr(sched, "_in_turbo_prefix", False)
+        and getattr(sched, "_has_turbo_parent_events", False)
+    ):
+        return ""
+    frame: Any = None
     try:
-        frame = inspect.currentframe()
-        for _ in range(depth):
-            if frame is None:
-                return ""
-            frame = frame.f_back
+        frame = _get_frame_at_depth(depth + 1)
         while frame is not None:
             fn = frame.f_code.co_filename
             if "rewindpy" not in fn:
-                return normalize_loc(fn, frame.f_lineno, getattr(sched, "project_root", None))
+                return _cached_frame_loc(sched, frame, is_external=False)
             frame = frame.f_back
     except Exception:
         pass
+    finally:
+        frame = None
     return ""
 
 
 def _external_caller_loc(sched: Any, depth: int = 2) -> str:
+    if (
+        sched is not None
+        and getattr(sched, "_in_turbo_prefix", False)
+        and getattr(sched, "_has_turbo_parent_events", False)
+    ):
+        return ""
+    frame: Any = None
+    fallback_frame: Any = None
     try:
-        frame = inspect.currentframe()
-        for _ in range(depth):
-            if frame is None:
-                return ""
-            frame = frame.f_back
-        fallback = ""
-        project_root = getattr(sched, "project_root", None)
+        frame = _get_frame_at_depth(depth + 1)
         while frame is not None:
             fn = frame.f_code.co_filename
             if "rewindpy" not in fn:
-                if not fallback:
-                    fallback = normalize_loc(fn, frame.f_lineno, project_root)
-                abs_fn = os.path.abspath(fn) if fn and not fn.startswith("<") else ""
-                in_stdlib = any(abs_fn == d or abs_fn.startswith(d + os.sep) for d in _STDLIB_DIRS)
-                if not in_stdlib:
-                    return normalize_loc(fn, frame.f_lineno, project_root)
+                if fallback_frame is None:
+                    fallback_frame = frame
+                if not _is_stdlib_filename(fn):
+                    return _cached_frame_loc(sched, frame, is_external=True)
             frame = frame.f_back
-        return fallback
+        if fallback_frame is not None:
+            return _cached_frame_loc(sched, fallback_frame, is_external=True)
     except Exception:
         pass
+    finally:
+        frame = None
+        fallback_frame = None
     return ""
 
 

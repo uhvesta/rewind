@@ -236,6 +236,12 @@ class RewindSession:
         forced_step: int | None = None,
         forced_tid: int | None = None,
         record_branch_points: bool = False,
+        parent_events_path: str | Path | None = None,
+        pass_fast: bool = False,
+        debug: bool = False,
+        turbo_prefix_until_step: int = 0,
+        snapshot_keypoint_step: int | None = None,
+        snapshot_control_pipe: str | None = None,
         _skip_static_mutation_hook: bool = False,
         _state_leak_threads_only: bool = False,
     ) -> None:
@@ -352,6 +358,25 @@ class RewindSession:
         else:
             self.forced_tid = None
         self.record_branch_points = bool(record_branch_points)
+        self.parent_events_path = str(parent_events_path) if parent_events_path else None
+        self.pass_fast = bool(pass_fast)
+        self.debug = bool(debug)
+        turbo_val = int(turbo_prefix_until_step or 0)
+        if turbo_val < 0:
+            raise ValueError("turbo_prefix_until_step must be >= 0")
+        self.turbo_prefix_until_step = turbo_val
+        if snapshot_keypoint_step is not None:
+            kp_val = int(snapshot_keypoint_step)
+            if kp_val < 0:
+                raise ValueError("snapshot_keypoint_step must be >= 0")
+            self.snapshot_keypoint_step: int | None = kp_val
+        else:
+            self.snapshot_keypoint_step = None
+        if snapshot_control_pipe is not None:
+            pipe_s = str(snapshot_control_pipe).strip()
+            self.snapshot_control_pipe: str | None = pipe_s if pipe_s else None
+        else:
+            self.snapshot_control_pipe = None
         self._skip_static_mutation_hook = bool(_skip_static_mutation_hook)
         self._state_leak_threads_only = bool(_state_leak_threads_only)
 
@@ -375,7 +400,8 @@ class RewindSession:
         self._tz_state = apply_session_timezone(self.timezone)
         try:
             self._schedule_writer = ScheduleWriter(self.run_dir / "schedule.bin", seed=self.seed)
-            self._event_writer = EventWriter(self.run_dir / "events.jsonl")
+            defer_events = bool(self.pass_fast and self.mode in ("run", "check") and not self.debug)
+            self._event_writer = EventWriter(self.run_dir / "events.jsonl", defer_write=defer_events)
             self.scheduler = RewindScheduler(
                 mode=self.mode,
                 strategy=self.strategy,
@@ -434,6 +460,12 @@ class RewindSession:
                 forced_step=self.forced_step,
                 forced_tid=self.forced_tid,
                 record_branch_points=self.record_branch_points,
+                parent_events_path=self.parent_events_path,
+                pass_fast=self.pass_fast,
+                debug=self.debug,
+                turbo_prefix_until_step=self.turbo_prefix_until_step,
+                snapshot_keypoint_step=self.snapshot_keypoint_step,
+                snapshot_control_pipe=self.snapshot_control_pipe,
             )
             self.monitor = RewindMonitor(
                 self.scheduler,

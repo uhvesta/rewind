@@ -569,6 +569,8 @@ pub struct CausalProof {
     pub probes_executed: usize,
     #[serde(default)]
     pub outcome_breakdown: OutcomeBreakdown,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_stats: Option<BuildSnapshotStats>,
 }
 
 impl CausalProof {
@@ -729,6 +731,15 @@ fn effective_fail_record(rec: &RunRecord, cfg: &ProveConfig) -> RunRecord {
         }
         if tp.queue_delay_max_ms.is_some() {
             out.perturbations.queue_delay_max_ms = tp.queue_delay_max_ms;
+        }
+        if tp.detect_port_leaks {
+            out.perturbations.detect_port_leaks = true;
+        }
+        if tp.check_static_mutation {
+            out.perturbations.check_static_mutation = true;
+        }
+        if tp.check_state_leak {
+            out.perturbations.check_state_leak = true;
         }
         for rule in &tp.fault_specs {
             if !out.perturbations.fault_specs.contains(rule) {
@@ -1043,6 +1054,7 @@ fn build_inconclusive_proof(
         build_evidence: None,
         probes_executed,
         outcome_breakdown: OutcomeBreakdown::default(),
+        snapshot_stats: None,
     }
 }
 
@@ -1518,6 +1530,7 @@ pub fn prove_schedule_causation(
             build_evidence: None,
             probes_executed,
             outcome_breakdown,
+            snapshot_stats: None,
         };
         proof.write_proof_file(&proof_path)?;
         return Ok(proof);
@@ -1572,6 +1585,7 @@ pub fn prove_schedule_causation(
                     build_evidence: None,
                     probes_executed,
                     outcome_breakdown,
+                    snapshot_stats: None,
                 };
                 proof.write_proof_file(&proof_path)?;
                 return Ok(proof);
@@ -1872,6 +1886,20 @@ fn preferred_perturbation_for_failure(rec: &RunRecord) -> Option<ActivePerturbat
     None
 }
 
+fn is_deterministic_perturbation_failure(rec: &RunRecord) -> bool {
+    let kind_lower = rec
+        .failure
+        .as_ref()
+        .map(|f| f.kind.to_ascii_lowercase())
+        .unwrap_or_default();
+    match kind_lower.as_str() {
+        "port_leak" | "portleak" => rec.perturbations.detect_port_leaks,
+        "static_mutation" | "staticmutation" => rec.perturbations.check_static_mutation,
+        "state_leak" | "stateleak" => rec.perturbations.check_state_leak,
+        _ => false,
+    }
+}
+
 fn enumerate_active_perturbations(rec: &RunRecord) -> Vec<ActivePerturbation> {
     let p = &rec.perturbations;
     let mut active = Vec::new();
@@ -2120,6 +2148,7 @@ pub fn prove_perturbation_causation(
             build_evidence: None,
             probes_executed,
             outcome_breakdown,
+            snapshot_stats: None,
         };
         proof.write_proof_file(&proof_path)?;
         return Ok(proof);
@@ -2384,6 +2413,7 @@ pub fn prove_env_factor_causation(
         build_evidence: None,
         probes_executed,
         outcome_breakdown,
+        snapshot_stats: None,
     };
     persist_if_requested(&proof, config.out_path.as_deref())?;
     Ok(proof)
@@ -2656,6 +2686,7 @@ pub fn prove_env_causation(
                 build_evidence: None,
                 probes_executed,
                 outcome_breakdown,
+                snapshot_stats: None,
             };
             proof.write_proof_file(&proof_path)?;
             return Ok(proof);
@@ -2869,6 +2900,7 @@ where
                     }),
                     probes_executed: probes,
                     outcome_breakdown: OutcomeBreakdown::default(),
+                    snapshot_stats: None,
                 };
                 persist_if_requested(&proof, cfg.out_path.as_deref())?;
                 return Ok(proof);
@@ -3005,6 +3037,7 @@ where
                 }),
                 probes_executed: probes,
                 outcome_breakdown: OutcomeBreakdown::default(),
+                snapshot_stats: None,
             };
             persist_if_requested(&proof, cfg.out_path.as_deref())?;
             Ok(proof)
@@ -3048,7 +3081,7 @@ where
     let project_dir = Path::new(&cfg.project_dir);
     let mut cache = BuildPrefixSnapshotCache::new_temp("prove-build-prefix")?;
     let mut stats = BuildSnapshotStats::default();
-    let proof = prove_build_causation_with_eval(passing_order, failing_order, cfg, |order| {
+    let mut proof = prove_build_causation_with_eval(passing_order, failing_order, cfg, |order| {
         let req = AcceleratedEvalRequest {
             project_dir,
             tasks: &cfg.tasks,
@@ -3064,6 +3097,8 @@ where
             |tasks_to_run, reset_clean_before_run| eval(tasks_to_run, reset_clean_before_run),
         )
     })?;
+    proof.snapshot_stats = Some(stats);
+    persist_if_requested(&proof, cfg.out_path.as_deref())?;
     Ok((proof, Some(stats)))
 }
 
@@ -3195,6 +3230,7 @@ pub fn prove_build_causation(cfg: &ProveBuildConfig) -> Result<CausalProof> {
                             }),
                             probes_executed: check_report.total_seeds + 1,
                             outcome_breakdown: OutcomeBreakdown::default(),
+                            snapshot_stats: None,
                         };
                         persist_if_requested(&proof, effective_out.as_deref())?;
                         return Ok(proof);
@@ -3234,7 +3270,7 @@ pub fn prove_build_causation(cfg: &ProveBuildConfig) -> Result<CausalProof> {
             execute_gradle_task_order(&project_dir, &gradlew, &bisect_cfg, order)
         })?
     } else {
-        let (proof, _stats) = prove_build_causation_with_eval_and_snapshots(
+        let (mut proof, stats) = prove_build_causation_with_eval_and_snapshots(
             &passing_order,
             &failing_order,
             &eval_cfg,
@@ -3248,6 +3284,9 @@ pub fn prove_build_causation(cfg: &ProveBuildConfig) -> Result<CausalProof> {
                 )
             },
         )?;
+        if proof.snapshot_stats.is_none() {
+            proof.snapshot_stats = stats;
+        }
         proof
     };
     persist_if_requested(&proof, effective_out.as_deref())?;
@@ -3278,7 +3317,9 @@ pub fn prove_auto(
         return Ok(proof);
     }
 
-    if !enumerate_active_perturbations(&fail_rec).is_empty() {
+    if is_deterministic_perturbation_failure(&fail_rec)
+        || !enumerate_active_perturbations(&fail_rec).is_empty()
+    {
         let pert_proof = prove_perturbation_causation(store, adapter, fail_run_id, config)?;
         if pert_proof.verdict == ProofVerdict::ProvenPerturbationCausal {
             return Ok(pert_proof);
@@ -4652,6 +4693,16 @@ exit 0
             e2e_proof.build_evidence.as_ref().unwrap().swapped_pair,
             (":gen".to_string(), ":use".to_string())
         );
+        let e2e_stats = e2e_proof
+            .snapshot_stats
+            .expect("expected snapshot_stats on prove_build_causation proof");
+        assert!(e2e_stats.prefix_hits > 0);
+        let e2e_json = serde_json::to_value(&e2e_proof).unwrap();
+        assert!(
+            e2e_json.get("snapshotStats").is_some(),
+            "expected snapshotStats in JSON: {e2e_json}"
+        );
+        assert!(proof.snapshot_stats.is_some());
     }
 
     #[test]
@@ -5496,5 +5547,129 @@ fi
         let turbo_req = build_request_from_record(&rec, &turbo_cfg);
         assert_eq!(turbo_req.snapshot.mode, crate::snapshot::SnapshotMode::Turbo);
         assert_eq!(turbo_req.snapshot.threshold_steps, Some(25));
+    }
+
+    #[test]
+    fn prove_auto_tries_perturbation_first_for_port_leak_static_mutation_and_state_leak() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DetPertAdapter {
+            fork_calls: AtomicUsize,
+            total_calls: AtomicUsize,
+        }
+        impl WorkerAdapter for DetPertAdapter {
+            fn build_command(
+                &self,
+                req: &RunRequest,
+                run_dir: &Path,
+                config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                self.total_calls.fetch_add(1, Ordering::Relaxed);
+                if matches!(req.mode, RunMode::Fork { .. }) {
+                    self.fork_calls.fetch_add(1, Ordering::Relaxed);
+                }
+                let script = r#"
+import json, os, sys
+with open(sys.argv[1]) as f:
+    cfg = json.load(f)
+run_dir = cfg["runDir"]
+kind = None
+if cfg.get("detectPortLeaks", False):
+    kind = "port_leak"
+elif cfg.get("checkStaticMutation", False):
+    kind = "static_mutation"
+elif cfg.get("checkStateLeak", False):
+    kind = "state_leak"
+failed = kind is not None
+events = [
+    {"step": 0, "t": 0, "tid": "T0", "kind": "RUN_START", "op": "start", "loc": "", "res": "", "detail": ""},
+    {"step": 1, "t": 100, "tid": "T0", "kind": "STEP", "op": "work", "loc": "Test.java:10", "res": kind or "ok", "detail": ""},
+]
+with open(os.path.join(run_dir, "events.jsonl"), "w") as out:
+    for ev in events:
+        out.write(json.dumps(ev, separators=(",", ":")) + "\n")
+data = bytearray(b"RWND") + (1).to_bytes(2, "little") + (0).to_bytes(2, "little") + int(cfg["seed"]).to_bytes(8, "little") + bytes([0, 0])
+with open(os.path.join(run_dir, "schedule.bin"), "wb") as f:
+    f.write(data)
+res = {
+    "status": "fail" if failed else "pass",
+    "exitCode": 1 if failed else 0,
+    "steps": 1,
+    "virtualTimeNs": 100,
+    "failure": {"kind": kind, "message": f"{kind} detected", "step": 1, "thread": "T0", "location": None, "deadlock": None, "divergence": None} if failed else None,
+}
+with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
+    json.dump(res, out)
+"#;
+                Ok(WorkerCommand {
+                    program: "python3".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        script.to_string(),
+                        config_path.to_string_lossy().into_owned(),
+                    ],
+                    env: Vec::new(),
+                    cwd: Some(run_dir.to_path_buf()),
+                })
+            }
+        }
+
+        let cases = [
+            ("port_leak", "detectPortLeaks"),
+            ("static_mutation", "checkStaticMutation"),
+            ("state_leak", "checkStateLeak"),
+        ];
+
+        for (kind, expected_factor) in cases {
+            let tmp = tempdir().unwrap();
+            let store = RunStore::new(tmp.path().join("runs"));
+            let events = vec![
+                make_event(0, "T0", EventKind::RunStart, "start", "", ""),
+                make_event(1, "T0", EventKind::ThreadCreate, "spawn", "Test.java:1", "T1"),
+                make_event(2, "T0", EventKind::Step, "work", "Test.java:10", kind),
+            ];
+            let sched = Schedule::new(
+                7,
+                vec![
+                    ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                    ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ],
+            );
+            let run_id = format!("run_{kind}");
+            let dir = write_mock_run(&store, &run_id, RunStatus::Fail, 2, &events, Some(&sched), Some(true));
+            let (mut rec, _) = store.read_run_record(&run_id).unwrap();
+            rec.perturbations.clock_chaos = true;
+            rec.perturbations.gc_chaos = true;
+            match kind {
+                "port_leak" => rec.perturbations.detect_port_leaks = true,
+                "static_mutation" => rec.perturbations.check_static_mutation = true,
+                "state_leak" => rec.perturbations.check_state_leak = true,
+                _ => unreachable!(),
+            }
+            rec.failure = Some(FailureInfo {
+                kind: kind.to_string(),
+                message: format!("{kind} detected"),
+                step: Some(2),
+                thread: Some("T0".to_string()),
+                location: None,
+                deadlock: None,
+                divergence: None,
+            });
+            store.write_run_record(&dir, &rec).unwrap();
+
+            let adapter = DetPertAdapter {
+                fork_calls: AtomicUsize::new(0),
+                total_calls: AtomicUsize::new(0),
+            };
+            let proof = prove_auto(&store, &adapter, &run_id, &ProveConfig::default()).unwrap();
+            assert_eq!(proof.verdict, ProofVerdict::ProvenPerturbationCausal);
+            assert_eq!(proof.factor.as_ref().unwrap().name, expected_factor);
+            assert_eq!(adapter.fork_calls.load(Ordering::Relaxed), 0);
+            assert!(
+                adapter.total_calls.load(Ordering::Relaxed) <= 5,
+                "expected <= 5 perturbation probes, got {}",
+                adapter.total_calls.load(Ordering::Relaxed)
+            );
+        }
     }
 }

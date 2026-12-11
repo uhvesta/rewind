@@ -7,6 +7,7 @@ import importlib
 import importlib.util
 import json
 import os
+import signal
 import sys
 import threading
 from pathlib import Path
@@ -157,6 +158,9 @@ def _parse_run_request(raw: dict[str, Any]) -> tuple[Path, WorkerConfig, dict[st
 
     if isinstance(raw.get("config"), dict):
         cfg_dict = dict(raw["config"])
+        for opt_key in ("turboPrefixUntilStep", "snapshotKeypointStep", "snapshotControlPipe", "passFast"):
+            if opt_key not in cfg_dict and opt_key in raw:
+                cfg_dict[opt_key] = raw[opt_key]
     elif "runDir" in raw and ("target" in raw or "runId" in raw):
         cfg_dict = dict(raw)
     else:
@@ -220,7 +224,19 @@ def _redirect_child_fds(run_dir: Path) -> None:
     sys.stderr = os.fdopen(2, "w", encoding="utf-8", closefd=False)
 
 
-def _execute_forked(cfg: WorkerConfig, extra_env: dict[str, str], out_stream: TextIO) -> dict[str, Any]:
+def _apply_extra_env_to_cfg(cfg: WorkerConfig, cfg_path: Path | None, extra_env: dict[str, str]) -> WorkerConfig:
+    if extra_env and cfg_path is not None and cfg_path.is_file():
+        return read_worker_config(cfg_path)
+    return cfg
+
+
+def _execute_forked(
+    cfg: WorkerConfig,
+    extra_env: dict[str, str],
+    out_stream: TextIO,
+    *,
+    cfg_path: Path | None = None,
+) -> dict[str, Any]:
     """Fork a clean copy-on-write child to execute cfg and await its result."""
     sys.stdout.flush()
     sys.stderr.flush()
@@ -254,18 +270,19 @@ def _execute_forked(cfg: WorkerConfig, extra_env: dict[str, str], out_stream: Te
                 watch_stdin=False,
             )
             set_active_process_watchdog(child_pw)
-            install_patches(
-                virtual_cpus=cfg.virtual_cpus,
-                timezone=cfg.timezone,
-                locale=cfg.locale,
-                granularity=cfg.granularity,
-            )
-            _redirect_child_fds(cfg.run_dir)
             for key, val in extra_env.items():
                 os.environ[key] = val
-            os.environ["PYTHONHASHSEED"] = str(python_hash_seed(cfg.seed))
-            _orig.orig_random_inst.seed(cfg.seed)
-            res = execute_worker_config(cfg, write_result=True)
+            eff_cfg = _apply_extra_env_to_cfg(cfg, cfg_path, extra_env)
+            install_patches(
+                virtual_cpus=eff_cfg.virtual_cpus,
+                timezone=eff_cfg.timezone,
+                locale=eff_cfg.locale,
+                granularity=eff_cfg.granularity,
+            )
+            _redirect_child_fds(eff_cfg.run_dir)
+            os.environ["PYTHONHASHSEED"] = str(python_hash_seed(eff_cfg.seed))
+            _orig.orig_random_inst.seed(eff_cfg.seed)
+            res = execute_worker_config(eff_cfg, write_result=True)
             exit_code = res.exit_code
         except BaseException as exc:
             try:
@@ -295,12 +312,37 @@ def _execute_forked(cfg: WorkerConfig, extra_env: dict[str, str], out_stream: Te
     if was_patched:
         install_patches()
 
-    while True:
-        try:
-            _, wait_status = os.waitpid(pid, 0)
-            break
-        except InterruptedError:
-            continue
+    wait_status = -1
+    reaped = False
+    try:
+        while True:
+            try:
+                _, wait_status = os.waitpid(pid, 0)
+                reaped = True
+                break
+            except InterruptedError:
+                continue
+    finally:
+        if not reaped:
+            try:
+                _orig.orig_os_kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+            while True:
+                try:
+                    os.waitpid(pid, 0)
+                    break
+                except InterruptedError:
+                    continue
+                except ChildProcessError:
+                    break
+        while True:
+            try:
+                wpid, _ = os.waitpid(-1, os.WNOHANG)
+                if wpid == 0:
+                    break
+            except ChildProcessError:
+                break
 
     result_dict = _read_or_write_crash_result(
         cfg,
@@ -309,7 +351,12 @@ def _execute_forked(cfg: WorkerConfig, extra_env: dict[str, str], out_stream: Te
     return _build_run_response("fork", cfg, pid, result_dict)
 
 
-def _execute_in_process(cfg: WorkerConfig, extra_env: dict[str, str]) -> dict[str, Any]:
+def _execute_in_process(
+    cfg: WorkerConfig,
+    extra_env: dict[str, str],
+    *,
+    cfg_path: Path | None = None,
+) -> dict[str, Any]:
     """Execute cfg in-process when os.fork is unavailable and no background threads exist."""
     _orig.orig_os_makedirs(cfg.run_dir, exist_ok=True)
     updates = dict(extra_env)
@@ -318,18 +365,19 @@ def _execute_in_process(cfg: WorkerConfig, extra_env: dict[str, str]) -> dict[st
     for key, val in updates.items():
         os.environ[key] = val
 
-    _orig.orig_random_inst.seed(cfg.seed)
+    eff_cfg = _apply_extra_env_to_cfg(cfg, cfg_path, extra_env)
+    _orig.orig_random_inst.seed(eff_cfg.seed)
     orig_stdout = sys.stdout
     orig_stderr = sys.stderr
     try:
         with (
-            _orig.orig_builtins_open(cfg.run_dir / "worker.stdout.log", "w", encoding="utf-8") as log_out,
-            _orig.orig_builtins_open(cfg.run_dir / "worker.stderr.log", "w", encoding="utf-8") as log_err,
+            _orig.orig_builtins_open(eff_cfg.run_dir / "worker.stdout.log", "w", encoding="utf-8") as log_out,
+            _orig.orig_builtins_open(eff_cfg.run_dir / "worker.stderr.log", "w", encoding="utf-8") as log_err,
         ):
             sys.stdout = log_out
             sys.stderr = log_err
             try:
-                res = execute_worker_config(cfg, write_result=True)
+                res = execute_worker_config(eff_cfg, write_result=True)
             finally:
                 sys.stdout = orig_stdout
                 sys.stderr = orig_stderr
@@ -340,7 +388,7 @@ def _execute_in_process(cfg: WorkerConfig, extra_env: dict[str, str]) -> dict[st
             else:
                 os.environ[key] = prev
 
-    return _build_run_response("in_process_fallback", cfg, os.getpid(), res.to_dict())
+    return _build_run_response("in_process_fallback", eff_cfg, os.getpid(), res.to_dict())
 
 
 def _execute_subprocess(
@@ -393,77 +441,87 @@ def serve(
     out_stream = stdout if stdout is not None else sys.stdout
 
     ensure_supported_python()
+    initial_patched = is_patched()
     install_patches()
 
-    resolved_root = (Path(project_root) if project_root else Path.cwd()).resolve()
-    if str(resolved_root) not in sys.path:
-        sys.path.insert(0, str(resolved_root))
-    _preimport_target_hints(target_hints, resolved_root)
+    try:
+        resolved_root = (Path(project_root) if project_root else Path.cwd()).resolve()
+        if str(resolved_root) not in sys.path:
+            sys.path.insert(0, str(resolved_root))
+        _preimport_target_hints(target_hints, resolved_root)
+        if allow_fork:
+            uninstall_patches()
 
-    while True:
-        raw_line = in_stream.readline()
-        if not raw_line:
-            return 0
-        line = raw_line.strip()
-        if not line:
-            continue
+        while True:
+            raw_line = in_stream.readline()
+            if not raw_line:
+                return 0
+            line = raw_line.strip()
+            if not line:
+                continue
 
-        try:
-            raw = json.loads(line)
-            if not isinstance(raw, dict):
-                raise ValueError("RPC request must be a JSON object")
-        except Exception as exc:
-            _write_json_line(out_stream, {"ok": False, "error": f"Invalid request JSON: {exc}"})
-            continue
+            try:
+                raw = json.loads(line)
+                if not isinstance(raw, dict):
+                    raise ValueError("RPC request must be a JSON object")
+            except Exception as exc:
+                _write_json_line(out_stream, {"ok": False, "error": f"Invalid request JSON: {exc}"})
+                continue
 
-        req_type = raw.get("type") or raw.get("op")
-        if req_type == "ping":
-            _write_json_line(
-                out_stream,
-                {
-                    "ok": True,
-                    "type": "pong",
-                    "pid": os.getpid(),
-                    "canFork": _can_fork(allow_fork=allow_fork),
-                },
-            )
-            continue
+            req_type = raw.get("type") or raw.get("op")
+            if req_type == "ping":
+                _write_json_line(
+                    out_stream,
+                    {
+                        "ok": True,
+                        "type": "pong",
+                        "pid": os.getpid(),
+                        "canFork": _can_fork(allow_fork=allow_fork),
+                    },
+                )
+                continue
 
-        if req_type == "shutdown":
-            _write_json_line(out_stream, {"ok": True, "type": "shutdown"})
-            return 0
+            if req_type == "shutdown":
+                _write_json_line(out_stream, {"ok": True, "type": "shutdown"})
+                return 0
 
-        if req_type not in (None, "run"):
-            _write_json_line(out_stream, {"ok": False, "error": f"Unknown request type: {req_type!r}"})
-            continue
+            if req_type not in (None, "run"):
+                _write_json_line(out_stream, {"ok": False, "error": f"Unknown request type: {req_type!r}"})
+                continue
 
-        try:
-            cfg_path, cfg, extra_env = _parse_run_request(raw)
-        except HarnessConfigError as exc:
-            run_dir = _extract_run_dir_from_request(raw)
-            if run_dir is not None:
-                _write_harness_error_result(run_dir, str(exc))
-            _write_json_line(out_stream, {"ok": False, "error": str(exc)})
-            continue
-        except Exception as exc:
-            _write_json_line(out_stream, {"ok": False, "error": str(exc)})
-            continue
+            try:
+                cfg_path, cfg, extra_env = _parse_run_request(raw)
+            except HarnessConfigError as exc:
+                run_dir = _extract_run_dir_from_request(raw)
+                if run_dir is not None:
+                    _write_harness_error_result(run_dir, str(exc))
+                _write_json_line(out_stream, {"ok": False, "error": str(exc)})
+                continue
+            except Exception as exc:
+                _write_json_line(out_stream, {"ok": False, "error": str(exc)})
+                continue
 
-        try:
-            if _can_fork(allow_fork=allow_fork):
-                resp = _execute_forked(cfg, extra_env, out_stream)
-            elif _has_background_threads():
-                resp = _execute_subprocess(cfg_path, cfg, extra_env, resolved_root)
-            else:
-                resp = _execute_in_process(cfg, extra_env)
-        except Exception as exc:
-            _write_json_line(
-                out_stream,
-                {"ok": False, "runId": cfg.run_id, "error": f"Execution error: {exc}"},
-            )
-            continue
+            try:
+                if _can_fork(allow_fork=allow_fork):
+                    resp = _execute_forked(cfg, extra_env, out_stream, cfg_path=cfg_path)
+                elif _has_background_threads():
+                    resp = _execute_subprocess(cfg_path, cfg, extra_env, resolved_root)
+                else:
+                    resp = _execute_in_process(cfg, extra_env, cfg_path=cfg_path)
+            except Exception as exc:
+                _write_json_line(
+                    out_stream,
+                    {"ok": False, "runId": cfg.run_id, "error": f"Execution error: {exc}"},
+                )
+                continue
 
-        _write_json_line(out_stream, resp)
+            _write_json_line(out_stream, resp)
+    finally:
+        if initial_patched:
+            if not is_patched():
+                install_patches()
+        elif is_patched():
+            uninstall_patches()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -491,7 +549,7 @@ def main(argv: list[str] | None = None) -> int:
     ppid = resolve_parent_pid(fallback_ppid=_orig.orig_os_getppid())
     pw = ProcessWatchdog(
         parent_pids=(ppid,) if ppid is not None else (),
-        wall_timeout_ms=resolve_wall_timeout_ms(default_ms=0),
+        wall_timeout_ms=0,
         watch_stdin=False,
     )
     set_active_process_watchdog(pw)

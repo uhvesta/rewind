@@ -3049,7 +3049,7 @@ exit 1
     let crash_json: Value = serde_json::from_slice(&crash_out.stdout).unwrap();
     assert_eq!(crash_json["passed"], 0);
     assert_eq!(crash_json["failed"], 0);
-    assert_eq!(crash_json["harnessErrors"], 3);
+    assert_eq!(crash_json["harnessErrors"], 1);
     assert!(!crash_json["next"]
         .as_array()
         .unwrap()
@@ -3381,11 +3381,11 @@ fn check_real_python_passing_and_empty_selection_surface_why_no_repro_and_target
     );
     let empty_val: Value = serde_json::from_slice(&empty_out.stdout).unwrap();
     assert_eq!(empty_val["validRuns"], 0);
-    assert_eq!(empty_val["outcomeBreakdown"]["targetNotReached"], 2);
+    assert_eq!(empty_val["outcomeBreakdown"]["targetNotReached"], 1);
     assert!(empty_val.get("confidenceBound95").is_none());
     assert_eq!(
         empty_val["whyNoRepro"]["targetExecuted"]["targetNotReachedRuns"],
-        2
+        1
     );
 }
 
