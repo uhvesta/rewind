@@ -1,0 +1,60 @@
+load("@rules_kotlin//kotlin:jvm.bzl", "kt_jvm_library")
+load("//bazel/gradle:gradle_plugin.bzl", "gradle_plugin_jar", "gradle_testkit_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "src/main/resources/rewind-diagnose-init.gradle.kts",
+])
+
+kt_jvm_library(
+    name = "rewind_diagnose_plugin_lib",
+    srcs = glob(["src/main/kotlin/**/*.kt"]),
+    kotlinc_opts = "//bazel/gradle:kt_jvm11",
+    plugins = ["//bazel/gradle:gradle_sam_with_receiver"],
+    resource_strip_prefix = "java/rewind-diagnose-plugin/src/main/resources",
+    resources = glob(["src/main/resources/**"]),
+    deps = [
+        "@gradle_dist//:gradle_api",
+    ],
+)
+
+gradle_plugin_jar(
+    name = "rewind_diagnose_plugin_jar",
+    implementation_class = "dev.rewind.diagnose.RewindDiagnosePlugin",
+    lib = ":rewind_diagnose_plugin_lib",
+    out = "build/libs/rewind-diagnose-plugin-0.1.0.jar",
+    plugin_id = "dev.rewind.diagnose",
+)
+
+alias(
+    name = "rewind-diagnose-plugin",
+    actual = ":rewind_diagnose_plugin_jar",
+)
+
+kt_jvm_library(
+    name = "rewind_diagnose_plugin_test_lib",
+    testonly = True,
+    srcs = glob(["src/test/kotlin/**/*.kt"]),
+    associates = [":rewind_diagnose_plugin_lib"],
+    kotlinc_opts = "//bazel/gradle:kt_jvm11",
+    plugins = ["//bazel/gradle:gradle_sam_with_receiver"],
+    deps = [
+        "@gradle_dist//:gradle_testkit",
+        "@maven//:org_junit_jupiter_junit_jupiter",
+        "@maven//:org_junit_jupiter_junit_jupiter_api",
+    ],
+)
+
+[
+    gradle_testkit_test(
+        name = test_name,
+        plugin_jar = ":rewind-diagnose-plugin",
+        runtime_deps = [":rewind_diagnose_plugin_test_lib"],
+        test_class = test_class,
+    )
+    for test_name, test_class in [
+        ("rewind_diagnose_plugin_test", "dev.rewind.diagnose.RewindDiagnosePluginTest"),
+        ("rewind_diagnose_extended_auditors_test", "dev.rewind.diagnose.RewindDiagnoseExtendedAuditorsTest"),
+    ]
+]

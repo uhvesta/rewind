@@ -980,7 +980,9 @@ class PerfAndWarmRuntimeTest {
     @Test
     void manifestCapturesAllRequiredFieldsAndUndeclaredInputs(@TempDir Path dir) throws Exception {
         String prevDeclared = System.getProperty("rewind.declaredTestInputs");
-        Path buildRoot = (Files.isDirectory(Path.of("build")) ? Path.of("build") : dir)
+        Path buildRoot = (Files.isDirectory(Path.of("build"))
+                ? Path.of("build")
+                : Files.isWritable(Path.of(".").toAbsolutePath().normalize()) ? Path.of(".") : dir)
                 .toAbsolutePath().normalize();
         Path nonTempRoot = Files.createTempDirectory(buildRoot, "rewind-manifest-inputs-");
         try {

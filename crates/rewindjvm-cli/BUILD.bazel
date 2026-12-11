@@ -3,18 +3,15 @@ load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
-_EMBEDDED_JARS = glob(
-    ["embedded/rewind-agent-all.jar"],
-    allow_empty = True,
-)
-
 cargo_build_script(
     name = "build_script",
     srcs = ["build.rs"],
     build_script_env = {
-        "REWIND_EMBED_AGENT_JAR": "$(execpath embedded/rewind-agent-all.jar)",
-    } if _EMBEDDED_JARS else {},
-    data = _EMBEDDED_JARS,
+        "REWIND_EMBED_AGENT_JAR": "$(execpath //java/rewind-agent:rewind-agent-all.jar)",
+    },
+    data = [
+        "//java/rewind-agent:rewind-agent-all.jar",
+    ],
     edition = "2021",
 )
 

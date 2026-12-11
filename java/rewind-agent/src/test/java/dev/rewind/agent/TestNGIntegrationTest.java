@@ -410,7 +410,8 @@ public class TestNGIntegrationTest {
                 err1 = t;
                 throw t;
             } finally {
-                assertEquals("pass", cleanSched.endSession(err1).status);
+                RewindScheduler.SessionResult r1 = cleanSched.endSession(err1);
+                assertEquals("pass", r1.status, () -> r1.failure != null ? r1.failure.message : "");
             }
 
             // 2) Real leak fails with AssertionError and records state.leak event

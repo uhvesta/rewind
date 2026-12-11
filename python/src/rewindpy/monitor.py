@@ -348,6 +348,7 @@ class RewindMonitor:
         self.granularity = str(granularity or "full").strip().lower()
         self.project_root = os.path.abspath(os.fspath(project_root)) if project_root else None
         self.include_paths = tuple(os.path.abspath(os.fspath(p)) for p in (include_paths or ()))
+        self._real_include_paths = tuple(os.path.realpath(p) for p in self.include_paths)
         self._force_settrace = bool(force_settrace)
         self._use_settrace = False
         self._tool_id: int | None = None
@@ -406,9 +407,14 @@ class RewindMonitor:
                 return True
 
         # If include_paths specified, require file to live under one of them
+        # (check both abspath and realpath so symlinked runfiles trees like Bazel work seamlessly).
         if self.include_paths:
             for inc in self.include_paths:
                 if abs_path == inc or abs_path.startswith(inc + os.sep):
+                    return False
+            real_path = os.path.realpath(abs_path)
+            for real_inc in self._real_include_paths:
+                if real_path == real_inc or real_path.startswith(real_inc + os.sep):
                     return False
             return True
 

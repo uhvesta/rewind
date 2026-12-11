@@ -260,9 +260,9 @@ internal object RewindCacheExplainAnalyzer {
 
             val matchedKind = when {
                 projectDirCandidates.any { containsPathSegment(sanitized, it) } -> "project_dir"
-                userHomeCandidates.any { containsPathSegment(sanitized, it) } -> "user_home"
                 tmpDirCandidates.any { containsPathSegment(sanitized, it) } ||
                     STANDALONE_TMP_PATH_REGEX.containsMatchIn(sanitized) -> "tmp_dir"
+                userHomeCandidates.any { containsPathSegment(sanitized, it) } -> "user_home"
                 else -> null
             }
             if (matchedKind != null) {

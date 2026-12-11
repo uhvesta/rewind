@@ -162,8 +162,11 @@ public class ProfileRecorderTest {
             if (!fileName.endsWith(".jar")) {
                 continue;
             }
+            String normalizedName = fileName.startsWith("processed_")
+                    ? fileName.substring("processed_".length())
+                    : fileName;
             for (String prefix : prefixes) {
-                if (fileName.startsWith(prefix)) {
+                if (fileName.startsWith(prefix) || normalizedName.startsWith(prefix)) {
                     matches.add(p.toAbsolutePath().toString());
                     break;
                 }

@@ -1,0 +1,38 @@
+load("//bazel/python:pytest.bzl", "pytest_test")
+
+package(default_visibility = ["//visibility:public"])
+
+_PY_UNIT_SUITES = [
+    ("test_asyncio", "tests/test_asyncio.py"),
+    ("test_causal_proof", "tests/test_causal_proof.py"),
+    ("test_chaos_and_hermeticity", "tests/test_chaos_and_hermeticity.py"),
+    ("test_chaos_and_primitives_v2", "tests/test_chaos_and_primitives_v2.py"),
+    ("test_conformance_smoke", "tests/test_conformance_smoke.py"),
+    ("test_deterministic_tools_and_perf", "tests/test_deterministic_tools_and_perf.py"),
+    ("test_external_boundaries", "tests/test_external_boundaries.py"),
+    ("test_manifest_and_fork_server", "tests/test_manifest_and_fork_server.py"),
+    ("test_oss_regressions", "tests/test_oss_regressions.py"),
+    ("test_portability", "tests/test_portability.py"),
+    ("test_python_atomics", "tests/test_python_atomics.py"),
+    ("test_runtime_core", "tests/test_runtime_core.py"),
+    ("test_snapshot_modes_and_efficiency", "tests/test_snapshot_modes_and_efficiency.py"),
+    ("test_stress_primitives", "tests/test_stress_primitives.py"),
+    ("test_subprocess_multiprocessing_oss", "tests/test_subprocess_multiprocessing_oss.py"),
+    ("test_unmanaged", "tests/test_unmanaged.py"),
+    ("test_wakeup_and_pct_sync", "tests/test_wakeup_and_pct_sync.py"),
+]
+
+[
+    pytest_test(
+        name = name,
+        chdir = "examples/py-uv-project",
+        data = glob(["tests/*.py"]),
+        imports = ["."],
+        size = "large",
+        srcs = [src],
+        deps = [
+            "//python:rewindpy",
+        ],
+    )
+    for name, src in _PY_UNIT_SUITES
+]

@@ -1,0 +1,29 @@
+load("@rules_python//python:defs.bzl", "py_library")
+load("//bazel/python:py_wheel.bzl", "rewind_py_wheel")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "pyproject.toml",
+    "requirements_test.txt",
+])
+
+_REWINDPY_SRCS = glob(["src/rewindpy/**/*.py"])
+
+py_library(
+    name = "rewindpy",
+    srcs = _REWINDPY_SRCS,
+    imports = ["src"],
+)
+
+rewind_py_wheel(
+    name = "wheel",
+    distribution = "rewindpy",
+    entry_points = "[pytest11]\nrewindpy = rewindpy.pytest_plugin\n",
+    out = "rewindpy-0.1.0-py3-none-any.whl",
+    requires_python = ">=3.10",
+    srcs = _REWINDPY_SRCS,
+    strip_prefix = "python/src",
+    summary = "Deterministic concurrency testing and replay runtime for Python",
+    version = "0.1.0",
+)

@@ -20,3 +20,6 @@ common --repo_contents_cache_gc_max_age=7d
 common --repo_contents_cache_gc_idle_delay=1m
 common --http_timeout_scaling=3.0
 common --downloader_config=bazel/downloader.cfg
+common --incompatible_default_to_explicit_init_py
+build --java_language_version=17
+build --java_runtime_version=remotejdk_17

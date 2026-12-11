@@ -951,6 +951,8 @@ class RewindScheduler:
             sys.base_prefix,
             sys.exec_prefix,
             sys.base_exec_prefix,
+            os.path.dirname(os.__file__),
+            os.path.dirname(os.path.realpath(os.__file__)),
         ]
         for key in ("stdlib", "platstdlib"):
             p = sysconfig.get_path(key)
@@ -3948,8 +3950,13 @@ class RewindScheduler:
         if not spawned_pids or os.name != "posix":
             return False
         descendants = self._collect_descendant_pids(spawned_pids)
+        lsof_bin = (
+            "/usr/sbin/lsof"
+            if os.path.exists("/usr/sbin/lsof")
+            else ("/usr/bin/lsof" if os.path.exists("/usr/bin/lsof") else "lsof")
+        )
         rc, stdout = self._run_unpatched_command(
-            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-F", "p"],
+            [lsof_bin, "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-F", "p"],
             timeout_s=1.5,
         )
         if rc in (0, 1):

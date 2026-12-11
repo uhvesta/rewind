@@ -17,7 +17,4 @@ exports_files([
     "skills/rewind-gradle-build/SKILL.md",
     "skills/rewind-repro/SKILL.md",
     "skills/rewind-boundary/SKILL.md",
-    "java/rewind-gradle-plugin/src/main/resources/rewind-init.gradle.kts",
-    "java/rewind-gradle-plugin/src/main/resources/rewind-profile-init.gradle.kts",
-    "java/rewind-diagnose-plugin/src/main/resources/rewind-diagnose-init.gradle.kts",
 ])

@@ -3,15 +3,11 @@ load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
-_AGENT_JARS = glob(["embedded/rewind-agent-all.jar"], allow_empty = True)
-_GRADLE_PLUGIN_JARS = glob(["embedded/rewind-gradle-plugin-0.1.0.jar"], allow_empty = True)
-_DIAGNOSE_PLUGIN_JARS = glob(["embedded/rewind-diagnose-plugin-0.1.0.jar"], allow_empty = True)
-
-_BUILD_SCRIPT_ENV = dict(
-    ({"REWIND_EMBED_AGENT_JAR": "$(execpath embedded/rewind-agent-all.jar)"} if _AGENT_JARS else {})
-    | ({"REWIND_EMBED_GRADLE_PLUGIN_JAR": "$(execpath embedded/rewind-gradle-plugin-0.1.0.jar)"} if _GRADLE_PLUGIN_JARS else {})
-    | ({"REWIND_EMBED_DIAGNOSE_PLUGIN_JAR": "$(execpath embedded/rewind-diagnose-plugin-0.1.0.jar)"} if _DIAGNOSE_PLUGIN_JARS else {})
-)
+_BUILD_SCRIPT_ENV = {
+    "REWIND_EMBED_AGENT_JAR": "$(execpath //java/rewind-agent:rewind-agent-all.jar)",
+    "REWIND_EMBED_GRADLE_PLUGIN_JAR": "$(execpath //java/rewind-gradle-plugin:rewind-gradle-plugin)",
+    "REWIND_EMBED_DIAGNOSE_PLUGIN_JAR": "$(execpath //java/rewind-diagnose-plugin:rewind-diagnose-plugin)",
+}
 
 _COMPILE_DATA = [
     "//:CLAUDE.md",
@@ -27,16 +23,20 @@ _COMPILE_DATA = [
     "//:skills/rewind-gradle-build/SKILL.md",
     "//:skills/rewind-repro/SKILL.md",
     "//:skills/rewind-boundary/SKILL.md",
-    "//:java/rewind-gradle-plugin/src/main/resources/rewind-init.gradle.kts",
-    "//:java/rewind-gradle-plugin/src/main/resources/rewind-profile-init.gradle.kts",
-    "//:java/rewind-diagnose-plugin/src/main/resources/rewind-diagnose-init.gradle.kts",
+    "//java/rewind-gradle-plugin:src/main/resources/rewind-init.gradle.kts",
+    "//java/rewind-gradle-plugin:src/main/resources/rewind-profile-init.gradle.kts",
+    "//java/rewind-diagnose-plugin:src/main/resources/rewind-diagnose-init.gradle.kts",
 ]
 
 cargo_build_script(
     name = "build_script",
     srcs = ["build.rs"],
     build_script_env = _BUILD_SCRIPT_ENV,
-    data = _AGENT_JARS + _GRADLE_PLUGIN_JARS + _DIAGNOSE_PLUGIN_JARS,
+    data = [
+        "//java/rewind-agent:rewind-agent-all.jar",
+        "//java/rewind-gradle-plugin:rewind-gradle-plugin",
+        "//java/rewind-diagnose-plugin:rewind-diagnose-plugin",
+    ],
     edition = "2021",
 )
 

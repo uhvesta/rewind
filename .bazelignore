@@ -8,7 +8,11 @@ java/rewind-agent/build
 java/rewind-gradle-plugin/build
 java/rewind-diagnose-plugin/build
 bazel/rules_rewind
-examples
+examples/bazel-project
+examples/jvm-gradle-project
+examples/py-uv-project/.venv
+examples/py-uv-project/.rewind-rt
+examples/py-uv-project/.pytest_cache
 .rewind
 .rewind-rt
 .venv

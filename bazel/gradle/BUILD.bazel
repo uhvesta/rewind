@@ -1,0 +1,38 @@
+load("@rules_java//java:defs.bzl", "java_library")
+load("@rules_kotlin//kotlin:core.bzl", "define_kt_toolchain", "kt_compiler_plugin", "kt_kotlinc_options")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "gradle_dist.bzl",
+    "gradle_plugin.bzl",
+])
+
+java_library(
+    name = "testkit_launcher",
+    srcs = ["GradleTestKitLauncher.java"],
+)
+
+# Pin Kotlin API & language version to 2.0 + JVM 11 so Gradle plugin bytecode stays
+# 100% binary-compatible with Gradle 8.12's bundled Kotlin 2.0.21 runtime.
+define_kt_toolchain(
+    name = "kotlin_toolchain",
+    api_version = "2.0",
+    jvm_target = "11",
+    language_version = "2.0",
+)
+
+kt_kotlinc_options(
+    name = "kt_jvm11",
+    jvm_target = "11",
+)
+
+# Mirrors Gradle's `kotlin-dsl` plugin: makes `Action<T>` lambdas have `this: T`.
+kt_compiler_plugin(
+    name = "gradle_sam_with_receiver",
+    id = "org.jetbrains.kotlin.samWithReceiver",
+    options = {
+        "annotation": ["org.gradle.api.HasImplicitReceiver"],
+    },
+    deps = ["@rules_kotlin//kotlin/compiler:sam-with-receiver-compiler-plugin"],
+)

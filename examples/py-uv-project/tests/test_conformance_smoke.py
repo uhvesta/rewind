@@ -581,7 +581,7 @@ def test_shared_op_monitor_unit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
         # Stdlib, pytest, and pluggy code objects return DISABLE immediately
         for ignored in (
             json.dumps.__code__,
-            pytest.fail.__call__.__code__,
+            getattr(pytest.fail, "__code__", None) or pytest.fail.__call__.__code__,
             pluggy.HookCaller.__call__.__code__,
         ):
             assert mon._on_instruction(ignored, 0) is sys.monitoring.DISABLE

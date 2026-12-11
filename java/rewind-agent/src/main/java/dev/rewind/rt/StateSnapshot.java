@@ -47,6 +47,12 @@ public final class StateSnapshot {
     }
 
     public static StateSnapshot capture(RewindScheduler sched) {
+        // Resolve default TimeZone/Locale before snapshotting System.getProperties(), since
+        // TimeZone.getDefault() lazily populates the "user.timezone" system property on first call.
+        String tzId = TimeZone.getDefault().getID();
+        String locTag = Locale.getDefault().toLanguageTag();
+        String workDir = Paths.get("").toAbsolutePath().normalize().toString();
+
         Map<String, String> props = new TreeMap<>();
         Properties sys = System.getProperties();
         synchronized (sys) {
@@ -54,10 +60,6 @@ public final class StateSnapshot {
                 props.put(String.valueOf(e.getKey()), String.valueOf(e.getValue()));
             }
         }
-
-        String tzId = TimeZone.getDefault().getID();
-        String locTag = Locale.getDefault().toLanguageTag();
-        String workDir = Paths.get("").toAbsolutePath().normalize().toString();
 
         Map<Long, String> threads = new LinkedHashMap<>();
         for (Map.Entry<Thread, StackTraceElement[]> entry : Thread.getAllStackTraces().entrySet()) {

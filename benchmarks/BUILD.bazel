@@ -1,0 +1,32 @@
+load("@rules_python//python:defs.bzl", "py_library")
+load("//bazel/python:pytest.bzl", "pytest_test")
+
+package(default_visibility = ["//visibility:public"])
+
+py_library(
+    name = "benchmarks_lib",
+    srcs = [
+        "idoft_benchmark.py",
+        "probe_suite.py",
+        "profile_overhead_gate.py",
+        "scoreboard.py",
+    ],
+    imports = ["."],
+    deps = ["//python:rewindpy"],
+)
+
+[
+    pytest_test(
+        name = name,
+        srcs = [src],
+        imports = ["."],
+        size = "medium",
+        deps = [":benchmarks_lib"],
+    )
+    for name, src in [
+        ("test_idoft_benchmark", "test_idoft_benchmark.py"),
+        ("test_probe_suite", "test_probe_suite.py"),
+        ("test_profile_overhead_gate", "test_profile_overhead_gate.py"),
+        ("test_scoreboard", "test_scoreboard.py"),
+    ]
+]

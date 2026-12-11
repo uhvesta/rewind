@@ -1,0 +1,88 @@
+load("@rules_java//java:defs.bzl", "java_library")
+load("@rules_kotlin//kotlin:jvm.bzl", "kt_jvm_library")
+load("//bazel/gradle:gradle_plugin.bzl", "gradle_plugin_jar", "gradle_testkit_test")
+load("//bazel/java:mrjar.bzl", "mrjar_shadow")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "src/main/resources/rewind-init.gradle.kts",
+    "src/main/resources/rewind-profile-init.gradle.kts",
+])
+
+java_library(
+    name = "rewind_io_tracer_lib",
+    srcs = glob(["src/tracer/java/**/*.java"]),
+    javacopts = ["--release", "8"],
+)
+
+mrjar_shadow(
+    name = "rewind_io_tracer_jar",
+    out = "build/libs/rewind-io-tracer.jar",
+    base = [":rewind_io_tracer_lib"],
+)
+
+alias(
+    name = "rewind-io-tracer.jar",
+    actual = ":rewind_io_tracer_jar",
+)
+
+kt_jvm_library(
+    name = "rewind_gradle_plugin_lib",
+    srcs = glob(["src/main/kotlin/**/*.kt"]),
+    kotlinc_opts = "//bazel/gradle:kt_jvm11",
+    plugins = ["//bazel/gradle:gradle_sam_with_receiver"],
+    resource_strip_prefix = "java/rewind-gradle-plugin/src/main/resources",
+    resources = glob(["src/main/resources/**"]),
+    deps = [
+        "@gradle_dist//:gradle_api",
+    ],
+)
+
+gradle_plugin_jar(
+    name = "rewind_gradle_plugin_jar",
+    extra_files = {
+        "rewind-agent-all.jar": "//java/rewind-agent:rewind-agent-all.jar",
+        "rewind-io-tracer.jar": ":rewind-io-tracer.jar",
+        "rewind-junit.jar": "//java/rewind-agent:rewind-junit.jar",
+    },
+    implementation_class = "dev.rewind.gradle.RewindPlugin",
+    lib = ":rewind_gradle_plugin_lib",
+    out = "build/libs/rewind-gradle-plugin-0.1.0.jar",
+    plugin_id = "dev.rewind.jvm",
+)
+
+alias(
+    name = "rewind-gradle-plugin",
+    actual = ":rewind_gradle_plugin_jar",
+)
+
+kt_jvm_library(
+    name = "rewind_gradle_plugin_test_lib",
+    testonly = True,
+    srcs = glob(["src/test/kotlin/**/*.kt"]),
+    associates = [":rewind_gradle_plugin_lib"],
+    kotlinc_opts = "//bazel/gradle:kt_jvm11",
+    plugins = ["//bazel/gradle:gradle_sam_with_receiver"],
+    deps = [
+        "@gradle_dist//:gradle_testkit",
+        "@maven//:org_junit_jupiter_junit_jupiter",
+        "@maven//:org_junit_jupiter_junit_jupiter_api",
+    ],
+)
+
+[
+    gradle_testkit_test(
+        name = test_name,
+        plugin_jar = ":rewind-gradle-plugin",
+        runtime_deps = [":rewind_gradle_plugin_test_lib"],
+        test_class = test_class,
+    )
+    for test_name, test_class in [
+        ("rewind_plugin_test", "dev.rewind.gradle.RewindPluginTest"),
+        ("rewind_build_orchestrators_test", "dev.rewind.gradle.RewindBuildOrchestratorsTest"),
+        ("rewind_counterfactual_task_order_test", "dev.rewind.gradle.RewindCounterfactualTaskOrderTest"),
+        ("rewind_profile_build_service_test", "dev.rewind.gradle.RewindProfileBuildServiceTest"),
+        ("rewind_extended_auditors_test", "dev.rewind.gradle.RewindExtendedAuditorsTest"),
+    ]
+]

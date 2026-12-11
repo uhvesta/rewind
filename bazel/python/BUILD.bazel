@@ -1,0 +1,15 @@
+load("@rules_python//python:defs.bzl", "py_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "py_wheel.bzl",
+    "pytest.bzl",
+    "pytest_runner.py",
+])
+
+py_binary(
+    name = "wheel_builder",
+    srcs = ["wheel_builder.py"],
+    main = "wheel_builder.py",
+)

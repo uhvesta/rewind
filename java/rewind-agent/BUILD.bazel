@@ -1,0 +1,197 @@
+load("@rules_java//java:defs.bzl", "java_import", "java_library")
+load("//bazel/java:mrjar.bzl", "junit5_test", "mrjar_shadow")
+
+package(default_visibility = ["//visibility:public"])
+
+_COMPILE_ONLY_TEST_APIS = [
+    "@maven//:junit_junit",
+    "@maven//:org_junit_jupiter_junit_jupiter_api",
+    "@maven//:org_junit_platform_junit_platform_commons",
+    "@maven//:org_junit_platform_junit_platform_engine",
+    "@maven//:org_junit_platform_junit_platform_launcher",
+    "@maven//:org_opentest4j_opentest4j",
+    "@maven//:org_testng_testng",
+]
+
+_ASM_DEPS = [
+    "@maven//:org_ow2_asm_asm",
+    "@maven//:org_ow2_asm_asm_commons",
+    "@maven//:org_ow2_asm_asm_tree",
+]
+
+java_library(
+    name = "rewind_agent_base",
+    srcs = glob(["src/main/java/**/*.java"]),
+    javacopts = [
+        "--release",
+        "8",
+        "-Xep:HashtableContains:OFF",
+    ],
+    resource_strip_prefix = "java/rewind-agent/src/main/resources",
+    resources = glob(["src/main/resources/**"]),
+    deps = _ASM_DEPS + _COMPILE_ONLY_TEST_APIS,
+)
+
+java_library(
+    name = "rewind_agent_java9",
+    srcs = glob(["src/main/java9/**/*.java"]),
+    javacopts = ["--release", "9"],
+    deps = [":rewind_agent_base"] + _ASM_DEPS + _COMPILE_ONLY_TEST_APIS,
+)
+
+java_library(
+    name = "rewind_agent_java11",
+    srcs = glob(["src/main/java11/**/*.java"]),
+    javacopts = ["--release", "11"],
+    deps = [":rewind_agent_base"] + _ASM_DEPS + _COMPILE_ONLY_TEST_APIS,
+)
+
+mrjar_shadow(
+    name = "rewind_agent_shadow",
+    out = "build/libs/rewind-agent-all.jar",
+    base = [":rewind_agent_base"],
+    excludes = [
+        "dev/rewind/junit/",
+        "META-INF/services/org.junit.jupiter.api.extension.Extension",
+        "META-INF/services/org.junit.platform.launcher.TestExecutionListener",
+    ],
+    manifest_entries = {
+        "Can-Redefine-Classes": "false",
+        "Can-Retransform-Classes": "false",
+        "Multi-Release": "true",
+        "Premain-Class": "dev.rewind.agent.RewindAgent",
+    },
+    merge_jars = _ASM_DEPS,
+    relocations = {
+        "org/objectweb/asm": "dev/rewind/shaded/asm",
+    },
+    rt_class_list_prefix = "dev/rewind/rt/",
+    versioned_jars = {
+        "9": ":rewind_agent_java9",
+        "11": ":rewind_agent_java11",
+    },
+)
+
+alias(
+    name = "rewind-agent-all.jar",
+    actual = ":rewind_agent_shadow",
+)
+
+mrjar_shadow(
+    name = "rewind_junit",
+    out = "build/libs/rewind-junit.jar",
+    base = [":rewind_agent_base"],
+    includes = [
+        "META-INF/services/org.junit.jupiter.api.extension.Extension",
+        "META-INF/services/org.junit.platform.launcher.TestExecutionListener",
+        "dev/rewind/junit/",
+        "dev/rewind/junit4/",
+    ],
+)
+
+alias(
+    name = "rewind-junit.jar",
+    actual = ":rewind_junit",
+)
+
+mrjar_shadow(
+    name = "rewind_agent_unshaded_mrjar_file",
+    out = "build/libs/rewind-agent-unshaded.jar",
+    base = [":rewind_agent_base"],
+    manifest_entries = {
+        "Can-Redefine-Classes": "false",
+        "Can-Retransform-Classes": "false",
+        "Multi-Release": "true",
+        "Premain-Class": "dev.rewind.agent.RewindAgent",
+    },
+    rt_class_list_prefix = "dev/rewind/rt/",
+    versioned_jars = {
+        "9": ":rewind_agent_java9",
+        "11": ":rewind_agent_java11",
+    },
+)
+
+java_import(
+    name = "rewind_agent_unshaded_mrjar",
+    jars = [":rewind_agent_unshaded_mrjar_file"],
+)
+
+java_library(
+    name = "rewind_agent_test_lib",
+    testonly = True,
+    srcs = glob(["src/test/java/**/*.java"]),
+    javacopts = [
+        "--release",
+        "17",
+        "-XepDisableAllChecks",
+    ],
+    deps = [
+        ":rewind_agent_unshaded_mrjar",
+        "@maven//:junit_junit",
+        "@maven//:org_apache_logging_log4j_log4j_api",
+        "@maven//:org_apache_logging_log4j_log4j_core",
+        "@maven//:org_apache_logging_log4j_log4j_slf4j2_impl",
+        "@maven//:org_jacoco_org_jacoco_agent",
+        "@maven//:org_jacoco_org_jacoco_core",
+        "@maven//:org_junit_jupiter_junit_jupiter",
+        "@maven//:org_junit_jupiter_junit_jupiter_api",
+        "@maven//:org_junit_jupiter_junit_jupiter_engine",
+        "@maven//:org_junit_jupiter_junit_jupiter_params",
+        "@maven//:org_junit_platform_junit_platform_commons",
+        "@maven//:org_junit_platform_junit_platform_engine",
+        "@maven//:org_junit_platform_junit_platform_launcher",
+        "@maven//:org_mockito_mockito_core",
+        "@maven//:org_opentest4j_opentest4j",
+        "@maven//:org_ow2_asm_asm",
+        "@maven//:org_ow2_asm_asm_commons",
+        "@maven//:org_ow2_asm_asm_tree",
+        "@maven//:org_testng_testng",
+    ],
+)
+
+_AGENT_TEST_CLASSES = [
+    ("agent_coexistence_test", "dev.rewind.agent.AgentCoexistenceTest"),
+    ("atomics_agent_test", "dev.rewind.agent.AtomicsAgentTest"),
+    ("deterministic_tools_and_warm_worker_agent_test", "dev.rewind.agent.DeterministicToolsAndWarmWorkerAgentTest"),
+    ("hardening_agent_test", "dev.rewind.agent.HardeningAgentTest"),
+    ("junit4_invoker_test", "dev.rewind.agent.JUnit4InvokerTest"),
+    ("managed_async_boundary_test", "dev.rewind.agent.ManagedAsyncBoundaryTest"),
+    ("network_boundary_and_turbo_test", "dev.rewind.agent.NetworkBoundaryAndTurboTest"),
+    ("order_and_leak_agent_test", "dev.rewind.agent.OrderAndLeakAgentTest"),
+    ("portability_test", "dev.rewind.agent.PortabilityTest"),
+    ("profile_recorder_test", "dev.rewind.agent.ProfileRecorderTest"),
+    ("rewind_agent_test", "dev.rewind.agent.RewindAgentTest"),
+    ("shadow_lock_and_http_server_agent_test", "dev.rewind.agent.ShadowLockAndHttpServerAgentTest"),
+    ("stale_reads_and_primitives_agent_test", "dev.rewind.agent.StaleReadsAndPrimitivesAgentTest"),
+    ("testng_integration_test", "dev.rewind.agent.TestNGIntegrationTest"),
+    ("testng_invoker_test", "dev.rewind.agent.TestNGInvokerTest"),
+    ("track_b_atomics_agent_test", "dev.rewind.agent.TrackBAtomicsAgentTest"),
+    ("atomics_rt_test", "dev.rewind.rt.AtomicsRtTest"),
+    ("causal_proof_runtime_test", "dev.rewind.rt.CausalProofRuntimeTest"),
+    ("chaos_and_hermeticity_test", "dev.rewind.rt.ChaosAndHermeticityTest"),
+    ("concurrency_conformance_test", "dev.rewind.rt.ConcurrencyConformanceTest"),
+    ("core_rt_test", "dev.rewind.rt.CoreRtTest"),
+    ("external_boundary_test", "dev.rewind.rt.ExternalBoundaryTest"),
+    ("hardening_rt_test", "dev.rewind.rt.HardeningRtTest"),
+    ("perf_and_warm_runtime_test", "dev.rewind.rt.PerfAndWarmRuntimeTest"),
+    ("scheduling_chaos_rt_test", "dev.rewind.rt.SchedulingChaosRtTest"),
+    ("shims_and_runner_test", "dev.rewind.rt.ShimsAndRunnerTest"),
+    ("wakeup_and_pct_sync_test", "dev.rewind.rt.WakeupAndPctSyncTest"),
+]
+
+[
+    junit5_test(
+        name = test_name,
+        data = [
+            ":rewind_agent_shadow",
+            ":rewind_junit",
+        ],
+        jvm_flags = [
+            "-Djunit.jupiter.execution.timeout.default=90s",
+        ],
+        runtime_deps = [":rewind_agent_test_lib"],
+        size = "large",
+        test_class = test_class,
+    )
+    for test_name, test_class in _AGENT_TEST_CLASSES
+]

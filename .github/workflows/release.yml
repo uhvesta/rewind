@@ -85,41 +85,35 @@ jobs:
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "publish=${PUBLISH}" >> "${GITHUB_OUTPUT}"
 
-      - name: Build JVM agent & Gradle plugins
+      - name: Build & test all Rust, Java, Gradle plugin, Python & benchmark targets (Bazel)
         if: steps.version.outputs.skip != 'true'
         run: |
           set -euo pipefail
-          (cd java && ./gradlew --no-daemon build shadowJar)
-          mkdir -p crates/rewindjvm-cli/embedded crates/rewind-cli/embedded
-          cp java/rewind-agent/build/libs/rewind-agent-all.jar crates/rewindjvm-cli/embedded/rewind-agent-all.jar
-          cp java/rewind-agent/build/libs/rewind-agent-all.jar crates/rewind-cli/embedded/rewind-agent-all.jar
-          cp java/rewind-gradle-plugin/build/libs/rewind-gradle-plugin-0.1.0.jar crates/rewind-cli/embedded/rewind-gradle-plugin-0.1.0.jar
-          cp java/rewind-diagnose-plugin/build/libs/rewind-diagnose-plugin-0.1.0.jar crates/rewind-cli/embedded/rewind-diagnose-plugin-0.1.0.jar
+          bazel test --jobs=2 \
+            //crates/... \
+            //java/... \
+            //benchmarks/... \
+            //examples/py-uv-project/...
 
-      - name: Run Rust unit tests (Bazel)
-        if: steps.version.outputs.skip != 'true'
-        run: bazel test //crates/...
-
-      - name: Build Python wheel
+      - name: Build Python wheel, JVM JARs & host CLI (Bazel)
         if: steps.version.outputs.skip != 'true'
         run: |
           set -euo pipefail
+          bazel build --jobs=2 -c opt \
+            //java/rewind-agent:rewind-agent-all.jar \
+            //java/rewind-gradle-plugin:rewind-gradle-plugin \
+            //java/rewind-diagnose-plugin:rewind-diagnose-plugin \
+            //python:wheel \
+            //crates/rewind-cli:rewind
           mkdir -p dist
-          uv build python/ --wheel --out-dir dist/
-
-      - name: Run Python unit/integration suite
-        if: steps.version.outputs.skip != 'true'
-        run: |
-          set -euo pipefail
-          (cd examples/py-uv-project && uv run pytest -v -k "not buggy")
+          cp bazel-bin/python/rewindpy-0.1.0-py3-none-any.whl dist/
 
       - name: End-to-end Python & JVM smoke + replay-under-CPU-load
         if: steps.version.outputs.skip != 'true'
         run: |
           set -euo pipefail
-          bazel build --jobs=2 -c opt //crates/rewind-cli:rewind
           REWIND_BIN="${PWD}/bazel-bin/crates/rewind-cli/rewind"
-          AGENT_JAR="${PWD}/java/rewind-agent/build/libs/rewind-agent-all.jar"
+          AGENT_JAR="${PWD}/bazel-bin/java/rewind-agent/build/libs/rewind-agent-all.jar"
 
           SMOKE_TMP="$(mktemp -d)"
           LOAD_PIDS=()
@@ -305,9 +299,9 @@ jobs:
           set -euo pipefail
           mkdir -p dist
 
-          cp java/rewind-agent/build/libs/rewind-agent-all.jar dist/rewind-agent-all.jar
-          cp java/rewind-gradle-plugin/build/libs/rewind-gradle-plugin-0.1.0.jar dist/rewind-gradle-plugin-0.1.0.jar
-          cp java/rewind-diagnose-plugin/build/libs/rewind-diagnose-plugin-0.1.0.jar dist/rewind-diagnose-plugin-0.1.0.jar
+          cp bazel-bin/java/rewind-agent/build/libs/rewind-agent-all.jar dist/rewind-agent-all.jar
+          cp bazel-bin/java/rewind-gradle-plugin/build/libs/rewind-gradle-plugin-0.1.0.jar dist/rewind-gradle-plugin-0.1.0.jar
+          cp bazel-bin/java/rewind-diagnose-plugin/build/libs/rewind-diagnose-plugin-0.1.0.jar dist/rewind-diagnose-plugin-0.1.0.jar
 
           stage_platform() {
             local bazel_config="$1"
@@ -329,9 +323,9 @@ jobs:
             cp bazel-bin/crates/rewind-mcp/rewind-mcp "${stage_dir}/bin/rewind-mcp"
             chmod +x "${stage_dir}/bin/rewind" "${stage_dir}/bin/rewindjvm" "${stage_dir}/bin/rewindpy" "${stage_dir}/bin/rewind-mcp"
 
-            cp java/rewind-agent/build/libs/rewind-agent-all.jar "${stage_dir}/lib/rewind-agent-all.jar"
-            cp java/rewind-gradle-plugin/build/libs/rewind-gradle-plugin-0.1.0.jar "${stage_dir}/lib/rewind-gradle-plugin.jar"
-            cp java/rewind-diagnose-plugin/build/libs/rewind-diagnose-plugin-0.1.0.jar "${stage_dir}/lib/rewind-diagnose-plugin.jar"
+            cp dist/rewind-agent-all.jar "${stage_dir}/lib/rewind-agent-all.jar"
+            cp dist/rewind-gradle-plugin-0.1.0.jar "${stage_dir}/lib/rewind-gradle-plugin.jar"
+            cp dist/rewind-diagnose-plugin-0.1.0.jar "${stage_dir}/lib/rewind-diagnose-plugin.jar"
 
             cp java/rewind-gradle-plugin/src/main/resources/rewind-init.gradle.kts "${stage_dir}/gradle/rewind-init.gradle.kts"
             cp java/rewind-diagnose-plugin/src/main/resources/rewind-diagnose-init.gradle.kts "${stage_dir}/gradle/rewind-diagnose-init.gradle.kts"
