@@ -69,6 +69,7 @@ def gradle_testkit_test(
         data = [
             plugin_jar,
             "@gradle_dist//:gradle_zip",
+            "@gradle_dist//:gradle_home",
         ] + data,
         runtime_deps = runtime_deps + [
             "//bazel/gradle:testkit_launcher",

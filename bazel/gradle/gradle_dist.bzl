@@ -60,6 +60,12 @@ filegroup(
     name = "gradle_zip",
     srcs = ["{zip_name}"],
 )
+
+# Full extracted Gradle home (including bin/gradle) so TestKit child Gradle spawns work in Linux sandboxes.
+filegroup(
+    name = "gradle_home",
+    srcs = glob(["dist/gradle-{version}/**"]),
+)
 """.format(version = version, zip_name = zip_name),
     )
 
