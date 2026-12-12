@@ -367,9 +367,11 @@ class IdoftBenchmarkTests(unittest.TestCase):
                     target = f"tests/test_{pair.case_id}_fixed.py"
                 else:
                     target = f"tests/test_{pair.case_id}.py::test_fixed"
+                plain_env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
                 proc = subprocess.run(
                     [str(py_exe), "-m", "pytest", "-q", target],
                     cwd=str(ws.py_project_dir),
+                    env=plain_env,
                     capture_output=True,
                     text=True,
                     check=False,
@@ -382,9 +384,11 @@ class IdoftBenchmarkTests(unittest.TestCase):
 
             for clean in cleans:
                 target = f"tests/test_{clean.case_id}.py::test_clean"
+                plain_env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
                 proc = subprocess.run(
                     [str(py_exe), "-m", "pytest", "-q", target],
                     cwd=str(ws.py_project_dir),
+                    env=plain_env,
                     capture_output=True,
                     text=True,
                     check=False,

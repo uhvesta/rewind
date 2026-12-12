@@ -509,6 +509,14 @@ public final class RewindScheduler {
         public String detail = null;
     }
 
+    public static final class FirstBlockerInfo {
+        public String phase;
+        public String className;
+        public String exceptionType;
+        public String message;
+        public String stackTop;
+    }
+
     public static final class SessionResult {
         public String status = "pass";
         public int exitCode = 0;
@@ -534,6 +542,14 @@ public final class RewindScheduler {
         public int adoptedThreadsCount = 0;
         public int ignoredThreadsCount = 0;
         public long queueDelayMaxMs = 0L;
+        public boolean targetEntry = false;
+        public boolean assertionEntry = false;
+        public boolean causalBoundaryReached = false;
+        public boolean validCompletion = false;
+        public String failureClass = null;
+        public String failureMessage = null;
+        public String stackTrace = null;
+        public FirstBlockerInfo firstBlocker = null;
     }
 
     static final class ThreadState {
@@ -653,6 +669,11 @@ public final class RewindScheduler {
             return false;
         }
         return INTERNAL_THREAD_NAMES.contains(name)
+                || "process reaper".equals(name)
+                || name.startsWith("process reaper")
+                || name.startsWith("ByteBuddy")
+                || name.startsWith("byte-buddy")
+                || name.contains("ByteBuddyAgent")
                 || name.startsWith("junit-jupiter-timeout-watcher")
                 || name.endsWith(" handler")
                 || name.startsWith("Cleaner-")
@@ -1284,6 +1305,13 @@ public final class RewindScheduler {
     private boolean targetReached = false;
     private boolean targetStartEmitted = false;
     private boolean targetEndEmitted = false;
+    private boolean targetEntry = false;
+    private boolean assertionEntry = false;
+    private boolean causalBoundaryReached = false;
+    private boolean firstTransformEmitted = false;
+    private FirstBlockerInfo firstBlocker = null;
+    private volatile boolean workerResultWritten = false;
+    private final Object workerResultLock = new Object();
     private String targetName;
     private String conflictCause = null;
 
@@ -1438,6 +1466,7 @@ public final class RewindScheduler {
         if (active) {
             throw new IllegalStateException("RewindScheduler session already active");
         }
+        RewindJniObserver.resetForSession();
         RewindScheduler sched = new RewindScheduler(config);
         sched.init();
         return sched;
@@ -7401,10 +7430,123 @@ public final class RewindScheduler {
         }
     }
 
+    public void markTargetLaunch(String target) {
+        schedLock.lock();
+        try {
+            if (active && !finished) {
+                if (target != null && !target.isEmpty() && (this.targetName == null || this.targetName.isEmpty())) {
+                    this.targetName = target;
+                }
+                emitEventLocked(
+                        step,
+                        "T0",
+                        EventKind.STEP,
+                        "TARGET_LAUNCH",
+                        "",
+                        target != null ? target : "",
+                        ""
+                );
+                flushEventLogEagerlyLocked();
+            }
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    public static void recordClassTransformEvent(String className, Throwable error) {
+        RewindScheduler sched = currentInstance;
+        if (sched == null || !active) {
+            return;
+        }
+        sched.recordClassTransformEventInternal(className, error);
+    }
+
+    private void recordClassTransformEventInternal(String className, Throwable error) {
+        schedLock.lock();
+        try {
+            if (!active || finished) {
+                return;
+            }
+            String safeClass = className != null ? className : "";
+            if (error != null) {
+                emitEventLocked(
+                        step,
+                        currentTidLocked(),
+                        EventKind.STEP,
+                        "CLASS_TRANSFORM",
+                        "",
+                        safeClass,
+                        "error=" + error
+                );
+                if (!targetReached) {
+                    recordFirstBlockerLocked("class_transform", safeClass, error);
+                }
+                materializeAndFlushEventLogLocked();
+            } else if (!firstTransformEmitted) {
+                firstTransformEmitted = true;
+                emitEventLocked(
+                        step,
+                        currentTidLocked(),
+                        EventKind.STEP,
+                        "CLASS_TRANSFORM",
+                        "",
+                        safeClass,
+                        "first_transform"
+                );
+                flushEventLogEagerlyLocked();
+            }
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    public void markClassInitStart(String className) {
+        schedLock.lock();
+        try {
+            if (active && !finished) {
+                emitEventLocked(
+                        step,
+                        currentTidLocked(),
+                        EventKind.STEP,
+                        "CLASS_INIT_START",
+                        "",
+                        className != null ? className : "",
+                        ""
+                );
+                flushEventLogEagerlyLocked();
+            }
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    public void markClassInitFail(String className, Throwable error) {
+        schedLock.lock();
+        try {
+            if (active && !finished) {
+                String safeClass = className != null ? className : "";
+                emitEventLocked(
+                        step,
+                        currentTidLocked(),
+                        EventKind.STEP,
+                        "CLASS_INIT_FAIL",
+                        "",
+                        safeClass,
+                        error != null ? error.toString() : ""
+                );
+                recordFirstBlockerLocked("class_init", safeClass, error);
+                materializeAndFlushEventLogLocked();
+            }
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
     public boolean markTargetStart(String name, String targetKind) {
         schedLock.lock();
         try {
             this.targetReached = true;
+            this.targetEntry = true;
             if (name != null && !name.isEmpty()) {
                 this.targetName = name;
             }
@@ -7419,11 +7561,146 @@ public final class RewindScheduler {
                         this.targetName != null ? this.targetName : "",
                         (targetKind != null && !targetKind.isEmpty()) ? ("targetKind=" + targetKind) : ""
                 );
+                flushEventLogEagerlyLocked();
                 return true;
             }
             return false;
         } finally {
             schedLock.unlock();
+        }
+    }
+
+    public void markAssertionEntry(String testId, Throwable t) {
+        schedLock.lock();
+        try {
+            if (!active || finished) {
+                return;
+            }
+            this.assertionEntry = true;
+            emitEventLocked(
+                    step,
+                    currentTidLocked(),
+                    EventKind.STEP,
+                    "ASSERTION_ENTRY",
+                    "",
+                    testId != null ? testId : "",
+                    t != null ? t.getClass().getName() : ""
+            );
+            flushEventLogEagerlyLocked();
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    public void markCausalBoundary(String reason) {
+        schedLock.lock();
+        try {
+            if (active && !finished) {
+                markCausalBoundaryLocked(reason);
+            }
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    private void markCausalBoundaryLocked(String reason) {
+        if (!this.causalBoundaryReached) {
+            this.causalBoundaryReached = true;
+            emitEventLocked(
+                    step,
+                    currentTidLocked(),
+                    EventKind.STEP,
+                    "CAUSAL_BOUNDARY",
+                    "",
+                    reason != null ? reason : "",
+                    ""
+            );
+        }
+    }
+
+    public void recordFirstBlocker(String phase, String className, Throwable error) {
+        schedLock.lock();
+        try {
+            recordFirstBlockerLocked(phase, className, error);
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    private void recordFirstBlockerLocked(String phase, String className, Throwable error) {
+        if (this.firstBlocker != null) {
+            return;
+        }
+        FirstBlockerInfo info = new FirstBlockerInfo();
+        info.phase = phase != null ? phase : "setup";
+        info.className = className;
+        if (error != null) {
+            info.exceptionType = error.getClass().getName();
+            info.message = error.getMessage() != null ? error.getMessage() : error.toString();
+            info.stackTop = formatFirstFrame(error);
+        }
+        this.firstBlocker = info;
+        String detail = (info.className != null && !info.className.isEmpty() ? info.className + ": " : "")
+                + (info.exceptionType != null ? info.exceptionType : "")
+                + (info.message != null && !info.message.isEmpty() ? ": " + info.message : "");
+        emitEventLocked(
+                step,
+                currentTidLocked(),
+                EventKind.STEP,
+                "FIRST_BLOCKER",
+                info.stackTop != null ? info.stackTop : "",
+                info.phase,
+                detail
+        );
+        materializeAndFlushEventLogLocked();
+    }
+
+    private void recordFirstBlockerFromAbortLocked() {
+        if (this.firstBlocker != null || this.abortFailure == null) {
+            return;
+        }
+        FirstBlockerInfo fb = new FirstBlockerInfo();
+        fb.phase = this.targetReached ? "target" : "setup";
+        fb.className = this.targetName;
+        fb.exceptionType = abortFailure.kind;
+        fb.message = abortFailure.message;
+        if (abortFailure.locFunction != null && !abortFailure.locFunction.isEmpty()) {
+            fb.stackTop = abortFailure.locFunction
+                    + (abortFailure.locLine != null ? (":" + abortFailure.locLine) : "");
+        }
+        this.firstBlocker = fb;
+        String detail = (fb.exceptionType != null ? fb.exceptionType : "")
+                + (fb.message != null && !fb.message.isEmpty() ? ": " + fb.message : "");
+        emitEventLocked(
+                step,
+                currentTidLocked(),
+                EventKind.STEP,
+                "FIRST_BLOCKER",
+                fb.stackTop != null ? fb.stackTop : "",
+                fb.phase,
+                detail
+        );
+        materializeAndFlushEventLogLocked();
+    }
+
+    private String currentTidLocked() {
+        ThreadState cur = threadMap.get(Thread.currentThread());
+        return cur != null ? cur.tid : ("T" + activeTid);
+    }
+
+    private void flushEventLogEagerlyLocked() {
+        if (eventLog != null) {
+            eventLog.flushIfOpen();
+        }
+    }
+
+    private void materializeAndFlushEventLogLocked() {
+        if (eventLog != null) {
+            try {
+                eventLog.materializeIfDeferred();
+            } catch (IOException ignored) {
+            }
+            eventLog.flushIfOpen();
         }
     }
 
@@ -9442,11 +9719,26 @@ public final class RewindScheduler {
         if (kind == EventKind.SYNC_ACQUIRE || kind == EventKind.SYNC_RELEASE) {
             syncStep++;
         }
+        String causalReason = null;
         if (liveThreadCount >= 2 && kind != EventKind.RUN_END) {
             if (firstConcurrentStep == null) {
                 firstConcurrentStep = eventStep;
+                if (!finished && !causalBoundaryReached) {
+                    causalReason = "concurrent_step";
+                }
             }
             lastConcurrentStep = eventStep;
+        }
+        if (causalReason == null && !causalBoundaryReached && !finished) {
+            if (kind == EventKind.THREAD_CREATE || kind == EventKind.THREAD_START) {
+                causalReason = "thread";
+            } else if (kind == EventKind.SYNC_ACQUIRE || kind == EventKind.SYNC_BLOCK) {
+                causalReason = "sync";
+            } else if (kind == EventKind.SLEEP || kind == EventKind.CLOCK_JUMP) {
+                causalReason = "clock";
+            } else if (kind == EventKind.EXTERNAL_IO) {
+                causalReason = "external_io";
+            }
         }
         if (kind == EventKind.UNMANAGED) {
             hadUnmanaged = true;
@@ -9466,6 +9758,9 @@ public final class RewindScheduler {
                 eventLog.append(eventStep, virtualTimeNs, tid, kind, op, loc, res, detail);
             } catch (IOException ignored) {
             }
+        }
+        if (causalReason != null && !causalBoundaryReached) {
+            markCausalBoundaryLocked(causalReason);
         }
     }
 
@@ -9861,6 +10156,31 @@ public final class RewindScheduler {
                         ? classifyThrowableStatus(testFailure)
                         : (abortFailure != null ? abortStatus : "pass");
 
+                if (testFailure != null && isAssertionThrowable(testFailure) && !this.assertionEntry) {
+                    this.assertionEntry = true;
+                    emitEventLocked(
+                            step,
+                            "T0",
+                            EventKind.STEP,
+                            "ASSERTION_ENTRY",
+                            "",
+                            config.currentTestId != null
+                                    ? config.currentTestId
+                                    : (this.targetName != null ? this.targetName : ""),
+                            testFailure.getClass().getName()
+                    );
+                }
+
+                boolean isAbortThrowable = (testFailure instanceof RewindAbortError);
+                boolean willBeValidCompletion = this.targetReached && this.abortFailure == null && !isAbortThrowable;
+                if (!willBeValidCompletion && this.firstBlocker == null) {
+                    if (testFailure != null) {
+                        recordFirstBlockerLocked(this.targetReached ? "target" : "setup", this.targetName, testFailure);
+                    } else if (this.abortFailure != null) {
+                        recordFirstBlockerFromAbortLocked();
+                    }
+                }
+
                 if (!"pass".equals(endStatus) && stepCostExpiredWhileRunnable) {
                     emitEventLocked(step, stepCostExpiredTid, EventKind.STEP, "diag.timing_margin",
                             stepCostExpiredLoc, "timing_margin", stepCostExpiredDetail);
@@ -9869,11 +10189,8 @@ public final class RewindScheduler {
                         + ((!"pass".equals(endStatus) && stepCostExpiredWhileRunnable) ? " timing_margin=true" : "");
                 emitEventLocked(step, "T0", EventKind.RUN_END, "session.end", "", "", runEndDetail);
                 result = buildResultLocked(testFailure);
-                if (!"pass".equals(result.status) && eventLog != null) {
-                    try {
-                        eventLog.materializeIfDeferred();
-                    } catch (IOException ignored) {
-                    }
+                if ((!"pass".equals(result.status) || this.firstBlocker != null) && eventLog != null) {
+                    materializeAndFlushEventLogLocked();
                 }
                 flushLogsQuietly();
                 closeLogsQuietly();
@@ -9906,8 +10223,14 @@ public final class RewindScheduler {
                         branchPointsTotal,
                         branchPointsToWrite);
             }
-            if (config.workerResultPath != null) {
-                writeWorkerResultQuietly(config.workerResultPath, result);
+            synchronized (workerResultLock) {
+                if (config.runDir != null) {
+                    RewindJniObserver.writeObservationsIfEnabled(config.runDir);
+                }
+                if (config.workerResultPath != null) {
+                    writeWorkerResultQuietly(config.workerResultPath, result);
+                }
+                workerResultWritten = true;
             }
 
             if (poolToShutdown != null) {
@@ -10038,6 +10361,170 @@ public final class RewindScheduler {
         return "fail";
     }
 
+    public void emergencyShutdownFlush(Throwable cause) {
+        if (workerResultWritten) {
+            return;
+        }
+        SessionResult result = null;
+        boolean locked = false;
+        try {
+            locked = schedLock.tryLock(500L, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+        if (locked) {
+            try {
+                if (workerResultWritten) {
+                    return;
+                }
+                if (this.firstBlocker == null) {
+                    FirstBlockerInfo fb = new FirstBlockerInfo();
+                    fb.phase = this.targetReached ? "target" : "launch";
+                    fb.className = this.targetName;
+                    fb.exceptionType = cause != null ? cause.getClass().getName() : "ShutdownHook";
+                    fb.message = cause != null ? cause.toString() : "premature JVM shutdown";
+                    fb.stackTop = formatFirstFrame(cause);
+                    this.firstBlocker = fb;
+                }
+                emitEventLocked(
+                        step,
+                        "T0",
+                        EventKind.RUN_END,
+                        "session.emergency_shutdown",
+                        "",
+                        "",
+                        this.firstBlocker.message != null ? this.firstBlocker.message : "premature JVM shutdown"
+                );
+                materializeAndFlushEventLogLocked();
+                result = buildResultLocked(cause);
+                if (cause == null && "pass".equals(result.status)) {
+                    result.status = "fail";
+                    result.exitCode = 1;
+                    result.validCompletion = false;
+                    result.failureClass = "PrematureShutdown";
+                    result.failureMessage = "premature JVM shutdown";
+                    FailureInfo info = new FailureInfo();
+                    info.kind = "exception";
+                    info.message = result.failureMessage;
+                    info.step = step;
+                    info.thread = "T0";
+                    result.failure = info;
+                } else {
+                    result.validCompletion = false;
+                }
+                closeLogsQuietly();
+            } finally {
+                schedLock.unlock();
+            }
+        } else {
+            if (eventLog != null) {
+                try {
+                    eventLog.materializeIfDeferred();
+                } catch (IOException ignored) {
+                }
+                eventLog.flushIfOpen();
+            }
+            result = new SessionResult();
+            result.runDir = config.runDir;
+            result.status = "fail";
+            result.exitCode = 1;
+            result.steps = step;
+            result.virtualTimeNs = virtualTimeNs;
+            result.eventCount = eventLog != null ? eventLog.getEventCount() : 0L;
+            result.eventHash = eventLog != null ? eventLog.getEventHash() : "";
+            result.targetReached = this.targetReached;
+            result.targetEntry = this.targetEntry;
+            result.assertionEntry = this.assertionEntry;
+            result.causalBoundaryReached = this.causalBoundaryReached;
+            result.validCompletion = false;
+            FirstBlockerInfo fb = this.firstBlocker;
+            if (fb == null) {
+                fb = new FirstBlockerInfo();
+                fb.phase = this.targetReached ? "target" : "launch";
+                fb.className = this.targetName;
+                fb.exceptionType = cause != null ? cause.getClass().getName() : "ShutdownHook";
+                fb.message = cause != null ? cause.toString() : "premature JVM shutdown";
+                fb.stackTop = formatFirstFrame(cause);
+            }
+            result.firstBlocker = fb;
+            result.failureClass = fb.exceptionType;
+            result.failureMessage = fb.message;
+        }
+
+        synchronized (workerResultLock) {
+            if (workerResultWritten) {
+                return;
+            }
+            if (config.runDir != null) {
+                RewindJniObserver.writeObservationsIfEnabled(config.runDir);
+            }
+            if (config.workerResultPath != null) {
+                writeWorkerResultQuietly(config.workerResultPath, result);
+            }
+            workerResultWritten = true;
+        }
+    }
+
+    static boolean isAssertionThrowable(Throwable t) {
+        if (t == null) {
+            return false;
+        }
+        if (t instanceof AssertionError) {
+            return true;
+        }
+        for (Class<?> cur = t.getClass(); cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            String name = cur.getName();
+            if (name.startsWith("org.opentest4j.")
+                    || (name.startsWith("org.scalatest.exceptions.")
+                        && (name.contains("TestFailed") || name.contains("Assertion")))
+                    || "junit.framework.AssertionFailedError".equals(name)
+                    || "org.junit.ComparisonFailure".equals(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String formatFirstFrame(Throwable t) {
+        if (t == null) {
+            return null;
+        }
+        StackTraceElement[] frames = t.getStackTrace();
+        if (frames == null || frames.length == 0) {
+            return null;
+        }
+        return frames[0].toString();
+    }
+
+    private static String formatCompactStackTrace(Throwable t, int maxFrames) {
+        if (t == null) {
+            return null;
+        }
+        StringBuilder sb = new StringBuilder();
+        Throwable cur = t;
+        int depth = 0;
+        while (cur != null && depth < 3) {
+            if (depth > 0) {
+                sb.append("\nCaused by: ");
+            }
+            sb.append(cur.getClass().getName());
+            if (cur.getMessage() != null) {
+                sb.append(": ").append(cur.getMessage());
+            }
+            StackTraceElement[] frames = cur.getStackTrace();
+            int limit = Math.min(frames.length, maxFrames);
+            for (int i = 0; i < limit; i++) {
+                sb.append("\n\tat ").append(frames[i]);
+            }
+            if (frames.length > limit) {
+                sb.append("\n\t... ").append(frames.length - limit).append(" more");
+            }
+            cur = cur.getCause();
+            depth++;
+        }
+        return sb.toString();
+    }
+
     private SessionResult buildResultLocked(Throwable testFailure) {
         SessionResult r = new SessionResult();
         r.runDir = config.runDir;
@@ -10063,6 +10550,11 @@ public final class RewindScheduler {
         r.adoptedThreadsCount = this.adoptedThreadsCount;
         r.ignoredThreadsCount = this.ignoredThreadsCount;
         r.queueDelayMaxMs = getEffectiveQueueDelayMaxMs();
+        r.targetEntry = this.targetEntry;
+        r.assertionEntry = this.assertionEntry;
+        r.causalBoundaryReached = this.causalBoundaryReached;
+        boolean isAbortThrowable = (testFailure instanceof RewindAbortError);
+        r.validCompletion = this.targetReached && this.abortFailure == null && !isAbortThrowable;
 
         if (abortFailure != null) {
             r.status = abortStatus;
@@ -10076,6 +10568,33 @@ public final class RewindScheduler {
             r.status = "pass";
             r.exitCode = 0;
         }
+        if (testFailure != null) {
+            r.failureClass = testFailure.getClass().getName();
+            r.failureMessage = testFailure.getMessage() != null ? testFailure.getMessage() : testFailure.toString();
+            r.stackTrace = formatCompactStackTrace(testFailure, 20);
+        } else if (abortFailure != null) {
+            r.failureClass = abortFailure.kind;
+            r.failureMessage = abortFailure.message;
+        }
+        if (!r.validCompletion && this.firstBlocker == null && (testFailure != null || abortFailure != null)) {
+            FirstBlockerInfo fb = new FirstBlockerInfo();
+            fb.phase = this.targetReached ? "target" : "setup";
+            fb.className = r.targetName;
+            if (testFailure != null) {
+                fb.exceptionType = testFailure.getClass().getName();
+                fb.message = testFailure.getMessage() != null ? testFailure.getMessage() : testFailure.toString();
+                fb.stackTop = formatFirstFrame(testFailure);
+            } else {
+                fb.exceptionType = abortFailure.kind;
+                fb.message = abortFailure.message;
+                if (abortFailure.locFunction != null && !abortFailure.locFunction.isEmpty()) {
+                    fb.stackTop = abortFailure.locFunction
+                            + (abortFailure.locLine != null ? (":" + abortFailure.locLine) : "");
+                }
+            }
+            this.firstBlocker = fb;
+        }
+        r.firstBlocker = this.firstBlocker;
         if (r.failure != null && stepCostExpiredWhileRunnable) {
             if (r.failure.detail == null || r.failure.detail.isEmpty()) {
                 r.failure.detail = "timing_margin";
@@ -10088,7 +10607,7 @@ public final class RewindScheduler {
 
     private FailureInfo failureFromThrowable(Throwable t) {
         FailureInfo info = new FailureInfo();
-        info.kind = (t instanceof AssertionError) ? "assertion" : "exception";
+        info.kind = isAssertionThrowable(t) ? "assertion" : "exception";
         info.message = t.getClass().getName() + (t.getMessage() != null ? ": " + t.getMessage() : "");
         info.step = step;
         info.thread = "T0";
@@ -10212,6 +10731,37 @@ public final class RewindScheduler {
         sb.append(",\"replayable\":").append(r.replayable);
         sb.append(",\"agentProtocolVersion\":").append(r.agentProtocolVersion);
         sb.append(",\"targetReached\":").append(r.targetReached);
+        sb.append(",\"targetEntry\":").append(r.targetEntry);
+        sb.append(",\"assertionEntry\":").append(r.assertionEntry);
+        sb.append(",\"causalBoundaryReached\":").append(r.causalBoundaryReached);
+        sb.append(",\"validCompletion\":").append(r.validCompletion);
+        if (r.failureClass != null) {
+            sb.append(",\"failureClass\":");
+            EventLog.appendJsonString(sb, r.failureClass);
+        }
+        if (r.failureMessage != null) {
+            sb.append(",\"failureMessage\":");
+            EventLog.appendJsonString(sb, r.failureMessage);
+        }
+        if (r.stackTrace != null) {
+            sb.append(",\"stackTrace\":");
+            EventLog.appendJsonString(sb, r.stackTrace);
+        }
+        if (r.firstBlocker != null) {
+            FirstBlockerInfo fb = r.firstBlocker;
+            sb.append(",\"firstBlocker\":{");
+            sb.append("\"phase\":");
+            if (fb.phase == null) sb.append("null"); else EventLog.appendJsonString(sb, fb.phase);
+            sb.append(",\"className\":");
+            if (fb.className == null) sb.append("null"); else EventLog.appendJsonString(sb, fb.className);
+            sb.append(",\"exceptionType\":");
+            if (fb.exceptionType == null) sb.append("null"); else EventLog.appendJsonString(sb, fb.exceptionType);
+            sb.append(",\"message\":");
+            if (fb.message == null) sb.append("null"); else EventLog.appendJsonString(sb, fb.message);
+            sb.append(",\"stackTop\":");
+            if (fb.stackTop == null) sb.append("null"); else EventLog.appendJsonString(sb, fb.stackTop);
+            sb.append("}");
+        }
         if (r.targetName != null && !r.targetName.isEmpty()) {
             sb.append(",\"targetName\":");
             EventLog.appendJsonString(sb, r.targetName);

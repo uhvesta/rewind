@@ -1,10 +1,14 @@
 package dev.rewind.rt;
 
+import java.io.ByteArrayInputStream;
+import java.io.File;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.net.ConnectException;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
@@ -14,6 +18,8 @@ import java.net.SocketAddress;
 import java.net.URI;
 import java.net.URL;
 import java.net.URLConnection;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
@@ -21,6 +27,7 @@ import java.nio.file.Paths;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashSet;
@@ -34,6 +41,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BiPredicate;
 
 /**
  * Deterministic network boundary runtime for Track C:
@@ -53,6 +61,9 @@ public final class RewindNetworkBoundary {
 
     /** Supported JSON fault specification schema version. */
     public static final String FAULT_SPEC_SCHEMA_VERSION = "rewind-fault-spec/v1";
+
+    private static final int MAX_TELEMETRY_ENTRIES = 64;
+    private static final AtomicBoolean SHUTDOWN_HOOK_REGISTERED = new AtomicBoolean(false);
 
     private static volatile RewindNetworkBoundary currentBoundary;
 
@@ -242,7 +253,8 @@ public final class RewindNetworkBoundary {
         PROTOCOL_ERROR("protocol_error"),
         STATUS_CODE("status_code"),
         DELAY_MS("delay_ms"),
-        CONNECTION_REFUSED("connection_refused");
+        CONNECTION_REFUSED("connection_refused"),
+        REPLAY_RESPONSE("replay_response");
 
         private final String lowerName;
 
@@ -267,6 +279,13 @@ public final class RewindNetworkBoundary {
         public final FaultActionKind actionKind;
         public final String statusCode;
         public final long delayMs;
+        public final Integer httpStatus;
+        public final Map<String, String> responseHeaders;
+        public final String responseBody;
+        public final boolean responseBodyBase64;
+        public final String grpcStatus;
+        public final String grpcPayload;
+        public final boolean grpcPayloadBase64;
 
         public FaultRule(
                 FaultBoundary boundary,
@@ -277,6 +296,40 @@ public final class RewindNetworkBoundary {
                 FaultActionKind actionKind,
                 String statusCode,
                 long delayMs) {
+            this(
+                    boundary,
+                    authority,
+                    pathOrMethod,
+                    nthCall,
+                    seed,
+                    actionKind,
+                    statusCode,
+                    delayMs,
+                    null,
+                    null,
+                    null,
+                    false,
+                    null,
+                    null,
+                    false);
+        }
+
+        public FaultRule(
+                FaultBoundary boundary,
+                String authority,
+                String pathOrMethod,
+                Integer nthCall,
+                Long seed,
+                FaultActionKind actionKind,
+                String statusCode,
+                long delayMs,
+                Integer httpStatus,
+                Map<String, String> responseHeaders,
+                String responseBody,
+                boolean responseBodyBase64,
+                String grpcStatus,
+                String grpcPayload,
+                boolean grpcPayloadBase64) {
             if (boundary == null) {
                 throw new IllegalArgumentException("fault rule boundary must not be null");
             }
@@ -289,7 +342,8 @@ public final class RewindNetworkBoundary {
             if (actionKind == FaultActionKind.STATUS_CODE && RewindCompat.isBlank(statusCode)) {
                 throw new IllegalArgumentException("status_code action requires a non-empty code");
             }
-            if (actionKind == FaultActionKind.DELAY_MS && delayMs < 0L) {
+            if ((actionKind == FaultActionKind.DELAY_MS || actionKind == FaultActionKind.REPLAY_RESPONSE)
+                    && delayMs < 0L) {
                 throw new IllegalArgumentException("delay_ms action requires delayMs >= 0");
             }
             this.boundary = boundary;
@@ -300,6 +354,35 @@ public final class RewindNetworkBoundary {
             this.actionKind = actionKind;
             this.statusCode = statusCode != null ? statusCode.trim() : null;
             this.delayMs = delayMs;
+            this.httpStatus = httpStatus;
+            this.responseHeaders = responseHeaders != null && !responseHeaders.isEmpty()
+                    ? Collections.unmodifiableMap(new LinkedHashMap<>(responseHeaders))
+                    : Collections.<String, String>emptyMap();
+            this.responseBody = responseBody;
+            this.responseBodyBase64 = responseBodyBase64;
+            this.grpcStatus = nonEmptyTrimmed(grpcStatus);
+            this.grpcPayload = grpcPayload;
+            this.grpcPayloadBase64 = grpcPayloadBase64;
+        }
+
+        public byte[] resolveResponseBodyBytes() {
+            if (responseBody == null) {
+                return new byte[0];
+            }
+            if (responseBodyBase64) {
+                return Base64.getDecoder().decode(responseBody);
+            }
+            return responseBody.getBytes(StandardCharsets.UTF_8);
+        }
+
+        public byte[] resolveGrpcPayloadBytes() {
+            if (grpcPayload == null) {
+                return new byte[0];
+            }
+            if (grpcPayloadBase64) {
+                return Base64.getDecoder().decode(grpcPayload);
+            }
+            return grpcPayload.getBytes(StandardCharsets.UTF_8);
         }
 
         public String formatAction() {
@@ -314,6 +397,17 @@ public final class RewindNetworkBoundary {
                     return "status_code:" + statusCode;
                 case DELAY_MS:
                     return "delay_ms:" + delayMs;
+                case REPLAY_RESPONSE:
+                    if (boundary == FaultBoundary.GRPC && grpcStatus != null) {
+                        return "replay_response:" + grpcStatus;
+                    }
+                    if (httpStatus != null) {
+                        return "replay_response:" + httpStatus.intValue();
+                    }
+                    if (grpcStatus != null) {
+                        return "replay_response:" + grpcStatus;
+                    }
+                    return "replay_response";
                 default:
                     return actionKind.asLowerName();
             }
@@ -349,6 +443,7 @@ public final class RewindNetworkBoundary {
         public final String authority;
         public final String pathOrMethod;
         public final int callIndex;
+        private final AtomicBoolean injected = new AtomicBoolean(false);
 
         FaultMatchResult(
                 FaultRule rule,
@@ -361,6 +456,10 @@ public final class RewindNetworkBoundary {
             this.authority = authority;
             this.pathOrMethod = pathOrMethod;
             this.callIndex = callIndex;
+        }
+
+        public boolean markInjected() {
+            return injected.compareAndSet(false, true);
         }
     }
 
@@ -428,6 +527,17 @@ public final class RewindNetworkBoundary {
     private int connSeq;
     private volatile boolean hasIdleConnections;
 
+    // C3 fault telemetry state (guarded by boundaryLock)
+    private boolean targetCallReached;
+    private long targetCallCount;
+    private boolean faultMatched;
+    private long faultMatchCount;
+    private boolean faultInjected;
+    private long faultInjectCount;
+    private final List<String> matchedRules = new ArrayList<>();
+    private final List<String> observedCalls = new ArrayList<>();
+    private final AtomicBoolean telemetryWritten = new AtomicBoolean(false);
+
     /**
      * Constructs a network boundary instance for a deterministic session.
      *
@@ -460,13 +570,42 @@ public final class RewindNetworkBoundary {
      * Sets the active session boundary used by static reflective hooks (such as gRPC).
      */
     public static void setCurrentForSession(RewindNetworkBoundary boundary) {
+        RewindNetworkBoundary prev = currentBoundary;
         currentBoundary = boundary;
+        if (boundary != null) {
+            registerShutdownHookIfNeeded();
+        }
         if (boundary == null) {
+            if (prev != null && prev.hasConfiguredFaultRules()) {
+                try {
+                    prev.finishRun();
+                } catch (Throwable ignored) {
+                    // Never fail session teardown while flushing telemetry.
+                }
+            }
             GRPC_CALLS_LOCK.lock();
             try {
                 GRPC_CALLS.clear();
             } finally {
                 GRPC_CALLS_LOCK.unlock();
+            }
+        }
+    }
+
+    private static void registerShutdownHookIfNeeded() {
+        if (SHUTDOWN_HOOK_REGISTERED.compareAndSet(false, true)) {
+            try {
+                Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        RewindNetworkBoundary b = currentBoundary;
+                        if (b != null && b.hasConfiguredFaultRules() && !b.telemetryWritten.get()) {
+                            b.finishRun();
+                        }
+                    }
+                }, "rewind-fault-telemetry-shutdown"));
+            } catch (IllegalStateException | SecurityException ignored) {
+                // JVM already shutting down or security policy disallows shutdown hooks.
             }
         }
     }
@@ -1415,6 +1554,301 @@ public final class RewindNetworkBoundary {
         return evaluateFaultMatch(boundaryStr, authority, pathOrMethod, "");
     }
 
+    public void observeClientCall(String boundaryStr, String authority, String pathOrMethod) {
+        FaultBoundary targetBoundary = FaultBoundary.parseOrNull(boundaryStr);
+        if (targetBoundary == null) {
+            return;
+        }
+        String safeAuth = toLogicalAuthority(authority);
+        String safePath = pathOrMethod != null ? pathOrMethod : "";
+        boundaryLock.lock();
+        try {
+            recordObservedCallLocked(targetBoundary, safeAuth, safePath);
+            if (matchesAnyRuleBoundaryLocked(targetBoundary)) {
+                targetCallReached = true;
+                targetCallCount++;
+            }
+        } finally {
+            boundaryLock.unlock();
+        }
+    }
+
+    private void recordObservedCallLocked(FaultBoundary targetBoundary, String safeAuth, String safePath) {
+        if (observedCalls.size() < MAX_TELEMETRY_ENTRIES) {
+            observedCalls.add(targetBoundary.asLowerName() + "|" + safeAuth + "|" + safePath);
+        }
+    }
+
+    private boolean matchesAnyRuleBoundaryLocked(FaultBoundary targetBoundary) {
+        for (int i = 0; i < faultRules.size(); i++) {
+            FaultBoundary b = faultRules.get(i).boundary;
+            if (b == FaultBoundary.ANY || b == targetBoundary) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String formatMatchedRuleEntry(int ruleIndex, FaultRule rule, int callIdx) {
+        String authPart = rule.authority != null ? rule.authority : "*";
+        String pathPart = rule.pathOrMethod != null ? rule.pathOrMethod : "*";
+        int nthPart = rule.nthCall != null ? rule.nthCall.intValue() : callIdx;
+        return "#" + ruleIndex + " " + rule.boundary.asLowerName()
+                + ":" + authPart
+                + ":" + pathPart
+                + ":" + nthPart
+                + "=" + rule.formatAction();
+    }
+
+    public void recordFaultInjected(FaultMatchResult match) {
+        if (match == null || !match.markInjected()) {
+            return;
+        }
+        boundaryLock.lock();
+        try {
+            faultInjected = true;
+            faultInjectCount++;
+        } finally {
+            boundaryLock.unlock();
+        }
+    }
+
+    public boolean hasConfiguredFaultRules() {
+        return !faultRules.isEmpty();
+    }
+
+    public boolean isTargetCallReached() {
+        boundaryLock.lock();
+        try {
+            return targetCallReached;
+        } finally {
+            boundaryLock.unlock();
+        }
+    }
+
+    public long getTargetCallCount() {
+        boundaryLock.lock();
+        try {
+            return targetCallCount;
+        } finally {
+            boundaryLock.unlock();
+        }
+    }
+
+    public boolean isFaultMatched() {
+        boundaryLock.lock();
+        try {
+            return faultMatched;
+        } finally {
+            boundaryLock.unlock();
+        }
+    }
+
+    public long getFaultMatchCount() {
+        boundaryLock.lock();
+        try {
+            return faultMatchCount;
+        } finally {
+            boundaryLock.unlock();
+        }
+    }
+
+    public boolean isFaultInjected() {
+        boundaryLock.lock();
+        try {
+            return faultInjected;
+        } finally {
+            boundaryLock.unlock();
+        }
+    }
+
+    public long getFaultInjectCount() {
+        boundaryLock.lock();
+        try {
+            return faultInjectCount;
+        } finally {
+            boundaryLock.unlock();
+        }
+    }
+
+    public List<String> getMatchedRules() {
+        boundaryLock.lock();
+        try {
+            return Collections.unmodifiableList(new ArrayList<>(matchedRules));
+        } finally {
+            boundaryLock.unlock();
+        }
+    }
+
+    public List<String> getObservedCalls() {
+        boundaryLock.lock();
+        try {
+            return Collections.unmodifiableList(new ArrayList<>(observedCalls));
+        } finally {
+            boundaryLock.unlock();
+        }
+    }
+
+    public String snapshotFaultTelemetryJson() {
+        boolean configured = hasConfiguredFaultRules();
+        int ruleCount = faultRules.size();
+        boolean reached;
+        long reachedCount;
+        boolean matched;
+        long matchCount;
+        boolean injected;
+        long injectCount;
+        List<String> matchedCopy;
+        List<String> observedCopy;
+
+        boundaryLock.lock();
+        try {
+            reached = targetCallReached;
+            reachedCount = targetCallCount;
+            matched = faultMatched;
+            matchCount = faultMatchCount;
+            injected = faultInjected;
+            injectCount = faultInjectCount;
+            matchedCopy = new ArrayList<>(matchedRules);
+            observedCopy = new ArrayList<>(observedCalls);
+        } finally {
+            boundaryLock.unlock();
+        }
+
+        StringBuilder sb = new StringBuilder(256);
+        sb.append('{');
+        sb.append("\"configured\":").append(configured).append(',');
+        sb.append("\"ruleCount\":").append(ruleCount).append(',');
+        sb.append("\"targetCallReached\":").append(reached).append(',');
+        sb.append("\"targetCallCount\":").append(reachedCount).append(',');
+        sb.append("\"faultMatched\":").append(matched).append(',');
+        sb.append("\"faultMatchCount\":").append(matchCount).append(',');
+        sb.append("\"faultInjected\":").append(injected).append(',');
+        sb.append("\"faultInjectCount\":").append(injectCount).append(',');
+        sb.append("\"matchedRules\":");
+        appendJsonStringArray(sb, matchedCopy);
+        sb.append(',');
+        sb.append("\"observedCalls\":");
+        appendJsonStringArray(sb, observedCopy);
+        sb.append('}');
+        return sb.toString();
+    }
+
+    public static String snapshotCurrentFaultTelemetryJson() {
+        RewindNetworkBoundary b = currentBoundary;
+        if (b != null) {
+            return b.snapshotFaultTelemetryJson();
+        }
+        return "{\"configured\":false,\"ruleCount\":0,\"targetCallReached\":false,\"targetCallCount\":0,"
+                + "\"faultMatched\":false,\"faultMatchCount\":0,\"faultInjected\":false,\"faultInjectCount\":0,"
+                + "\"matchedRules\":[],\"observedCalls\":[]}";
+    }
+
+    public void writeFaultTelemetry(File runDir) throws IOException {
+        if (runDir == null) {
+            throw new IllegalArgumentException("runDir must not be null");
+        }
+        if (!runDir.exists()) {
+            Files.createDirectories(runDir.toPath());
+        }
+        File outFile = new File(runDir, "fault-telemetry.json");
+        String json = snapshotFaultTelemetryJson();
+        Files.write(outFile.toPath(), json.getBytes(StandardCharsets.UTF_8));
+        telemetryWritten.set(true);
+    }
+
+    public static void writeCurrentFaultTelemetry(File runDir) throws IOException {
+        RewindNetworkBoundary b = currentBoundary;
+        if (b != null) {
+            b.writeFaultTelemetry(runDir);
+            return;
+        }
+        if (runDir == null) {
+            throw new IllegalArgumentException("runDir must not be null");
+        }
+        if (!runDir.exists()) {
+            Files.createDirectories(runDir.toPath());
+        }
+        File outFile = new File(runDir, "fault-telemetry.json");
+        Files.write(outFile.toPath(), snapshotCurrentFaultTelemetryJson().getBytes(StandardCharsets.UTF_8));
+    }
+
+    public void finishRun(File runDir) {
+        if (!hasConfiguredFaultRules() || runDir == null) {
+            return;
+        }
+        if (!telemetryWritten.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            writeFaultTelemetry(runDir);
+        } catch (IOException ignored) {
+            // Best-effort flush; never fail session teardown.
+        }
+    }
+
+    public void finishRun() {
+        String dirStr = System.getProperty("rewind.runDir");
+        if (RewindCompat.isBlank(dirStr)) {
+            dirStr = System.getenv("REWIND_RUN_DIR");
+        }
+        if (RewindCompat.isBlank(dirStr)) {
+            return;
+        }
+        finishRun(new File(dirStr.trim()));
+    }
+
+    private static void appendJsonStringArray(StringBuilder sb, List<String> items) {
+        sb.append('[');
+        for (int i = 0; i < items.size(); i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            appendJsonString(sb, items.get(i));
+        }
+        sb.append(']');
+    }
+
+    private static void appendJsonString(StringBuilder sb, String s) {
+        sb.append('"');
+        if (s != null) {
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                switch (c) {
+                    case '"':
+                        sb.append("\\\"");
+                        break;
+                    case '\\':
+                        sb.append("\\\\");
+                        break;
+                    case '\b':
+                        sb.append("\\b");
+                        break;
+                    case '\f':
+                        sb.append("\\f");
+                        break;
+                    case '\n':
+                        sb.append("\\n");
+                        break;
+                    case '\r':
+                        sb.append("\\r");
+                        break;
+                    case '\t':
+                        sb.append("\\t");
+                        break;
+                    default:
+                        if (c < 0x20) {
+                            sb.append(String.format(Locale.ROOT, "\\u%04x", (int) c));
+                        } else {
+                            sb.append(c);
+                        }
+                        break;
+                }
+            }
+        }
+        sb.append('"');
+    }
+
     public FaultMatchResult evaluateFaultMatch(
             String boundaryStr, String authority, String pathOrMethod, String loc) {
         if (faultRules.isEmpty()) {
@@ -1435,14 +1869,24 @@ public final class RewindNetworkBoundary {
 
         boundaryLock.lock();
         try {
+            recordObservedCallLocked(targetBoundary, safeAuth, safePath);
+            boolean boundaryMatchesAnyRule = false;
             for (int i = 0; i < faultRules.size(); i++) {
                 FaultRule rule = faultRules.get(i);
+                if (rule.boundary == FaultBoundary.ANY || rule.boundary == targetBoundary) {
+                    boundaryMatchesAnyRule = true;
+                }
                 if (!rule.matchesTarget(targetBoundary, safeAuth, safePath, sessionSeed)) {
                     continue;
                 }
                 int callIdx = ++ruleMatchCounts[i];
                 if (matched == null && (rule.nthCall == null || callIdx == rule.nthCall.intValue())) {
                     matched = new FaultMatchResult(rule, targetBoundary, safeAuth, safePath, callIdx);
+                    faultMatched = true;
+                    faultMatchCount++;
+                    if (matchedRules.size() < MAX_TELEMETRY_ENTRIES) {
+                        matchedRules.add(formatMatchedRuleEntry(i, rule, callIdx));
+                    }
                     String res = "boundary=" + targetBoundary.asLowerName()
                             + " action=" + rule.formatAction();
                     String detail = "authority=" + safeAuth
@@ -1450,6 +1894,10 @@ public final class RewindNetworkBoundary {
                             + " call=" + callIdx;
                     injectEv = new NetEvent(tid, "FAULT_INJECT", safeLoc, res, detail);
                 }
+            }
+            if (boundaryMatchesAnyRule) {
+                targetCallReached = true;
+                targetCallCount++;
             }
         } finally {
             boundaryLock.unlock();
@@ -1480,8 +1928,17 @@ public final class RewindNetworkBoundary {
             if (bridge != null && rule.delayMs > 0L) {
                 bridge.sleepVirtualMs(rule.delayMs, safeLoc);
             }
+            recordFaultInjected(match);
             return;
         }
+        if (rule.actionKind == FaultActionKind.REPLAY_RESPONSE) {
+            if (bridge != null && rule.delayMs > 0L) {
+                bridge.sleepVirtualMs(rule.delayMs, safeLoc);
+            }
+            recordFaultInjected(match);
+            return;
+        }
+        recordFaultInjected(match);
         Throwable t = buildFaultThrowable(match);
         if (t instanceof IOException) {
             throw (IOException) t;
@@ -1496,6 +1953,7 @@ public final class RewindNetworkBoundary {
     }
 
     public Throwable buildFaultThrowable(FaultMatchResult match) {
+        recordFaultInjected(match);
         FaultRule rule = match.rule;
         switch (rule.actionKind) {
             case STREAM_RESET:
@@ -1518,6 +1976,434 @@ public final class RewindNetworkBoundary {
             case DELAY_MS:
             default:
                 return new IOException("Injected fault: " + rule.formatAction());
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Deterministic In-Memory HTTP Response Replay (HttpURLConnection & HttpClient)
+    // -------------------------------------------------------------------------
+
+    public HttpURLConnection openReplayedUrlConnection(URL url, FaultMatchResult match) throws IOException {
+        return openReplayedUrlConnection(url, match, "");
+    }
+
+    public HttpURLConnection openReplayedUrlConnection(URL url, FaultMatchResult match, String loc)
+            throws IOException {
+        if (match == null) {
+            throw new IllegalArgumentException("match must not be null");
+        }
+        FaultRule rule = match.rule;
+        String safeLoc = loc != null ? loc : "";
+        if (bridge != null && rule.delayMs > 0L) {
+            bridge.sleepVirtualMs(rule.delayMs, safeLoc);
+        }
+        recordFaultInjected(match);
+        return new ReplayedHttpURLConnection(url, rule);
+    }
+
+    public HttpURLConnection tryReplayUrlConnection(URL url, String loc) throws IOException {
+        if (url == null || faultRules.isEmpty()) {
+            return null;
+        }
+        String authority = authorityOf(url);
+        String path = pathOf(url);
+        FaultMatchResult match = evaluateFaultMatch("http", authority, path, loc);
+        if (match == null) {
+            return null;
+        }
+        if (match.rule.actionKind == FaultActionKind.REPLAY_RESPONSE) {
+            return openReplayedUrlConnection(url, match, loc);
+        }
+        executeFaultMatch(match, loc);
+        return null;
+    }
+
+    public Object buildReplayedHttpResponse(FaultMatchResult match, Object httpRequest, Object bodyHandler)
+            throws IOException {
+        return buildReplayedHttpResponse(match, httpRequest, bodyHandler, "");
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public Object buildReplayedHttpResponse(
+            FaultMatchResult match, Object httpRequest, Object bodyHandler, String loc) throws IOException {
+        if (match == null) {
+            throw new IllegalArgumentException("match must not be null");
+        }
+        FaultRule rule = match.rule;
+        String safeLoc = loc != null ? loc : "";
+        if (bridge != null && rule.delayMs > 0L) {
+            bridge.sleepVirtualMs(rule.delayMs, safeLoc);
+        }
+        recordFaultInjected(match);
+
+        final int status = rule.httpStatus != null ? rule.httpStatus.intValue() : 200;
+        ClassLoader cl = httpRequest != null
+                ? httpRequest.getClass().getClassLoader()
+                : (bodyHandler != null ? bodyHandler.getClass().getClassLoader() : null);
+
+        try {
+            Class<?> responseCls = RewindCompat.loadReflectiveClass("java.net.http.HttpResponse", cl);
+            Class<?> headersCls = RewindCompat.loadReflectiveClass("java.net.http.HttpHeaders", cl);
+            Class<?> versionCls = RewindCompat.loadReflectiveClass("java.net.http.HttpClient$Version", cl);
+
+            Map<String, List<String>> headersMap = new LinkedHashMap<>();
+            for (Map.Entry<String, String> entry : rule.responseHeaders.entrySet()) {
+                headersMap.put(entry.getKey(), Collections.singletonList(entry.getValue()));
+            }
+            Method headersOf = headersCls.getMethod("of", Map.class, BiPredicate.class);
+            final Object httpHeaders = headersOf.invoke(null, headersMap, new BiPredicate<String, String>() {
+                @Override
+                public boolean test(String k, String v) {
+                    return true;
+                }
+            });
+
+            final Object version = Enum.valueOf((Class) versionCls, "HTTP_1_1");
+            URI reqUri = null;
+            if (httpRequest != null) {
+                try {
+                    Class<?> reqCls = RewindCompat.loadReflectiveClass("java.net.http.HttpRequest", cl);
+                    if (reqCls.isInstance(httpRequest)) {
+                        reqUri = (URI) reqCls.getMethod("uri").invoke(httpRequest);
+                    }
+                } catch (Throwable ignored) {
+                    reqUri = null;
+                }
+            }
+            final URI finalUri = reqUri;
+            final Object bodyValue = resolveReplayedHttpBody(rule, bodyHandler, httpHeaders, status, version, cl);
+            final Object finalRequest = httpRequest;
+
+            return Proxy.newProxyInstance(
+                    responseCls.getClassLoader(),
+                    new Class<?>[]{responseCls},
+                    new InvocationHandler() {
+                        @Override
+                        public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+                            String name = method.getName();
+                            if ("statusCode".equals(name)) {
+                                return Integer.valueOf(status);
+                            }
+                            if ("request".equals(name)) {
+                                return finalRequest;
+                            }
+                            if ("previousResponse".equals(name)) {
+                                return Optional.empty();
+                            }
+                            if ("headers".equals(name)) {
+                                return httpHeaders;
+                            }
+                            if ("body".equals(name)) {
+                                return bodyValue;
+                            }
+                            if ("sslSession".equals(name)) {
+                                return Optional.empty();
+                            }
+                            if ("uri".equals(name)) {
+                                return finalUri;
+                            }
+                            if ("version".equals(name)) {
+                                return version;
+                            }
+                            if ("equals".equals(name) && args != null && args.length == 1) {
+                                return Boolean.valueOf(proxy == args[0]);
+                            }
+                            if ("hashCode".equals(name)) {
+                                return Integer.valueOf(System.identityHashCode(proxy));
+                            }
+                            if ("toString".equals(name)) {
+                                return "ReplayedHttpResponse[status=" + status + ", uri=" + finalUri + "]";
+                            }
+                            return null;
+                        }
+                    });
+        } catch (Throwable t) {
+            throw new IOException("Failed to build replayed HttpResponse", t);
+        }
+    }
+
+    public Object tryReplayHttpRequest(Object httpRequest, Object bodyHandler, String loc) throws IOException {
+        if (httpRequest == null || faultRules.isEmpty()) {
+            return null;
+        }
+        URI uri = null;
+        try {
+            Class<?> reqCls = RewindCompat.loadReflectiveClass(
+                    "java.net.http.HttpRequest", httpRequest.getClass().getClassLoader());
+            if (reqCls.isInstance(httpRequest)) {
+                uri = (URI) reqCls.getMethod("uri").invoke(httpRequest);
+            }
+        } catch (Throwable ignored) {
+            uri = null;
+        }
+        String authority = authorityOf(uri);
+        String path = uri != null && uri.getPath() != null ? uri.getPath() : "";
+        FaultMatchResult match = evaluateFaultMatch("http", authority, path, loc);
+        if (match == null) {
+            return null;
+        }
+        if (match.rule.actionKind == FaultActionKind.REPLAY_RESPONSE) {
+            return buildReplayedHttpResponse(match, httpRequest, bodyHandler, loc);
+        }
+        executeFaultMatch(match, loc);
+        return null;
+    }
+
+    private static Object resolveReplayedHttpBody(
+            FaultRule rule,
+            Object bodyHandler,
+            final Object httpHeaders,
+            final int status,
+            final Object version,
+            ClassLoader cl) {
+        byte[] bodyBytes = rule.resolveResponseBodyBytes();
+        if (bodyHandler != null) {
+            try {
+                Class<?> bhCls = RewindCompat.loadReflectiveClass("java.net.http.HttpResponse$BodyHandler", cl);
+                if (bhCls.isInstance(bodyHandler)) {
+                    Class<?> riCls = RewindCompat.loadReflectiveClass("java.net.http.HttpResponse$ResponseInfo", cl);
+                    Class<?> flowSubCls = RewindCompat.loadReflectiveClass("java.util.concurrent.Flow$Subscriber", cl);
+                    Class<?> flowSubscriptionCls = RewindCompat.loadReflectiveClass(
+                            "java.util.concurrent.Flow$Subscription", cl);
+                    Class<?> bodySubCls = RewindCompat.loadReflectiveClass(
+                            "java.net.http.HttpResponse$BodySubscriber", cl);
+
+                    Object responseInfo = Proxy.newProxyInstance(
+                            riCls.getClassLoader(),
+                            new Class<?>[]{riCls},
+                            new InvocationHandler() {
+                                @Override
+                                public Object invoke(Object proxy, Method method, Object[] args) {
+                                    String name = method.getName();
+                                    if ("statusCode".equals(name)) {
+                                        return Integer.valueOf(status);
+                                    }
+                                    if ("headers".equals(name)) {
+                                        return httpHeaders;
+                                    }
+                                    if ("version".equals(name)) {
+                                        return version;
+                                    }
+                                    return null;
+                                }
+                            });
+
+                    Object subscriber = bhCls.getMethod("apply", riCls).invoke(bodyHandler, responseInfo);
+                    if (subscriber != null) {
+                        Object subscription = Proxy.newProxyInstance(
+                                flowSubscriptionCls.getClassLoader(),
+                                new Class<?>[]{flowSubscriptionCls},
+                                new InvocationHandler() {
+                                    @Override
+                                    public Object invoke(Object proxy, Method method, Object[] args) {
+                                        return null;
+                                    }
+                                });
+                        flowSubCls.getMethod("onSubscribe", flowSubscriptionCls).invoke(subscriber, subscription);
+                        if (bodyBytes.length > 0) {
+                            flowSubCls.getMethod("onNext", Object.class)
+                                    .invoke(subscriber, Collections.singletonList(ByteBuffer.wrap(bodyBytes)));
+                        }
+                        flowSubCls.getMethod("onComplete").invoke(subscriber);
+                        Object completionStage = bodySubCls.getMethod("getBody").invoke(subscriber);
+                        if (completionStage instanceof java.util.concurrent.CompletionStage) {
+                            return ((java.util.concurrent.CompletionStage<?>) completionStage)
+                                    .toCompletableFuture()
+                                    .get();
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+                // Fall through to class-name / default resolution below.
+            }
+            String bhName = bodyHandler.getClass().getName();
+            if (bhName.contains("ByteArray")) {
+                return bodyBytes;
+            }
+            if (bhName.contains("InputStream")) {
+                return new ByteArrayInputStream(bodyBytes);
+            }
+        }
+        return new String(bodyBytes, StandardCharsets.UTF_8);
+    }
+
+    private static final class ReplayedHttpURLConnection extends HttpURLConnection {
+        private final byte[] bodyBytes;
+        private final Map<String, List<String>> headerFields;
+        private final Map<String, String> lowerHeaders;
+        private final List<String> orderedKeys;
+        private final List<String> orderedValues;
+        private InputStream inputStream;
+        private InputStream errorStream;
+
+        ReplayedHttpURLConnection(URL url, FaultRule rule) {
+            super(url);
+            int status = rule.httpStatus != null ? rule.httpStatus.intValue() : 200;
+            this.responseCode = status;
+            this.responseMessage = httpReasonPhrase(status);
+            this.bodyBytes = rule.resolveResponseBodyBytes();
+
+            Map<String, List<String>> fields = new LinkedHashMap<>();
+            Map<String, String> lower = new LinkedHashMap<>();
+            List<String> keys = new ArrayList<>();
+            List<String> values = new ArrayList<>();
+
+            String statusLine = "HTTP/1.1 " + status + (responseMessage.isEmpty() ? "" : (" " + responseMessage));
+            fields.put(null, Collections.singletonList(statusLine));
+            keys.add(null);
+            values.add(statusLine);
+
+            for (Map.Entry<String, String> entry : rule.responseHeaders.entrySet()) {
+                String k = entry.getKey();
+                String v = entry.getValue();
+                fields.put(k, Collections.singletonList(v));
+                if (k != null) {
+                    lower.put(k.toLowerCase(Locale.ROOT), v);
+                }
+                keys.add(k);
+                values.add(v);
+            }
+
+            this.headerFields = Collections.unmodifiableMap(fields);
+            this.lowerHeaders = Collections.unmodifiableMap(lower);
+            this.orderedKeys = Collections.unmodifiableList(keys);
+            this.orderedValues = Collections.unmodifiableList(values);
+        }
+
+        @Override
+        public void connect() throws IOException {
+            connected = true;
+        }
+
+        @Override
+        public void disconnect() {
+            connected = false;
+        }
+
+        @Override
+        public boolean usingProxy() {
+            return false;
+        }
+
+        @Override
+        public int getResponseCode() throws IOException {
+            return responseCode;
+        }
+
+        @Override
+        public String getResponseMessage() throws IOException {
+            return responseMessage;
+        }
+
+        @Override
+        public InputStream getInputStream() throws IOException {
+            if (responseCode >= 400) {
+                throw new IOException("Server returned HTTP response code: " + responseCode + " for URL: " + url);
+            }
+            if (inputStream == null) {
+                inputStream = new ByteArrayInputStream(bodyBytes);
+            }
+            return inputStream;
+        }
+
+        @Override
+        public InputStream getErrorStream() {
+            if (responseCode < 400) {
+                return null;
+            }
+            if (errorStream == null) {
+                errorStream = new ByteArrayInputStream(bodyBytes);
+            }
+            return errorStream;
+        }
+
+        @Override
+        public String getHeaderField(String name) {
+            if (name == null) {
+                return orderedValues.isEmpty() ? null : orderedValues.get(0);
+            }
+            return lowerHeaders.get(name.toLowerCase(Locale.ROOT));
+        }
+
+        @Override
+        public Map<String, List<String>> getHeaderFields() {
+            return headerFields;
+        }
+
+        @Override
+        public String getHeaderFieldKey(int n) {
+            if (n < 0 || n >= orderedKeys.size()) {
+                return null;
+            }
+            return orderedKeys.get(n);
+        }
+
+        @Override
+        public String getHeaderField(int n) {
+            if (n < 0 || n >= orderedValues.size()) {
+                return null;
+            }
+            return orderedValues.get(n);
+        }
+
+        @Override
+        public int getContentLength() {
+            long len = getContentLengthLong();
+            return len > Integer.MAX_VALUE ? -1 : (int) len;
+        }
+
+        @Override
+        public long getContentLengthLong() {
+            String clHeader = getHeaderField("Content-Length");
+            if (clHeader != null) {
+                try {
+                    return Long.parseLong(clHeader.trim());
+                } catch (NumberFormatException ignored) {
+                    // Fall back to byte array length
+                }
+            }
+            return bodyBytes.length;
+        }
+    }
+
+    private static String httpReasonPhrase(int status) {
+        switch (status) {
+            case 200:
+                return "OK";
+            case 201:
+                return "Created";
+            case 202:
+                return "Accepted";
+            case 204:
+                return "No Content";
+            case 301:
+                return "Moved Permanently";
+            case 302:
+                return "Found";
+            case 304:
+                return "Not Modified";
+            case 400:
+                return "Bad Request";
+            case 401:
+                return "Unauthorized";
+            case 403:
+                return "Forbidden";
+            case 404:
+                return "Not Found";
+            case 409:
+                return "Conflict";
+            case 429:
+                return "Too Many Requests";
+            case 500:
+                return "Internal Server Error";
+            case 502:
+                return "Bad Gateway";
+            case 503:
+                return "Service Unavailable";
+            case 504:
+                return "Gateway Timeout";
+            default:
+                return "";
         }
     }
 
@@ -1574,6 +2460,41 @@ public final class RewindNetworkBoundary {
                 ClassLoader grpcLoader = listener != null
                         ? listener.getClass().getClassLoader()
                         : clientCall.getClass().getClassLoader();
+                if (match.rule.actionKind == FaultActionKind.REPLAY_RESPONSE) {
+                    if (boundary.bridge != null && match.rule.delayMs > 0L) {
+                        try {
+                            boundary.bridge.sleepVirtualMs(match.rule.delayMs, loc);
+                        } catch (IOException e) {
+                            Object status = buildReflectiveGrpcStatusForFault(
+                                    FaultActionKind.PROTOCOL_ERROR, e.getMessage(), grpcLoader);
+                            if (status != null && invokeGrpcListenerOnClose(listener, status, metadata)) {
+                                boundary.recordFaultInjected(match);
+                                return;
+                            }
+                            throw new RuntimeException(e);
+                        }
+                    }
+                    boundary.recordFaultInjected(match);
+                    String statusCode = !RewindCompat.isBlank(match.rule.grpcStatus)
+                            ? match.rule.grpcStatus
+                            : "OK";
+                    Object status = buildReflectiveGrpcStatus(statusCode, null, grpcLoader);
+                    if (status == null) {
+                        status = buildReflectiveGrpcStatus("OK", null, grpcLoader);
+                    }
+                    Object headersMeta = buildReflectiveGrpcMetadata(match.rule.responseHeaders, grpcLoader);
+                    invokeGrpcListenerOnHeaders(listener, headersMeta != null ? headersMeta : metadata);
+                    if (match.rule.grpcPayload != null) {
+                        invokeGrpcListenerOnMessage(listener, match.rule);
+                    }
+                    Object trailersMeta = buildReflectiveGrpcMetadata(null, grpcLoader);
+                    if (status != null && invokeGrpcListenerOnClose(
+                            listener, status, trailersMeta != null ? trailersMeta : metadata)) {
+                        return;
+                    }
+                    throw new RuntimeException(
+                            "gRPC replay_response failed: unable to invoke listener.onClose");
+                }
                 if (match.rule.actionKind == FaultActionKind.DELAY_MS) {
                     if (boundary.bridge != null && match.rule.delayMs > 0L) {
                         try {
@@ -1582,16 +2503,19 @@ public final class RewindNetworkBoundary {
                             Object status = buildReflectiveGrpcStatusForFault(
                                     FaultActionKind.PROTOCOL_ERROR, e.getMessage(), grpcLoader);
                             if (status != null && invokeGrpcListenerOnClose(listener, status, metadata)) {
+                                boundary.recordFaultInjected(match);
                                 return;
                             }
                             throw new RuntimeException(e);
                         }
                     }
+                    boundary.recordFaultInjected(match);
                 } else {
                     Object status = buildReflectiveGrpcStatusForFault(
                             match.rule.actionKind,
                             match.rule.statusCode,
                             grpcLoader);
+                    boundary.recordFaultInjected(match);
                     if (status != null && invokeGrpcListenerOnClose(listener, status, metadata)) {
                         return;
                     }
@@ -1724,6 +2648,93 @@ public final class RewindNetworkBoundary {
             return status;
         } catch (Throwable ignored) {
             return null;
+        }
+    }
+
+    private static Object buildReflectiveGrpcMetadata(
+            Map<String, String> headers, ClassLoader preferredLoader) {
+        try {
+            Class<?> metaCls = RewindCompat.loadReflectiveClass("io.grpc.Metadata", preferredLoader);
+            Object meta = metaCls.getDeclaredConstructor().newInstance();
+            if (headers != null && !headers.isEmpty()) {
+                try {
+                    Class<?> keyCls = RewindCompat.loadReflectiveClass("io.grpc.Metadata$Key", metaCls.getClassLoader());
+                    Class<?> marshallerCls = RewindCompat.loadReflectiveClass(
+                            "io.grpc.Metadata$AsciiMarshaller", metaCls.getClassLoader());
+                    Object asciiMarshaller = metaCls.getField("ASCII_STRING_MARSHALLER").get(null);
+                    Method keyOf = keyCls.getMethod("of", String.class, marshallerCls);
+                    Method put = metaCls.getMethod("put", keyCls, Object.class);
+                    for (Map.Entry<String, String> entry : headers.entrySet()) {
+                        if (entry.getKey() != null && entry.getValue() != null) {
+                            Object key = keyOf.invoke(null, entry.getKey(), asciiMarshaller);
+                            put.invoke(meta, key, entry.getValue());
+                        }
+                    }
+                } catch (Throwable ignored) {
+                    // Best-effort header population; stub Metadata implementations may omit Key/ASCII_STRING_MARSHALLER.
+                }
+            }
+            return meta;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void invokeGrpcListenerOnHeaders(Object listener, Object metadata) {
+        if (listener == null) {
+            return;
+        }
+        try {
+            ClassLoader cl = listener.getClass().getClassLoader();
+            Class<?> metaCls = Class.forName("io.grpc.Metadata", false, cl);
+            Object meta = metadata != null ? metadata : metaCls.getDeclaredConstructor().newInstance();
+            Method onHeaders = listener.getClass().getMethod("onHeaders", metaCls);
+            onHeaders.setAccessible(true);
+            onHeaders.invoke(listener, meta);
+        } catch (InvocationTargetException e) {
+            throw unwrapInvocationException(e);
+        } catch (Throwable ignored) {
+            // Best-effort: minimal test listeners may omit onHeaders.
+        }
+    }
+
+    private static void invokeGrpcListenerOnMessage(Object listener, FaultRule rule) {
+        if (listener == null || rule == null || rule.grpcPayload == null) {
+            return;
+        }
+        Method target = null;
+        Method[] methods = listener.getClass().getMethods();
+        for (int i = 0; i < methods.length; i++) {
+            Method m = methods[i];
+            if ("onMessage".equals(m.getName()) && m.getParameterCount() == 1 && !m.isBridge()) {
+                target = m;
+                break;
+            }
+        }
+        if (target == null) {
+            target = findMethodByNameAndArity(listener.getClass(), "onMessage", 1);
+        }
+        if (target == null) {
+            return;
+        }
+        Class<?> paramType = target.getParameterTypes()[0];
+        Object payloadArg;
+        if (paramType == byte[].class) {
+            payloadArg = rule.resolveGrpcPayloadBytes();
+        } else if (paramType == String.class) {
+            payloadArg = new String(rule.resolveGrpcPayloadBytes(), StandardCharsets.UTF_8);
+        } else if (rule.grpcPayloadBase64) {
+            payloadArg = rule.resolveGrpcPayloadBytes();
+        } else {
+            payloadArg = rule.grpcPayload;
+        }
+        try {
+            target.setAccessible(true);
+            target.invoke(listener, payloadArg);
+        } catch (InvocationTargetException e) {
+            throw unwrapInvocationException(e);
+        } catch (Throwable ignored) {
+            // Best-effort if listener type is incompatible.
         }
     }
 
@@ -1962,18 +2973,53 @@ public final class RewindNetworkBoundary {
                 seed,
                 action.kind,
                 action.statusCode,
-                action.delayMs);
+                action.delayMs,
+                action.httpStatus,
+                action.responseHeaders,
+                action.responseBody,
+                action.responseBodyBase64,
+                action.grpcStatus,
+                action.grpcPayload,
+                action.grpcPayloadBase64);
     }
 
     private static final class ParsedAction {
         final FaultActionKind kind;
         final String statusCode;
         final long delayMs;
+        final Integer httpStatus;
+        final Map<String, String> responseHeaders;
+        final String responseBody;
+        final boolean responseBodyBase64;
+        final String grpcStatus;
+        final String grpcPayload;
+        final boolean grpcPayloadBase64;
 
         ParsedAction(FaultActionKind kind, String statusCode, long delayMs) {
+            this(kind, statusCode, delayMs, null, null, null, false, null, null, false);
+        }
+
+        ParsedAction(
+                FaultActionKind kind,
+                String statusCode,
+                long delayMs,
+                Integer httpStatus,
+                Map<String, String> responseHeaders,
+                String responseBody,
+                boolean responseBodyBase64,
+                String grpcStatus,
+                String grpcPayload,
+                boolean grpcPayloadBase64) {
             this.kind = kind;
             this.statusCode = statusCode;
             this.delayMs = delayMs;
+            this.httpStatus = httpStatus;
+            this.responseHeaders = responseHeaders;
+            this.responseBody = responseBody;
+            this.responseBodyBase64 = responseBodyBase64;
+            this.grpcStatus = grpcStatus;
+            this.grpcPayload = grpcPayload;
+            this.grpcPayloadBase64 = grpcPayloadBase64;
         }
     }
 
@@ -2011,7 +3057,14 @@ public final class RewindNetworkBoundary {
                 seed,
                 action.kind,
                 action.statusCode,
-                action.delayMs);
+                action.delayMs,
+                action.httpStatus,
+                action.responseHeaders,
+                action.responseBody,
+                action.responseBodyBase64,
+                action.grpcStatus,
+                action.grpcPayload,
+                action.grpcPayloadBase64);
     }
 
     private static ParsedAction parseActionMap(Map<?, ?> map) {
@@ -2050,6 +3103,51 @@ public final class RewindNetworkBoundary {
                     throw new IllegalArgumentException("delay_ms action requires non-negative 'delayMs'");
                 }
                 return new ParsedAction(FaultActionKind.DELAY_MS, null, delayMs.longValue());
+            case "replay_response":
+            case "mock_response":
+            case "replay-response":
+            case "mock-response":
+                Object httpStatusObj = map.containsKey("httpStatus")
+                        ? map.get("httpStatus")
+                        : map.get("http_status");
+                Integer httpStatus = optionalInt(httpStatusObj, "httpStatus");
+                Map<String, String> headers = optionalHeadersMap(map.get("headers"));
+                String body = optionalRawString(map.get("body"));
+                Object bodyB64Obj = map.containsKey("bodyBase64")
+                        ? map.get("bodyBase64")
+                        : map.get("body_base64");
+                boolean bodyBase64 = optionalBoolean(bodyB64Obj, "bodyBase64");
+                Object grpcStatusObj = map.containsKey("grpcStatus")
+                        ? map.get("grpcStatus")
+                        : map.get("grpc_status");
+                String grpcStatus = optionalString(grpcStatusObj);
+                Object grpcPayloadObj = map.containsKey("grpcPayload")
+                        ? map.get("grpcPayload")
+                        : map.get("grpc_payload");
+                String grpcPayload = optionalRawString(grpcPayloadObj);
+                Object grpcPayloadB64Obj = map.containsKey("grpcPayloadBase64")
+                        ? map.get("grpcPayloadBase64")
+                        : map.get("grpc_payload_base64");
+                boolean grpcPayloadBase64 = optionalBoolean(grpcPayloadB64Obj, "grpcPayloadBase64");
+                Object replayDelayObj = map.containsKey("delayMs")
+                        ? map.get("delayMs")
+                        : (map.containsKey("delay_ms") ? map.get("delay_ms") : map.get("ms"));
+                Long replayDelay = optionalLong(replayDelayObj, "delayMs");
+                long delayVal = replayDelay != null ? replayDelay.longValue() : 0L;
+                if (delayVal < 0L) {
+                    throw new IllegalArgumentException("replay_response action requires non-negative 'delayMs'");
+                }
+                return new ParsedAction(
+                        FaultActionKind.REPLAY_RESPONSE,
+                        null,
+                        delayVal,
+                        httpStatus,
+                        headers,
+                        body,
+                        bodyBase64,
+                        grpcStatus,
+                        grpcPayload,
+                        grpcPayloadBase64);
             default:
                 throw new IllegalArgumentException("unsupported fault action kind '" + kindObj + "'");
         }
@@ -2074,6 +3172,11 @@ public final class RewindNetworkBoundary {
             case "connection-refused":
             case "econnrefused":
                 return new ParsedAction(FaultActionKind.CONNECTION_REFUSED, null, 0L);
+            case "replay_response":
+            case "mock_response":
+            case "replay-response":
+            case "mock-response":
+                return new ParsedAction(FaultActionKind.REPLAY_RESPONSE, null, 0L);
             default:
                 break;
         }
@@ -2099,8 +3202,88 @@ public final class RewindNetworkBoundary {
                     throw new IllegalArgumentException("invalid delay_ms value '" + val + "'", e);
                 }
             }
+            if ("replay_response".equals(prefix)
+                    || "mock_response".equals(prefix)
+                    || "replay-response".equals(prefix)
+                    || "mock-response".equals(prefix)) {
+                String rawAfterPrefix = trimmed.substring(colon + 1);
+                if (rawAfterPrefix.trim().isEmpty()) {
+                    return new ParsedAction(FaultActionKind.REPLAY_RESPONSE, null, 0L);
+                }
+                int secondColon = rawAfterPrefix.indexOf(':');
+                String statusPart = (secondColon >= 0
+                        ? rawAfterPrefix.substring(0, secondColon)
+                        : rawAfterPrefix).trim();
+                String bodyPart = secondColon >= 0 ? rawAfterPrefix.substring(secondColon + 1) : null;
+                if (isAsciiDigits(statusPart)) {
+                    Integer httpStatus = Integer.valueOf(Integer.parseInt(statusPart));
+                    return new ParsedAction(
+                            FaultActionKind.REPLAY_RESPONSE, null, 0L,
+                            httpStatus, null, bodyPart, false, null, null, false);
+                }
+                String grpcStatus = nonEmptyTrimmed(statusPart);
+                return new ParsedAction(
+                        FaultActionKind.REPLAY_RESPONSE, null, 0L,
+                        null, null, null, false, grpcStatus, bodyPart, false);
+            }
         }
         throw new IllegalArgumentException("unsupported fault action '" + trimmed + "'");
+    }
+
+    private static String optionalRawString(Object val) {
+        return val != null ? String.valueOf(val) : null;
+    }
+
+    private static Integer optionalInt(Object val, String field) {
+        if (val == null) {
+            return null;
+        }
+        if (val instanceof Number) {
+            return Integer.valueOf(((Number) val).intValue());
+        }
+        String s = String.valueOf(val).trim();
+        if (s.isEmpty()) {
+            return null;
+        }
+        try {
+            return Integer.valueOf(Integer.parseInt(s));
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("invalid integer for '" + field + "': " + s, e);
+        }
+    }
+
+    private static boolean optionalBoolean(Object val, String field) {
+        if (val == null) {
+            return false;
+        }
+        if (val instanceof Boolean) {
+            return ((Boolean) val).booleanValue();
+        }
+        String s = String.valueOf(val).trim().toLowerCase(Locale.ROOT);
+        if (s.isEmpty() || "false".equals(s)) {
+            return false;
+        }
+        if ("true".equals(s)) {
+            return true;
+        }
+        throw new IllegalArgumentException("invalid boolean for '" + field + "': " + val);
+    }
+
+    private static Map<String, String> optionalHeadersMap(Object val) {
+        if (val == null) {
+            return null;
+        }
+        if (!(val instanceof Map)) {
+            throw new IllegalArgumentException("replay_response 'headers' must be a JSON object");
+        }
+        Map<?, ?> raw = (Map<?, ?>) val;
+        Map<String, String> out = new LinkedHashMap<>();
+        for (Map.Entry<?, ?> entry : raw.entrySet()) {
+            if (entry.getKey() != null && entry.getValue() != null) {
+                out.put(String.valueOf(entry.getKey()), String.valueOf(entry.getValue()));
+            }
+        }
+        return out;
     }
 
     private static String optionalString(Object val) {

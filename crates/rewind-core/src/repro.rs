@@ -10,7 +10,8 @@ use crate::log_signatures::{
     SignatureCategory,
 };
 use crate::prove::{CausalProof, FactorIntervention, ProofVerdict};
-use crate::schema::{CanonicalEvent, EventKind, OutcomeBreakdown};
+use crate::schema::{CanonicalEvent, EventKind, ExpectedSignature, OutcomeBreakdown, RunRecord};
+use crate::store::RunStore;
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -90,6 +91,7 @@ pub struct ReproConfig {
     pub store_dir: PathBuf,
     pub project_dir: PathBuf,
     pub capsule_path: PathBuf,
+    pub expected_signature: Option<ExpectedSignature>,
 }
 
 impl Default for ReproConfig {
@@ -102,6 +104,7 @@ impl Default for ReproConfig {
             store_dir: PathBuf::from(".rewind/runs"),
             project_dir: PathBuf::from("."),
             capsule_path: PathBuf::from("build/reports/rewind/capsule-v1.json"),
+            expected_signature: None,
         }
     }
 }
@@ -197,6 +200,10 @@ fn default_repro_schema_version() -> String {
     REPRO_SCHEMA_VERSION.to_string()
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 /// Full report emitted by `execute_repro`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -228,6 +235,12 @@ pub struct ReproReport {
     pub culprit_ranges: Vec<CulpritRange>,
     #[serde(default)]
     pub next_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_signature: Option<ExpectedSignature>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub signature_matched_runs: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub unmatched_failures: usize,
 }
 
 /// Runtime adapter boundary invoked by `execute_repro` for live or mocked execution.
@@ -244,6 +257,9 @@ pub trait ReproExecutor {
     ) -> Result<GuidedCheckOutcome>;
     fn run_prove(&self, plan: &ReproLaunchPlan, failing_run_id: &str) -> Result<CausalProof>;
     fn load_run_events(&self, run_id: &str) -> Vec<CanonicalEvent>;
+    fn load_run_record(&self, _run_id: &str) -> Option<RunRecord> {
+        None
+    }
 }
 
 fn is_failure_outcome(outcome: &str) -> bool {
@@ -480,6 +496,380 @@ fn collect_capsule_failure_texts(capsule: &CapsuleV1) -> Vec<(String, String)> {
     }
 
     sources
+}
+
+fn parse_exception_type_from_message(msg: &str) -> Option<String> {
+    let first_line = msg.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let (left, _) = first_line.split_once(':')?;
+    let candidate = left.trim();
+    if candidate.is_empty() || candidate.contains(char::is_whitespace) {
+        return None;
+    }
+    let valid_chars = candidate
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '$'));
+    if !valid_chars {
+        return None;
+    }
+    let looks_like_exc = candidate.contains('.')
+        || candidate.ends_with("Exception")
+        || candidate.ends_with("Error")
+        || candidate.ends_with("Throwable");
+    if looks_like_exc {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_assertion_fragment(raw: &str, exception_type: Option<&str>) -> Option<String> {
+    let first_line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let fragment = if let Some(exc) = exception_type {
+        first_line
+            .strip_prefix(exc)
+            .and_then(|rest| rest.strip_prefix(':'))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(first_line)
+    } else if let Some(parsed_exc) = parse_exception_type_from_message(first_line) {
+        first_line
+            .strip_prefix(&parsed_exc)
+            .and_then(|rest| rest.strip_prefix(':'))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(first_line)
+    } else {
+        first_line
+    };
+    if fragment.is_empty() {
+        return None;
+    }
+    let mut end = fragment.len().min(160);
+    while end > 0 && !fragment.is_char_boundary(end) {
+        end -= 1;
+    }
+    let out = fragment[..end].trim();
+    (!out.is_empty()).then(|| out.to_string())
+}
+
+fn normalize_stack_frame(frame: &str) -> String {
+    frame.trim().trim_start_matches("at ").trim().to_string()
+}
+
+/// Extract an [`ExpectedSignature`] from the primary failure recorded in a [`CapsuleV1`].
+///
+/// Captures `exception_type`, top stack frames (`stack_contains`), and concise failure/assertion
+/// message fragments (`assertion_contains`), returning `None` if nothing could be extracted.
+pub fn extract_expected_signature_from_capsule(capsule: &CapsuleV1) -> Option<ExpectedSignature> {
+    let mut ordered_runs: Vec<&CapsuleTestRun> = capsule.test_runs.iter().collect();
+    ordered_runs.sort_by_key(|r| r.order);
+
+    let failing_run = ordered_runs
+        .iter()
+        .copied()
+        .find(|r| is_failure_outcome(&r.outcome))
+        .or_else(|| {
+            ordered_runs.iter().copied().find(|r| {
+                r.failure_message.is_some()
+                    || !r.failure_stack.is_empty()
+                    || !r.exception_chain.is_empty()
+            })
+        });
+
+    let primary_failure = capsule
+        .failures
+        .iter()
+        .find(|f| f.kind == "test_failure" || f.kind == "test_suite_failure")
+        .or_else(|| capsule.failures.first());
+
+    let failing_task = capsule
+        .tasks
+        .iter()
+        .find(|t| is_failure_outcome(&t.outcome));
+
+    let mut sig = ExpectedSignature::default();
+
+    // 1. Exception type from exception_chain, falling back to leading `ExcType: msg`.
+    let chain_exc = failing_run
+        .and_then(|r| {
+            r.exception_chain
+                .iter()
+                .find_map(|ex| ex.r#type.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        })
+        .or_else(|| {
+            primary_failure.and_then(|f| {
+                f.exception_chain
+                    .iter()
+                    .find_map(|ex| ex.r#type.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            })
+        })
+        .or_else(|| {
+            failing_task.and_then(|t| {
+                t.exception_chain
+                    .iter()
+                    .find_map(|ex| ex.r#type.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            })
+        })
+        .map(str::to_string);
+
+    sig.exception_type = chain_exc.or_else(|| {
+        failing_run
+            .and_then(|r| r.failure_message.as_deref())
+            .and_then(parse_exception_type_from_message)
+            .or_else(|| {
+                primary_failure
+                    .and_then(|f| f.summary.as_deref())
+                    .and_then(parse_exception_type_from_message)
+            })
+            .or_else(|| {
+                failing_task
+                    .and_then(|t| t.failure_summary.as_deref())
+                    .and_then(parse_exception_type_from_message)
+            })
+    });
+
+    // 2. Top non-framework stack frames from failure_stack (or summary lines).
+    if let Some(run) = failing_run {
+        for frame in &run.failure_stack {
+            let norm = normalize_stack_frame(frame);
+            if norm.is_empty() || is_framework_stack_frame(&norm) {
+                continue;
+            }
+            if !sig.stack_contains.contains(&norm) {
+                sig.stack_contains.push(norm);
+            }
+            if sig.stack_contains.len() >= 2 {
+                break;
+            }
+        }
+        if sig.stack_contains.is_empty() {
+            if let Some(first_frame) = run
+                .failure_stack
+                .iter()
+                .map(|f| normalize_stack_frame(f))
+                .find(|f| !f.is_empty())
+            {
+                sig.stack_contains.push(first_frame);
+            }
+        }
+    }
+    if sig.stack_contains.is_empty() {
+        if let Some(summary) = primary_failure.and_then(|f| f.summary.as_deref()) {
+            for line in summary.lines().skip(1) {
+                let norm = normalize_stack_frame(line);
+                if norm.is_empty() || is_framework_stack_frame(&norm) {
+                    continue;
+                }
+                if parse_file_and_line(&norm).is_some() || line.trim_start().starts_with("at ") {
+                    if !sig.stack_contains.contains(&norm) {
+                        sig.stack_contains.push(norm);
+                    }
+                    if sig.stack_contains.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Assertion / failure message fragment.
+    let raw_msg = failing_run
+        .and_then(|r| {
+            r.failure_message
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    r.exception_chain
+                        .iter()
+                        .find_map(|ex| ex.message.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                })
+        })
+        .or_else(|| {
+            primary_failure.and_then(|f| {
+                f.exception_chain
+                    .iter()
+                    .find_map(|ex| ex.message.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                    .or_else(|| {
+                        f.summary
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+            })
+        })
+        .or_else(|| {
+            failing_task.and_then(|t| {
+                t.exception_chain
+                    .iter()
+                    .find_map(|ex| ex.message.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                    .or_else(|| {
+                        t.failure_summary
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+            })
+        });
+
+    if let Some(msg) = raw_msg {
+        if let Some(frag) = extract_assertion_fragment(msg, sig.exception_type.as_deref()) {
+            sig.assertion_contains.push(frag);
+        }
+    }
+
+    if sig.is_empty() {
+        None
+    } else {
+        Some(sig)
+    }
+}
+
+fn matches_expected_signature_text(sig: &ExpectedSignature, text: &str) -> bool {
+    if sig.is_empty() {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    if let Some(exc) = sig
+        .exception_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !lower.contains(&exc.to_ascii_lowercase()) {
+            return false;
+        }
+    }
+    for item in &sig.stack_contains {
+        let needle = item.trim().to_ascii_lowercase();
+        if !needle.is_empty() && !lower.contains(&needle) {
+            return false;
+        }
+    }
+    for item in &sig.assertion_contains {
+        let needle = item.trim().to_ascii_lowercase();
+        if !needle.is_empty() && !lower.contains(&needle) {
+            return false;
+        }
+    }
+    if let Some(st) = sig
+        .rpc_status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !lower.contains(&st.to_ascii_lowercase()) {
+            return false;
+        }
+    }
+    if let Some(m) = sig
+        .rpc_method
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !lower.contains(&m.to_ascii_lowercase()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn evaluate_signature_counts(
+    effective_signature: Option<&ExpectedSignature>,
+    uninstrumented_runs: &[UninstrumentedRunResult],
+    order_probe: Option<&OrderProbeResult>,
+    guided_outcome: Option<&GuidedCheckOutcome>,
+    proof: Option<&CausalProof>,
+    executor: &dyn ReproExecutor,
+    store_dir: &Path,
+) -> (usize, usize) {
+    let Some(sig) = effective_signature.filter(|s| !s.is_empty()) else {
+        return (0, 0);
+    };
+
+    let mut matched = 0usize;
+    let mut unmatched = 0usize;
+
+    for run in uninstrumented_runs {
+        if !run.passed {
+            let combined = format!("{}\n{}", run.stdout, run.stderr);
+            if matches_expected_signature_text(sig, &combined) {
+                matched += 1;
+            } else {
+                unmatched += 1;
+            }
+        }
+    }
+
+    if let Some(op) = order_probe {
+        if op.order_dependent && op.shuffled_failures > 0 {
+            if matches_expected_signature_text(sig, &op.detail) {
+                matched += op.shuffled_failures;
+            } else {
+                unmatched += op.shuffled_failures;
+            }
+        }
+    }
+
+    if let Some(go) = guided_outcome {
+        let store = RunStore::new(store_dir.to_path_buf());
+        for run_id in &go.failing_run_ids {
+            if let Some(rec) = executor
+                .load_run_record(run_id)
+                .or_else(|| store.read_run_record(run_id).ok().map(|(r, _)| r))
+            {
+                if sig.matches_run(&rec) {
+                    matched += 1;
+                } else {
+                    unmatched += 1;
+                }
+                continue;
+            }
+
+            if let Some(p) = proof {
+                let matches_proof_run = p.original_run_id.as_deref() == Some(run_id.as_str())
+                    || p.fail_twin
+                        .as_ref()
+                        .is_some_and(|ft| ft.run_id == *run_id);
+                if matches_proof_run {
+                    if let Some(b) = p.signature_matched {
+                        if b {
+                            matched += 1;
+                        } else {
+                            unmatched += 1;
+                        }
+                        continue;
+                    }
+                    if let Some(ref f) = p.fail_twin.as_ref().and_then(|ft| ft.failure.as_ref()) {
+                        let loc_txt = f
+                            .location
+                            .as_ref()
+                            .map(|l| {
+                                format!(
+                                    "{} {} {}",
+                                    l.file,
+                                    l.line.map(|n| n.to_string()).unwrap_or_default(),
+                                    l.function.as_deref().unwrap_or_default()
+                                )
+                            })
+                            .unwrap_or_default();
+                        let text = format!("{}\n{}\n{}", f.kind, f.message, loc_txt);
+                        if matches_expected_signature_text(sig, &text) {
+                            matched += 1;
+                        } else {
+                            unmatched += 1;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            unmatched += 1;
+        }
+    }
+
+    (matched, unmatched)
 }
 
 fn infer_capsule_target(capsule: &CapsuleV1) -> String {
@@ -1151,6 +1541,11 @@ pub fn execute_repro_with_local_env(
     let mut stages: Vec<ReproStageRecord> = Vec::new();
     let target = infer_capsule_target(capsule);
     let sketch = resolve_sketch_from_capsule(capsule, cfg);
+    let effective_signature = match cfg.expected_signature.as_ref() {
+        Some(sig) if !sig.is_empty() => Some(sig.clone()),
+        Some(_) => None,
+        None => extract_expected_signature_from_capsule(capsule),
+    };
 
     // Stage 0: Compare capsule JDK, classpath hashes, OS, and CPU count against local environment.
     let env_cmp = compare_capsule_env_with_local(capsule, local_env, check_local_classpath);
@@ -1225,6 +1620,9 @@ pub fn execute_repro_with_local_env(
             failing_run_id: None,
             culprit_ranges: Vec::new(),
             next_commands,
+            expected_signature: effective_signature,
+            signature_matched_runs: 0,
+            unmatched_failures: 0,
         });
     }
 
@@ -1281,6 +1679,9 @@ pub fn execute_repro_with_local_env(
             failing_run_id: None,
             culprit_ranges: Vec::new(),
             next_commands,
+            expected_signature: effective_signature,
+            signature_matched_runs: 0,
+            unmatched_failures: 0,
         });
     }
 
@@ -1324,6 +1725,15 @@ pub fn execute_repro_with_local_env(
             None,
             &signatures,
         );
+        let (signature_matched_runs, unmatched_failures) = evaluate_signature_counts(
+            effective_signature.as_ref(),
+            &uninstrumented_runs,
+            None,
+            None,
+            None,
+            executor,
+            &cfg.store_dir,
+        );
         return Ok(ReproReport {
             schema_version: REPRO_SCHEMA_VERSION.to_string(),
             verdict,
@@ -1340,6 +1750,9 @@ pub fn execute_repro_with_local_env(
             failing_run_id: None,
             culprit_ranges,
             next_commands,
+            expected_signature: effective_signature,
+            signature_matched_runs,
+            unmatched_failures,
         });
     }
 
@@ -1376,6 +1789,15 @@ pub fn execute_repro_with_local_env(
             None,
             &signatures,
         );
+        let (signature_matched_runs, unmatched_failures) = evaluate_signature_counts(
+            effective_signature.as_ref(),
+            &uninstrumented_runs,
+            Some(&order_probe),
+            None,
+            None,
+            executor,
+            &cfg.store_dir,
+        );
         return Ok(ReproReport {
             schema_version: REPRO_SCHEMA_VERSION.to_string(),
             verdict,
@@ -1392,6 +1814,9 @@ pub fn execute_repro_with_local_env(
             failing_run_id: None,
             culprit_ranges,
             next_commands,
+            expected_signature: effective_signature,
+            signature_matched_runs,
+            unmatched_failures,
         });
     }
 
@@ -1438,6 +1863,15 @@ pub fn execute_repro_with_local_env(
             None,
             &signatures,
         );
+        let (signature_matched_runs, unmatched_failures) = evaluate_signature_counts(
+            effective_signature.as_ref(),
+            &uninstrumented_runs,
+            Some(&order_probe),
+            Some(&guided_outcome),
+            None,
+            executor,
+            &cfg.store_dir,
+        );
         return Ok(ReproReport {
             schema_version: REPRO_SCHEMA_VERSION.to_string(),
             verdict,
@@ -1454,6 +1888,9 @@ pub fn execute_repro_with_local_env(
             failing_run_id: None,
             culprit_ranges,
             next_commands,
+            expected_signature: effective_signature,
+            signature_matched_runs,
+            unmatched_failures,
         });
     }
 
@@ -1503,6 +1940,16 @@ pub fn execute_repro_with_local_env(
         &signatures,
     );
 
+    let (signature_matched_runs, unmatched_failures) = evaluate_signature_counts(
+        effective_signature.as_ref(),
+        &uninstrumented_runs,
+        Some(&order_probe),
+        Some(&guided_outcome),
+        Some(&proof),
+        executor,
+        &cfg.store_dir,
+    );
+
     Ok(ReproReport {
         schema_version: REPRO_SCHEMA_VERSION.to_string(),
         verdict,
@@ -1519,6 +1966,9 @@ pub fn execute_repro_with_local_env(
         failing_run_id: Some(failing_run_id),
         culprit_ranges,
         next_commands,
+        expected_signature: effective_signature,
+        signature_matched_runs,
+        unmatched_failures,
     })
 }
 
@@ -1734,6 +2184,7 @@ mod tests {
             snapshot_stats: None,
             replay_target: None,
             replay_config: None,
+            signature_matched: None,
         }
     }
 
@@ -2365,5 +2816,205 @@ mod tests {
             let syn_plan = build_launch_plan(&syn_cap, &cap_path).unwrap();
             assert_eq!(syn_plan.target, "com.example.RaceTest");
         }
+    }
+
+    #[test]
+    fn extract_expected_signature_from_capsule_extracts_exception_stack_and_message() {
+        let dir = tempdir().unwrap();
+        let (mut cap, _) = sample_capsule(dir.path());
+        let sig = extract_expected_signature_from_capsule(&cap).expect("expected extracted signature");
+        assert_eq!(sig.exception_type.as_deref(), Some("AssertionError"));
+        assert_eq!(
+            sig.stack_contains,
+            vec!["com.example.RaceTest.testRace(RaceTest.java:88)".to_string()]
+        );
+        assert_eq!(sig.assertion_contains, vec!["stale read".to_string()]);
+
+        // Empty capsule with no failures yields None.
+        cap.test_runs.clear();
+        cap.failures.clear();
+        cap.tasks.clear();
+        assert_eq!(extract_expected_signature_from_capsule(&cap), None);
+    }
+
+    #[test]
+    fn repro_report_computes_signature_matched_and_unmatched_runs() {
+        use crate::schema::{
+            FailureInfo, PerturbationConfig, RuntimeKind, StrategyKind, DEFAULT_LOCALE,
+            DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
+        };
+
+        struct RecordAwareMockExecutor {
+            inner: MockExecutor,
+            records: BTreeMap<String, RunRecord>,
+        }
+        impl ReproExecutor for RecordAwareMockExecutor {
+            fn run_uninstrumented(&self, plan: &ReproLaunchPlan) -> Result<UninstrumentedRunResult> {
+                self.inner.run_uninstrumented(plan)
+            }
+            fn run_order_probes(
+                &self,
+                plan: &ReproLaunchPlan,
+                order_seeds: u64,
+            ) -> Result<OrderProbeResult> {
+                self.inner.run_order_probes(plan, order_seeds)
+            }
+            fn run_guided_check(
+                &self,
+                plan: &ReproLaunchPlan,
+                sketch: Option<&SyncSketchV1>,
+                seeds: u64,
+                jobs: Option<usize>,
+            ) -> Result<GuidedCheckOutcome> {
+                self.inner.run_guided_check(plan, sketch, seeds, jobs)
+            }
+            fn run_prove(&self, plan: &ReproLaunchPlan, failing_run_id: &str) -> Result<CausalProof> {
+                self.inner.run_prove(plan, failing_run_id)
+            }
+            fn load_run_events(&self, run_id: &str) -> Vec<CanonicalEvent> {
+                self.inner.load_run_events(run_id)
+            }
+            fn load_run_record(&self, run_id: &str) -> Option<RunRecord> {
+                self.records.get(run_id).cloned()
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let (cap, cap_path) = sample_capsule(dir.path());
+
+        let make_fail_rec = |run_id: &str, msg: &str| RunRecord {
+            format_version: 1,
+            run_id: run_id.to_string(),
+            runtime: RuntimeKind::Jvm,
+            runtime_version: "17".to_string(),
+            target: "com.example.RaceTest#testRace".to_string(),
+            command: vec![],
+            inputs_hash: "sha256:cap".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 1,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual_ns: 1_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Fail,
+            exit_code: 1,
+            steps: 5,
+            virtual_time_ns: 100,
+            event_count: 2,
+            event_hash: "h".to_string(),
+            failure: Some(FailureInfo {
+                kind: "AssertionError".to_string(),
+                message: msg.to_string(),
+                step: Some(5),
+                thread: Some("T1".to_string()),
+                location: None,
+                deadlock: None,
+                divergence: None,
+            }),
+            started_at_utc: "2026-12-12T00:00:00Z".to_string(),
+            duration_ms: 5,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: vec![],
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: Some(true),
+            target_name: None,
+            target_entry: Some(true),
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: Some(true),
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
+            perturbations: PerturbationConfig::default(),
+        };
+
+        let mut records = BTreeMap::new();
+        records.insert(
+            "fail-match".to_string(),
+            make_fail_rec(
+                "fail-match",
+                "AssertionError: stale read at com.example.RaceTest.testRace(RaceTest.java:88)",
+            ),
+        );
+        records.insert(
+            "fail-other".to_string(),
+            make_fail_rec("fail-other", "NullPointerException: unrelated failure"),
+        );
+
+        let exec = RecordAwareMockExecutor {
+            inner: MockExecutor {
+                uninstrumented: RefCell::new(VecDeque::from(vec![
+                    UninstrumentedRunResult {
+                        passed: false,
+                        exit_code: Some(1),
+                        stdout: String::new(),
+                        stderr: "AssertionError: stale read at com.example.RaceTest.testRace(RaceTest.java:88)".to_string(),
+                        duration_ms: 10,
+                    },
+                    UninstrumentedRunResult {
+                        passed: true,
+                        exit_code: Some(0),
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        duration_ms: 10,
+                    },
+                ])),
+                order_probe: OrderProbeResult {
+                    order_dependent: false,
+                    isolated_passed: Some(true),
+                    shuffled_failures: 0,
+                    shuffled_passes: 3,
+                    polluter: None,
+                    detail: String::new(),
+                },
+                guided: GuidedCheckOutcome {
+                    total_schedules: 5,
+                    passed: 3,
+                    failed: 2,
+                    failing_run_ids: vec!["fail-match".to_string(), "fail-other".to_string()],
+                    outcome_breakdown: OutcomeBreakdown {
+                        target_pass: 3,
+                        target_failure: 2,
+                        ..Default::default()
+                    },
+                },
+                proof: Some(sample_proof(ProofVerdict::ProvenCausal, None)),
+                events_by_run: BTreeMap::new(),
+            },
+            records,
+        };
+
+        let cfg = ReproConfig {
+            project_dir: dir.path().to_path_buf(),
+            capsule_path: cap_path,
+            deterministic_reruns: 2,
+            seeds: 5,
+            ..Default::default()
+        };
+
+        let report =
+            execute_repro_with_local_env(&cap, &cfg, &matching_local_env(), true, &exec).unwrap();
+        assert!(report.expected_signature.is_some());
+        // 1 uninstrumented match + 1 guided match = 2 matched; 1 guided mismatch = 1 unmatched.
+        assert_eq!(report.signature_matched_runs, 2);
+        assert_eq!(report.unmatched_failures, 1);
+
+        // Verify backward-compatible JSON serialization / deserialization.
+        let json = serde_json::to_string(&report).unwrap();
+        let decoded: ReproReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.expected_signature, report.expected_signature);
+        assert_eq!(decoded.signature_matched_runs, 2);
+        assert_eq!(decoded.unmatched_failures, 1);
     }
 }

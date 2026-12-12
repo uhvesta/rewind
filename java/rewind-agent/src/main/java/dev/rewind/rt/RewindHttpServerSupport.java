@@ -904,7 +904,13 @@ public final class RewindHttpServerSupport {
 
         RewindNetworkBoundary.HttpCheckout checkout = null;
         if (net != null) {
-            net.checkAndInjectFault("http", authority, path, loc);
+            RewindNetworkBoundary.FaultMatchResult match = net.evaluateFaultMatch("http", authority, path, loc);
+            if (match != null && match.rule.actionKind == RewindNetworkBoundary.FaultActionKind.REPLAY_RESPONSE) {
+                return net.buildReplayedHttpResponse(match, effReq, bodyHandler, loc);
+            }
+            if (match != null) {
+                net.executeFaultMatch(match, loc);
+            }
             checkout = net.checkoutHttpConnection(authority, logicalPort, loc);
         }
 
@@ -970,6 +976,16 @@ public final class RewindHttpServerSupport {
         RewindNetworkBoundary.HttpCheckout checkout = null;
         if (net != null) {
             RewindNetworkBoundary.FaultMatchResult match = net.evaluateFaultMatch("http", authority, path, loc);
+            if (match != null && match.rule.actionKind == RewindNetworkBoundary.FaultActionKind.REPLAY_RESPONSE) {
+                try {
+                    return CompletableFuture.completedFuture(
+                            net.buildReplayedHttpResponse(match, effReq, bodyHandler, loc));
+                } catch (IOException ioe) {
+                    CompletableFuture<Object> failed = new CompletableFuture<>();
+                    failed.completeExceptionally(ioe);
+                    return failed;
+                }
+            }
             if (match != null && match.rule.actionKind != RewindNetworkBoundary.FaultActionKind.DELAY_MS) {
                 CompletableFuture<Object> failed = new CompletableFuture<>();
                 failed.completeExceptionally(net.buildFaultThrowable(match));
@@ -1069,6 +1085,10 @@ public final class RewindHttpServerSupport {
         }
         URL physicalUrl = net != null ? net.translateConnectUrl(url) : url;
         if (net != null) {
+            java.net.HttpURLConnection replayed = net.tryReplayUrlConnection(url, loc);
+            if (replayed != null) {
+                return replayed.getInputStream();
+            }
             URLConnection conn = physicalUrl.openConnection();
             net.registerUrlConnection(conn, url);
             net.prepareUrlConnectionSend(conn, url, loc);

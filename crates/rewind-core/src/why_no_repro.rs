@@ -2,8 +2,8 @@
 
 use crate::manifest::InputManifest;
 use crate::schema::{
-    classify_outcome, CanonicalEvent, EventKind, OutcomeBreakdown, OutcomeClass, RunRecord,
-    DEFAULT_VIRTUAL_CPUS,
+    classify_outcome, BlockerInfo, CanonicalEvent, EventKind, FaultTelemetry, OutcomeBreakdown,
+    OutcomeClass, RunRecord, DEFAULT_VIRTUAL_CPUS,
 };
 use crate::store::{list_runs_across_stores, resolve_store_for_run, RunStore};
 use anyhow::{bail, Context, Result};
@@ -69,11 +69,23 @@ pub struct DiagnosticLine {
 #[serde(rename_all = "camelCase")]
 pub struct TargetExecutionDiagnostic {
     pub status: String,
+    #[serde(default)]
+    pub confidence: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_reached: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_name: Option<String>,
     pub target_not_reached_runs: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_entry: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assertion_entry: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub causal_boundary_reached: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_completion: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_blocker: Option<BlockerInfo>,
 }
 
 /// Diagnostic 2: thread boundary coverage (managed, adopted, and unmanaged/ignored).
@@ -160,6 +172,10 @@ pub struct WhyNoReproReport {
     pub clock: ClockDiagnostic,
     pub environment: EnvironmentMatchDiagnostic,
     pub schedule_diversity: ScheduleDiversityDiagnostic,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault_telemetry: Option<FaultTelemetry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_prerequisites: Vec<crate::prerequisites::MissingPrerequisite>,
     pub diagnostics: Vec<DiagnosticLine>,
     pub next_commands: Vec<String>,
 }
@@ -175,8 +191,9 @@ impl WhyNoReproReport {
 
         let mut lines = vec![
             format!(
-                "control: target_executed={} threads=(managed={} adopted={} unmanaged={}) callbacks=(controlled={} uncontrolled={})",
+                "control: target_executed={} confidence={} threads=(managed={} adopted={} unmanaged={}) callbacks=(controlled={} uncontrolled={})",
                 self.target_executed.status,
+                self.target_executed.confidence,
                 self.threads.managed,
                 self.threads.adopted,
                 self.threads.unmanaged_or_ignored,
@@ -195,6 +212,19 @@ impl WhyNoReproReport {
                 ci_str
             ),
         ];
+
+        if let Some(ref b) = self.target_executed.first_blocker {
+            lines.push(format!("blocker: {}", format_blocker_summary(b)));
+        }
+
+        if let Some(ref ft) = self.fault_telemetry {
+            if ft.configured && !ft.target_call_reached {
+                lines.push(format!(
+                    "warning: fault injection configured but targeted client call was never reached (faultMatched={} faultInjected={}); check fault rule authority/path or verify client invocation",
+                    ft.fault_matched, ft.fault_injected
+                ));
+            }
+        }
 
         if self.environment.capsule_provided {
             if !self.environment.mismatches.is_empty() {
@@ -318,6 +348,65 @@ fn push_unique(out: &mut Vec<String>, cmd: String) {
     }
 }
 
+fn collapse_tri_state(any_true: bool, any_false: bool) -> Option<bool> {
+    if any_true {
+        Some(true)
+    } else if any_false {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn is_lifecycle_or_start_only_event(ev: &CanonicalEvent) -> bool {
+    matches!(ev.kind, EventKind::RunStart | EventKind::RunEnd)
+        || ev.op.eq_ignore_ascii_case("TARGET_START")
+}
+
+fn is_causal_boundary_event(ev: &CanonicalEvent) -> bool {
+    matches!(
+        ev.kind,
+        EventKind::ThreadCreate
+            | EventKind::ThreadStart
+            | EventKind::SyncTry
+            | EventKind::SyncAcquire
+            | EventKind::SyncBlock
+            | EventKind::SyncRelease
+            | EventKind::Sleep
+            | EventKind::ClockJump
+            | EventKind::ExternalIo
+    ) || is_controlled_callback_event(ev)
+        || contains_any_ci(
+            &ev.op,
+            &["cf_", "async", "future", "executor", "submit", "callback", "fault"],
+        )
+        || contains_any_ci(&ev.detail, &["fault"])
+}
+
+fn format_blocker_summary(b: &BlockerInfo) -> String {
+    let phase = if b.phase.trim().is_empty() {
+        "<unknown>"
+    } else {
+        b.phase.trim()
+    };
+    let class_name = b
+        .class_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("<none>");
+    let exception_type = b
+        .exception_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("<none>");
+    let message = b.message.trim();
+    format!(
+        "phase={phase}, class={class_name}, exception={exception_type}, message={message}"
+    )
+}
+
 /// Build a [`WhyNoReproReport`] for a single recorded run.
 pub fn build_why_no_repro_for_run(
     store: &RunStore,
@@ -349,6 +438,25 @@ pub fn build_why_no_repro_from_batch(
     let mut any_target_reached_false = false;
     let mut any_valid_with_steps = false;
     let mut target_name: Option<String> = None;
+
+    let mut any_target_entry_true = false;
+    let mut any_target_entry_false = false;
+    let mut any_assertion_entry_true = false;
+    let mut any_assertion_entry_false = false;
+    let mut any_causal_boundary_true = false;
+    let mut any_causal_boundary_false = false;
+    let mut any_causal_boundary_from_events = false;
+    let mut any_valid_completion_true = false;
+    let mut any_valid_completion_false = false;
+    let mut first_blocker: Option<BlockerInfo> = None;
+    let mut max_non_start_events = 0usize;
+
+    let mut fault_configured = false;
+    let mut fault_target_call_reached = false;
+    let mut fault_matched = false;
+    let mut fault_injected = false;
+    let mut fault_matched_rules: BTreeSet<String> = BTreeSet::new();
+    let mut fault_observed_calls: BTreeSet<String> = BTreeSet::new();
 
     let mut managed_tids: BTreeSet<String> = BTreeSet::new();
     let mut any_steps_without_events = false;
@@ -383,6 +491,52 @@ pub fn build_why_no_repro_from_batch(
             Some(true) => any_target_reached_true = true,
             Some(false) => any_target_reached_false = true,
             None => {}
+        }
+        match rec.target_entry {
+            Some(true) => any_target_entry_true = true,
+            Some(false) => any_target_entry_false = true,
+            None => {}
+        }
+        match rec.assertion_entry {
+            Some(true) => any_assertion_entry_true = true,
+            Some(false) => any_assertion_entry_false = true,
+            None => {}
+        }
+        match rec.causal_boundary_reached {
+            Some(true) => any_causal_boundary_true = true,
+            Some(false) => any_causal_boundary_false = true,
+            None => {}
+        }
+        match rec.valid_completion {
+            Some(true) => any_valid_completion_true = true,
+            Some(false) => any_valid_completion_false = true,
+            None => {}
+        }
+        if first_blocker.is_none() {
+            if let Some(b) = &rec.first_blocker {
+                first_blocker = Some(b.clone());
+            }
+        }
+        if let Some(ft) = &rec.fault_telemetry {
+            if ft.configured {
+                fault_configured = true;
+                fault_target_call_reached |= ft.target_call_reached;
+                fault_matched |= ft.fault_matched;
+                fault_injected |= ft.fault_injected;
+                for rule in &ft.matched_rules {
+                    if !rule.is_empty() {
+                        fault_matched_rules.insert(rule.clone());
+                    }
+                }
+                for call in &ft.observed_calls {
+                    if !call.is_empty() {
+                        fault_observed_calls.insert(call.clone());
+                    }
+                }
+                if ft.fault_matched || ft.fault_injected {
+                    any_causal_boundary_from_events = true;
+                }
+            }
         }
         if outcome.is_valid_run() && rec.steps > 0 {
             any_valid_with_steps = true;
@@ -424,9 +578,17 @@ pub fn build_why_no_repro_from_batch(
         let (events_opt, manifest_opt) = load_run_artifacts(store, &rec.run_id);
 
         if let Some(events) = events_opt.as_deref() {
+            let mut run_managed_tids: BTreeSet<String> = BTreeSet::new();
+            let mut run_non_start_events = 0usize;
             let mut run_unmanaged_tids: BTreeSet<String> = BTreeSet::new();
             let mut run_unmanaged_events = 0usize;
             for ev in events {
+                if !is_lifecycle_or_start_only_event(ev) {
+                    run_non_start_events += 1;
+                }
+                if is_causal_boundary_event(ev) {
+                    any_causal_boundary_from_events = true;
+                }
                 let tid = ev.tid.trim();
                 if !tid.is_empty() {
                     if is_unmanaged_tid(tid) {
@@ -438,6 +600,7 @@ pub fn build_why_no_repro_from_batch(
                         }
                     } else {
                         managed_tids.insert(tid.to_string());
+                        run_managed_tids.insert(tid.to_string());
                     }
                 }
 
@@ -473,6 +636,10 @@ pub fn build_why_no_repro_from_batch(
                     any_virtual_clock_flag = true;
                 }
             }
+            if run_managed_tids.len() > 1 {
+                any_causal_boundary_from_events = true;
+            }
+            max_non_start_events = max_non_start_events.max(run_non_start_events);
             unmanaged_tid_or_event_count = unmanaged_tid_or_event_count
                 .max(run_unmanaged_tids.len().max(run_unmanaged_events));
         } else if rec.steps > 0 {
@@ -518,13 +685,61 @@ pub fn build_why_no_repro_from_batch(
     };
     let unmanaged_or_ignored = max_unmanaged_observed.max(unmanaged_tid_or_event_count);
 
-    let (target_status, target_reached) = if records.is_empty() {
-        ("unknown".to_string(), None)
+    let target_entry = collapse_tri_state(any_target_entry_true, any_target_entry_false);
+    let assertion_entry = collapse_tri_state(any_assertion_entry_true, any_assertion_entry_false);
+    let causal_boundary_reached = collapse_tri_state(
+        any_causal_boundary_true || any_causal_boundary_from_events,
+        any_causal_boundary_false,
+    );
+    let valid_completion =
+        if any_valid_completion_true && !any_valid_completion_false && first_blocker.is_none() {
+            Some(true)
+        } else if any_valid_completion_false && !any_valid_completion_true {
+            Some(false)
+        } else {
+            None
+        };
+
+    let fault_telemetry = if fault_configured {
+        Some(FaultTelemetry {
+            configured: true,
+            target_call_reached: fault_target_call_reached,
+            fault_matched,
+            fault_injected,
+            matched_rules: fault_matched_rules.into_iter().collect(),
+            observed_calls: fault_observed_calls.into_iter().collect(),
+        })
+    } else {
+        None
+    };
+
+    let (target_status, target_reached, confidence) = if records.is_empty() {
+        ("unknown".to_string(), None, "none".to_string())
+    } else if first_blocker.is_some() || valid_completion == Some(false) {
+        if target_entry == Some(false) || (any_target_reached_false && !any_target_reached_true) {
+            ("no".to_string(), Some(false), "none".to_string())
+        } else {
+            (
+                "blocked".to_string(),
+                if any_target_reached_true {
+                    Some(true)
+                } else if any_target_reached_false {
+                    Some(false)
+                } else {
+                    None
+                },
+                "none".to_string(),
+            )
+        }
     } else if target_not_reached_runs == records.len()
         || (any_target_reached_false && !any_target_reached_true && !any_valid_with_steps)
+        || target_entry == Some(false)
     {
-        ("no".to_string(), Some(false))
-    } else if any_target_reached_true || any_valid_with_steps {
+        ("no".to_string(), Some(false), "none".to_string())
+    } else if target_entry == Some(true)
+        && valid_completion == Some(true)
+        && (assertion_entry == Some(true) || causal_boundary_reached == Some(true))
+    {
         (
             "yes".to_string(),
             if any_target_reached_true {
@@ -532,18 +747,39 @@ pub fn build_why_no_repro_from_batch(
             } else {
                 None
             },
+            "high".to_string(),
         )
+    } else if target_entry == Some(true)
+        || (any_valid_with_steps && (max_non_start_events > 0 || any_steps_without_events))
+    {
+        (
+            "yes".to_string(),
+            if any_target_reached_true {
+                Some(true)
+            } else {
+                None
+            },
+            "medium".to_string(),
+        )
+    } else if any_target_reached_true {
+        ("partial".to_string(), Some(true), "low".to_string())
     } else if target_not_reached_runs > 0 {
-        ("no".to_string(), Some(false))
+        ("no".to_string(), Some(false), "none".to_string())
     } else {
-        ("unknown".to_string(), None)
+        ("unknown".to_string(), None, "none".to_string())
     };
 
     let target_executed = TargetExecutionDiagnostic {
         status: target_status,
+        confidence,
         target_reached,
         target_name,
         target_not_reached_runs,
+        target_entry,
+        assertion_entry,
+        causal_boundary_reached,
+        valid_completion,
+        first_blocker,
     };
 
     let threads = ThreadBoundaryDiagnostic {
@@ -651,10 +887,11 @@ pub fn build_why_no_repro_from_batch(
         outcome_breakdown: *breakdown,
     };
 
-    let line1_next = if target_executed.status == "no" || target_executed.target_not_reached_runs > 0
+    let line1_next = if matches!(
+        target_executed.status.as_str(),
+        "no" | "blocked" | "partial" | "unknown"
+    ) || target_executed.target_not_reached_runs > 0
     {
-        format!("rewind triage -- {target}")
-    } else if target_executed.status == "unknown" {
         format!("rewind triage -- {target}")
     } else {
         format!("rewind check --all-deterministic --seeds 200 -- {target}")
@@ -693,16 +930,30 @@ pub fn build_why_no_repro_from_batch(
         format!("rewind guided --seeds 100 -- {target}")
     };
 
-    let diagnostics = vec![
+    let target_executed_summary = if let Some(ref b) = target_executed.first_blocker {
+        format!(
+            "status={}, confidence={}, targetReached={:?}, targetNotReachedRuns={}, blocker=({})",
+            target_executed.status,
+            target_executed.confidence,
+            target_executed.target_reached,
+            target_executed.target_not_reached_runs,
+            format_blocker_summary(b)
+        )
+    } else {
+        format!(
+            "status={}, confidence={}, targetReached={:?}, targetNotReachedRuns={}",
+            target_executed.status,
+            target_executed.confidence,
+            target_executed.target_reached,
+            target_executed.target_not_reached_runs
+        )
+    };
+
+    let mut diagnostics = vec![
         DiagnosticLine {
             key: "target_executed".to_string(),
             label: "Target executed".to_string(),
-            summary: format!(
-                "status={}, targetReached={:?}, targetNotReachedRuns={}",
-                target_executed.status,
-                target_executed.target_reached,
-                target_executed.target_not_reached_runs
-            ),
+            summary: target_executed_summary,
             next: line1_next,
         },
         DiagnosticLine {
@@ -780,10 +1031,95 @@ pub fn build_why_no_repro_from_batch(
         },
     ];
 
+    if let Some(ref ft) = fault_telemetry {
+        if ft.configured {
+            let summary = if ft.target_call_reached {
+                format!(
+                    "targetCallReached={}, faultMatched={}, faultInjected={}, matchedRules={}, observedCalls={}",
+                    ft.target_call_reached,
+                    ft.fault_matched,
+                    ft.fault_injected,
+                    ft.matched_rules.len(),
+                    ft.observed_calls.len()
+                )
+            } else {
+                format!(
+                    "WARNING: targeted client call was never reached (targetCallReached={}, faultMatched={}, faultInjected={}); check fault rule authority/path or verify client invocation",
+                    ft.target_call_reached, ft.fault_matched, ft.fault_injected
+                )
+            };
+            let next = if !ft.target_call_reached {
+                format!("rewind triage -- {target}")
+            } else {
+                format!("rewind check --all-deterministic --seeds 200 -- {target}")
+            };
+            diagnostics.push(DiagnosticLine {
+                key: "fault_telemetry".to_string(),
+                label: "Fault injection telemetry".to_string(),
+                summary,
+                next,
+            });
+        }
+    }
+
+    let target_call_reached_any = fault_telemetry
+        .as_ref()
+        .is_some_and(|ft| ft.target_call_reached);
+    let mut prereq_corpus = String::new();
+    for rec in records {
+        if let Some(ref f) = rec.failure {
+            if !f.message.is_empty() {
+                prereq_corpus.push_str(&f.message);
+                prereq_corpus.push('\n');
+            }
+        }
+        if let Some(ref b) = rec.first_blocker {
+            if !b.message.is_empty() {
+                prereq_corpus.push_str(&b.message);
+                prereq_corpus.push('\n');
+            }
+            if let Some(ex) = b.exception_type.as_deref() {
+                if !ex.is_empty() {
+                    prereq_corpus.push_str(ex);
+                    prereq_corpus.push('\n');
+                }
+            }
+        }
+    }
+    let missing_prerequisites = if !prereq_corpus.is_empty() {
+        crate::prerequisites::detect_missing_prerequisites(&prereq_corpus, target_call_reached_any)
+    } else {
+        Vec::new()
+    };
+    if !missing_prerequisites.is_empty() {
+        let kinds: Vec<String> = missing_prerequisites
+            .iter()
+            .map(|p| format!("{:?}({})", p.kind, p.service_hint))
+            .collect();
+        diagnostics.push(DiagnosticLine {
+            key: "missing_prerequisites".to_string(),
+            label: "External-service prerequisites".to_string(),
+            summary: format!(
+                "{} missing integration prerequisite(s) detected: {}",
+                missing_prerequisites.len(),
+                kinds.join(", ")
+            ),
+            next: "rewind fault-spec create --help".to_string(),
+        });
+    }
+
     let mut next_commands = Vec::new();
     // Prioritize anomalous diagnostics first so `next_commands[0]` points directly to the biggest gap.
-    if target_executed.status == "no" || target_executed.target_not_reached_runs > 0 {
+    if target_executed.status != "yes" || target_executed.target_not_reached_runs > 0 {
         push_unique(&mut next_commands, diagnostics[0].next.clone());
+    }
+    if fault_telemetry
+        .as_ref()
+        .is_some_and(|ft| ft.configured && !ft.target_call_reached)
+    {
+        if let Some(ft_diag) = diagnostics.iter().find(|d| d.key == "fault_telemetry") {
+            push_unique(&mut next_commands, ft_diag.next.clone());
+        }
     }
     if threads.unmanaged_or_ignored > 0 {
         push_unique(&mut next_commands, diagnostics[1].next.clone());
@@ -805,8 +1141,26 @@ pub fn build_why_no_repro_from_batch(
     }
 
     let mut issues = Vec::new();
-    if target_executed.status == "no" {
+    if let Some(ref b) = target_executed.first_blocker {
+        issues.push(format!(
+            "execution blocked ({})",
+            format_blocker_summary(b)
+        ));
+    } else if target_executed.status == "no" {
         issues.push("target was not reached".to_string());
+    } else if target_executed.status == "blocked" {
+        issues.push("target execution was blocked before valid completion".to_string());
+    } else if target_executed.status == "partial" {
+        issues.push("only target start was observed without verified execution steps".to_string());
+    }
+    if fault_telemetry
+        .as_ref()
+        .is_some_and(|ft| ft.configured && !ft.target_call_reached)
+    {
+        issues.push(
+            "fault injection configured but targeted client call was never reached; check fault rule authority/path or verify client invocation"
+                .to_string(),
+        );
     }
     if threads.unmanaged_or_ignored > 0 {
         issues.push(format!(
@@ -854,6 +1208,8 @@ pub fn build_why_no_repro_from_batch(
         clock,
         environment,
         schedule_diversity,
+        fault_telemetry,
+        missing_prerequisites,
         diagnostics,
         next_commands,
     }
@@ -956,6 +1312,16 @@ mod tests {
             unmanaged_thread_names: None,
             target_reached: None,
             target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
             perturbations: PerturbationConfig::default(),
         }
     }
@@ -1124,5 +1490,142 @@ mod tests {
         let footer = report.render_control_footer();
         assert!((2..=4).contains(&footer.len()));
         assert!(footer[0].contains("target_executed=no"));
+    }
+
+    #[test]
+    fn why_no_repro_target_start_only_with_target_reached_true_is_low_confidence() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        let mut r_zero = make_record("low_zero", 1, RunStatus::Pass, 0, "sha256:z");
+        r_zero.target_reached = Some(true);
+        write_run_with_artifacts(&store, &r_zero, &[], None);
+        let rep_zero = build_why_no_repro_for_run(&store, &r_zero, None);
+        assert_eq!(rep_zero.target_executed.status, "partial");
+        assert_eq!(rep_zero.target_executed.confidence, "low");
+
+        let mut r_start_only = make_record("low_start", 2, RunStatus::Pass, 1, "sha256:s");
+        r_start_only.target_reached = Some(true);
+        let events = vec![
+            make_ev(0, "T0", EventKind::RunStart, "start", "", ""),
+            make_ev(0, "T0", EventKind::Step, "TARGET_START", "", "targetKind=junit5"),
+            make_ev(1, "T0", EventKind::RunEnd, "end", "", ""),
+        ];
+        write_run_with_artifacts(&store, &r_start_only, &events, None);
+        let rep_start = build_why_no_repro_for_run(&store, &r_start_only, None);
+        assert_eq!(rep_start.target_executed.status, "partial");
+        assert_eq!(rep_start.target_executed.confidence, "low");
+        assert_ne!(rep_start.target_executed.confidence, "high");
+    }
+
+    #[test]
+    fn why_no_repro_reports_blocker_details_when_first_blocker_present() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        let mut rec = make_record("blk_01", 1, RunStatus::Error, 0, "");
+        rec.valid_completion = Some(false);
+        rec.first_blocker = Some(BlockerInfo {
+            phase: "clinit".to_string(),
+            class_name: Some("com.example.Broken".to_string()),
+            exception_type: Some("java.lang.ExceptionInInitializerError".to_string()),
+            message: "static init failed".to_string(),
+            stack_top: Some("Broken.java:12".to_string()),
+        });
+        write_run_with_artifacts(&store, &rec, &[], None);
+
+        let report = build_why_no_repro_for_run(&store, &rec, None);
+        assert_eq!(report.target_executed.status, "blocked");
+        assert_eq!(report.target_executed.confidence, "none");
+        assert_eq!(report.target_executed.valid_completion, Some(false));
+        assert!(report.target_executed.first_blocker.is_some());
+        assert!(report.diagnostics[0].summary.contains("clinit"));
+        assert!(report.diagnostics[0].summary.contains("com.example.Broken"));
+        assert!(report.diagnostics[0].summary.contains("ExceptionInInitializerError"));
+        assert!(report.diagnostics[0].summary.contains("static init failed"));
+        assert!(report.summary.contains("clinit"));
+        assert!(report.summary.contains("com.example.Broken"));
+
+        let footer = report.render_control_footer();
+        assert!(footer
+            .iter()
+            .any(|l| l.contains("blocker:") && l.contains("clinit") && l.contains("com.example.Broken")));
+    }
+
+    #[test]
+    fn why_no_repro_grants_high_confidence_only_with_full_evidence() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        let mut rec = make_record("high_01", 1, RunStatus::Pass, 4, "sha256:h1");
+        rec.target_reached = Some(true);
+        rec.target_entry = Some(true);
+        rec.assertion_entry = Some(true);
+        rec.causal_boundary_reached = Some(true);
+        rec.valid_completion = Some(true);
+        let events = vec![
+            make_ev(0, "T0", EventKind::RunStart, "start", "", ""),
+            make_ev(0, "T0", EventKind::Step, "TARGET_START", "", ""),
+            make_ev(1, "T0", EventKind::ThreadCreate, "thread.start", "T1", ""),
+            make_ev(2, "T1", EventKind::SyncAcquire, "lock.acquire", "L1", ""),
+            make_ev(3, "T0", EventKind::Step, "ASSERTION_ENTRY", "", ""),
+            make_ev(4, "T0", EventKind::RunEnd, "end", "", ""),
+        ];
+        write_run_with_artifacts(&store, &rec, &events, None);
+
+        let report = build_why_no_repro_for_run(&store, &rec, None);
+        assert_eq!(report.target_executed.status, "yes");
+        assert_eq!(report.target_executed.confidence, "high");
+        assert_eq!(report.target_executed.target_entry, Some(true));
+        assert_eq!(report.target_executed.assertion_entry, Some(true));
+        assert_eq!(report.target_executed.causal_boundary_reached, Some(true));
+        assert_eq!(report.target_executed.valid_completion, Some(true));
+    }
+
+    #[test]
+    fn why_no_repro_warns_when_fault_injection_target_call_not_reached() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        let mut rec = make_record("ft_01", 1, RunStatus::Pass, 3, "sha256:ft1");
+        rec.target_reached = Some(true);
+        rec.target_entry = Some(true);
+        rec.valid_completion = Some(true);
+        rec.causal_boundary_reached = Some(true);
+        rec.fault_telemetry = Some(FaultTelemetry {
+            configured: true,
+            target_call_reached: false,
+            fault_matched: false,
+            fault_injected: false,
+            matched_rules: Vec::new(),
+            observed_calls: vec!["http://other.local/health".to_string()],
+        });
+        let events = vec![
+            make_ev(0, "T0", EventKind::RunStart, "start", "", ""),
+            make_ev(1, "T0", EventKind::Step, "line", "", ""),
+            make_ev(2, "T1", EventKind::Step, "line", "", ""),
+            make_ev(3, "T0", EventKind::RunEnd, "end", "", ""),
+        ];
+        write_run_with_artifacts(&store, &rec, &events, None);
+
+        let report = build_why_no_repro_for_run(&store, &rec, None);
+        let ft = report.fault_telemetry.as_ref().expect("fault_telemetry");
+        assert!(ft.configured);
+        assert!(!ft.target_call_reached);
+        assert_eq!(
+            ft.observed_calls,
+            vec!["http://other.local/health".to_string()]
+        );
+
+        let ft_diag = report
+            .diagnostics
+            .iter()
+            .find(|d| d.key == "fault_telemetry")
+            .expect("fault_telemetry diagnostic line");
+        assert!(ft_diag.summary.contains("never reached"));
+        assert!(report.summary.contains("never reached"));
+
+        let footer = report.render_control_footer();
+        assert!(footer.iter().any(|l| l.contains("never reached")));
     }
 }

@@ -660,6 +660,12 @@ fn harness_error_worker_result(exit_code: i32, kind: &str, message: String) -> W
         unmanaged_thread_names: None,
         target_reached: None,
         target_name: None,
+        target_entry: None,
+        assertion_entry: None,
+        causal_boundary_reached: None,
+        valid_completion: None,
+        first_blocker: None,
+        fault_telemetry: None,
     }
 }
 
@@ -766,6 +772,16 @@ pub(crate) fn check_result_cache(
         unmanaged_thread_names: None,
         target_reached: cached.target_reached,
         target_name: cached.target_name,
+        target_entry: None,
+        assertion_entry: None,
+        causal_boundary_reached: None,
+        valid_completion: None,
+        first_blocker: None,
+        fault_telemetry: None,
+        perturbation_induced: None,
+        perturbation_kind: None,
+        signature_matched: None,
+        matched_signature: None,
         perturbations: req.perturbations.clone(),
     };
     store.write_run_record(&abs_run_dir, &record)?;
@@ -1074,6 +1090,25 @@ pub(crate) fn finalize_worker_run(
                     divergence: None,
                 });
             }
+        } else if status == RunStatus::UnmanagedError
+            && failure
+                .as_ref()
+                .is_some_and(|f| f.kind == "instrumentation_abort")
+        {
+            if exit_code == 0 {
+                exit_code = 1;
+            }
+            steps = 0;
+        } else if status == RunStatus::Fail
+            && worker_result.assertion_entry == Some(true)
+            && failure
+                .as_ref()
+                .is_some_and(|f| f.kind == "assertion_failure")
+        {
+            if exit_code == 0 {
+                exit_code = 1;
+            }
+            steps = 0;
         } else {
             status = RunStatus::Error;
             if exit_code == 0 {
@@ -1234,7 +1269,7 @@ pub(crate) fn finalize_worker_run(
         Vec::new()
     };
 
-    let record = RunRecord {
+    let mut record = RunRecord {
         format_version: 1,
         run_id,
         runtime: req.runtime,
@@ -1270,8 +1305,32 @@ pub(crate) fn finalize_worker_run(
         unmanaged_thread_names: worker_result.unmanaged_thread_names.clone(),
         target_reached: worker_result.target_reached,
         target_name: worker_result.target_name.clone(),
+        target_entry: worker_result.target_entry,
+        assertion_entry: worker_result.assertion_entry,
+        causal_boundary_reached: worker_result.causal_boundary_reached,
+        valid_completion: worker_result.valid_completion,
+        first_blocker: worker_result.first_blocker.clone(),
+        fault_telemetry: worker_result.fault_telemetry.clone().or_else(|| {
+            crate::fault_spec::FaultTelemetry::read_from_run_dir(&abs_run_dir)
+                .ok()
+                .flatten()
+                .map(|ft| crate::schema::FaultTelemetry {
+                    configured: ft.configured,
+                    target_call_reached: ft.target_call_reached,
+                    fault_matched: ft.fault_matched,
+                    fault_injected: ft.fault_injected,
+                    matched_rules: ft.matched_rules,
+                    observed_calls: ft.observed_calls,
+                })
+        }),
+        perturbation_induced: None,
+        perturbation_kind: None,
+        signature_matched: None,
+        matched_signature: None,
         perturbations: req.perturbations.clone(),
     };
+
+    crate::schema::tag_perturbation_and_signature(&mut record, None, None);
 
     store.write_run_record(&abs_run_dir, &record)?;
 
@@ -1282,6 +1341,8 @@ pub(crate) fn finalize_worker_run(
             None
         };
         if record.target_reached != Some(false)
+            && record.valid_completion != Some(false)
+            && record.first_blocker.is_none()
             && is_replayable_deterministic_pass(
                 record.status,
                 record.failure.is_some(),
@@ -1435,6 +1496,12 @@ fn execute_single_run_once(
             unmanaged_thread_names: None,
             target_reached: None,
             target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
         },
         Ok(WaitOutcome::Exited(status)) => match fs::read_to_string(&result_path) {
             Ok(result_text) => match serde_json::from_str(&result_text) {
@@ -1454,7 +1521,81 @@ fn execute_single_run_once(
                 } else {
                     format!("worker exited with status {raw_code}: {log_tail}")
                 };
-                harness_error_worker_result(code, "harness_missing_result", msg)
+                if crate::schema::looks_like_instrumentation_linkage_corruption(&log_tail) {
+                    WorkerResult {
+                        status: RunStatus::UnmanagedError,
+                        exit_code: code,
+                        steps: 0,
+                        virtual_time_ns: 0,
+                        event_count: None,
+                        event_hash: None,
+                        failure: Some(FailureInfo {
+                            kind: "instrumentation_abort".to_string(),
+                            message: msg.clone(),
+                            step: None,
+                            thread: None,
+                            location: None,
+                            deadlock: None,
+                            divergence: None,
+                        }),
+                        first_concurrent_step: None,
+                        last_concurrent_step: None,
+                        had_unmanaged: false,
+                        had_external_io: false,
+                        replayable: Some(false),
+                        unmanaged_threads_observed: None,
+                        unmanaged_thread_names: None,
+                        target_reached: None,
+                        target_name: None,
+                        target_entry: None,
+                        assertion_entry: None,
+                        causal_boundary_reached: None,
+                        valid_completion: Some(false),
+                        first_blocker: Some(crate::schema::BlockerInfo {
+                            phase: "instrumentation".to_string(),
+                            class_name: None,
+                            exception_type: Some("LinkageError".to_string()),
+                            message: log_tail,
+                            stack_top: None,
+                        }),
+                        fault_telemetry: None,
+                    }
+                } else if crate::schema::looks_like_test_framework_assertion_failure(&log_tail) {
+                    WorkerResult {
+                        status: RunStatus::Fail,
+                        exit_code: code,
+                        steps: 0,
+                        virtual_time_ns: 0,
+                        event_count: None,
+                        event_hash: None,
+                        failure: Some(FailureInfo {
+                            kind: "assertion_failure".to_string(),
+                            message: log_tail,
+                            step: None,
+                            thread: None,
+                            location: None,
+                            deadlock: None,
+                            divergence: None,
+                        }),
+                        first_concurrent_step: None,
+                        last_concurrent_step: None,
+                        had_unmanaged: false,
+                        had_external_io: false,
+                        replayable: Some(true),
+                        unmanaged_threads_observed: None,
+                        unmanaged_thread_names: None,
+                        target_reached: Some(true),
+                        target_name: None,
+                        target_entry: Some(true),
+                        assertion_entry: Some(true),
+                        causal_boundary_reached: None,
+                        valid_completion: Some(true),
+                        first_blocker: None,
+                        fault_telemetry: None,
+                    }
+                } else {
+                    harness_error_worker_result(code, "harness_missing_result", msg)
+                }
             }
         },
         Err(e) => match fs::read_to_string(&result_path) {
@@ -4703,6 +4844,16 @@ fi
                 unmanaged_thread_names: None,
                 target_reached,
                 target_name: None,
+                target_entry: None,
+                assertion_entry: None,
+                causal_boundary_reached: None,
+                valid_completion: None,
+                first_blocker: None,
+                fault_telemetry: None,
+                perturbation_induced: None,
+                perturbation_kind: None,
+                signature_matched: None,
+                matched_signature: None,
                 perturbations: PerturbationConfig::default(),
             };
             store.write_run_record(&rdir, &rec).unwrap();
@@ -5375,6 +5526,16 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
                 unmanaged_thread_names: None,
                 target_reached: None,
                 target_name: None,
+                target_entry: None,
+                assertion_entry: None,
+                causal_boundary_reached: None,
+                valid_completion: None,
+                first_blocker: None,
+                fault_telemetry: None,
+                perturbation_induced: None,
+                perturbation_kind: None,
+                signature_matched: None,
+                matched_signature: None,
                 perturbations: PerturbationConfig::default(),
             };
             store.write_run_record(&run_dir, &rec).unwrap();
@@ -5413,5 +5574,199 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
         assert_eq!(report.distinct_bugs, 1);
         assert_eq!(report.clusters.len(), 1);
         assert_eq!(report.clusters[0].count, 5);
+    }
+
+    #[test]
+    fn missing_worker_result_classifies_linkage_corruption_as_instrumentation_abort() {
+        let _no_cache_guard = lock_clear_no_cache();
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        struct LinkageCrashAdapter {
+            err_line: &'static str,
+        }
+        impl WorkerAdapter for LinkageCrashAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = format!(
+                    "echo '{}' >&2\nexit 1\n",
+                    self.err_line
+                );
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        for (seed, err_line) in [
+            (
+                0,
+                "java.lang.IncompatibleClassChangeError: Class Foo does not implement Collection",
+            ),
+            (
+                1,
+                "java.lang.VerifyError: Bad type on operand stack in method Bar.baz",
+            ),
+        ] {
+            let mut req = test_req(RunMode::Check, seed);
+            req.no_cache = true;
+            let adapter = LinkageCrashAdapter { err_line };
+            let out = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+            assert_eq!(out.record.status, RunStatus::UnmanagedError);
+            assert_eq!(
+                classify_outcome(&out.record),
+                OutcomeClass::InstrumentationAbort
+            );
+            assert_eq!(out.record.valid_completion, Some(false));
+            assert_eq!(out.record.replayable, Some(false));
+            let blocker = out.record.first_blocker.as_ref().expect("first_blocker");
+            assert_eq!(blocker.phase, "instrumentation");
+            assert_eq!(blocker.exception_type.as_deref(), Some("LinkageError"));
+            assert!(blocker.message.contains(err_line));
+            let breakdown = OutcomeBreakdown::from_records(&[out.record]);
+            assert_eq!(breakdown.valid_runs(), 0);
+            assert_eq!(breakdown.instrumentation_abort, 1);
+        }
+    }
+
+    #[test]
+    fn missing_worker_result_classifies_test_assertion_failure_as_target_failure() {
+        let _no_cache_guard = lock_clear_no_cache();
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        struct AssertionCrashAdapter {
+            err_line: &'static str,
+        }
+        impl WorkerAdapter for AssertionCrashAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = format!(
+                    "echo '{}' >&2\nexit 1\n",
+                    self.err_line
+                );
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        for (seed, err_line) in [
+            (
+                0,
+                "org.opentest4j.AssertionFailedError: expected: <1> but was: <2>",
+            ),
+            (
+                1,
+                "FAILED: com.acme.ServiceTest#testRetry expected true",
+            ),
+        ] {
+            let mut req = test_req(RunMode::Check, seed);
+            req.no_cache = true;
+            let adapter = AssertionCrashAdapter { err_line };
+            let out = execute_single_run_detailed(&store, &adapter, &req).unwrap();
+            assert_eq!(out.record.status, RunStatus::Fail);
+            assert_eq!(classify_outcome(&out.record), OutcomeClass::TargetFailure);
+            assert_eq!(out.record.target_entry, Some(true));
+            assert_eq!(out.record.assertion_entry, Some(true));
+            assert_eq!(out.record.valid_completion, Some(true));
+            assert_eq!(out.record.replayable, Some(true));
+            assert_eq!(
+                out.record.failure.as_ref().map(|f| f.kind.as_str()),
+                Some("assertion_failure")
+            );
+            let breakdown = OutcomeBreakdown::from_records(&[out.record]);
+            assert_eq!(breakdown.valid_runs(), 1);
+            assert_eq!(breakdown.target_failure, 1);
+            assert_eq!(breakdown.harness_error, 0);
+        }
+    }
+
+    #[test]
+    fn worker_result_telemetry_and_blockers_propagate_and_skip_cache() {
+        let _no_cache_guard = lock_clear_no_cache();
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        struct TelemetryAdapter;
+        impl WorkerAdapter for TelemetryAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                let script = r#"
+cfg="$REWIND_CONFIG"
+run_dir=$(sed -n 's/.*"runDir": *"\([^"]*\)".*/\1/p' "$cfg")
+seed=$(sed -n 's/.*"seed": *\([0-9]*\).*/\1/p' "$cfg")
+printf '{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":""}\n' > "$run_dir/events.jsonl"
+if [ "$seed" = "0" ]; then
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null,"targetEntry":true,"assertionEntry":true,"causalBoundaryReached":true,"validCompletion":true,"faultTelemetry":{"configured":true,"targetCallReached":true,"faultMatched":true,"faultInjected":true,"matchedRules":["r1"],"observedCalls":["rpc.Call"]}}
+EOF
+else
+  cat > "$run_dir/.worker_result.json" <<EOF
+{"status":"pass","exitCode":0,"steps":1,"virtualTimeNs":0,"failure":null,"targetEntry":true,"assertionEntry":false,"validCompletion":false,"firstBlocker":{"phase":"rpc","className":"com.acme.Client","exceptionType":"StatusRuntimeException","message":"unavailable","stackTop":"Client.java:12"}}
+EOF
+fi
+"#;
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script.to_string()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        let req0 = test_req(RunMode::Check, 0);
+        let out0 = execute_single_run_detailed(&store, &TelemetryAdapter, &req0).unwrap();
+        assert_eq!(out0.record.target_entry, Some(true));
+        assert_eq!(out0.record.assertion_entry, Some(true));
+        assert_eq!(out0.record.causal_boundary_reached, Some(true));
+        assert_eq!(out0.record.valid_completion, Some(true));
+        assert!(out0.record.first_blocker.is_none());
+        let tel = out0.record.fault_telemetry.as_ref().expect("fault_telemetry");
+        assert!(tel.configured);
+        assert!(tel.fault_injected);
+        assert_eq!(tel.matched_rules, vec!["r1".to_string()]);
+        assert_eq!(tel.observed_calls, vec!["rpc.Call".to_string()]);
+
+        // Valid completion without blocker IS cached.
+        let out0_hit = execute_single_run_detailed(&store, &TelemetryAdapter, &req0).unwrap();
+        assert!(out0_hit.cache_hit);
+
+        // valid_completion=false + first_blocker=Some(...) propagates and MUST NOT be cached.
+        let req1 = test_req(RunMode::Check, 1);
+        let out1 = execute_single_run_detailed(&store, &TelemetryAdapter, &req1).unwrap();
+        assert!(!out1.cache_hit);
+        assert_eq!(out1.record.target_entry, Some(true));
+        assert_eq!(out1.record.assertion_entry, Some(false));
+        assert_eq!(out1.record.valid_completion, Some(false));
+        let blocker = out1.record.first_blocker.as_ref().expect("first_blocker");
+        assert_eq!(blocker.phase, "rpc");
+        assert_eq!(blocker.class_name.as_deref(), Some("com.acme.Client"));
+        assert_eq!(
+            blocker.exception_type.as_deref(),
+            Some("StatusRuntimeException")
+        );
+
+        let out1_second = execute_single_run_detailed(&store, &TelemetryAdapter, &req1).unwrap();
+        assert!(!out1_second.cache_hit);
     }
 }

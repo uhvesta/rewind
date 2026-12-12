@@ -165,6 +165,7 @@ _AGENT_TEST_CLASSES = [
     ("stale_reads_and_primitives_agent_test", "dev.rewind.agent.StaleReadsAndPrimitivesAgentTest"),
     ("testng_integration_test", "dev.rewind.agent.TestNGIntegrationTest"),
     ("testng_invoker_test", "dev.rewind.agent.TestNGInvokerTest"),
+    ("track1_hardening_and_lifecycle_test", "dev.rewind.agent.Track1HardeningAndLifecycleTest"),
     ("track_b_atomics_agent_test", "dev.rewind.agent.TrackBAtomicsAgentTest"),
     ("atomics_rt_test", "dev.rewind.rt.AtomicsRtTest"),
     ("causal_proof_runtime_test", "dev.rewind.rt.CausalProofRuntimeTest"),

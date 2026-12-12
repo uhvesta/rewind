@@ -250,6 +250,10 @@ final class JUnitPlatformInvoker {
                 if (testExecutionResult.getStatus() == TestExecutionResult.Status.FAILED) {
                     Throwable err = testExecutionResult.getThrowable()
                             .orElseGet(() -> new AssertionError("Test failed: " + testDescriptor.getDisplayName()));
+                    RewindScheduler sched = RewindScheduler.current();
+                    if (sched != null) {
+                        sched.markAssertionEntry(resolveTestId(testDescriptor), err);
+                    }
                     firstFailure.compareAndSet(null, err);
                 }
                 if (staticBefore != null && RewindScheduler.isCheckStaticMutationActive()) {
@@ -400,6 +404,10 @@ final class JUnitPlatformInvoker {
                     if (testExecutionResult.getStatus() == TestExecutionResult.Status.FAILED) {
                         Throwable err = testExecutionResult.getThrowable()
                                 .orElseGet(() -> new AssertionError("Test failed: " + testIdentifier.getDisplayName()));
+                        RewindScheduler sched = RewindScheduler.current();
+                        if (sched != null) {
+                            sched.markAssertionEntry(resolveTestId(testIdentifier), err);
+                        }
                         firstFailure.compareAndSet(null, err);
                     }
                     if (staticBefore != null && RewindScheduler.isCheckStaticMutationActive()) {

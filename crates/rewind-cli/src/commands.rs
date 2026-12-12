@@ -16,10 +16,10 @@ use rewind_core::gradle::{
 };
 use rewind_core::log_signatures::SignatureCategory;
 use rewind_core::schema::{
-    classify_outcome, CanonicalEvent, EventKind, OutcomeBreakdown, OutcomeClass, RunRecord,
-    RunStatus, RuntimeKind,
+    classify_outcome, tag_perturbation_and_signature, CanonicalEvent, EventKind,
+    ExpectedSignature, OutcomeBreakdown, OutcomeClass, RunRecord, RunStatus, RuntimeKind,
 };
-use rewind_core::store::{list_runs_across_stores, resolve_store_for_run};
+use rewind_core::store::{list_runs_across_stores, resolve_store_dir, resolve_store_for_run, RunStore};
 use rewind_core::where_state::{reconstruct_where_from_store, WhereSnapshot};
 use rewind_core::why_no_repro::inspect_why_no_repro;
 use rewindjvm_cli::{CliJdkVendor, JvmBackend, JvmCliExtra};
@@ -73,6 +73,26 @@ pub struct UnifiedCheckArgs {
 
     #[command(flatten, next_help_heading = "Python Options")]
     pub python: PythonCliExtra,
+
+    /// Expected failure signature expression(s) (`stack:...`, `assert:...`, `exception:...`, `rpc_status:...`, `rpc_method:...`).
+    #[arg(long = "expected-signature", value_name = "EXPR")]
+    pub expected_signature: Vec<String>,
+
+    /// Path to an expected failure signature file (JSON or line-separated expressions).
+    #[arg(long = "signature-file", value_name = "PATH")]
+    pub signature_file: Option<PathBuf>,
+}
+
+/// Load and merge an optional [`ExpectedSignature`] from inline CLI expressions and a signature file.
+pub(crate) fn load_expected_signature(
+    exprs: &[String],
+    signature_file: Option<&Path>,
+) -> Result<Option<ExpectedSignature>> {
+    let mut sig = ExpectedSignature::from_exprs(exprs);
+    if let Some(path) = signature_file {
+        sig.merge(ExpectedSignature::from_file(path)?);
+    }
+    Ok(if sig.is_empty() { None } else { Some(sig) })
 }
 
 #[derive(Clone, Debug, Args)]
@@ -484,6 +504,8 @@ pub fn handle_diagnose(args: &DiagnoseArgs) -> Result<i32> {
 }
 
 pub fn handle_check_unified(args: &UnifiedCheckArgs) -> Result<i32> {
+    let expected_sig =
+        load_expected_signature(&args.expected_signature, args.signature_file.as_deref())?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let runtime = infer_check_runtime(
         args.runtime,
@@ -497,13 +519,23 @@ pub fn handle_check_unified(args: &UnifiedCheckArgs) -> Result<i32> {
             let backend = JvmBackend {
                 extra: args.jvm.clone(),
             };
-            run_check_and_print(&args.check, &backend, RuntimeKind::Jvm)
+            run_check_and_print_with_signature(
+                &args.check,
+                &backend,
+                RuntimeKind::Jvm,
+                expected_sig.as_ref(),
+            )
         }
         RuntimeKind::Python => {
             let backend = PythonBackend {
                 extra: args.python.clone(),
             };
-            run_check_and_print(&args.check, &backend, RuntimeKind::Python)
+            run_check_and_print_with_signature(
+                &args.check,
+                &backend,
+                RuntimeKind::Python,
+                expected_sig.as_ref(),
+            )
         }
     }
 }
@@ -513,12 +545,42 @@ pub fn run_check_and_print(
     backend: &dyn CliBackend,
     runtime: RuntimeKind,
 ) -> Result<i32> {
-    let outcome = execute_check_with_backend(args, backend)?;
+    run_check_and_print_with_signature(args, backend, runtime, None)
+}
+
+fn run_check_and_print_with_signature(
+    args: &CheckArgs,
+    backend: &dyn CliBackend,
+    runtime: RuntimeKind,
+    expected_sig: Option<&ExpectedSignature>,
+) -> Result<i32> {
+    let mut outcome = execute_check_with_backend(args, backend)?;
+    let store = RunStore::new(resolve_store_dir(args.store.as_deref()));
+    for rec in &mut outcome.batch.records {
+        tag_perturbation_and_signature(rec, expected_sig, None);
+        if expected_sig.is_some() || rec.perturbation_induced == Some(true) {
+            let run_dir = store.root().join(&rec.run_id);
+            if run_dir.is_dir() {
+                store.write_run_record(&run_dir, rec)?;
+            }
+        }
+    }
+    for rec in &mut outcome.batch.failed_runs {
+        tag_perturbation_and_signature(rec, expected_sig, None);
+    }
+
     let next = build_check_next_pointers(&outcome, args.store.as_deref());
 
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    write_unified_check_output(&outcome, runtime, &next, args.json, &mut out)?;
+    write_unified_check_output_with_signature(
+        &outcome,
+        runtime,
+        &next,
+        expected_sig,
+        args.json,
+        &mut out,
+    )?;
     Ok(if outcome.outcome_breakdown.target_failure == 0
         && outcome.outcome_breakdown.invalid_runs() == 0
     {
@@ -820,10 +882,22 @@ fn write_outcome_breakdown_diagnostics(
     Ok(keep)
 }
 
+#[cfg(test)]
 fn write_unified_check_output(
     outcome: &CheckOutcome,
     runtime: RuntimeKind,
     next: &[String],
+    json_mode: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    write_unified_check_output_with_signature(outcome, runtime, next, None, json_mode, out)
+}
+
+fn write_unified_check_output_with_signature(
+    outcome: &CheckOutcome,
+    runtime: RuntimeKind,
+    next: &[String],
+    expected_sig: Option<&ExpectedSignature>,
     json_mode: bool,
     out: &mut impl Write,
 ) -> Result<()> {
@@ -834,6 +908,33 @@ fn write_unified_check_output(
     let harness_error_count = breakdown.harness_error;
     let passed_count = breakdown.target_pass;
     let valid_runs = breakdown.valid_runs();
+    let signature_matched_runs = outcome
+        .batch
+        .records
+        .iter()
+        .filter(|r| r.signature_matched == Some(true))
+        .count();
+    let unmatched_failures = outcome
+        .batch
+        .records
+        .iter()
+        .filter(|r| !r.status.is_pass() && r.signature_matched == Some(false))
+        .count();
+    let perturbation_induced_failures = outcome
+        .batch
+        .records
+        .iter()
+        .filter(|r| r.perturbation_induced == Some(true))
+        .count();
+    let original_race_failures = outcome
+        .batch
+        .records
+        .iter()
+        .filter(|r| {
+            classify_outcome(r) == OutcomeClass::TargetFailure
+                && r.perturbation_induced != Some(true)
+        })
+        .count();
     let first_failure = outcome
         .batch
         .failed_runs
@@ -869,6 +970,27 @@ fn write_unified_check_output(
             "next": next,
         });
         if let Some(obj) = val.as_object_mut() {
+            if signature_matched_runs > 0 || expected_sig.is_some() {
+                obj.insert(
+                    "signatureMatchedRuns".to_string(),
+                    json!(signature_matched_runs),
+                );
+            }
+            if unmatched_failures > 0 || expected_sig.is_some() {
+                obj.insert("unmatchedFailures".to_string(), json!(unmatched_failures));
+            }
+            if perturbation_induced_failures > 0 || expected_sig.is_some() {
+                obj.insert(
+                    "perturbationInducedFailures".to_string(),
+                    json!(perturbation_induced_failures),
+                );
+            }
+            if original_race_failures > 0 || expected_sig.is_some() {
+                obj.insert(
+                    "originalRaceFailures".to_string(),
+                    json!(original_race_failures),
+                );
+            }
             if breakdown.target_failure == 0 {
                 if let Some(why) = &outcome.why_no_repro {
                     obj.insert("whyNoRepro".to_string(), serde_json::to_value(why)?);
@@ -1121,6 +1243,23 @@ fn write_unified_check_output(
         if keep {
             keep = write_check_strategy_and_cluster_summaries(outcome, out)?;
         }
+        if keep && (expected_sig.is_some() || signature_matched_runs > 0 || unmatched_failures > 0)
+        {
+            keep = write_line_ignoring_broken_pipe(
+                out,
+                format_args!(
+                    "signature: matched={signature_matched_runs} unmatched_failures={unmatched_failures}"
+                ),
+            )?;
+        }
+        if keep && perturbation_induced_failures > 0 {
+            keep = write_line_ignoring_broken_pipe(
+                out,
+                format_args!(
+                    "perturbation: synthetic_failures={perturbation_induced_failures} original_race_failures={original_race_failures}"
+                ),
+            )?;
+        }
         if keep && breakdown.target_failure == 0 {
             if let Some(why) = &outcome.why_no_repro {
                 for line in why.render_control_footer() {
@@ -1227,7 +1366,32 @@ fn emit_where_output(
             snap.active_thread.as_deref().unwrap_or("<none>")
         ),
     )?;
-    if let Some(ev) = &snap.event_at_step {
+    if let Some(ref blocker) = snap.blocker_localization {
+        let mut parts = vec![format!(
+            "phase={}",
+            if blocker.phase.is_empty() {
+                "setup"
+            } else {
+                &blocker.phase
+            }
+        )];
+        if let Some(cls) = blocker.class_name.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(format!("class={cls}"));
+        }
+        if let Some(exc) = blocker.exception_type.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(format!("exception={exc}"));
+        }
+        write_line_ignoring_broken_pipe(
+            out,
+            format_args!("localization: setup_blocker ({})", parts.join(", ")),
+        )?;
+        if !blocker.message.is_empty() {
+            write_line_ignoring_broken_pipe(out, format_args!("blocker: {}", blocker.message))?;
+        }
+        if let Some(stack_top) = blocker.stack_top.as_deref().filter(|s| !s.is_empty()) {
+            write_line_ignoring_broken_pipe(out, format_args!("stack_top: {stack_top}"))?;
+        }
+    } else if let Some(ev) = &snap.event_at_step {
         write_line_ignoring_broken_pipe(
             out,
             format_args!("at step {}: {}", ev.step, format_event_summary(ev)),
@@ -2504,6 +2668,16 @@ mod tests {
             unmanaged_thread_names: None,
             target_reached: None,
             target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
             perturbations: PerturbationConfig::default(),
         };
 
@@ -2572,6 +2746,9 @@ mod tests {
                     count: 1,
                     run_ids: vec!["fail1234".to_string()],
                     sample_message: "boom".to_string(),
+                    perturbation_induced: false,
+                    perturbation_kind: None,
+                    signature_matched: None,
                 }],
                 ordering_predicates: vec![OrderingPredicateScore {
                     site_a: "test.py:4".to_string(),
@@ -2586,6 +2763,10 @@ mod tests {
                     b_before_a_fail: 0,
                     support: 2,
                 }],
+                perturbation_induced_failures: 0,
+                original_race_failures: 0,
+                signature_matched_runs: 0,
+                unmatched_failures: 0,
             }),
             why_no_repro: None,
             target: "test.py::test_race".to_string(),
@@ -2663,6 +2844,16 @@ mod tests {
             unmanaged_thread_names: None,
             target_reached: None,
             target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
             perturbations: PerturbationConfig::default(),
         }
     }
@@ -3076,6 +3267,8 @@ mod tests {
             connections,
             async_chains,
             failure: None,
+            localization_kind: None,
+            blocker_localization: None,
         };
         let next = vec!["rewind replay run0001".to_string()];
 
@@ -3180,6 +3373,8 @@ mod tests {
             connections: BTreeMap::new(),
             async_chains,
             failure: None,
+            localization_kind: None,
+            blocker_localization: None,
         };
 
         let mut txt_buf = Vec::new();
@@ -3210,5 +3405,226 @@ mod tests {
         emit_where_output(&snap, Path::new("/tmp/store"), &[], true, &mut json_buf).unwrap();
         let val: Value = serde_json::from_slice(&json_buf).unwrap();
         assert_eq!(val["async_chains"].as_object().unwrap().len(), 22);
+    }
+
+    #[test]
+    fn load_expected_signature_merges_inline_exprs_and_file() {
+        let dir = tempdir().unwrap();
+        let sig_path = dir.path().join("sig.txt");
+        std::fs::write(
+            &sig_path,
+            "# comment\nstack:Pool.borrow\nexception:java.lang.IllegalStateException\n",
+        )
+        .unwrap();
+
+        assert_eq!(load_expected_signature(&[], None).unwrap(), None);
+
+        let sig = load_expected_signature(
+            &[
+                "assert:expected 42".to_string(),
+                "rpc_status:UNAVAILABLE".to_string(),
+            ],
+            Some(&sig_path),
+        )
+        .unwrap()
+        .expect("expected non-empty signature");
+
+        assert_eq!(sig.assertion_contains, vec!["expected 42"]);
+        assert_eq!(sig.stack_contains, vec!["Pool.borrow"]);
+        assert_eq!(
+            sig.exception_type.as_deref(),
+            Some("java.lang.IllegalStateException")
+        );
+        assert_eq!(sig.rpc_status.as_deref(), Some("UNAVAILABLE"));
+    }
+
+    #[test]
+    fn emit_where_output_renders_setup_blocker_localization_in_human_and_json() {
+        use rewind_core::schema::BlockerInfo;
+        use std::collections::BTreeMap;
+
+        let snap = WhereSnapshot {
+            run_id: "blk0001".to_string(),
+            target: "com.example.AppTest#testInit".to_string(),
+            run_status: RunStatus::Fail,
+            max_step: 0,
+            step: 0,
+            active_thread: Some("T0".to_string()),
+            virtual_time_ns: 0,
+            event_at_step: Some(CanonicalEvent {
+                step: 0,
+                t: 0,
+                tid: "T0".to_string(),
+                kind: EventKind::Step,
+                op: "TARGET_START".to_string(),
+                loc: "AppTest.java:10".to_string(),
+                res: String::new(),
+                detail: String::new(),
+            }),
+            surrounding_events: Vec::new(),
+            threads: BTreeMap::new(),
+            connections: BTreeMap::new(),
+            async_chains: BTreeMap::new(),
+            failure: None,
+            localization_kind: Some("setup_blocker".to_string()),
+            blocker_localization: Some(BlockerInfo {
+                phase: "before_each".to_string(),
+                class_name: Some("com.example.AppTest".to_string()),
+                exception_type: Some("java.net.BindException".to_string()),
+                message: "Address already in use".to_string(),
+                stack_top: Some("com.example.AppTest.setUp(AppTest.java:22)".to_string()),
+            }),
+        };
+
+        let mut txt_buf = Vec::new();
+        emit_where_output(&snap, Path::new("/tmp/store"), &[], false, &mut txt_buf).unwrap();
+        let txt = String::from_utf8(txt_buf).unwrap();
+        assert!(
+            txt.contains("localization: setup_blocker (phase=before_each, class=com.example.AppTest, exception=java.net.BindException)"),
+            "txt={txt}"
+        );
+        assert!(txt.contains("blocker: Address already in use"), "txt={txt}");
+        assert!(
+            txt.contains("stack_top: com.example.AppTest.setUp(AppTest.java:22)"),
+            "txt={txt}"
+        );
+        assert!(!txt.contains("at step 0:"), "should suppress step 0 TARGET_START:\n{txt}");
+
+        let mut json_buf = Vec::new();
+        emit_where_output(&snap, Path::new("/tmp/store"), &[], true, &mut json_buf).unwrap();
+        let val: Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(val["localization_kind"], "setup_blocker");
+        assert_eq!(val["blocker_localization"]["phase"], "before_each");
+        assert_eq!(
+            val["blocker_localization"]["className"],
+            "com.example.AppTest"
+        );
+        assert_eq!(
+            val["blocker_localization"]["exceptionType"],
+            "java.net.BindException"
+        );
+        assert_eq!(
+            val["blocker_localization"]["message"],
+            "Address already in use"
+        );
+        assert_eq!(
+            val["blocker_localization"]["stackTop"],
+            "com.example.AppTest.setUp(AppTest.java:22)"
+        );
+    }
+
+    #[test]
+    fn unified_check_args_and_output_track_signature_and_perturbation_counts() {
+        use clap::Parser;
+        use rewind_core::runner::CheckBatchResult;
+        use rewind_core::schema::{FailureInfo, PerturbationConfig};
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: UnifiedCheckArgs,
+        }
+
+        let parsed = Wrap::try_parse_from([
+            "check",
+            "--expected-signature",
+            "assert:race boom",
+            "--signature-file",
+            "sig.json",
+            "--",
+            "tests/test_ex.py::test_a",
+        ])
+        .unwrap();
+        assert_eq!(parsed.args.expected_signature, vec!["assert:race boom"]);
+        assert_eq!(parsed.args.signature_file, Some(PathBuf::from("sig.json")));
+
+        let sig = ExpectedSignature::from_exprs(&["assert:race boom".to_string()]);
+        let mut orig_fail = make_test_record("fail_orig", 0, RunStatus::Fail, 10);
+        orig_fail.failure = Some(FailureInfo {
+            kind: "assertion_error".to_string(),
+            message: "race boom".to_string(),
+            step: Some(8),
+            thread: Some("T1".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        tag_perturbation_and_signature(&mut orig_fail, Some(&sig), None);
+
+        let mut synth_fail = make_test_record("fail_synth", 1, RunStatus::Timeout, 10);
+        synth_fail.perturbations = PerturbationConfig {
+            timeout_chaos: true,
+            ..PerturbationConfig::default()
+        };
+        synth_fail.failure = Some(FailureInfo {
+            kind: "timeout".to_string(),
+            message: "synthetic timeout".to_string(),
+            step: Some(9),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        tag_perturbation_and_signature(&mut synth_fail, Some(&sig), None);
+
+        let outcome = CheckOutcome {
+            batch: CheckBatchResult {
+                records: vec![orig_fail.clone(), synth_fail.clone()],
+                retained_passing: Vec::new(),
+                failed_runs: vec![orig_fail, synth_fail],
+            },
+            harness_error_runs: Vec::new(),
+            outcome_breakdown: OutcomeBreakdown {
+                target_failure: 2,
+                ..OutcomeBreakdown::default()
+            },
+            distinct_schedules: 2,
+            zero_step_runs: 0,
+            confidence_bound_95: None,
+            recommended_verify_seeds: None,
+            replayed_prior_failures: 0,
+            replayed_prior_seeds: Vec::new(),
+            unmanaged_threads_observed: 0,
+            unmanaged_thread_names: Vec::new(),
+            analysis: None,
+            exhaustive: None,
+            guided: None,
+            clustering: None,
+            why_no_repro: None,
+            target: "tests/test_ex.py::test_a".to_string(),
+        };
+
+        let mut txt_buf = Vec::new();
+        write_unified_check_output_with_signature(
+            &outcome,
+            RuntimeKind::Python,
+            &[],
+            Some(&sig),
+            false,
+            &mut txt_buf,
+        )
+        .unwrap();
+        let txt = String::from_utf8(txt_buf).unwrap();
+        assert!(txt.contains("signature: matched=1 unmatched_failures=1"), "txt={txt}");
+        assert!(
+            txt.contains("perturbation: synthetic_failures=1 original_race_failures=1"),
+            "txt={txt}"
+        );
+
+        let mut json_buf = Vec::new();
+        write_unified_check_output_with_signature(
+            &outcome,
+            RuntimeKind::Python,
+            &[],
+            Some(&sig),
+            true,
+            &mut json_buf,
+        )
+        .unwrap();
+        let val: Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(val["signatureMatchedRuns"], 1);
+        assert_eq!(val["unmatchedFailures"], 1);
+        assert_eq!(val["perturbationInducedFailures"], 1);
+        assert_eq!(val["originalRaceFailures"], 1);
     }
 }

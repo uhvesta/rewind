@@ -209,9 +209,11 @@ class ScoreboardTests(unittest.TestCase):
                 scoreboard.BENCHMARK_CASES,
                 repo_root=repo_root,
             )
+            plain_env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
             proc = subprocess.run(
                 [str(py_exe), "-m", "pytest", "-v", "-k", "test_fixed"],
                 cwd=str(suite_dir),
+                env=plain_env,
                 capture_output=True,
                 text=True,
                 check=False,

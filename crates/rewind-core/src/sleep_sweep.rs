@@ -1,7 +1,10 @@
 //! Sleep-site discovery and fork-based sleep scaling sweep (`0x`, `2x`, `never`).
 
 use crate::runner::{execute_single_run, RunMode, RunRequest, WorkerAdapter, WorkerCommand};
-use crate::schema::{CanonicalEvent, EventKind, RunStatus, StrategyKind};
+use crate::schema::{
+    tag_perturbation_and_signature, CanonicalEvent, EventKind, ExpectedSignature, RunStatus,
+    StrategyKind,
+};
 use crate::store::RunStore;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -77,6 +80,10 @@ impl fmt::Display for SleepScaleMode {
     }
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 /// Result of forking from a single `(SleepSite, SleepScaleMode)` probe.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -88,6 +95,12 @@ pub struct SleepSweepProbeResult {
     pub status: RunStatus,
     pub flipped: bool,
     pub failure_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perturbation_induced: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perturbation_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_matched: Option<bool>,
 }
 
 /// Summary report returned by [`execute_sleep_sweep`].
@@ -100,6 +113,14 @@ pub struct SleepSweepReport {
     pub probes: Vec<SleepSweepProbeResult>,
     pub flipping_sites: Vec<SleepSite>,
     pub retained_run_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub perturbation_induced_flips: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub original_race_flips: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub signature_matched_runs: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub unmatched_failures: usize,
 }
 
 fn extract_delta_ns(detail: &str) -> Option<u64> {
@@ -155,6 +176,17 @@ pub fn execute_sleep_sweep(
     adapter: &dyn WorkerAdapter,
     template_req: &RunRequest,
 ) -> Result<SleepSweepReport> {
+    execute_sleep_sweep_with_signature(store, adapter, template_req, None)
+}
+
+/// Run a sleep sweep while evaluating each probe against an optional [`ExpectedSignature`] and
+/// distinguishing synthetic perturbation flips from original-race flips.
+pub fn execute_sleep_sweep_with_signature(
+    store: &RunStore,
+    adapter: &dyn WorkerAdapter,
+    template_req: &RunRequest,
+    expected_signature: Option<&ExpectedSignature>,
+) -> Result<SleepSweepReport> {
     let mut baseline_req = template_req.clone();
     baseline_req.mode = RunMode::Check;
     baseline_req.seed = 0;
@@ -174,6 +206,10 @@ pub fn execute_sleep_sweep(
     let mut flipping_sites = Vec::new();
     let mut flipping_locs = BTreeSet::new();
     let mut retained_run_ids = vec![baseline_rec.run_id.clone()];
+    let mut perturbation_induced_flips = 0usize;
+    let mut original_race_flips = 0usize;
+    let mut signature_matched_runs = 0usize;
+    let mut unmatched_failures = 0usize;
 
     let modes = [
         SleepScaleMode::ZeroX,
@@ -217,11 +253,30 @@ pub fn execute_sleep_sweep(
                 ],
             };
 
-            let probe_rec = execute_single_run(store, &overlay, &fork_req)?;
+            let mut probe_rec = execute_single_run(store, &overlay, &fork_req)?;
+            tag_perturbation_and_signature(
+                &mut probe_rec,
+                expected_signature,
+                Some(&format!("sleep_sweep:{}", mode.as_str())),
+            );
             let flipped = probe_rec.status.is_pass() != baseline_rec.status.is_pass();
             let failure_message = probe_rec.failure.as_ref().map(|f| f.message.clone());
 
+            if flipped {
+                if probe_rec.perturbation_induced == Some(true) {
+                    perturbation_induced_flips += 1;
+                } else {
+                    original_race_flips += 1;
+                }
+            }
+            if probe_rec.signature_matched == Some(true) {
+                signature_matched_runs += 1;
+            } else if !probe_rec.status.is_pass() && probe_rec.signature_matched == Some(false) {
+                unmatched_failures += 1;
+            }
+
             if flipped || !probe_rec.status.is_pass() {
+                store.write_run_record(&store.root().join(&probe_rec.run_id), &probe_rec)?;
                 retained_run_ids.push(probe_rec.run_id.clone());
             } else {
                 let _ = store.delete_run(&probe_rec.run_id);
@@ -239,6 +294,9 @@ pub fn execute_sleep_sweep(
                 status: probe_rec.status,
                 flipped,
                 failure_message,
+                perturbation_induced: probe_rec.perturbation_induced,
+                perturbation_kind: probe_rec.perturbation_kind,
+                signature_matched: probe_rec.signature_matched,
             });
         }
     }
@@ -250,6 +308,10 @@ pub fn execute_sleep_sweep(
         probes,
         flipping_sites,
         retained_run_ids,
+        perturbation_induced_flips,
+        original_race_flips,
+        signature_matched_runs,
+        unmatched_failures,
     })
 }
 
@@ -515,5 +577,56 @@ exit 0
         assert!(never_probe.flipped);
         assert_eq!(never_probe.status, RunStatus::Timeout);
         assert_eq!(never_probe.fork_from_step, 2);
+    }
+
+    #[test]
+    fn execute_sleep_sweep_with_signature_tags_perturbation_vs_original_race_flips() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let req = base_req("WorkerTest");
+        let sig = ExpectedSignature::from_exprs(&["assert:race exposed at 0x sleep".to_string()]);
+
+        let report =
+            execute_sleep_sweep_with_signature(&store, &SleepMockAdapter, &req, Some(&sig))
+                .unwrap();
+
+        assert_eq!(report.perturbation_induced_flips, 1);
+        assert_eq!(report.original_race_flips, 1);
+        assert_eq!(report.signature_matched_runs, 1);
+        assert_eq!(report.unmatched_failures, 1);
+
+        let zero_x_probe = report
+            .probes
+            .iter()
+            .find(|p| p.site.loc == "WorkerTest.java:20" && p.mode == SleepScaleMode::ZeroX)
+            .unwrap();
+        assert_eq!(zero_x_probe.perturbation_induced, None);
+        assert_eq!(zero_x_probe.perturbation_kind, None);
+        assert_eq!(zero_x_probe.signature_matched, Some(true));
+
+        let never_probe = report
+            .probes
+            .iter()
+            .find(|p| p.site.loc == "WorkerTest.java:35" && p.mode == SleepScaleMode::Never)
+            .unwrap();
+        assert_eq!(never_probe.perturbation_induced, Some(true));
+        assert_eq!(
+            never_probe.perturbation_kind.as_deref(),
+            Some("sleep_sweep:never")
+        );
+        assert_eq!(never_probe.signature_matched, Some(false));
+
+        // Persisted RunRecord on disk reflects the same tags.
+        let (never_rec, _) = store.read_run_record(&never_probe.run_id).unwrap();
+        assert_eq!(never_rec.perturbation_induced, Some(true));
+        assert_eq!(
+            never_rec.perturbation_kind.as_deref(),
+            Some("sleep_sweep:never")
+        );
+        assert_eq!(never_rec.signature_matched, Some(false));
+
+        let (zero_x_rec, _) = store.read_run_record(&zero_x_probe.run_id).unwrap();
+        assert_eq!(zero_x_rec.perturbation_induced, None);
+        assert_eq!(zero_x_rec.signature_matched, Some(true));
     }
 }

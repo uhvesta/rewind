@@ -2844,6 +2844,1086 @@ pub fn run_gradle_diagnose_with_log(
     })
 }
 
+/// Metadata describing a Gradle `Test` task and its associated source set.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GradleTestTaskInfo {
+    pub task_name: String,
+    pub task_path: String,
+    pub source_set_name: String,
+    pub classes_task_name: String,
+    pub runtime_classpath_config: String,
+    pub classes_dirs: Vec<String>,
+}
+
+/// Derive the Gradle classes task name or path from a test task name or path,
+/// preserving any Gradle project path prefix.
+pub fn derive_classes_task_name(task_or_path: &str) -> String {
+    let trimmed = task_or_path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some((prefix, leaf)) = trimmed.rsplit_once(':') {
+        if leaf.is_empty() || leaf.ends_with("Classes") {
+            trimmed.to_string()
+        } else {
+            format!("{prefix}:{leaf}Classes")
+        }
+    } else if trimmed.ends_with("Classes") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}Classes")
+    }
+}
+
+/// Derive the Gradle runtime classpath configuration name from a test task name or path.
+pub fn derive_runtime_classpath_config(task_or_path: &str) -> String {
+    let trimmed = task_or_path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let leaf = trimmed.rsplit(':').next().unwrap_or(trimmed);
+    if leaf.is_empty() {
+        String::new()
+    } else {
+        format!("{leaf}RuntimeClasspath")
+    }
+}
+
+fn build_gradle_classes_dirs(rel_project_prefix: &str, source_set_name: &str) -> Vec<String> {
+    let prefix = if rel_project_prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{rel_project_prefix}/")
+    };
+    vec![
+        format!("{prefix}build/classes/java/{source_set_name}"),
+        format!("{prefix}build/classes/kotlin/{source_set_name}"),
+        format!("{prefix}build/resources/{source_set_name}"),
+    ]
+}
+
+fn make_gradle_test_task_info(task_or_path: &str) -> GradleTestTaskInfo {
+    let trimmed = task_or_path.trim();
+    let (rel_prefix, task_name) = if let Some((proj_path, leaf)) = trimmed.rsplit_once(':') {
+        let rel = proj_path.trim_start_matches(':').replace(':', "/");
+        (rel, leaf.to_string())
+    } else {
+        (String::new(), trimmed.to_string())
+    };
+    let source_set_name = task_name.clone();
+    GradleTestTaskInfo {
+        task_name,
+        task_path: trimmed.to_string(),
+        source_set_name: source_set_name.clone(),
+        classes_task_name: derive_classes_task_name(trimmed),
+        runtime_classpath_config: derive_runtime_classpath_config(trimmed),
+        classes_dirs: build_gradle_classes_dirs(&rel_prefix, &source_set_name),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GradleDslBlockKind {
+    SourceSets,
+    Suites,
+    Tasks,
+    Other,
+}
+
+fn is_gradle_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_gradle_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn skip_quoted_literal(s: &str, start: usize) -> usize {
+    let rest = &s[start..];
+    if rest.starts_with("\"\"\"") {
+        let mut i = start + 3;
+        while i < s.len() {
+            if s[i..].starts_with('\\') {
+                let next_char_len = s[i + 1..].chars().next().map_or(0, char::len_utf8);
+                i += 1 + next_char_len;
+                continue;
+            }
+            if s[i..].starts_with("\"\"\"") {
+                return i + 3;
+            }
+            i += s[i..].chars().next().map_or(1, char::len_utf8);
+        }
+        return s.len();
+    }
+    if rest.starts_with("'''") {
+        let mut i = start + 3;
+        while i < s.len() {
+            if s[i..].starts_with('\\') {
+                let next_char_len = s[i + 1..].chars().next().map_or(0, char::len_utf8);
+                i += 1 + next_char_len;
+                continue;
+            }
+            if s[i..].starts_with("'''") {
+                return i + 3;
+            }
+            i += s[i..].chars().next().map_or(1, char::len_utf8);
+        }
+        return s.len();
+    }
+
+    let quote = s.as_bytes()[start];
+    let mut i = start + 1;
+    while i < s.len() {
+        let b = s.as_bytes()[i];
+        if b == b'\\' {
+            let next_char_len = s[i + 1..].chars().next().map_or(0, char::len_utf8);
+            i += 1 + next_char_len;
+            continue;
+        }
+        if b == quote {
+            return i + 1;
+        }
+        i += s[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    s.len()
+}
+
+fn strip_gradle_comments(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut i = 0;
+    while i < content.len() {
+        let rest = &content[i..];
+        if rest.starts_with("//") {
+            while i < content.len() && content.as_bytes()[i] != b'\n' {
+                i += content[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            continue;
+        }
+        if rest.starts_with("/*") {
+            i += 2;
+            while i < content.len() {
+                if content[i..].starts_with("*/") {
+                    i += 2;
+                    break;
+                }
+                if content.as_bytes()[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += content[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            continue;
+        }
+        let b = content.as_bytes()[i];
+        if b == b'"' || b == b'\'' {
+            let end = skip_quoted_literal(content, i);
+            out.push_str(&content[i..end]);
+            i = end;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn skip_ws(s: &str, mut pos: usize) -> usize {
+    while pos < s.len() {
+        let ch = s[pos..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            pos += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+fn read_ident_at(s: &str, pos: usize) -> Option<(&str, usize)> {
+    let bytes = s.as_bytes();
+    if pos >= bytes.len() || !is_gradle_ident_start(bytes[pos]) {
+        return None;
+    }
+    let mut end = pos + 1;
+    while end < bytes.len() && is_gradle_ident_byte(bytes[end]) {
+        end += 1;
+    }
+    Some((&s[pos..end], end))
+}
+
+fn read_quoted_string_at(s: &str, pos: usize) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    if pos >= bytes.len() {
+        return None;
+    }
+    let quote = bytes[pos];
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let mut i = pos + 1;
+    let mut val = String::new();
+    while i < s.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            if let Some(next_ch) = s[i + 1..].chars().next() {
+                val.push(next_ch);
+                i += 1 + next_ch.len_utf8();
+                continue;
+            }
+            break;
+        }
+        if b == quote {
+            return Some((val, i + 1));
+        }
+        let ch = s[i..].chars().next().unwrap();
+        val.push(ch);
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn read_generic_angle_at(s: &str, pos: usize) -> Option<(&str, usize)> {
+    if !s[pos..].starts_with('<') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = pos;
+    while i < s.len() {
+        let b = s.as_bytes()[i];
+        if b == b'<' {
+            depth += 1;
+        } else if b == b'>' {
+            depth -= 1;
+            if depth == 0 {
+                return Some((s[pos + 1..i].trim(), i + 1));
+            }
+        } else if b == b'\n' {
+            return None;
+        }
+        i += s[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    None
+}
+
+fn find_matching_paren(s: &str, open_paren_pos: usize) -> Option<usize> {
+    if !s[open_paren_pos..].starts_with('(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = open_paren_pos;
+    while i < s.len() {
+        let b = s.as_bytes()[i];
+        if b == b'"' || b == b'\'' {
+            i = skip_quoted_literal(s, i);
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += s[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    None
+}
+
+fn contains_type_word(haystack: &str, type_name: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(type_name) {
+        let idx = start + rel;
+        let end = idx + type_name.len();
+        let left_ok = idx == 0 || !is_gradle_ident_byte(haystack.as_bytes()[idx - 1]);
+        let right_ok = end == haystack.len() || !is_gradle_ident_byte(haystack.as_bytes()[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn is_test_type_expr(expr: &str) -> bool {
+    let trimmed = expr.trim();
+    trimmed == "Test"
+        || trimmed.ends_with(".Test")
+        || trimmed == "Test::class"
+        || trimmed.ends_with(".Test::class")
+        || trimmed == "Test::class.java"
+        || trimmed.ends_with(".Test::class.java")
+}
+
+fn is_jvm_test_suite_type_expr(expr: &str) -> bool {
+    let trimmed = expr.trim();
+    contains_type_word(trimmed, "JvmTestSuite")
+}
+
+fn parse_first_quoted_arg(paren_inner: &str) -> Option<(String, &str)> {
+    let mut p = skip_ws(paren_inner, 0);
+    if let Some((ident, after_ident)) = read_ident_at(paren_inner, p) {
+        if ident == "name" {
+            let after_ws = skip_ws(paren_inner, after_ident);
+            if paren_inner[after_ws..].starts_with(':') || paren_inner[after_ws..].starts_with('=')
+            {
+                p = skip_ws(paren_inner, after_ws + 1);
+            }
+        }
+    }
+    let (name, after_str) = read_quoted_string_at(paren_inner, p)?;
+    Some((name, paren_inner[after_str..].trim()))
+}
+
+fn parse_groovy_named_arg_value(paren_inner: &str, key: &str) -> Option<String> {
+    let mut i = 0;
+    while i < paren_inner.len() {
+        let b = paren_inner.as_bytes()[i];
+        if b == b'"' || b == b'\'' {
+            i = skip_quoted_literal(paren_inner, i);
+            continue;
+        }
+        if let Some((ident, after_ident)) = read_ident_at(paren_inner, i) {
+            let left_ok = i == 0 || !is_gradle_ident_byte(paren_inner.as_bytes()[i - 1]);
+            if left_ok && ident == key {
+                let after_ws = skip_ws(paren_inner, after_ident);
+                if paren_inner[after_ws..].starts_with(':') {
+                    let val_pos = skip_ws(paren_inner, after_ws + 1);
+                    if let Some((val, _)) = read_quoted_string_at(paren_inner, val_pos) {
+                        return Some(val);
+                    }
+                }
+            }
+            i = after_ident;
+            continue;
+        }
+        i += paren_inner[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    None
+}
+
+fn has_groovy_type_test(paren_inner: &str) -> bool {
+    let mut i = 0;
+    while i < paren_inner.len() {
+        let b = paren_inner.as_bytes()[i];
+        if b == b'"' || b == b'\'' {
+            i = skip_quoted_literal(paren_inner, i);
+            continue;
+        }
+        if let Some((ident, after_ident)) = read_ident_at(paren_inner, i) {
+            let left_ok = i == 0 || !is_gradle_ident_byte(paren_inner.as_bytes()[i - 1]);
+            if left_ok && ident == "type" {
+                let after_ws = skip_ws(paren_inner, after_ident);
+                if paren_inner[after_ws..].starts_with(':') {
+                    let val_pos = skip_ws(paren_inner, after_ws + 1);
+                    let rest = &paren_inner[val_pos..];
+                    let val_token_end = rest
+                        .find(|c: char| c == ',' || c == ')' || c.is_whitespace())
+                        .unwrap_or(rest.len());
+                    if is_test_type_expr(&rest[..val_token_end]) {
+                        return true;
+                    }
+                }
+            }
+            i = after_ident;
+            continue;
+        }
+        i += paren_inner[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+fn is_skipped_source_set_name(name: &str) -> bool {
+    matches!(
+        name,
+        "main"
+            | "java"
+            | "kotlin"
+            | "groovy"
+            | "scala"
+            | "resources"
+            | "compileClasspath"
+            | "runtimeClasspath"
+            | "annotationProcessorPath"
+            | "compileOnly"
+            | "implementation"
+            | "runtimeOnly"
+            | "api"
+            | "srcDir"
+            | "srcDirs"
+            | "output"
+            | "all"
+            | "matching"
+            | "configureEach"
+            | "named"
+            | "create"
+            | "register"
+            | "getByName"
+            | "maybeCreate"
+            | "findByName"
+            | "withType"
+            | "each"
+            | "configure"
+            | "creating"
+            | "getting"
+            | "registering"
+            | "existing"
+            | "val"
+            | "var"
+            | "def"
+            | "if"
+            | "else"
+            | "for"
+            | "while"
+            | "try"
+            | "catch"
+            | "finally"
+            | "switch"
+            | "return"
+            | "testing"
+            | "suites"
+            | "tasks"
+    )
+}
+
+fn trailing_ident_before_brace(prefix: &str) -> Option<&str> {
+    let mut trimmed = prefix.trim_end();
+    if let Some(before_parens) = trimmed.strip_suffix("()") {
+        trimmed = before_parens.trim_end();
+    }
+    if let Some(before_cfg) = trimmed
+        .strip_suffix(".configure")
+        .or_else(|| trimmed.strip_suffix(".apply"))
+    {
+        trimmed = before_cfg.trim_end();
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() || !is_gradle_ident_byte(bytes[bytes.len() - 1]) {
+        return None;
+    }
+    let mut start = bytes.len();
+    while start > 0 && is_gradle_ident_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    let ident = &trimmed[start..];
+    if is_gradle_ident_start(ident.as_bytes()[0]) {
+        Some(ident)
+    } else {
+        None
+    }
+}
+
+fn classify_block_kind(prefix: &str) -> GradleDslBlockKind {
+    match trailing_ident_before_brace(prefix) {
+        Some("sourceSets") => GradleDslBlockKind::SourceSets,
+        Some("suites") => GradleDslBlockKind::Suites,
+        Some("tasks") => GradleDslBlockKind::Tasks,
+        _ => GradleDslBlockKind::Other,
+    }
+}
+
+fn try_parse_call_after_method(
+    s: &str,
+    after_method: usize,
+) -> Option<(Option<&str>, Option<&str>, usize)> {
+    let mut p = skip_ws(s, after_method);
+    let generic_type = if let Some((gt, after_gt)) = read_generic_angle_at(s, p) {
+        p = skip_ws(s, after_gt);
+        Some(gt)
+    } else {
+        None
+    };
+    if !s[p..].starts_with('(') {
+        return Some((generic_type, None, p));
+    }
+    let close_paren = find_matching_paren(s, p)?;
+    Some((generic_type, Some(&s[p + 1..close_paren]), close_paren + 1))
+}
+
+fn extract_task_name_from_test_call(
+    method: &str,
+    generic_type: Option<&str>,
+    paren_inner: Option<&str>,
+) -> Option<String> {
+    if !matches!(method, "register" | "create" | "named") {
+        return None;
+    }
+    let inner = paren_inner?;
+    if let Some(gt) = generic_type {
+        if is_test_type_expr(gt) {
+            if let Some((name, _)) = parse_first_quoted_arg(inner) {
+                return Some(name);
+            }
+        }
+        return None;
+    }
+    if let Some((name, rest_after_name)) = parse_first_quoted_arg(inner) {
+        if let Some(after_comma) = rest_after_name.strip_prefix(',') {
+            let second_arg = after_comma
+                .trim_start()
+                .split([',', ')'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if is_test_type_expr(second_arg) {
+                return Some(name);
+            }
+        }
+    }
+    if has_groovy_type_test(inner) {
+        return parse_groovy_named_arg_value(inner, "name");
+    }
+    None
+}
+
+fn extract_suite_name_from_call(
+    method: &str,
+    generic_type: Option<&str>,
+    paren_inner: Option<&str>,
+    in_suites_block: bool,
+) -> Option<String> {
+    if !matches!(
+        method,
+        "register" | "named" | "create" | "creating" | "getByName" | "maybeCreate"
+    ) {
+        return None;
+    }
+    let inner = paren_inner?;
+    if let Some(gt) = generic_type {
+        if is_jvm_test_suite_type_expr(gt) {
+            return parse_first_quoted_arg(inner).map(|(n, _)| n);
+        }
+        return None;
+    }
+    if let Some((name, rest_after_name)) = parse_first_quoted_arg(inner) {
+        if let Some(after_comma) = rest_after_name.strip_prefix(',') {
+            let second_arg = after_comma
+                .trim_start()
+                .split([',', ')'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if is_jvm_test_suite_type_expr(second_arg) {
+                return Some(name);
+            }
+        }
+        if in_suites_block
+            && matches!(
+                method,
+                "register" | "named" | "create" | "getByName" | "maybeCreate"
+            )
+        {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn push_discovered_task(
+    name: String,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<GradleTestTaskInfo>,
+) {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if seen.insert(trimmed.to_string()) {
+        out.push(make_gradle_test_task_info(trimmed));
+    }
+}
+
+/// Parse custom source-set and `Test` task declarations from a `build.gradle.kts`
+/// or `build.gradle` build script, deduplicating by `task_name` in discovery order.
+pub fn parse_gradle_test_tasks_from_build_script(content: &str) -> Vec<GradleTestTaskInfo> {
+    let cleaned = strip_gradle_comments(content);
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut block_stack: Vec<GradleDslBlockKind> = Vec::new();
+
+    let mut pos = 0;
+    while pos < cleaned.len() {
+        let b = cleaned.as_bytes()[pos];
+        if b == b'"' || b == b'\'' {
+            pos = skip_quoted_literal(&cleaned, pos);
+            continue;
+        }
+        if b == b'{' {
+            let kind = classify_block_kind(&cleaned[..pos]);
+            block_stack.push(kind);
+            pos += 1;
+            continue;
+        }
+        if b == b'}' {
+            block_stack.pop();
+            pos += 1;
+            continue;
+        }
+
+        let prev_is_ident = pos > 0 && is_gradle_ident_byte(cleaned.as_bytes()[pos - 1]);
+        if !prev_is_ident {
+            if let Some((ident, ident_end)) = read_ident_at(&cleaned, pos) {
+                let current_block = block_stack.last().copied();
+
+                if ident == "val" || ident == "var" {
+                    let mut p = skip_ws(&cleaned, ident_end);
+                    if let Some((prop_name, after_prop)) = read_ident_at(&cleaned, p) {
+                        p = skip_ws(&cleaned, after_prop);
+                        // Optional `: TypeAnnotation` before `by`
+                        if cleaned[p..].starts_with(':') {
+                            p += 1;
+                            while p < cleaned.len() {
+                                let ch = cleaned.as_bytes()[p];
+                                if ch == b'\n' || ch == b'{' || ch == b'=' {
+                                    break;
+                                }
+                                if !is_gradle_ident_byte(ch) {
+                                    let ch_len =
+                                        cleaned[p..].chars().next().map_or(1, char::len_utf8);
+                                    let next_p = skip_ws(&cleaned, p + ch_len);
+                                    if let Some(("by", _)) = read_ident_at(&cleaned, next_p) {
+                                        p = next_p;
+                                        break;
+                                    }
+                                }
+                                p += cleaned[p..].chars().next().map_or(1, char::len_utf8);
+                            }
+                        }
+                        if let Some(("by", after_by)) = read_ident_at(&cleaned, p) {
+                            let rhs_pos = skip_ws(&cleaned, after_by);
+                            if let Some((first_rhs, after_first)) = read_ident_at(&cleaned, rhs_pos)
+                            {
+                                let (prefix_obj, delegate_method, after_delegate) =
+                                    if first_rhs == "tasks" || first_rhs == "sourceSets" {
+                                        let dot_pos = skip_ws(&cleaned, after_first);
+                                        if cleaned[dot_pos..].starts_with('.') {
+                                            let m_pos = skip_ws(&cleaned, dot_pos + 1);
+                                            if let Some((m, after_m)) = read_ident_at(&cleaned, m_pos)
+                                            {
+                                                (Some(first_rhs), m, after_m)
+                                            } else {
+                                                (None, first_rhs, after_first)
+                                            }
+                                        } else {
+                                            (None, first_rhs, after_first)
+                                        }
+                                    } else {
+                                        (None, first_rhs, after_first)
+                                    };
+
+                                if matches!(
+                                    delegate_method,
+                                    "registering" | "creating" | "getting" | "existing"
+                                ) {
+                                    if let Some((_, paren_inner, _)) =
+                                        try_parse_call_after_method(&cleaned, after_delegate)
+                                    {
+                                        let has_test_arg = paren_inner
+                                            .is_some_and(|inner| is_test_type_expr(inner));
+                                        let has_suite_arg = paren_inner.is_some_and(|inner| {
+                                            is_jvm_test_suite_type_expr(inner)
+                                        });
+                                        let matched = match prefix_obj {
+                                            Some("tasks") => has_test_arg,
+                                            Some("sourceSets") => {
+                                                !is_skipped_source_set_name(prop_name)
+                                            }
+                                            _ => {
+                                                has_suite_arg
+                                                    || (current_block
+                                                        == Some(GradleDslBlockKind::Suites)
+                                                        && paren_inner.is_none_or(|i| i.trim().is_empty()))
+                                                    || (current_block
+                                                        == Some(GradleDslBlockKind::Tasks)
+                                                        && has_test_arg)
+                                                    || (current_block
+                                                        == Some(GradleDslBlockKind::SourceSets)
+                                                        && matches!(
+                                                            delegate_method,
+                                                            "creating" | "getting" | "registering"
+                                                        )
+                                                        && !is_skipped_source_set_name(prop_name))
+                                            }
+                                        };
+                                        if matched {
+                                            push_discovered_task(
+                                                prop_name.to_string(),
+                                                &mut seen,
+                                                &mut out,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    pos = ident_end;
+                    continue;
+                }
+
+                if ident == "tasks" {
+                    let dot_pos = skip_ws(&cleaned, ident_end);
+                    if cleaned[dot_pos..].starts_with('.') {
+                        let m_pos = skip_ws(&cleaned, dot_pos + 1);
+                        if let Some((method, after_method)) = read_ident_at(&cleaned, m_pos) {
+                            if let Some((gt, inner, _)) =
+                                try_parse_call_after_method(&cleaned, after_method)
+                            {
+                                if let Some(task_name) =
+                                    extract_task_name_from_test_call(method, gt, inner)
+                                {
+                                    push_discovered_task(task_name, &mut seen, &mut out);
+                                }
+                            }
+                            pos = after_method;
+                            continue;
+                        }
+                    }
+                }
+
+                if ident == "sourceSets" {
+                    let dot_pos = skip_ws(&cleaned, ident_end);
+                    if cleaned[dot_pos..].starts_with('.') {
+                        let m_pos = skip_ws(&cleaned, dot_pos + 1);
+                        if let Some((method, after_method)) = read_ident_at(&cleaned, m_pos) {
+                            if matches!(method, "create" | "named" | "register" | "maybeCreate") {
+                                if let Some((_, Some(inner), _)) =
+                                    try_parse_call_after_method(&cleaned, after_method)
+                                {
+                                    if let Some((ss_name, _)) = parse_first_quoted_arg(inner) {
+                                        if !is_skipped_source_set_name(&ss_name) {
+                                            push_discovered_task(ss_name, &mut seen, &mut out);
+                                        }
+                                    }
+                                }
+                            }
+                            pos = after_method;
+                            continue;
+                        }
+                    }
+                }
+
+                if ident == "task" {
+                    let after_ws = skip_ws(&cleaned, ident_end);
+                    if !cleaned[after_ws..].starts_with('.')
+                        && !cleaned[after_ws..].starts_with('=')
+                        && !cleaned[after_ws..].starts_with(':')
+                    {
+                        if let Some((task_name, after_name)) = read_ident_at(&cleaned, after_ws) {
+                            let paren_pos = skip_ws(&cleaned, after_name);
+                            if cleaned[paren_pos..].starts_with('(') {
+                                if let Some(close_paren) = find_matching_paren(&cleaned, paren_pos)
+                                {
+                                    let inner = &cleaned[paren_pos + 1..close_paren];
+                                    if has_groovy_type_test(inner) {
+                                        push_discovered_task(
+                                            task_name.to_string(),
+                                            &mut seen,
+                                            &mut out,
+                                        );
+                                    }
+                                }
+                            }
+                        } else if cleaned[after_ws..].starts_with('(') {
+                            if let Some(close_paren) = find_matching_paren(&cleaned, after_ws) {
+                                let inner = &cleaned[after_ws + 1..close_paren];
+                                if has_groovy_type_test(inner) {
+                                    if let Some((name, _)) = parse_first_quoted_arg(inner) {
+                                        push_discovered_task(name, &mut seen, &mut out);
+                                    } else if let Some(name) =
+                                        parse_groovy_named_arg_value(inner, "name")
+                                    {
+                                        push_discovered_task(name, &mut seen, &mut out);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    pos = ident_end;
+                    continue;
+                }
+
+                if matches!(
+                    ident,
+                    "register" | "named" | "create" | "creating" | "getByName" | "maybeCreate"
+                ) {
+                    if let Some((gt, inner, _)) = try_parse_call_after_method(&cleaned, ident_end) {
+                        if let Some(suite_name) = extract_suite_name_from_call(
+                            ident,
+                            gt,
+                            inner,
+                            current_block == Some(GradleDslBlockKind::Suites),
+                        ) {
+                            push_discovered_task(suite_name, &mut seen, &mut out);
+                        } else if current_block == Some(GradleDslBlockKind::Tasks) {
+                            if let Some(task_name) =
+                                extract_task_name_from_test_call(ident, gt, inner)
+                            {
+                                push_discovered_task(task_name, &mut seen, &mut out);
+                            }
+                        } else if current_block == Some(GradleDslBlockKind::SourceSets)
+                            && matches!(
+                                ident,
+                                "create" | "named" | "register" | "getByName" | "maybeCreate"
+                            )
+                        {
+                            if let Some(inner_str) = inner {
+                                if let Some((ss_name, _)) = parse_first_quoted_arg(inner_str) {
+                                    if !is_skipped_source_set_name(&ss_name) {
+                                        push_discovered_task(ss_name, &mut seen, &mut out);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    pos = ident_end;
+                    continue;
+                }
+
+                if current_block == Some(GradleDslBlockKind::SourceSets) {
+                    let after_ws = skip_ws(&cleaned, ident_end);
+                    if cleaned[after_ws..].starts_with('{') && !is_skipped_source_set_name(ident) {
+                        push_discovered_task(ident.to_string(), &mut seen, &mut out);
+                    }
+                } else if current_block == Some(GradleDslBlockKind::Suites)
+                    && !is_skipped_source_set_name(ident)
+                {
+                    let after_ws = skip_ws(&cleaned, ident_end);
+                    if cleaned[after_ws..].starts_with('(') {
+                        if let Some(close_paren) = find_matching_paren(&cleaned, after_ws) {
+                            let inner = &cleaned[after_ws + 1..close_paren];
+                            if is_jvm_test_suite_type_expr(inner) {
+                                push_discovered_task(ident.to_string(), &mut seen, &mut out);
+                            }
+                        }
+                    }
+                }
+
+                pos = ident_end;
+                continue;
+            }
+        }
+
+        pos += cleaned[pos..].chars().next().map_or(1, char::len_utf8);
+    }
+
+    out
+}
+
+/// Detect custom source sets and `Test` tasks from `build.gradle.kts` / `build.gradle` in `project_dir`.
+pub fn detect_gradle_test_tasks(project_dir: &Path) -> Vec<GradleTestTaskInfo> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for file_name in ["build.gradle.kts", "build.gradle"] {
+        let path = project_dir.join(file_name);
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for info in parse_gradle_test_tasks_from_build_script(&content) {
+            if seen.insert(info.task_name.clone()) {
+                out.push(info);
+            }
+        }
+    }
+    out
+}
+
+/// Resolve the target Gradle `Test` task from an explicit task/path override or by
+/// inspecting `build.gradle.kts` / `build.gradle` in `project_dir`.
+pub fn resolve_gradle_test_task(project_dir: &Path, explicit_task: Option<&str>) -> GradleTestTaskInfo {
+    if let Some(raw) = explicit_task.map(str::trim).filter(|s| !s.is_empty()) {
+        return make_gradle_test_task_info(raw);
+    }
+    let mut detected = detect_gradle_test_tasks(project_dir);
+    if !detected.is_empty() {
+        if let Some(pos) = detected.iter().position(|t| t.task_name == "test") {
+            return detected.swap_remove(pos);
+        }
+        return detected.into_iter().next().unwrap();
+    }
+    make_gradle_test_task_info("test")
+}
+
+/// Extracted Gradle `-P` project properties and `-D` JVM system properties.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GradleForwardedProperties {
+    pub project_properties: BTreeMap<String, String>,
+    pub system_properties: BTreeMap<String, String>,
+}
+
+fn is_internal_forwarded_property(key: &str) -> bool {
+    const INTERNAL_PREFIXES: &[&str] = &["org.gradle.", "java.", "jdk.", "sun.", "rewind."];
+    INTERNAL_PREFIXES
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
+
+impl GradleForwardedProperties {
+    /// Format `-Pkey=val` and `-Dkey=val` CLI flags for a Gradle daemon invocation.
+    pub fn to_gradle_cli_args(&self) -> Vec<String> {
+        let mut args =
+            Vec::with_capacity(self.project_properties.len() + self.system_properties.len());
+        for (k, v) in &self.project_properties {
+            args.push(format!("-P{k}={v}"));
+        }
+        for (k, v) in &self.system_properties {
+            args.push(format!("-D{k}={v}"));
+        }
+        args
+    }
+
+    /// Format `-Dkey=val` JVM arguments for forked `Test` execution, forwarding user `-D`
+    /// system properties and non-internal `-P` project properties (with `-D` taking precedence).
+    pub fn to_test_jvm_args(&self) -> Vec<String> {
+        let mut merged: BTreeMap<&str, &str> = BTreeMap::new();
+        for (k, v) in &self.project_properties {
+            if !is_internal_forwarded_property(k) {
+                merged.insert(k.as_str(), v.as_str());
+            }
+        }
+        for (k, v) in &self.system_properties {
+            if !is_internal_forwarded_property(k) {
+                merged.insert(k.as_str(), v.as_str());
+            }
+        }
+        merged
+            .into_iter()
+            .map(|(k, v)| format!("-D{k}={v}"))
+            .collect()
+    }
+}
+
+/// Extract `-Pkey=val` / `-P key=val` / `-Pkey` and `-Dkey=val` / `-Dkey` arguments from CLI args.
+pub fn extract_forwarded_gradle_properties(args: &[String]) -> GradleForwardedProperties {
+    let mut props = GradleForwardedProperties::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-P" {
+            if let Some(next) = args.get(i + 1) {
+                if let Some((k, v)) = next.split_once('=') {
+                    let key = k.trim();
+                    if !key.is_empty() {
+                        props
+                            .project_properties
+                            .insert(key.to_string(), v.to_string());
+                    }
+                } else {
+                    let key = next.trim();
+                    if !key.is_empty() {
+                        props
+                            .project_properties
+                            .insert(key.to_string(), String::new());
+                    }
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = arg.strip_prefix("-P") {
+            if let Some((k, v)) = rest.split_once('=') {
+                let key = k.trim();
+                if !key.is_empty() {
+                    props
+                        .project_properties
+                        .insert(key.to_string(), v.to_string());
+                }
+            } else {
+                let key = rest.trim();
+                if !key.is_empty() {
+                    props
+                        .project_properties
+                        .insert(key.to_string(), String::new());
+                }
+            }
+        } else if let Some(rest) = arg.strip_prefix("-D") {
+            if let Some((k, v)) = rest.split_once('=') {
+                let key = k.trim();
+                if !key.is_empty() {
+                    props
+                        .system_properties
+                        .insert(key.to_string(), v.to_string());
+                }
+            } else {
+                let key = rest.trim();
+                if !key.is_empty() {
+                    props
+                        .system_properties
+                        .insert(key.to_string(), "true".to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    props
+}
+
+fn escape_groovy_single_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Generate a Gradle init script that configures the target `Test` task (`task`), forwards
+/// `forwarded.to_test_jvm_args()` into its `systemProperties` / `jvmArgs`, and prints the
+/// task's resolved `testClassesDirs` and `classpath`.
+pub fn build_gradle_classpath_probe_init_script(
+    task: &GradleTestTaskInfo,
+    forwarded: &GradleForwardedProperties,
+) -> String {
+    let matcher = if task.task_path.contains(':') {
+        let normalized_path = if task.task_path.starts_with(':') {
+            task.task_path.clone()
+        } else {
+            format!(":{}", task.task_path)
+        };
+        format!(
+            "t.path == '{}'",
+            escape_groovy_single_quoted(&normalized_path)
+        )
+    } else {
+        format!(
+            "t.name == '{}'",
+            escape_groovy_single_quoted(&task.task_name)
+        )
+    };
+
+    let mut prop_lines = String::new();
+    for jvm_arg in forwarded.to_test_jvm_args() {
+        if let Some(rest) = jvm_arg.strip_prefix("-D") {
+            if let Some((k, v)) = rest.split_once('=') {
+                let esc_k = escape_groovy_single_quoted(k);
+                let esc_v = escape_groovy_single_quoted(v);
+                let esc_arg = escape_groovy_single_quoted(&jvm_arg);
+                prop_lines.push_str(&format!(
+                    "            t.systemProperties['{esc_k}'] = '{esc_v}'\n"
+                ));
+                prop_lines.push_str(&format!("            t.jvmArgs('{esc_arg}')\n"));
+            }
+        }
+    }
+
+    format!(
+        "gradle.projectsEvaluated {{\n\
+         \x20   allprojects {{ proj ->\n\
+         \x20       proj.tasks.withType(org.gradle.api.tasks.testing.Test).matching {{ t ->\n\
+         \x20           {matcher}\n\
+         \x20       }}.all {{ t ->\n\
+         {prop_lines}\
+         \x20           println(\"REWIND_TEST_CLASSES_DIRS=\" + t.testClassesDirs.files.collect {{ it.absolutePath }}.join(File.pathSeparator))\n\
+         \x20           println(\"REWIND_TEST_CLASSPATH=\" + t.classpath.files.collect {{ it.absolutePath }}.join(File.pathSeparator))\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         }}\n"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4467,5 +5547,323 @@ exit 0
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], ":p1,:p2,:gen,:use,:post");
         assert_eq!(lines[1], ":p1,:p2,:use,:gen,:post");
+    }
+
+    #[test]
+    fn derive_classes_task_name_and_runtime_classpath_config_cover_all_forms() {
+        assert_eq!(derive_classes_task_name("integrationTest"), "integrationTestClasses");
+        assert_eq!(
+            derive_classes_task_name(":app:integrationTest"),
+            ":app:integrationTestClasses"
+        );
+        assert_eq!(
+            derive_classes_task_name(":services:api:functionalTest"),
+            ":services:api:functionalTestClasses"
+        );
+        assert_eq!(derive_classes_task_name("e2eTest"), "e2eTestClasses");
+        assert_eq!(derive_classes_task_name("test"), "testClasses");
+        assert_eq!(
+            derive_classes_task_name("integrationTestClasses"),
+            "integrationTestClasses"
+        );
+        assert_eq!(
+            derive_classes_task_name("  :app:integrationTestClasses  "),
+            ":app:integrationTestClasses"
+        );
+
+        assert_eq!(
+            derive_runtime_classpath_config("integrationTest"),
+            "integrationTestRuntimeClasspath"
+        );
+        assert_eq!(
+            derive_runtime_classpath_config(":app:integrationTest"),
+            "integrationTestRuntimeClasspath"
+        );
+        assert_eq!(
+            derive_runtime_classpath_config(":services:api:functionalTest"),
+            "functionalTestRuntimeClasspath"
+        );
+        assert_eq!(
+            derive_runtime_classpath_config("e2eTest"),
+            "e2eTestRuntimeClasspath"
+        );
+        assert_eq!(
+            derive_runtime_classpath_config("test"),
+            "testRuntimeClasspath"
+        );
+    }
+
+    #[test]
+    fn parse_gradle_test_tasks_from_build_script_supports_kotlin_and_groovy_dsl_patterns() {
+        let kotlin_script = r#"
+            plugins {
+                java
+                `jvm-test-suite`
+            }
+
+            // sourceSets { create("commentedOut") }
+            /*
+               tasks.register<Test>("commentedBlockTest")
+            */
+
+            sourceSets {
+                named("main") {
+                    java.srcDirs("src/main/java")
+                }
+                create("integrationTest") {
+                    compileClasspath += sourceSets.main.get().output
+                    runtimeClasspath += sourceSets.main.get().output
+                }
+                val contractTest by creating {
+                    java.srcDir("src/contract/java")
+                }
+            }
+
+            testing {
+                suites {
+                    val smokeTest by registering(JvmTestSuite::class) {
+                        useJUnitJupiter()
+                    }
+                    register<JvmTestSuite>("apiTest")
+                    named<JvmTestSuite>("integrationTest")
+                }
+            }
+
+            tasks.register<Test>("e2eTest") {
+                useJUnitPlatform()
+            }
+            tasks.register("perfTest", Test::class)
+            tasks.create("loadTest", Test::class)
+            val chaosTest by tasks.registering(Test::class) {
+                description = "Runs chaos tests"
+            }
+            tasks.named<Test>("e2eTest")
+            tasks.named<Test>("namedOnlyTest")
+            tasks.register("helloWorld") {
+                doLast { println("hi") }
+            }
+        "#;
+
+        let parsed = parse_gradle_test_tasks_from_build_script(kotlin_script);
+        let names: Vec<&str> = parsed.iter().map(|t| t.task_name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "integrationTest",
+                "contractTest",
+                "smokeTest",
+                "apiTest",
+                "e2eTest",
+                "perfTest",
+                "loadTest",
+                "chaosTest",
+                "namedOnlyTest",
+            ]
+        );
+        assert_eq!(parsed[0].classes_task_name, "integrationTestClasses");
+        assert_eq!(
+            parsed[0].runtime_classpath_config,
+            "integrationTestRuntimeClasspath"
+        );
+        assert_eq!(
+            parsed[0].classes_dirs,
+            vec![
+                "build/classes/java/integrationTest",
+                "build/classes/kotlin/integrationTest",
+                "build/resources/integrationTest",
+            ]
+        );
+
+        let groovy_script = r#"
+            sourceSets {
+                main {
+                    java {
+                        srcDirs = ['src/main/java']
+                    }
+                    resources {
+                        srcDir 'src/main/resources'
+                    }
+                }
+                integrationTest {
+                    java {
+                        srcDir 'src/it/java'
+                    }
+                    kotlin {
+                        srcDirs = ['src/it/kotlin']
+                    }
+                    compileClasspath += sourceSets.main.output
+                    runtimeClasspath += sourceSets.main.output
+                    output
+                    all
+                }
+            }
+
+            task functionalTest(type: Test) {
+                testClassesDirs = sourceSets.functionalTest.output.classesDirs
+                classpath = sourceSets.functionalTest.runtimeClasspath
+            }
+        "#;
+
+        let groovy_parsed = parse_gradle_test_tasks_from_build_script(groovy_script);
+        let groovy_names: Vec<&str> = groovy_parsed.iter().map(|t| t.task_name.as_str()).collect();
+        assert_eq!(groovy_names, vec!["integrationTest", "functionalTest"]);
+    }
+
+    #[test]
+    fn resolve_gradle_test_task_handles_explicit_subproject_and_auto_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path();
+
+        // 1. No build script -> defaults to `test`.
+        let default_info = resolve_gradle_test_task(proj, None);
+        assert_eq!(default_info.task_name, "test");
+        assert_eq!(default_info.task_path, "test");
+        assert_eq!(default_info.classes_task_name, "testClasses");
+        assert_eq!(
+            default_info.runtime_classpath_config,
+            "testRuntimeClasspath"
+        );
+
+        // 2. Explicit qualified task resolves subproject-relative classes_dirs.
+        let explicit = resolve_gradle_test_task(proj, Some(":subproj:integrationTest"));
+        assert_eq!(explicit.task_name, "integrationTest");
+        assert_eq!(explicit.task_path, ":subproj:integrationTest");
+        assert_eq!(explicit.source_set_name, "integrationTest");
+        assert_eq!(explicit.classes_task_name, ":subproj:integrationTestClasses");
+        assert_eq!(
+            explicit.runtime_classpath_config,
+            "integrationTestRuntimeClasspath"
+        );
+        assert_eq!(
+            explicit.classes_dirs,
+            vec![
+                "subproj/build/classes/java/integrationTest",
+                "subproj/build/classes/kotlin/integrationTest",
+                "subproj/build/resources/integrationTest",
+            ]
+        );
+
+        // 3. Auto-detection without `test` selects first detected custom task.
+        fs::write(
+            proj.join("build.gradle.kts"),
+            r#"
+            sourceSets {
+                create("integrationTest") {}
+            }
+            tasks.register<Test>("e2eTest") {}
+            "#,
+        )
+        .unwrap();
+        let detected = detect_gradle_test_tasks(proj);
+        assert_eq!(detected.len(), 2);
+        let auto_custom = resolve_gradle_test_task(proj, None);
+        assert_eq!(auto_custom.task_name, "integrationTest");
+        assert_eq!(auto_custom.classes_task_name, "integrationTestClasses");
+
+        // 4. Auto-detection prefers `test` when `test` is also present.
+        fs::write(
+            proj.join("build.gradle.kts"),
+            r#"
+            testing {
+                suites {
+                    val integrationTest by registering(JvmTestSuite::class) {}
+                    val test by getting(JvmTestSuite::class) {}
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let auto_with_test = resolve_gradle_test_task(proj, None);
+        assert_eq!(auto_with_test.task_name, "test");
+        assert_eq!(auto_with_test.classes_task_name, "testClasses");
+    }
+
+    #[test]
+    fn forwarded_properties_and_classpath_probe_init_script_filter_internals_and_forward_props() {
+        let args = vec![
+            "--info".to_string(),
+            "-Penv=staging".to_string(),
+            "-P".to_string(),
+            "apiKey=secret=123".to_string(),
+            "-PflagOnly".to_string(),
+            "-Pshared=fromP".to_string(),
+            "-Porg.gradle.daemon=true".to_string(),
+            "-Prewind.taskOrderSeed=42".to_string(),
+            "-Dshared=fromD".to_string(),
+            "-Dfeature.enabled".to_string(),
+            "-Djava.awt.headless=true".to_string(),
+            "-Djdk.tracePinnedThreads=full".to_string(),
+            "-Dsun.net.client.defaultConnectTimeout=1000".to_string(),
+            "-Dorg.gradle.jvmargs=-Xmx2g".to_string(),
+            "-Drewind.junit=true".to_string(),
+        ];
+
+        let props = extract_forwarded_gradle_properties(&args);
+        assert_eq!(
+            props.project_properties.get("env").map(String::as_str),
+            Some("staging")
+        );
+        assert_eq!(
+            props.project_properties.get("apiKey").map(String::as_str),
+            Some("secret=123")
+        );
+        assert_eq!(
+            props.project_properties.get("flagOnly").map(String::as_str),
+            Some("")
+        );
+        assert_eq!(
+            props.system_properties.get("shared").map(String::as_str),
+            Some("fromD")
+        );
+        assert_eq!(
+            props
+                .system_properties
+                .get("feature.enabled")
+                .map(String::as_str),
+            Some("true")
+        );
+
+        let cli_args = props.to_gradle_cli_args();
+        assert!(cli_args.contains(&"-Penv=staging".to_string()));
+        assert!(cli_args.contains(&"-PapiKey=secret=123".to_string()));
+        assert!(cli_args.contains(&"-PflagOnly=".to_string()));
+        assert!(cli_args.contains(&"-Dshared=fromD".to_string()));
+        assert!(cli_args.contains(&"-Dfeature.enabled=true".to_string()));
+        assert!(cli_args.contains(&"-Dorg.gradle.jvmargs=-Xmx2g".to_string()));
+
+        let jvm_args = props.to_test_jvm_args();
+        assert_eq!(
+            jvm_args,
+            vec![
+                "-DapiKey=secret=123",
+                "-Denv=staging",
+                "-Dfeature.enabled=true",
+                "-DflagOnly=",
+                "-Dshared=fromD",
+            ]
+        );
+        assert!(!jvm_args.iter().any(|a| a.starts_with("-Dorg.gradle.")));
+        assert!(!jvm_args.iter().any(|a| a.starts_with("-Djava.")));
+        assert!(!jvm_args.iter().any(|a| a.starts_with("-Djdk.")));
+        assert!(!jvm_args.iter().any(|a| a.starts_with("-Dsun.")));
+        assert!(!jvm_args.iter().any(|a| a.starts_with("-Drewind.")));
+
+        let task = make_gradle_test_task_info(":app:integrationTest");
+        let init_script = build_gradle_classpath_probe_init_script(&task, &props);
+        assert!(init_script.contains("t.path == ':app:integrationTest'"));
+        assert!(init_script.contains("t.testClassesDirs"));
+        assert!(init_script.contains("t.classpath"));
+        assert!(!init_script.contains("testRuntimeClasspath"));
+        assert!(init_script.contains("t.systemProperties['env'] = 'staging'"));
+        assert!(init_script.contains("t.systemProperties['shared'] = 'fromD'"));
+        assert!(init_script.contains("t.jvmArgs('-Denv=staging')"));
+        assert!(init_script.contains("t.jvmArgs('-Dfeature.enabled=true')"));
+        assert!(!init_script.contains("org.gradle.daemon"));
+        assert!(!init_script.contains("org.gradle.jvmargs"));
+        assert!(!init_script.contains("java.awt.headless"));
+        assert!(!init_script.contains("jdk.tracePinnedThreads"));
+        assert!(!init_script.contains("sun.net."));
+        assert!(!init_script.contains("rewind.taskOrderSeed"));
+        assert!(!init_script.contains("rewind.junit"));
     }
 }

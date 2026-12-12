@@ -232,36 +232,35 @@ pub fn extract_embedded_agent_jar(bytes: &[u8], cache_dir: &Path) -> Result<Path
     Ok(fs_canon(&target))
 }
 
-pub fn resolve_classpath(cli_cp: Option<&str>, agent_jar: &Path, work_dir: &Path) -> (Vec<PathBuf>, String) {
-    let raw_cp = cli_cp
-        .map(str::to_string)
-        .or_else(|| env::var("CLASSPATH").ok().filter(|s| !s.trim().is_empty()));
+fn discover_custom_gradle_classes_dirs(classes_lang_dir: &Path) -> Vec<PathBuf> {
+    let Ok(read_dir) = fs::read_dir(classes_lang_dir) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<(String, PathBuf)> = read_dir
+        .filter_map(|res| res.ok())
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_dir() {
+                return None;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "test" || name == "main" {
+                return None;
+            }
+            Some((name, path))
+        })
+        .collect();
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    dirs.into_iter().map(|(_, p)| p).collect()
+}
 
-    let mut entries: Vec<PathBuf> = Vec::new();
-    if let Some(cp) = raw_cp {
-        for part in env::split_paths(&cp) {
-            if !part.as_os_str().is_empty() {
-                entries.push(part);
-            }
-        }
-    } else {
-        for default_rel in [
-            "build/classes/java/test",
-            "build/classes/java/main",
-            "target/test-classes",
-            "target/classes",
-            ".",
-        ] {
-            let p = work_dir.join(default_rel);
-            if p.exists() {
-                entries.push(p);
-            }
-        }
-        if entries.is_empty() {
-            entries.push(work_dir.to_path_buf());
-        }
+fn push_unique_existing(entries: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if candidate.exists() && !entries.contains(&candidate) {
+        entries.push(candidate);
     }
+}
 
+fn finalize_classpath_entries(entries: Vec<PathBuf>, agent_jar: &Path) -> (Vec<PathBuf>, String) {
     let mut full_cp_entries = entries.clone();
     let agent_canon = fs_canon(agent_jar);
     if !full_cp_entries.iter().any(|p| fs_canon(p) == agent_canon) {
@@ -279,6 +278,91 @@ pub fn resolve_classpath(cli_cp: Option<&str>, agent_jar: &Path, work_dir: &Path
         });
 
     (entries, cp_str)
+}
+
+pub fn resolve_classpath(cli_cp: Option<&str>, agent_jar: &Path, work_dir: &Path) -> (Vec<PathBuf>, String) {
+    let raw_cp = cli_cp
+        .map(str::to_string)
+        .or_else(|| env::var("CLASSPATH").ok().filter(|s| !s.trim().is_empty()));
+
+    let mut entries: Vec<PathBuf> = Vec::new();
+    if let Some(cp) = raw_cp {
+        for part in env::split_paths(&cp) {
+            if !part.as_os_str().is_empty() {
+                entries.push(part);
+            }
+        }
+    } else {
+        for rel in ["build/classes/java/test", "build/classes/kotlin/test"] {
+            push_unique_existing(&mut entries, work_dir.join(rel));
+        }
+        for custom_dir in discover_custom_gradle_classes_dirs(&work_dir.join("build/classes/java"))
+        {
+            push_unique_existing(&mut entries, custom_dir);
+        }
+        for custom_dir in
+            discover_custom_gradle_classes_dirs(&work_dir.join("build/classes/kotlin"))
+        {
+            push_unique_existing(&mut entries, custom_dir);
+        }
+        for default_rel in [
+            "build/classes/java/main",
+            "build/classes/kotlin/main",
+            "target/test-classes",
+            "target/classes",
+            ".",
+        ] {
+            push_unique_existing(&mut entries, work_dir.join(default_rel));
+        }
+        if entries.is_empty() {
+            entries.push(work_dir.to_path_buf());
+        }
+    }
+
+    finalize_classpath_entries(entries, agent_jar)
+}
+
+/// Resolve the JVM classpath, prioritizing `gradle_task`'s subproject/source-set classes
+/// directories when `cli_cp` and `CLASSPATH` are absent.
+pub fn resolve_classpath_with_gradle_task(
+    cli_cp: Option<&str>,
+    agent_jar: &Path,
+    work_dir: &Path,
+    gradle_task: Option<&str>,
+) -> (Vec<PathBuf>, String) {
+    let raw_cp = cli_cp
+        .map(str::to_string)
+        .or_else(|| env::var("CLASSPATH").ok().filter(|s| !s.trim().is_empty()));
+    let trimmed_task = gradle_task.map(str::trim).filter(|s| !s.is_empty());
+    if raw_cp.is_some() || trimmed_task.is_none() {
+        return resolve_classpath(cli_cp, agent_jar, work_dir);
+    }
+
+    let task_info = rewind_core::gradle::resolve_gradle_test_task(work_dir, trimmed_task);
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for rel in &task_info.classes_dirs {
+        push_unique_existing(&mut entries, work_dir.join(rel));
+    }
+    if let Some((proj_path, _)) = task_info.task_path.rsplit_once(':') {
+        let rel_prefix = proj_path.trim_start_matches(':').replace(':', "/");
+        if !rel_prefix.is_empty() {
+            for rel in [
+                format!("{rel_prefix}/build/classes/java/main"),
+                format!("{rel_prefix}/build/classes/kotlin/main"),
+                format!("{rel_prefix}/build/resources/main"),
+            ] {
+                push_unique_existing(&mut entries, work_dir.join(rel));
+            }
+        }
+    }
+    let (default_entries, _) = resolve_classpath(None, agent_jar, work_dir);
+    for p in default_entries {
+        if !entries.contains(&p) {
+            entries.push(p);
+        }
+    }
+
+    finalize_classpath_entries(entries, agent_jar)
 }
 
 /// Resolve a cached `java` executable from `toolchains_root` matching optional `jdk_vendor` and `jdk_version`.
@@ -329,12 +413,13 @@ fn discover_jvm_env_with_java(
     cli_cp: Option<&str>,
     cli_agent_jar: Option<&Path>,
     java_exe: PathBuf,
+    gradle_task: Option<&str>,
 ) -> Result<DiscoveredJvmEnv> {
     let work_dir = env::current_dir().context("failed to determine current working directory")?;
     let java_version = query_java_version(&java_exe)?;
     let agent_jar = find_agent_jar(cli_agent_jar, &work_dir)?;
     let (classpath_entries, classpath_string) =
-        resolve_classpath(cli_cp, &agent_jar, &work_dir);
+        resolve_classpath_with_gradle_task(cli_cp, &agent_jar, &work_dir, gradle_task);
 
     Ok(DiscoveredJvmEnv {
         java_exe,
@@ -351,7 +436,7 @@ pub fn discover_jvm_env(
     cli_agent_jar: Option<&Path>,
 ) -> Result<DiscoveredJvmEnv> {
     let java_exe = find_java_executable()?;
-    discover_jvm_env_with_java(cli_cp, cli_agent_jar, java_exe)
+    discover_jvm_env_with_java(cli_cp, cli_agent_jar, java_exe, None)
 }
 
 /// Discover the JVM environment, optionally selecting a cached hermetic JDK toolchain.
@@ -364,11 +449,29 @@ pub fn discover_jvm_env_with_toolchain(
     jdk_vendor: Option<JdkVendor>,
     jdk_version: Option<u16>,
 ) -> Result<DiscoveredJvmEnv> {
-    if jdk_vendor.is_none() && jdk_version.is_none() {
-        return discover_jvm_env(cli_cp, cli_agent_jar);
-    }
-    let java_exe = resolve_cached_java_executable(jdk_vendor, jdk_version)?;
-    discover_jvm_env_with_java(cli_cp, cli_agent_jar, java_exe)
+    discover_jvm_env_with_toolchain_and_gradle_task(
+        cli_cp,
+        cli_agent_jar,
+        jdk_vendor,
+        jdk_version,
+        None,
+    )
+}
+
+/// Discover the JVM environment with optional cached hermetic JDK toolchain and `--gradle-task`.
+pub fn discover_jvm_env_with_toolchain_and_gradle_task(
+    cli_cp: Option<&str>,
+    cli_agent_jar: Option<&Path>,
+    jdk_vendor: Option<JdkVendor>,
+    jdk_version: Option<u16>,
+    gradle_task: Option<&str>,
+) -> Result<DiscoveredJvmEnv> {
+    let java_exe = if jdk_vendor.is_none() && jdk_version.is_none() {
+        find_java_executable()?
+    } else {
+        resolve_cached_java_executable(jdk_vendor, jdk_version)?
+    };
+    discover_jvm_env_with_java(cli_cp, cli_agent_jar, java_exe, gradle_task)
 }
 
 fn fs_canon(path: &Path) -> PathBuf {
@@ -768,5 +871,62 @@ pub(crate) mod tests {
             err.contains("rewind jdk-fetch --vendor corretto --version 21"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn resolve_classpath_discovers_kotlin_and_sorted_custom_source_sets() {
+        let env_guard = EnvVarGuard::acquire(&["CLASSPATH"]);
+        env_guard.remove("CLASSPATH");
+
+        let root = TestTempDir::new("resolve-cp-custom");
+        let work = root.path();
+        let agent_jar = work.join("rewind-agent-all.jar");
+        write_fake_file(&agent_jar, b"PK\x03\x04agent");
+
+        for rel in [
+            "build/classes/java/test",
+            "build/classes/java/main",
+            "build/classes/java/integrationTest",
+            "build/classes/java/functionalTest",
+            "build/classes/kotlin/test",
+            "build/classes/kotlin/main",
+            "build/classes/kotlin/integrationTest",
+        ] {
+            fs::create_dir_all(work.join(rel)).unwrap();
+        }
+
+        let (entries, cp_str) = resolve_classpath(None, &agent_jar, work);
+        assert_eq!(
+            entries,
+            vec![
+                work.join("build/classes/java/test"),
+                work.join("build/classes/kotlin/test"),
+                work.join("build/classes/java/functionalTest"),
+                work.join("build/classes/java/integrationTest"),
+                work.join("build/classes/kotlin/integrationTest"),
+                work.join("build/classes/java/main"),
+                work.join("build/classes/kotlin/main"),
+                work.join("."),
+            ]
+        );
+        assert!(cp_str.contains("build/classes/java/functionalTest"));
+        assert!(cp_str.contains("build/classes/java/integrationTest"));
+        assert!(cp_str.contains("build/classes/kotlin/integrationTest"));
+        assert!(cp_str.contains("build/classes/kotlin/test"));
+        assert!(cp_str.contains("build/classes/kotlin/main"));
+
+        // Explicit subproject --gradle-task resolves subproject classes dirs first.
+        let sub_it = work.join("services/api/build/classes/java/integrationTest");
+        let sub_main = work.join("services/api/build/classes/kotlin/main");
+        fs::create_dir_all(&sub_it).unwrap();
+        fs::create_dir_all(&sub_main).unwrap();
+        let (task_entries, _) = resolve_classpath_with_gradle_task(
+            None,
+            &agent_jar,
+            work,
+            Some(":services:api:integrationTest"),
+        );
+        assert_eq!(task_entries[0], sub_it);
+        assert_eq!(task_entries[1], sub_main);
     }
 }

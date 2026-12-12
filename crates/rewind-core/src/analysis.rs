@@ -4,7 +4,9 @@ use crate::runner::{
     create_warm_pool_with_options, execute_run_with_optional_warm_pool, keep_probes_enabled,
     RunMode, RunRequest, WorkerAdapter,
 };
-use crate::schema::{CanonicalEvent, RunRecord, RunStatus, StrategyKind};
+use crate::schema::{
+    classify_outcome, CanonicalEvent, EventKind, OutcomeClass, RunRecord, RunStatus, StrategyKind,
+};
 use crate::store::RunStore;
 use anyhow::Result;
 use rayon::prelude::*;
@@ -73,6 +75,88 @@ pub struct AnalysisResult {
     pub samples_executed: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence_warning: Option<String>,
+}
+
+fn has_meaningful_target_events(failing_events: &[CanonicalEvent]) -> bool {
+    failing_events.iter().any(|ev| {
+        !matches!(ev.kind, EventKind::RunStart | EventKind::RunEnd) && ev.op != "TARGET_START"
+    })
+}
+
+/// Returns `true` when `failing_run` failed due to a setup/init blocker, incomplete
+/// target execution, non-target outcome, or recorded 0 steps without meaningful target events.
+pub fn is_blocker_or_non_target_run(
+    failing_run: &RunRecord,
+    failing_events: &[CanonicalEvent],
+) -> bool {
+    failing_run.valid_completion == Some(false)
+        || failing_run.first_blocker.is_some()
+        || failing_run.target_entry == Some(false)
+        || classify_outcome(failing_run) != OutcomeClass::TargetFailure
+        || (failing_run.steps == 0 && !has_meaningful_target_events(failing_events))
+}
+
+fn format_blocker_or_non_target_warning(
+    failing_run: &RunRecord,
+    failing_events: &[CanonicalEvent],
+) -> String {
+    if let Some(ref blocker) = failing_run.first_blocker {
+        let mut parts = Vec::new();
+        if !blocker.phase.trim().is_empty() {
+            parts.push(format!("phase={}", blocker.phase));
+        }
+        if let Some(ref cls) = blocker
+            .class_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("class={cls}"));
+        }
+        if let Some(ref exc) = blocker
+            .exception_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("exception={exc}"));
+        }
+        if !blocker.message.trim().is_empty() {
+            parts.push(format!("message={}", blocker.message));
+        }
+        let detail = if parts.is_empty() {
+            "blocker reported".to_string()
+        } else {
+            parts.join(", ")
+        };
+        return format!(
+            "Run '{}' encountered a blocker/setup/init failure ({detail}); skipping fork bisection and omitting synthetic decidingStep.",
+            failing_run.run_id
+        );
+    }
+    if failing_run.valid_completion == Some(false) || failing_run.target_entry == Some(false) {
+        return format!(
+            "Run '{}' did not complete target execution validly (targetEntry={:?}, validCompletion={:?}); skipping fork bisection and omitting synthetic decidingStep.",
+            failing_run.run_id, failing_run.target_entry, failing_run.valid_completion
+        );
+    }
+    let outcome = classify_outcome(failing_run);
+    if outcome != OutcomeClass::TargetFailure {
+        return format!(
+            "Run '{}' ended with non-target outcome '{}' (status={}); skipping fork bisection and omitting synthetic decidingStep.",
+            failing_run.run_id, outcome, failing_run.status
+        );
+    }
+    if failing_run.steps == 0 && !has_meaningful_target_events(failing_events) {
+        return format!(
+            "Run '{}' recorded 0 steps with no meaningful target events beyond RUN_START/TARGET_START; skipping fork bisection and omitting synthetic decidingStep.",
+            failing_run.run_id
+        );
+    }
+    format!(
+        "Run '{}' is a non-target or incomplete run; skipping fork bisection and omitting synthetic decidingStep.",
+        failing_run.run_id
+    )
 }
 
 fn compute_confidence_warning(
@@ -193,8 +277,11 @@ pub fn analyze_failure(
     jobs: Option<usize>,
 ) -> Result<AnalysisResult> {
     if !failing_dir.join("events.jsonl").is_file() {
-        let confidence_warning =
-            compute_confidence_warning(failing_run, false, &[], None, None, false, 0);
+        let confidence_warning = if is_blocker_or_non_target_run(failing_run, &[]) {
+            Some(format_blocker_or_non_target_warning(failing_run, &[]))
+        } else {
+            compute_confidence_warning(failing_run, false, &[], None, None, false, 0)
+        };
         return Ok(AnalysisResult {
             failing_run_id: failing_run.run_id.clone(),
             deciding_step: None,
@@ -208,6 +295,21 @@ pub fn analyze_failure(
         });
     }
     let (failing_events, _) = store.read_run_events(failing_dir)?;
+    if is_blocker_or_non_target_run(failing_run, &failing_events) {
+        let confidence_warning =
+            Some(format_blocker_or_non_target_warning(failing_run, &failing_events));
+        return Ok(AnalysisResult {
+            failing_run_id: failing_run.run_id.clone(),
+            deciding_step: None,
+            deciding_range: None,
+            deciding_event: None,
+            passing_fork_run_id: None,
+            passing_fork_step: None,
+            first_divergence: None,
+            samples_executed: 0,
+            confidence_warning,
+        });
+    }
     let n_steps = failing_run.steps;
 
     let effective_jobs = jobs
@@ -401,9 +503,7 @@ pub fn analyze_failure(
     let mut deciding_range: Option<(u64, u64)> = None;
     let mut passing_fork: Option<(u64, RunRecord)> = None;
 
-    if n_steps == 0 {
-        deciding_step = Some(0);
-    } else {
+    if n_steps > 0 {
         let p0 = run_probe(0, SEARCH_SAMPLES)?;
         if !divergence_aborted.get() {
             if p0.all_failed {
@@ -981,6 +1081,16 @@ fi
             unmanaged_thread_names: None,
             target_reached: None,
             target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
             perturbations: PerturbationConfig::default(),
         };
         store.write_run_record(&run_dir, &fail_rec).unwrap();
@@ -1127,6 +1237,16 @@ fi
             unmanaged_thread_names: None,
             target_reached: None,
             target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
             perturbations: PerturbationConfig::default(),
         };
         store.write_run_record(&pass_sync_dir, &pass_sync_rec).unwrap();
@@ -1848,5 +1968,284 @@ done
             "REWIND_KEEP_PROBES=1 should keep transient probes on disk, got {}",
             remaining2.len()
         );
+    }
+
+    fn make_blocker_test_record(run_id: &str, steps: u64) -> RunRecord {
+        RunRecord {
+            format_version: 1,
+            run_id: run_id.to_string(),
+            runtime: RuntimeKind::Jvm,
+            runtime_version: "21".to_string(),
+            target: "com.example.BlockerTest#testIt".to_string(),
+            command: vec![],
+            inputs_hash: "sha256:blocker".to_string(),
+            strategy: StrategyKind::Pct,
+            seed: 1,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual_ns: 1_000_000_000,
+            parent_run_id: None,
+            fork_from_step: None,
+            status: RunStatus::Fail,
+            exit_code: 1,
+            steps,
+            virtual_time_ns: 0,
+            event_count: 1,
+            event_hash: crate::events::compute_event_hash(b"blocker"),
+            failure: Some(FailureInfo {
+                kind: "assertion".into(),
+                message: "init failed".into(),
+                step: Some(0),
+                thread: Some("T0".into()),
+                location: None,
+                deadlock: None,
+                divergence: None,
+            }),
+            started_at_utc: "2026-12-12T00:00:00Z".to_string(),
+            duration_ms: 1,
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            replayable: Some(true),
+            unmanaged_threads_observed: None,
+            unmanaged_thread_names: None,
+            target_reached: Some(true),
+            target_name: None,
+            target_entry: Some(true),
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
+            perturbations: PerturbationConfig::default(),
+        }
+    }
+
+    fn make_blocker_template_req(target: &str) -> RunRequest {
+        RunRequest {
+            runtime: RuntimeKind::Jvm,
+            target: target.to_string(),
+            mode: RunMode::Check,
+            strategy: StrategyKind::Pct,
+            seed: 1,
+            depth: 3,
+            max_steps: 100,
+            timeout_virtual_ns: 1_000_000_000,
+            debug: false,
+            inputs_hash: "sha256:blocker".to_string(),
+            runtime_version: "21".to_string(),
+            unmanaged_block_ms: 2000,
+            target_kind: "junit".to_string(),
+            preempt_on: "line".to_string(),
+            detect_external_io: false,
+            fail_on_external_io: false,
+            fault_inject: Vec::new(),
+            granularity: "full".to_string(),
+            virtual_cpus: DEFAULT_VIRTUAL_CPUS,
+            timezone: DEFAULT_TIMEZONE.to_string(),
+            locale: DEFAULT_LOCALE.to_string(),
+            perturbations: PerturbationConfig::default(),
+            pct_horizon: None,
+            conflict_sites: Vec::new(),
+            first_concurrent_step: None,
+            last_concurrent_step: None,
+            pass_fast: false,
+            no_cache: false,
+            wall_timeout_ms: crate::schema::DEFAULT_WALL_TIMEOUT_MS,
+            forced_step: None,
+            forced_tid: None,
+            record_branch_points: false,
+            port_isolation: false,
+            port_range_base: None,
+            port_range_size: None,
+            netns: false,
+            snapshot: crate::snapshot::SnapshotRunConfig::default(),
+            no_warm_pool: false,
+        }
+    }
+
+    #[test]
+    fn analyze_failure_omits_deciding_step_for_clinit_blocker() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let run_id = "blocker-clinit".to_string();
+        let run_dir = store.root().join(&run_id);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let events = vec![
+            CanonicalEvent {
+                step: 0,
+                t: 0,
+                tid: "T0".into(),
+                kind: EventKind::RunStart,
+                op: "start".into(),
+                loc: String::new(),
+                res: String::new(),
+                detail: String::new(),
+            },
+            CanonicalEvent {
+                step: 1,
+                t: 1,
+                tid: "T0".into(),
+                kind: EventKind::Step,
+                op: "clinit".into(),
+                loc: "BrokenInit.java:12".into(),
+                res: String::new(),
+                detail: String::new(),
+            },
+        ];
+        std::fs::write(run_dir.join("events.jsonl"), serialize_events(&events).unwrap()).unwrap();
+
+        let mut fail_rec = make_blocker_test_record(&run_id, 1);
+        fail_rec.first_blocker = Some(crate::schema::BlockerInfo {
+            phase: "clinit".to_string(),
+            class_name: Some("com.example.BrokenInit".to_string()),
+            exception_type: Some("java.lang.ExceptionInInitializerError".to_string()),
+            message: "static init failed".to_string(),
+            stack_top: None,
+        });
+        store.write_run_record(&run_dir, &fail_rec).unwrap();
+
+        let template_req = make_blocker_template_req(&fail_rec.target);
+        let analysis = analyze_failure(
+            &store,
+            &MockRaceAdapter,
+            &template_req,
+            &fail_rec,
+            &run_dir,
+            &[],
+            Some(1),
+        )
+        .unwrap();
+
+        assert_eq!(analysis.deciding_step, None);
+        assert_eq!(analysis.deciding_range, None);
+        assert_eq!(analysis.deciding_event, None);
+        assert_eq!(analysis.samples_executed, 0);
+        let warn = analysis.confidence_warning.expect("expected confidence_warning");
+        assert!(warn.contains("clinit"), "missing clinit in: {warn}");
+        assert!(warn.contains("BrokenInit"), "missing class_name in: {warn}");
+        assert!(warn.contains("ExceptionInInitializerError"), "missing exception_type in: {warn}");
+        assert!(warn.contains("static init failed"), "missing message in: {warn}");
+    }
+
+    #[test]
+    fn analyze_failure_omits_deciding_step_when_valid_completion_false() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let run_id = "invalid-completion".to_string();
+        let run_dir = store.root().join(&run_id);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let events = vec![
+            CanonicalEvent {
+                step: 0,
+                t: 0,
+                tid: "T0".into(),
+                kind: EventKind::RunStart,
+                op: "start".into(),
+                loc: String::new(),
+                res: String::new(),
+                detail: String::new(),
+            },
+            CanonicalEvent {
+                step: 1,
+                t: 1,
+                tid: "T0".into(),
+                kind: EventKind::Step,
+                op: "line".into(),
+                loc: "App.java:10".into(),
+                res: String::new(),
+                detail: String::new(),
+            },
+        ];
+        std::fs::write(run_dir.join("events.jsonl"), serialize_events(&events).unwrap()).unwrap();
+
+        let mut fail_rec = make_blocker_test_record(&run_id, 1);
+        fail_rec.valid_completion = Some(false);
+        store.write_run_record(&run_dir, &fail_rec).unwrap();
+
+        let template_req = make_blocker_template_req(&fail_rec.target);
+        let analysis = analyze_failure(
+            &store,
+            &MockRaceAdapter,
+            &template_req,
+            &fail_rec,
+            &run_dir,
+            &[],
+            Some(1),
+        )
+        .unwrap();
+
+        assert_eq!(analysis.deciding_step, None);
+        assert_eq!(analysis.samples_executed, 0);
+        assert!(analysis.confidence_warning.is_some());
+    }
+
+    #[test]
+    fn analyze_failure_omits_deciding_step_for_zero_steps_only_start_events() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+        let run_id = "zero-steps-start-only".to_string();
+        let run_dir = store.root().join(&run_id);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let events = vec![
+            CanonicalEvent {
+                step: 0,
+                t: 0,
+                tid: "T0".into(),
+                kind: EventKind::RunStart,
+                op: "start".into(),
+                loc: String::new(),
+                res: String::new(),
+                detail: String::new(),
+            },
+            CanonicalEvent {
+                step: 0,
+                t: 0,
+                tid: "T0".into(),
+                kind: EventKind::Step,
+                op: "TARGET_START".into(),
+                loc: String::new(),
+                res: String::new(),
+                detail: String::new(),
+            },
+            CanonicalEvent {
+                step: 0,
+                t: 0,
+                tid: "T0".into(),
+                kind: EventKind::RunEnd,
+                op: "end".into(),
+                loc: String::new(),
+                res: String::new(),
+                detail: String::new(),
+            },
+        ];
+        std::fs::write(run_dir.join("events.jsonl"), serialize_events(&events).unwrap()).unwrap();
+
+        let fail_rec = make_blocker_test_record(&run_id, 0);
+        store.write_run_record(&run_dir, &fail_rec).unwrap();
+
+        let template_req = make_blocker_template_req(&fail_rec.target);
+        let analysis = analyze_failure(
+            &store,
+            &MockRaceAdapter,
+            &template_req,
+            &fail_rec,
+            &run_dir,
+            &[],
+            Some(1),
+        )
+        .unwrap();
+
+        assert_eq!(analysis.deciding_step, None);
+        assert_eq!(analysis.samples_executed, 0);
+        assert!(analysis.confidence_warning.is_some());
     }
 }

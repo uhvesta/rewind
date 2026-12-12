@@ -446,7 +446,12 @@ public final class RewindTestNGListener implements IInvokedMethodListener, IMeth
             ITestNGMethod mv = sorted.get(v).instance.getMethod();
             String[] depMethods = mv.getMethodsDependedUpon();
             String[] depGroups = mv.getGroupsDependedUpon();
-            Set<ITestNGMethod> upstream = mv.upstreamDependencies();
+            Set<ITestNGMethod> upstream;
+            try {
+                upstream = mv.upstreamDependencies();
+            } catch (NoSuchMethodError | AbstractMethodError ignored) {
+                upstream = Collections.emptySet();
+            }
 
             for (int u = 0; u < n; u++) {
                 if (u == v) {

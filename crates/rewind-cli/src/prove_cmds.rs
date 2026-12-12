@@ -84,6 +84,14 @@ pub struct ProveArgs {
     #[arg(long = "fault-spec", value_name = "PATH_OR_INLINE")]
     pub fault_spec: Vec<String>,
 
+    /// Expected failure signature expression(s) (`stack:...`, `assert:...`, `exception:...`, `rpc_status:...`, `rpc_method:...`).
+    #[arg(long = "expected-signature", value_name = "EXPR")]
+    pub expected_signature: Vec<String>,
+
+    /// Path to an expected failure signature file (JSON or line-separated expressions).
+    #[arg(long = "signature-file", value_name = "PATH")]
+    pub signature_file: Option<PathBuf>,
+
     /// Target runtime override (`auto`, `jvm`, or `python`).
     #[arg(long, value_enum, default_value_t = RuntimeChoice::Auto)]
     pub runtime: RuntimeChoice,
@@ -785,6 +793,10 @@ pub fn handle_prove(args: &ProveArgs) -> Result<i32> {
     let (store, rec, run_dir, _) = resolve_store_for_run(run_id, args.store.as_deref(), None)?;
     let (adapter, target_kind, preempt_on) =
         resolve_adapter(args.runtime, &rec, &args.jvm, &args.python)?;
+    let expected_sig = crate::commands::load_expected_signature(
+        &args.expected_signature,
+        args.signature_file.as_deref(),
+    )?;
     let template_req = build_prove_template_req(args, &rec, target_kind, preempt_on)?;
     let cfg = ProveConfig {
         max_probes: args.max_probes,
@@ -796,6 +808,7 @@ pub fn handle_prove(args: &ProveArgs) -> Result<i32> {
         jobs: args.jobs,
         no_warm_pool: args.no_warm_pool,
         debug: false,
+        expected_signature: expected_sig,
     };
 
     let proof = match args.mode {
@@ -937,6 +950,7 @@ mod tests {
             snapshot_stats: None,
             replay_target: None,
             replay_config: None,
+            signature_matched: None,
         }
     }
 
@@ -1005,6 +1019,7 @@ mod tests {
             snapshot_stats: None,
             replay_target: None,
             replay_config: None,
+            signature_matched: None,
         };
         let build_text = render_proof_human(&build_proof, None);
         for expected in [
@@ -1148,6 +1163,16 @@ mod tests {
                 unmanaged_thread_names: None,
                 target_reached: None,
                 target_name: None,
+                target_entry: None,
+                assertion_entry: None,
+                causal_boundary_reached: None,
+                valid_completion: None,
+                first_blocker: None,
+                fault_telemetry: None,
+                perturbation_induced: None,
+                perturbation_kind: None,
+                signature_matched: None,
+                matched_signature: None,
                 perturbations: PerturbationConfig::default(),
             };
             store.write_run_record(&run_dir, &rec).unwrap();
@@ -1291,6 +1316,16 @@ mod tests {
             unmanaged_thread_names: None,
             target_reached: Some(true),
             target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
             perturbations: PerturbationConfig::default(),
         };
 
@@ -1439,6 +1474,16 @@ mod tests {
             unmanaged_thread_names: None,
             target_reached: Some(true),
             target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
             perturbations: PerturbationConfig::default(),
         };
         let tmpl = build_prove_template_req(
@@ -1659,6 +1704,16 @@ fi
             unmanaged_thread_names: None,
             target_reached: Some(true),
             target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
             perturbations: PerturbationConfig::default(),
         };
         store.write_run_record(&fail_dir, &rec).unwrap();
@@ -1743,5 +1798,34 @@ fi
         assert_eq!(after_code, 0);
         let after_proof = CausalProof::read_proof_file(&verified_after_path).unwrap();
         assert_eq!(after_proof.verdict, ProofVerdict::Fixed);
+    }
+
+    #[test]
+    fn prove_args_parse_expected_signature_and_signature_file() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: ProveArgs,
+        }
+
+        let parsed = Wrap::try_parse_from([
+            "prove",
+            "orig0001",
+            "--expected-signature",
+            "assert:expected 42",
+            "--expected-signature",
+            "stack:Counter.inc",
+            "--signature-file",
+            "sig.txt",
+        ])
+        .unwrap();
+
+        assert_eq!(
+            parsed.args.expected_signature,
+            vec!["assert:expected 42", "stack:Counter.inc"]
+        );
+        assert_eq!(parsed.args.signature_file, Some(PathBuf::from("sig.txt")));
     }
 }

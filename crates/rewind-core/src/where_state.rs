@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use crate::schema::{CanonicalEvent, EventKind, FailureInfo, RunRecord, RunStatus};
+use crate::schema::{BlockerInfo, CanonicalEvent, EventKind, FailureInfo, RunRecord, RunStatus};
 use crate::store::RunStore;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -88,6 +88,10 @@ pub struct WhereSnapshot {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub async_chains: BTreeMap<String, AsyncChainSnapshot>,
     pub failure: Option<FailureInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub localization_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker_localization: Option<BlockerInfo>,
 }
 
 /// Load `run.json` and reconstruct thread/resource state at `step` by streaming `events.jsonl`.
@@ -142,10 +146,16 @@ where
     let mut event_at_step: Option<CanonicalEvent> = None;
     let mut surrounding_events: Vec<CanonicalEvent> = Vec::new();
     let mut max_seen_step: Option<u64> = None;
+    let mut has_non_start_end_event = false;
 
     for ev_res in events {
         let ev = ev_res?;
         max_seen_step = Some(max_seen_step.map_or(ev.step, |m| m.max(ev.step)));
+        if !matches!(ev.kind, EventKind::RunStart | EventKind::RunEnd)
+            && !ev.op.eq_ignore_ascii_case("TARGET_START")
+        {
+            has_non_start_end_event = true;
+        }
 
         if ev.step > win_end {
             break;
@@ -182,6 +192,29 @@ where
         );
     }
 
+    let is_setup_blocker = record.first_blocker.is_some()
+        || record.valid_completion == Some(false)
+        || record.target_entry == Some(false)
+        || (step == 0 && !record.status.is_pass() && !has_non_start_end_event);
+
+    let (localization_kind, blocker_localization) = if is_setup_blocker {
+        let blocker = record.first_blocker.clone().or_else(|| {
+            record.failure.as_ref().map(|f| BlockerInfo {
+                phase: "setup".to_string(),
+                class_name: f.location.as_ref().map(|l| l.file.clone()),
+                exception_type: Some(f.kind.clone()),
+                message: f.message.clone(),
+                stack_top: f.location.as_ref().map(|l| match l.line {
+                    Some(ln) => format!("{}:{ln}", l.file),
+                    None => l.file.clone(),
+                }),
+            })
+        });
+        (Some("setup_blocker".to_string()), blocker)
+    } else {
+        (Some("schedule_step".to_string()), None)
+    };
+
     Ok(WhereSnapshot {
         run_id: record.run_id.clone(),
         target: record.target.clone(),
@@ -196,6 +229,8 @@ where
         connections,
         async_chains,
         failure: record.failure.clone(),
+        localization_kind,
+        blocker_localization,
     })
 }
 
@@ -709,6 +744,16 @@ mod tests {
             unmanaged_thread_names: None,
             target_reached: None,
             target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
             perturbations: PerturbationConfig::default(),
         }
     }
@@ -1101,5 +1146,78 @@ mod tests {
         assert_eq!(json_val["async_chains"]["C1"]["executedThread"], "T2");
         assert_eq!(json_val["async_chains"]["C1"]["callbackStartStep"], 3);
         assert_eq!(json_val["async_chains"]["C1"]["callbackEndStep"], 4);
+    }
+
+    #[test]
+    fn where_localizes_setup_blocker_with_first_blocker_and_failure_fallback() {
+        let mut rec = make_record("blocker-clinit", 0, RunStatus::Error);
+        rec.valid_completion = Some(false);
+        rec.first_blocker = Some(BlockerInfo {
+            phase: "clinit".to_string(),
+            class_name: Some("com.example.Broken".to_string()),
+            exception_type: Some("java.lang.ExceptionInInitializerError".to_string()),
+            message: "clinit blew up".to_string(),
+            stack_top: Some("Broken.java:14".to_string()),
+        });
+
+        let events = vec![
+            ev(0, 0, "T0", EventKind::RunStart, "start", "", "", ""),
+            ev(0, 0, "T0", EventKind::RunEnd, "error", "", "", ""),
+        ];
+        let snap = reconstruct_where_from_iter(&rec, 0, 0, 5, events.into_iter().map(Ok)).unwrap();
+        assert_eq!(snap.localization_kind.as_deref(), Some("setup_blocker"));
+        let blk = snap.blocker_localization.as_ref().expect("blocker_localization");
+        assert_eq!(blk.phase, "clinit");
+        assert_eq!(blk.class_name.as_deref(), Some("com.example.Broken"));
+        assert_eq!(
+            blk.exception_type.as_deref(),
+            Some("java.lang.ExceptionInInitializerError")
+        );
+        assert_eq!(blk.message, "clinit blew up");
+
+        // Also test step=0 failure with only RunStart/TARGET_START/RunEnd and no first_blocker.
+        let mut rec_fallback = make_record("blocker-fallback", 0, RunStatus::Fail);
+        rec_fallback.failure = Some(FailureInfo {
+            kind: "RuntimeException".to_string(),
+            message: "missing fixture".to_string(),
+            step: Some(0),
+            thread: Some("T0".to_string()),
+            location: Some(crate::schema::LocationInfo {
+                file: "Fixture.java".to_string(),
+                line: Some(27),
+                function: Some("setup".to_string()),
+            }),
+            deadlock: None,
+            divergence: None,
+        });
+        let events_fallback = vec![
+            ev(0, 0, "T0", EventKind::RunStart, "start", "", "", ""),
+            ev(0, 0, "T0", EventKind::Step, "TARGET_START", "Fixture.java:20", "", ""),
+            ev(0, 0, "T0", EventKind::RunEnd, "fail", "", "", ""),
+        ];
+        let snap_fb =
+            reconstruct_where_from_iter(&rec_fallback, 0, 0, 5, events_fallback.into_iter().map(Ok))
+                .unwrap();
+        assert_eq!(snap_fb.localization_kind.as_deref(), Some("setup_blocker"));
+        let blk_fb = snap_fb.blocker_localization.as_ref().expect("fallback blocker");
+        assert_eq!(blk_fb.phase, "setup");
+        assert_eq!(blk_fb.class_name.as_deref(), Some("Fixture.java"));
+        assert_eq!(blk_fb.exception_type.as_deref(), Some("RuntimeException"));
+        assert_eq!(blk_fb.message, "missing fixture");
+        assert_eq!(blk_fb.stack_top.as_deref(), Some("Fixture.java:27"));
+    }
+
+    #[test]
+    fn where_localizes_normal_multistep_run_as_schedule_step() {
+        let rec = make_record("normal-run", 3, RunStatus::Fail);
+        let events = vec![
+            ev(0, 0, "T0", EventKind::RunStart, "start", "", "", ""),
+            ev(1, 100, "T0", EventKind::SyncAcquire, "lock.acquire", "App.java:10", "L1", ""),
+            ev(2, 200, "T1", EventKind::Step, "line", "App.java:25", "", ""),
+            ev(3, 300, "T1", EventKind::RunEnd, "fail", "", "", ""),
+        ];
+        let snap = reconstruct_where_from_iter(&rec, 2, 0, 3, events.into_iter().map(Ok)).unwrap();
+        assert_eq!(snap.localization_kind.as_deref(), Some("schedule_step"));
+        assert_eq!(snap.blocker_localization, None);
     }
 }

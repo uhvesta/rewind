@@ -491,11 +491,19 @@ public final class RewindRunner {
         }
 
         RewindScheduler sched = null;
+        Thread shutdownHook = null;
         Throwable failure = null;
         int exitCode = 0;
         try {
             try {
                 sched = RewindScheduler.startSession(config);
+                final RewindScheduler schedRef = sched;
+                shutdownHook = new Thread(() -> {
+                    if (schedRef != null) {
+                        schedRef.emergencyShutdownFlush(null);
+                    }
+                }, "rewind-shutdown-flush");
+                Runtime.getRuntime().addShutdownHook(shutdownHook);
             } catch (Throwable t) {
                 Throwable unwrapped = unwrap(t);
                 System.err.println("[rewind-runner] Harness setup error: " + unwrapped.getMessage());
@@ -514,6 +522,12 @@ public final class RewindRunner {
         } finally {
             if (sched != null) {
                 exitCode = endSessionSafely(sched, failure);
+            }
+            if (shutdownHook != null) {
+                try {
+                    Runtime.getRuntime().removeShutdownHook(shutdownHook);
+                } catch (IllegalStateException ignored) {
+                }
             }
             System.out.flush();
             System.err.flush();
@@ -947,6 +961,10 @@ public final class RewindRunner {
                 try {
                     result = sched.endSession(failure);
                 } catch (Throwable endErr) {
+                    try {
+                        sched.emergencyShutdownFlush(failure != null ? failure : endErr);
+                    } catch (Throwable ignored) {
+                    }
                     if (internalError == null) {
                         internalError = endErr.getMessage() != null ? endErr.getMessage() : endErr.toString();
                     }
@@ -1100,7 +1118,11 @@ public final class RewindRunner {
                 if (result != null) {
                     exitCode = result.exitCode;
                 }
-            } catch (Throwable ignored) {
+            } catch (Throwable endErr) {
+                try {
+                    sched.emergencyShutdownFlush(failure != null ? failure : endErr);
+                } catch (Throwable ignored) {
+                }
             }
         }
         return exitCode;
@@ -1108,6 +1130,10 @@ public final class RewindRunner {
 
     static void runTarget(String target, String targetKind) throws Throwable {
         String trimmed = target == null ? "" : target.trim();
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null) {
+            sched.markTargetLaunch(trimmed);
+        }
         if (trimmed.indexOf(' ') >= 0 || trimmed.indexOf('\t') >= 0) {
             String[] parts = trimmed.split("\\s+");
             if (parts.length > 1) {
@@ -1189,6 +1215,19 @@ public final class RewindRunner {
                 ok = true;
                 return;
             }
+            if ("org.scalatest.tools.Runner".equals(clazz.getName())) {
+                Method runMethod = clazz.getMethod("run", String[].class);
+                Object res = runMethod.invoke(null, (Object) args);
+                if (Boolean.FALSE.equals(res)) {
+                    AssertionError err = new AssertionError("ScalaTest runner reported test failure");
+                    if (sched != null) {
+                        sched.markAssertionEntry(testId, err);
+                    }
+                    throw err;
+                }
+                ok = true;
+                return;
+            }
             mainMethod.invoke(null, (Object) args);
             ok = true;
         } catch (InvocationTargetException ite) {
@@ -1223,7 +1262,19 @@ public final class RewindRunner {
         String className = hashIdx >= 0 ? target.substring(0, hashIdx) : target;
         String methodName = hashIdx >= 0 ? target.substring(hashIdx + 1) : null;
 
-        Class<?> clazz = Class.forName(className, true, effectiveUserLoader());
+        RewindScheduler sched = RewindScheduler.current();
+        if (sched != null) {
+            sched.markClassInitStart(className);
+        }
+        Class<?> clazz;
+        try {
+            clazz = Class.forName(className, true, effectiveUserLoader());
+        } catch (LinkageError err) {
+            if (sched != null) {
+                sched.markClassInitFail(className, err);
+            }
+            throw err;
+        }
 
         boolean junitMode = "junit".equals(targetKind);
         if (methodName == null && !junitMode) {
@@ -1238,7 +1289,6 @@ public final class RewindRunner {
             return;
         }
 
-        RewindScheduler sched = RewindScheduler.current();
         Long testOrderSeed = sched != null ? sched.getConfig().testOrderSeed : null;
         boolean checkStateLeak = sched != null && sched.getConfig().checkStateLeak;
 
@@ -1254,6 +1304,11 @@ public final class RewindRunner {
 
         if (isTestNGAvailable()
                 && TestNGInvoker.tryRun(clazz, methodName, testOrderSeed, checkStateLeak)) {
+            return;
+        }
+
+        if (isScalaTestSuite(clazz)) {
+            invokeScalaTestSuite(clazz, methodName);
             return;
         }
 
@@ -1308,6 +1363,77 @@ public final class RewindRunner {
                 "org.testng.TestNG",
                 "org.testng.xml.XmlSuite"
         );
+    }
+
+    private static boolean isScalaTestSuite(Class<?> clazz) {
+        if (clazz == null) {
+            return false;
+        }
+        Set<Class<?>> visited = new LinkedHashSet<>();
+        java.util.ArrayDeque<Class<?>> queue = new java.util.ArrayDeque<>();
+        queue.add(clazz);
+        while (!queue.isEmpty()) {
+            Class<?> cur = queue.poll();
+            if (!visited.add(cur)) {
+                continue;
+            }
+            if ("org.scalatest.Suite".equals(cur.getName())) {
+                return true;
+            }
+            Class<?> sup = cur.getSuperclass();
+            if (sup != null && sup != Object.class) {
+                queue.add(sup);
+            }
+            for (Class<?> iface : cur.getInterfaces()) {
+                if (iface != null) {
+                    queue.add(iface);
+                }
+            }
+        }
+        return false;
+    }
+
+    private static void invokeScalaTestSuite(Class<?> clazz, String methodName) throws Throwable {
+        RewindScheduler sched = RewindScheduler.current();
+        String testId = (methodName != null && !methodName.isEmpty())
+                ? (clazz.getName() + "#" + methodName)
+                : clazz.getName();
+        if (sched != null) {
+            sched.setCurrentTestId(testId);
+        }
+        List<String> runnerArgs = new ArrayList<>();
+        runnerArgs.add("-s");
+        runnerArgs.add(clazz.getName());
+        if (methodName != null && !methodName.isEmpty()) {
+            runnerArgs.add("-z");
+            runnerArgs.add(methodName);
+        }
+        ClassLoader loader = clazz.getClassLoader() != null ? clazz.getClassLoader() : effectiveUserLoader();
+        Class<?> runnerCls = Class.forName("org.scalatest.tools.Runner", true, loader);
+        Method runMethod = runnerCls.getMethod("run", String[].class);
+        boolean startedHere = sched != null && sched.markTargetStart(testId, "scalatest");
+        boolean ok = false;
+        try {
+            Object res = runMethod.invoke(null, (Object) runnerArgs.toArray(new String[0]));
+            if (Boolean.FALSE.equals(res)) {
+                AssertionError err = new AssertionError("ScalaTest runner reported test failure for " + testId);
+                if (sched != null) {
+                    sched.markAssertionEntry(testId, err);
+                }
+                throw err;
+            }
+            ok = true;
+        } catch (InvocationTargetException ite) {
+            Throwable unwrapped = unwrap(ite);
+            if (sched != null) {
+                sched.markAssertionEntry(testId, unwrapped);
+            }
+            throw unwrapped;
+        } finally {
+            if (startedHere) {
+                sched.markTargetEnd(testId, ok);
+            }
+        }
     }
 
     static boolean runJupiterFallbackClass(Class<?> clazz, Long testOrderSeed, boolean checkStateLeak)
@@ -1405,7 +1531,15 @@ public final class RewindRunner {
                 tryMakeAccessible(bm);
                 bm.invoke(Modifier.isStatic(bm.getModifiers()) ? null : instance);
             }
-            testMethod.invoke(instance);
+            try {
+                testMethod.invoke(instance);
+            } catch (Throwable t) {
+                Throwable unwrapped = unwrap(t);
+                if (sched != null) {
+                    sched.markAssertionEntry(testId, unwrapped);
+                }
+                throw unwrapped;
+            }
         } catch (Throwable t) {
             primaryFailure = unwrap(t);
         } finally {

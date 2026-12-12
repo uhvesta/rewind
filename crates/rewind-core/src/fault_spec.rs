@@ -5,12 +5,13 @@ use crate::capsule::CapsuleV1;
 use anyhow::{bail, Context, Result};
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::Path;
 
 pub const FAULT_SPEC_SCHEMA_VERSION: &str = "rewind-fault-spec/v1";
+pub const FAULT_TELEMETRY_FILENAME: &str = "fault-telemetry.json";
 const DEFAULT_EXTRACTED_DELAY_MS: u64 = 5_000;
 
 fn default_fault_spec_schema_version() -> String {
@@ -64,6 +65,16 @@ pub enum FaultAction {
     StatusCode { code: String },
     DelayMs { delay_ms: u64 },
     ConnectionRefused,
+    ReplayResponse {
+        http_status: Option<u16>,
+        headers: BTreeMap<String, String>,
+        body: Option<String>,
+        body_base64: bool,
+        grpc_status: Option<String>,
+        grpc_payload: Option<String>,
+        grpc_payload_base64: bool,
+        delay_ms: Option<u64>,
+    },
 }
 
 impl FaultAction {
@@ -75,11 +86,39 @@ impl FaultAction {
             FaultAction::StatusCode { code } => format!("status_code:{code}"),
             FaultAction::DelayMs { delay_ms } => format!("delay_ms:{delay_ms}"),
             FaultAction::ConnectionRefused => "connection_refused".to_string(),
+            FaultAction::ReplayResponse {
+                http_status,
+                body,
+                body_base64,
+                grpc_status,
+                grpc_payload,
+                grpc_payload_base64,
+                ..
+            } => {
+                if let Some(code) = http_status {
+                    if let Some(b) = body.as_deref() {
+                        if !*body_base64 && !b.contains('\n') && b.len() <= 64 {
+                            return format!("replay_response:{code}:{b}");
+                        }
+                    }
+                    format!("replay_response:{code}")
+                } else if let Some(status) = grpc_status.as_deref() {
+                    if let Some(p) = grpc_payload.as_deref() {
+                        if !*grpc_payload_base64 && !p.contains('\n') && p.len() <= 64 {
+                            return format!("replay_response:{status}:{p}");
+                        }
+                    }
+                    format!("replay_response:{status}")
+                } else {
+                    "replay_response".to_string()
+                }
+            }
         }
     }
 
     /// Parse an inline fault action string (e.g. `"stream_reset"`, `"rst_stream"`,
-    /// `"status_code:503"`, `"status_code:UNAVAILABLE"`, `"delay_ms:250"`).
+    /// `"status_code:503"`, `"status_code:UNAVAILABLE"`, `"delay_ms:250"`,
+    /// `"replay_response:200:{\"ok\":true}"`).
     pub fn parse_str(s: &str) -> Result<Self> {
         let trimmed = s.trim();
         if trimmed.is_empty() {
@@ -95,6 +134,18 @@ impl FaultAction {
             }
             "connection_refused" | "connection-refused" | "econnrefused" => {
                 return Ok(FaultAction::ConnectionRefused);
+            }
+            "replay_response" | "mock_response" | "replay-response" | "mock-response" => {
+                return Ok(FaultAction::ReplayResponse {
+                    http_status: Some(200),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    body_base64: false,
+                    grpc_status: None,
+                    grpc_payload: None,
+                    grpc_payload_base64: false,
+                    delay_ms: None,
+                });
             }
             _ => {}
         }
@@ -117,6 +168,34 @@ impl FaultAction {
                         .with_context(|| format!("invalid delay_ms value '{val}'"))?;
                     return Ok(FaultAction::DelayMs { delay_ms });
                 }
+                "replay_response" | "mock_response" | "replay-response" | "mock-response" => {
+                    let (status_raw, body_opt) = match rest.split_once(':') {
+                        Some((st, bd)) => (st.trim(), Some(bd.to_string())),
+                        None => (rest.trim(), None),
+                    };
+                    if status_raw.is_empty() {
+                        bail!("replay_response action requires a non-empty status");
+                    }
+                    let is_three_digit_http = status_raw.len() == 3
+                        && status_raw.bytes().all(|b| b.is_ascii_digit())
+                        && matches!(status_raw.parse::<u16>(), Ok(c) if (100..=599).contains(&c));
+                    let (http_status, grpc_status, body, grpc_payload) = if is_three_digit_http {
+                        let code = status_raw.parse::<u16>().expect("validated 3-digit u16");
+                        (Some(code), None, body_opt, None)
+                    } else {
+                        (None, Some(status_raw.to_string()), None, body_opt)
+                    };
+                    return Ok(FaultAction::ReplayResponse {
+                        http_status,
+                        headers: BTreeMap::new(),
+                        body,
+                        body_base64: false,
+                        grpc_status,
+                        grpc_payload,
+                        grpc_payload_base64: false,
+                        delay_ms: None,
+                    });
+                }
                 _ => {}
             }
         }
@@ -125,10 +204,19 @@ impl FaultAction {
     }
 
     fn validate(&self) -> Result<()> {
-        if let FaultAction::StatusCode { code } = self {
-            if code.trim().is_empty() {
-                bail!("fault action status_code must not be empty");
+        match self {
+            FaultAction::StatusCode { code } => {
+                if code.trim().is_empty() {
+                    bail!("fault action status_code must not be empty");
+                }
             }
+            FaultAction::ReplayResponse {
+                http_status: Some(code),
+                ..
+            } if !(100..=599).contains(code) => {
+                bail!("invalid HTTP status code {code} in replay_response (expected 100..=599)");
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -138,6 +226,14 @@ impl fmt::Display for FaultAction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.to_inline_string())
     }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_empty_headers(m: &&BTreeMap<String, String>) -> bool {
+    m.is_empty()
 }
 
 #[derive(Serialize)]
@@ -153,6 +249,24 @@ enum FaultActionSerialize<'a> {
         delay_ms: u64,
     },
     ConnectionRefused,
+    ReplayResponse {
+        #[serde(rename = "httpStatus", skip_serializing_if = "Option::is_none")]
+        http_status: Option<u16>,
+        #[serde(skip_serializing_if = "is_empty_headers")]
+        headers: &'a BTreeMap<String, String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        body: Option<&'a str>,
+        #[serde(rename = "bodyBase64", skip_serializing_if = "is_false")]
+        body_base64: bool,
+        #[serde(rename = "grpcStatus", skip_serializing_if = "Option::is_none")]
+        grpc_status: Option<&'a str>,
+        #[serde(rename = "grpcPayload", skip_serializing_if = "Option::is_none")]
+        grpc_payload: Option<&'a str>,
+        #[serde(rename = "grpcPayloadBase64", skip_serializing_if = "is_false")]
+        grpc_payload_base64: bool,
+        #[serde(rename = "delayMs", skip_serializing_if = "Option::is_none")]
+        delay_ms: Option<u64>,
+    },
 }
 
 impl Serialize for FaultAction {
@@ -165,6 +279,25 @@ impl Serialize for FaultAction {
                 delay_ms: *delay_ms,
             },
             FaultAction::ConnectionRefused => FaultActionSerialize::ConnectionRefused,
+            FaultAction::ReplayResponse {
+                http_status,
+                headers,
+                body,
+                body_base64,
+                grpc_status,
+                grpc_payload,
+                grpc_payload_base64,
+                delay_ms,
+            } => FaultActionSerialize::ReplayResponse {
+                http_status: *http_status,
+                headers,
+                body: body.as_deref(),
+                body_base64: *body_base64,
+                grpc_status: grpc_status.as_deref(),
+                grpc_payload: grpc_payload.as_deref(),
+                grpc_payload_base64: *grpc_payload_base64,
+                delay_ms: *delay_ms,
+            },
         };
         repr.serialize(serializer)
     }
@@ -244,7 +377,14 @@ impl<'de> Deserialize<'de> for FaultAction {
             ) -> std::result::Result<Self::Value, A::Error> {
                 let mut kind: Option<String> = None;
                 let mut code: Option<CodeScalar> = None;
-                let mut delay_ms: Option<u64> = None;
+                let mut delay_ms: Option<Option<u64>> = None;
+                let mut http_status: Option<Option<u16>> = None;
+                let mut headers: Option<Option<BTreeMap<String, String>>> = None;
+                let mut body: Option<Option<String>> = None;
+                let mut body_base64: Option<bool> = None;
+                let mut grpc_status: Option<Option<String>> = None;
+                let mut grpc_payload: Option<Option<String>> = None;
+                let mut grpc_payload_base64: Option<bool> = None;
 
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
@@ -266,6 +406,48 @@ impl<'de> Deserialize<'de> for FaultAction {
                             }
                             delay_ms = Some(map.next_value()?);
                         }
+                        "httpStatus" | "http_status" => {
+                            if http_status.is_some() {
+                                return Err(de::Error::duplicate_field("httpStatus"));
+                            }
+                            http_status = Some(map.next_value()?);
+                        }
+                        "headers" => {
+                            if headers.is_some() {
+                                return Err(de::Error::duplicate_field("headers"));
+                            }
+                            headers = Some(map.next_value()?);
+                        }
+                        "body" => {
+                            if body.is_some() {
+                                return Err(de::Error::duplicate_field("body"));
+                            }
+                            body = Some(map.next_value()?);
+                        }
+                        "bodyBase64" | "body_base64" => {
+                            if body_base64.is_some() {
+                                return Err(de::Error::duplicate_field("bodyBase64"));
+                            }
+                            body_base64 = Some(map.next_value()?);
+                        }
+                        "grpcStatus" | "grpc_status" => {
+                            if grpc_status.is_some() {
+                                return Err(de::Error::duplicate_field("grpcStatus"));
+                            }
+                            grpc_status = Some(map.next_value()?);
+                        }
+                        "grpcPayload" | "grpc_payload" => {
+                            if grpc_payload.is_some() {
+                                return Err(de::Error::duplicate_field("grpcPayload"));
+                            }
+                            grpc_payload = Some(map.next_value()?);
+                        }
+                        "grpcPayloadBase64" | "grpc_payload_base64" => {
+                            if grpc_payload_base64.is_some() {
+                                return Err(de::Error::duplicate_field("grpcPayloadBase64"));
+                            }
+                            grpc_payload_base64 = Some(map.next_value()?);
+                        }
                         _ => {
                             let _: de::IgnoredAny = map.next_value()?;
                         }
@@ -283,8 +465,22 @@ impl<'de> Deserialize<'de> for FaultAction {
                         Ok(FaultAction::StatusCode { code: code_str })
                     }
                     "delay_ms" => {
-                        let ms = delay_ms.ok_or_else(|| de::Error::missing_field("delayMs"))?;
+                        let ms = delay_ms
+                            .flatten()
+                            .ok_or_else(|| de::Error::missing_field("delayMs"))?;
                         Ok(FaultAction::DelayMs { delay_ms: ms })
+                    }
+                    "replay_response" | "mock_response" | "replay-response" | "mock-response" => {
+                        Ok(FaultAction::ReplayResponse {
+                            http_status: http_status.flatten(),
+                            headers: headers.flatten().unwrap_or_default(),
+                            body: body.flatten(),
+                            body_base64: body_base64.unwrap_or(false),
+                            grpc_status: grpc_status.flatten(),
+                            grpc_payload: grpc_payload.flatten(),
+                            grpc_payload_base64: grpc_payload_base64.unwrap_or(false),
+                            delay_ms: delay_ms.flatten(),
+                        })
                     }
                     other => Err(de::Error::custom(format!(
                         "unsupported fault action kind '{other}'"
@@ -1322,6 +1518,161 @@ pub fn build_fault_spec_from_inputs(trace: Option<&str>, capsule: Option<&Capsul
     }
 }
 
+/// Runtime telemetry emitted by the Rewind agent/fault interceptor into `fault-telemetry.json`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FaultTelemetry {
+    #[serde(default)]
+    pub configured: bool,
+    #[serde(default)]
+    pub rule_count: usize,
+    #[serde(default)]
+    pub target_call_reached: bool,
+    #[serde(default)]
+    pub target_call_count: u64,
+    #[serde(default)]
+    pub fault_matched: bool,
+    #[serde(default)]
+    pub fault_match_count: u64,
+    #[serde(default)]
+    pub fault_injected: bool,
+    #[serde(default)]
+    pub fault_inject_count: u64,
+    #[serde(default)]
+    pub matched_rules: Vec<String>,
+    #[serde(default)]
+    pub observed_calls: Vec<String>,
+}
+
+impl FaultTelemetry {
+    /// Read and deserialize a `FaultTelemetry` JSON file from disk.
+    pub fn read_from_file(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed to read fault telemetry file {}", path.display()))?;
+        serde_json::from_str(&raw)
+            .with_context(|| format!("invalid fault telemetry file {}", path.display()))
+    }
+
+    /// Read `fault-telemetry.json` from a run directory, returning `Ok(None)` if absent.
+    pub fn read_from_run_dir(run_dir: &Path) -> Result<Option<Self>> {
+        let path = run_dir.join(FAULT_TELEMETRY_FILENAME);
+        if !path.exists() {
+            return Ok(None);
+        }
+        Ok(Some(Self::read_from_file(&path)?))
+    }
+}
+
+/// Proof classification for whether a fault boundary was reached, matched, and injected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaultProofVerdict {
+    NotConfigured,
+    FaultInjected,
+    FaultMatchedNotInjected,
+    TargetReachedNotMatched,
+    TargetNotReached,
+}
+
+/// Structured evaluation of whether an observed failure is a valid fault-injection reproduction.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FaultBoundaryProof {
+    pub configured: bool,
+    pub target_call_reached: bool,
+    pub fault_matched: bool,
+    pub fault_injected: bool,
+    pub outcome_failed: bool,
+    pub verdict: FaultProofVerdict,
+    pub is_valid_fault_repro: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    pub explanation: String,
+    #[serde(default)]
+    pub matched_rules: Vec<String>,
+    #[serde(default)]
+    pub observed_calls: Vec<String>,
+}
+
+/// Evaluate whether a run's fault telemetry proves a valid fault reproduction.
+pub fn evaluate_fault_proof(
+    spec: &FaultSpecV1,
+    telemetry: &FaultTelemetry,
+    outcome_failed: bool,
+) -> FaultBoundaryProof {
+    let configured = telemetry.configured || !spec.rules.is_empty();
+    let (verdict, is_valid_fault_repro, warning, explanation) = if !configured {
+        (
+            FaultProofVerdict::NotConfigured,
+            false,
+            None,
+            "No fault spec was configured for this run.".to_string(),
+        )
+    } else if !telemetry.target_call_reached {
+        (
+            FaultProofVerdict::TargetNotReached,
+            false,
+            Some("Fault spec was registered, but no run reached the targeted client call; failures are unrelated setup/config errors — NOT a fault reproduction".to_string()),
+            format!(
+                "Fault spec configured ({} rule(s)), but target_call_count=0; execution never reached a targeted client call.",
+                telemetry.rule_count.max(spec.rules.len())
+            ),
+        )
+    } else if !telemetry.fault_matched {
+        (
+            FaultProofVerdict::TargetReachedNotMatched,
+            false,
+            Some("Client calls were observed, but none matched the fault spec".to_string()),
+            format!(
+                "Observed {} client call(s), but 0 matched the {} configured fault rule(s).",
+                telemetry.target_call_count,
+                telemetry.rule_count.max(spec.rules.len())
+            ),
+        )
+    } else if !telemetry.fault_injected {
+        (
+            FaultProofVerdict::FaultMatchedNotInjected,
+            false,
+            Some("A fault rule matched an observed client call, but the fault action was never executed/injected".to_string()),
+            format!(
+                "Fault rule matched {} time(s), but fault_inject_count=0 so no fault was injected.",
+                telemetry.fault_match_count
+            ),
+        )
+    } else {
+        let explanation = if outcome_failed {
+            format!(
+                "Target call reached ({} call(s)), fault matched ({} match(es)), and fault injected ({} injection(s)); run failed as a valid fault reproduction.",
+                telemetry.target_call_count,
+                telemetry.fault_match_count,
+                telemetry.fault_inject_count
+            )
+        } else {
+            format!(
+                "Target call reached ({} call(s)), fault matched ({} match(es)), and fault injected ({} injection(s)), but run succeeded (outcome_failed=false).",
+                telemetry.target_call_count,
+                telemetry.fault_match_count,
+                telemetry.fault_inject_count
+            )
+        };
+        (FaultProofVerdict::FaultInjected, outcome_failed, None, explanation)
+    };
+
+    FaultBoundaryProof {
+        configured,
+        target_call_reached: telemetry.target_call_reached,
+        fault_matched: telemetry.fault_matched,
+        fault_injected: telemetry.fault_injected,
+        outcome_failed,
+        verdict,
+        is_valid_fault_repro,
+        warning,
+        explanation,
+        matched_rules: telemetry.matched_rules.clone(),
+        observed_calls: telemetry.observed_calls.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1831,5 +2182,296 @@ java.net.http.HttpTimeoutException: request timed out to https://slow.example.co
                 code: "502".to_string()
             }
         );
+    }
+
+    #[test]
+    fn replay_response_json_inline_alias_and_validation() {
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_string(), "application/json".to_string());
+
+        let http_action = FaultAction::ReplayResponse {
+            http_status: Some(200),
+            headers: headers.clone(),
+            body: Some(r#"{"token":"abc"}"#.to_string()),
+            body_base64: false,
+            grpc_status: None,
+            grpc_payload: None,
+            grpc_payload_base64: false,
+            delay_ms: Some(25),
+        };
+        let encoded = serde_json::to_string(&http_action).unwrap();
+        assert_eq!(
+            encoded,
+            r#"{"kind":"replay_response","httpStatus":200,"headers":{"content-type":"application/json"},"body":"{\"token\":\"abc\"}","delayMs":25}"#
+        );
+        let decoded: FaultAction = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, http_action);
+        assert_eq!(
+            http_action.to_inline_string(),
+            r#"replay_response:200:{"token":"abc"}"#
+        );
+
+        // Snake-case keys and mock_response / mock-response / replay-response aliases
+        let snake_json = r#"{
+            "kind": "mock_response",
+            "http_status": 201,
+            "headers": {"x-test": "1"},
+            "body": "YWJj",
+            "body_base64": true,
+            "delay_ms": 50
+        }"#;
+        let snake_decoded: FaultAction = serde_json::from_str(snake_json).unwrap();
+        assert_eq!(
+            snake_decoded,
+            FaultAction::ReplayResponse {
+                http_status: Some(201),
+                headers: BTreeMap::from([("x-test".to_string(), "1".to_string())]),
+                body: Some("YWJj".to_string()),
+                body_base64: true,
+                grpc_status: None,
+                grpc_payload: None,
+                grpc_payload_base64: false,
+                delay_ms: Some(50),
+            }
+        );
+        assert_eq!(snake_decoded.to_inline_string(), "replay_response:201");
+
+        let grpc_json = r#"{
+            "kind": "replay-response",
+            "grpc_status": "OK",
+            "grpc_payload": "cGF5bG9hZA==",
+            "grpc_payload_base64": true
+        }"#;
+        let grpc_decoded: FaultAction = serde_json::from_str(grpc_json).unwrap();
+        assert_eq!(
+            grpc_decoded,
+            FaultAction::ReplayResponse {
+                http_status: None,
+                headers: BTreeMap::new(),
+                body: None,
+                body_base64: false,
+                grpc_status: Some("OK".to_string()),
+                grpc_payload: Some("cGF5bG9hZA==".to_string()),
+                grpc_payload_base64: true,
+                delay_ms: None,
+            }
+        );
+        assert_eq!(grpc_decoded.to_inline_string(), "replay_response:OK");
+
+        let mock_hyphen: FaultAction =
+            serde_json::from_str(r#"{"kind":"mock-response","grpcStatus":"NOT_FOUND","grpcPayload":"missing"}"#).unwrap();
+        assert_eq!(
+            mock_hyphen.to_inline_string(),
+            "replay_response:NOT_FOUND:missing"
+        );
+
+        // Inline parsing variants
+        assert_eq!(
+            FaultAction::parse_str("replay_response").unwrap(),
+            FaultAction::ReplayResponse {
+                http_status: Some(200),
+                headers: BTreeMap::new(),
+                body: None,
+                body_base64: false,
+                grpc_status: None,
+                grpc_payload: None,
+                grpc_payload_base64: false,
+                delay_ms: None,
+            }
+        );
+        assert_eq!(
+            FaultAction::parse_str("mock_response").unwrap(),
+            FaultAction::parse_str("replay_response").unwrap()
+        );
+        assert_eq!(
+            FaultAction::parse_str("mock_response:204").unwrap(),
+            FaultAction::ReplayResponse {
+                http_status: Some(204),
+                headers: BTreeMap::new(),
+                body: None,
+                body_base64: false,
+                grpc_status: None,
+                grpc_payload: None,
+                grpc_payload_base64: false,
+                delay_ms: None,
+            }
+        );
+        assert_eq!(
+            FaultAction::parse_str(r#"replay_response:200:{"ok":true}"#).unwrap(),
+            FaultAction::ReplayResponse {
+                http_status: Some(200),
+                headers: BTreeMap::new(),
+                body: Some(r#"{"ok":true}"#.to_string()),
+                body_base64: false,
+                grpc_status: None,
+                grpc_payload: None,
+                grpc_payload_base64: false,
+                delay_ms: None,
+            }
+        );
+        assert_eq!(
+            FaultAction::parse_str("mock_response:OK:hello").unwrap(),
+            FaultAction::ReplayResponse {
+                http_status: None,
+                headers: BTreeMap::new(),
+                body: None,
+                body_base64: false,
+                grpc_status: Some("OK".to_string()),
+                grpc_payload: Some("hello".to_string()),
+                grpc_payload_base64: false,
+                delay_ms: None,
+            }
+        );
+
+        // Long or multiline body omits inline body
+        let long_body = FaultAction::ReplayResponse {
+            http_status: Some(200),
+            headers: BTreeMap::new(),
+            body: Some("x".repeat(65)),
+            body_base64: false,
+            grpc_status: None,
+            grpc_payload: None,
+            grpc_payload_base64: false,
+            delay_ms: None,
+        };
+        assert_eq!(long_body.to_inline_string(), "replay_response:200");
+
+        let multiline_body = FaultAction::ReplayResponse {
+            http_status: Some(200),
+            headers: BTreeMap::new(),
+            body: Some("line1\nline2".to_string()),
+            body_base64: false,
+            grpc_status: None,
+            grpc_payload: None,
+            grpc_payload_base64: false,
+            delay_ms: None,
+        };
+        assert_eq!(multiline_body.to_inline_string(), "replay_response:200");
+
+        // Validation rejects out-of-range HTTP status code
+        let invalid_spec = FaultSpecV1::from_json_str(
+            r#"{"schemaVersion":"rewind-fault-spec/v1","rules":[{"boundary":"http","action":{"kind":"replay_response","httpStatus":999}}]}"#,
+        );
+        assert!(invalid_spec.is_err());
+    }
+
+    #[test]
+    fn fault_telemetry_io_and_evaluate_fault_proof_verdicts() {
+        let dir = tempdir().unwrap();
+        assert!(FaultTelemetry::read_from_run_dir(dir.path()).unwrap().is_none());
+
+        let telemetry_path = dir.path().join(FAULT_TELEMETRY_FILENAME);
+        let sample = FaultTelemetry {
+            configured: true,
+            rule_count: 1,
+            target_call_reached: true,
+            target_call_count: 2,
+            fault_matched: true,
+            fault_match_count: 1,
+            fault_injected: true,
+            fault_inject_count: 1,
+            matched_rules: vec!["http:api.example.com=status_code:503".to_string()],
+            observed_calls: vec!["http://api.example.com/orders".to_string()],
+        };
+        fs::write(&telemetry_path, serde_json::to_string_pretty(&sample).unwrap()).unwrap();
+        let loaded = FaultTelemetry::read_from_run_dir(dir.path()).unwrap().unwrap();
+        assert_eq!(loaded, sample);
+
+        let empty_spec = FaultSpecV1::default();
+        let single_rule_spec = FaultSpecV1 {
+            schema_version: FAULT_SPEC_SCHEMA_VERSION.to_string(),
+            description: None,
+            rules: vec![parse_inline_fault_rule("http:api.example.com=status_code:503").unwrap()],
+        };
+
+        // 1. Not configured
+        let not_cfg = evaluate_fault_proof(&empty_spec, &FaultTelemetry::default(), true);
+        assert_eq!(not_cfg.verdict, FaultProofVerdict::NotConfigured);
+        assert!(!not_cfg.configured);
+        assert!(!not_cfg.is_valid_fault_repro);
+        assert!(not_cfg.warning.is_none());
+
+        // 2. Target not reached
+        let not_reached = evaluate_fault_proof(
+            &single_rule_spec,
+            &FaultTelemetry {
+                configured: true,
+                rule_count: 1,
+                target_call_reached: false,
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(not_reached.verdict, FaultProofVerdict::TargetNotReached);
+        assert!(not_reached.configured);
+        assert!(!not_reached.is_valid_fault_repro);
+        assert!(not_reached
+            .warning
+            .as_deref()
+            .unwrap()
+            .contains("NOT a fault reproduction"));
+
+        // 3. Target reached, not matched
+        let not_matched = evaluate_fault_proof(
+            &single_rule_spec,
+            &FaultTelemetry {
+                configured: true,
+                rule_count: 1,
+                target_call_reached: true,
+                target_call_count: 3,
+                fault_matched: false,
+                observed_calls: vec!["http://other.internal/health".to_string()],
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(
+            not_matched.verdict,
+            FaultProofVerdict::TargetReachedNotMatched
+        );
+        assert!(!not_matched.is_valid_fault_repro);
+        assert_eq!(
+            not_matched.warning.as_deref(),
+            Some("Client calls were observed, but none matched the fault spec")
+        );
+
+        // 4. Matched, not injected
+        let not_injected = evaluate_fault_proof(
+            &single_rule_spec,
+            &FaultTelemetry {
+                configured: true,
+                rule_count: 1,
+                target_call_reached: true,
+                target_call_count: 1,
+                fault_matched: true,
+                fault_match_count: 1,
+                fault_injected: false,
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(
+            not_injected.verdict,
+            FaultProofVerdict::FaultMatchedNotInjected
+        );
+        assert!(!not_injected.is_valid_fault_repro);
+        assert_eq!(
+            not_injected.warning.as_deref(),
+            Some("A fault rule matched an observed client call, but the fault action was never executed/injected")
+        );
+
+        // 5. All 3 true + outcome_failed = true -> valid fault repro
+        let valid_repro = evaluate_fault_proof(&single_rule_spec, &sample, true);
+        assert_eq!(valid_repro.verdict, FaultProofVerdict::FaultInjected);
+        assert!(valid_repro.is_valid_fault_repro);
+        assert!(valid_repro.warning.is_none());
+        assert_eq!(valid_repro.matched_rules, sample.matched_rules);
+        assert_eq!(valid_repro.observed_calls, sample.observed_calls);
+
+        // 6. All 3 true + outcome_failed = false -> not a valid failure repro
+        let passed_run = evaluate_fault_proof(&single_rule_spec, &sample, false);
+        assert_eq!(passed_run.verdict, FaultProofVerdict::FaultInjected);
+        assert!(!passed_run.is_valid_fault_repro);
+        assert!(passed_run.warning.is_none());
     }
 }

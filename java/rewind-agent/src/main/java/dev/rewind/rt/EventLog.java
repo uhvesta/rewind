@@ -123,6 +123,7 @@ public final class EventLog implements AutoCloseable {
     private final MessageDigest digest;
     private long eventCount = 0;
     private String cachedHash = null;
+    private boolean closed = false;
 
     private byte[] scratch = new byte[1024];
     private int scratchPos = 0;
@@ -197,6 +198,9 @@ public final class EventLog implements AutoCloseable {
     }
 
     public synchronized void materializeIfDeferred() throws IOException {
+        if (closed) {
+            return;
+        }
         if (out == null && deferredChunks != null) {
             Path parent = path.getParent();
             if (parent != null) {
@@ -221,8 +225,18 @@ public final class EventLog implements AutoCloseable {
     }
 
     public synchronized void flush() throws IOException {
-        if (out != null) {
+        if (!closed && out != null) {
             out.flush();
+        }
+    }
+
+    public synchronized void flushIfOpen() {
+        if (closed || out == null) {
+            return;
+        }
+        try {
+            out.flush();
+        } catch (IOException ignored) {
         }
     }
 
@@ -240,13 +254,15 @@ public final class EventLog implements AutoCloseable {
 
     @Override
     public synchronized void close() throws IOException {
+        closed = true;
         deferredChunks = null;
         currentChunk = null;
         currentChunkPos = 0;
         if (out != null) {
-            out.flush();
-            out.close();
+            OutputStream stream = out;
             out = null;
+            stream.flush();
+            stream.close();
         }
     }
 

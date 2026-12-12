@@ -546,6 +546,12 @@ impl WarmWorkerPool {
                     unmanaged_thread_names: None,
                     target_reached: None,
                     target_name: None,
+                    target_entry: None,
+                    assertion_entry: None,
+                    causal_boundary_reached: None,
+                    valid_completion: None,
+                    first_blocker: None,
+                    fault_telemetry: None,
                 };
                 return finalize_worker_run(
                     store,

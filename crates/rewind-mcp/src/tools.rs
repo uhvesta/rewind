@@ -117,6 +117,15 @@ pub fn tool_definitions() -> Value {
         "wall_timeout": {
             "type": "string",
             "description": "Wall-clock watchdog timeout per worker run (e.g. `5000`, `10s`, `2m`)."
+        },
+        "expectedSignature": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Opt-in: expected failure signature expression(s) passed via `--expected-signature` (repeatable)."
+        },
+        "signatureFile": {
+            "type": "string",
+            "description": "Opt-in: path to a JSON expected-signature file passed via `--signature-file`."
         }
     }) {
         Value::Object(map) => map,
@@ -297,7 +306,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "rewind_where",
-            "description": "Reconstruct a debugger-grade snapshot at `step` (pass `decidingStep` from `rewind_check`, or omit `step` to inspect `failure.step`) showing thread states (`runnable`/`blocked`/`sleeping`/`finished`), `last_loc`, `last_op`, `held_resources`, `waiting_on`, and tight `surrounding_events` (`±context_window`).\nWhen to call: Immediately after `rewind_check` or `rewind_ls` yields a failing `runId` — always call `rewind_where` at `decidingStep` before editing source code.\nReturns: `active_thread`, `virtual_time_ns`, `event_at_step`, `surrounding_events`, `threads`, and `failure`.\nWhat to do next: Identify the unsynchronized read/write, lock-order cycle, sleep race, or unseeded RNG from the interleaving and locations. Use `rewind_fork` from `step - 1` if causality needs confirmation, or fix the code and run `rewind_check(seeds >= 200)`.",
+            "description": "Reconstruct a debugger-grade snapshot at `step` (pass `decidingStep` from `rewind_check`, or omit `step` to inspect `failure.step`) showing thread states (`runnable`/`blocked`/`sleeping`/`finished`), `last_loc`, `last_op`, `held_resources`, `waiting_on`, and tight `surrounding_events` (`±context_window`).\nWhen to call: Immediately after `rewind_check` or `rewind_ls` yields a failing `runId` — always call `rewind_where` at `decidingStep` before editing source code.\nReturns: `active_thread`, `virtual_time_ns`, `event_at_step`, `surrounding_events`, `threads`, `failure`, `localizationKind`, and (when localized to a pre-concurrency setup/blocker) `blockerLocalization`, `summary`, and `next`.\nWhat to do next: If `localizationKind == \"setup_blocker\"`, follow `summary`/`next` to fix the setup/blocker failure before sweeping schedules. Otherwise identify the unsynchronized read/write, lock-order cycle, sleep race, or unseeded RNG from the interleaving and locations, use `rewind_fork` from `step - 1` if causality needs confirmation, or fix the code and run `rewind_check(seeds >= 200)`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -531,6 +540,15 @@ pub fn tool_definitions() -> Value {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Build mode only: extra Gradle arguments."
+                    },
+                    "expectedSignature": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Opt-in: expected failure signature expression(s) passed via `--expected-signature` (repeatable)."
+                    },
+                    "signatureFile": {
+                        "type": "string",
+                        "description": "Opt-in: path to a JSON expected-signature file passed via `--signature-file`."
                     }
                 },
                 "additionalProperties": false
@@ -561,6 +579,15 @@ pub fn tool_definitions() -> Value {
                     "store": {
                         "type": "string",
                         "description": "Override run store directory."
+                    },
+                    "expectedSignature": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Opt-in: expected failure signature expression(s) passed via `--expected-signature` (repeatable)."
+                    },
+                    "signatureFile": {
+                        "type": "string",
+                        "description": "Opt-in: path to a JSON expected-signature file passed via `--signature-file`."
                     }
                 },
                 "additionalProperties": false
@@ -599,6 +626,15 @@ pub fn tool_definitions() -> Value {
                     "store": {
                         "type": "string",
                         "description": "Override run store directory."
+                    },
+                    "expectedSignature": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Opt-in: expected failure signature expression(s) passed via `--expected-signature` (repeatable)."
+                    },
+                    "signatureFile": {
+                        "type": "string",
+                        "description": "Opt-in: path to a JSON expected-signature file passed via `--signature-file`."
                     }
                 },
                 "additionalProperties": false
@@ -715,6 +751,26 @@ impl ProveModeParam {
     }
 }
 
+fn deserialize_string_or_vec<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrVec {
+        One(String),
+        Many(Vec<String>),
+        Null,
+    }
+    match Option::<StringOrVec>::deserialize(deserializer)? {
+        None | Some(StringOrVec::Null) => Ok(Vec::new()),
+        Some(StringOrVec::One(s)) => Ok(vec![s]),
+        Some(StringOrVec::Many(v)) => Ok(v),
+    }
+}
+
 #[derive(Deserialize)]
 struct CheckParams {
     #[serde(default)]
@@ -765,6 +821,14 @@ struct CheckParams {
     fail_on_unmanaged: Option<bool>,
     wall_timeout: Option<String>,
     all_deterministic: Option<bool>,
+    #[serde(
+        default,
+        alias = "expectedSignature",
+        deserialize_with = "deserialize_string_or_vec"
+    )]
+    expected_signature: Vec<String>,
+    #[serde(default, alias = "signatureFile")]
+    signature_file: Option<String>,
 }
 
 fn default_check_seeds() -> u64 {
@@ -861,6 +925,14 @@ struct ProveParams {
     seeds: u64,
     #[serde(default)]
     gradle_args: Vec<String>,
+    #[serde(
+        default,
+        alias = "expectedSignature",
+        deserialize_with = "deserialize_string_or_vec"
+    )]
+    expected_signature: Vec<String>,
+    #[serde(default, alias = "signatureFile")]
+    signature_file: Option<String>,
 }
 
 fn default_prove_max_probes() -> usize {
@@ -890,6 +962,14 @@ struct ReproParams {
     seeds: u64,
     jobs: Option<usize>,
     store: Option<String>,
+    #[serde(
+        default,
+        alias = "expectedSignature",
+        deserialize_with = "deserialize_string_or_vec"
+    )]
+    expected_signature: Vec<String>,
+    #[serde(default, alias = "signatureFile")]
+    signature_file: Option<String>,
 }
 
 fn default_repro_seeds() -> u64 {
@@ -1198,6 +1278,8 @@ fn build_check_args(runtime: RuntimeKind, p: CheckParams) -> Result<Vec<String>>
         }
     }
 
+    append_signature_cli_args(&mut args, &p.expected_signature, p.signature_file.as_deref());
+
     args.push("--".to_string());
     args.push(p.target);
     Ok(args)
@@ -1393,7 +1475,67 @@ fn run_rewind_where(p: WhereParams) -> Result<Value> {
             .unwrap_or(rec.steps)
     });
     let snapshot = reconstruct_where_from_store(&store, &rec.run_id, step, p.context_window)?;
-    Ok(serde_json::to_value(snapshot)?)
+    let mut val = serde_json::to_value(&snapshot)?;
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(ref kind) = snapshot.localization_kind {
+            obj.insert("localizationKind".to_string(), Value::String(kind.clone()));
+        }
+        if let Some(ref blocker) = snapshot.blocker_localization {
+            obj.insert(
+                "blockerLocalization".to_string(),
+                serde_json::to_value(blocker)?,
+            );
+            let class_part = blocker
+                .class_name
+                .as_deref()
+                .map(|c| format!(" in {c}"))
+                .unwrap_or_default();
+            let exc_part = blocker
+                .exception_type
+                .as_deref()
+                .map(|e| format!(" ({e})"))
+                .unwrap_or_default();
+            let loc_part = blocker
+                .stack_top
+                .as_deref()
+                .map(|s| format!(" at {s}"))
+                .unwrap_or_default();
+            let msg_part = if blocker.message.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", blocker.message)
+            };
+            let pre_concurrency_note = if step == 0 {
+                " (failed before reaching concurrency scheduling steps)"
+            } else {
+                ""
+            };
+            obj.insert(
+                "summary".to_string(),
+                Value::String(format!(
+                    "setup/blocker localization at phase='{}'{}{}{}{}{}",
+                    blocker.phase, class_part, exc_part, loc_part, msg_part, pre_concurrency_note
+                )),
+            );
+            let mut next = vec![format!(
+                "rewind_why_no_repro(run_id=\"{}\")",
+                snapshot.run_id
+            )];
+            if let Some(ref stack_top) = blocker.stack_top {
+                next.push(format!(
+                    "Resolve setup/blocker at {stack_top} ({}) before sweeping schedules",
+                    blocker.phase
+                ));
+            } else {
+                next.push(format!(
+                    "Resolve setup/blocker in phase '{}' before sweeping schedules",
+                    blocker.phase
+                ));
+            }
+            obj.insert("next".to_string(), json!(next));
+        }
+    }
+    Ok(val)
 }
 
 fn format_ls_runs(runs: &[RunRecord], verbose: bool) -> Result<Vec<Value>> {
@@ -1481,6 +1623,24 @@ fn resolve_path_with_working_dir(raw: &str, working_dir: Option<&str>) -> PathBu
     path.to_path_buf()
 }
 
+fn append_signature_cli_args(
+    args: &mut Vec<String>,
+    expected_signature: &[String],
+    signature_file: Option<&str>,
+) {
+    for expr in expected_signature {
+        let trimmed = expr.trim();
+        if !trimmed.is_empty() {
+            args.push("--expected-signature".to_string());
+            args.push(trimmed.to_string());
+        }
+    }
+    if let Some(sig_file) = non_empty(signature_file) {
+        args.push("--signature-file".to_string());
+        args.push(sig_file.to_string());
+    }
+}
+
 fn append_prove_common_cli_args(args: &mut Vec<String>, p: &ProveParams) {
     if p.runtime != RuntimeParam::Auto {
         args.push("--runtime".to_string());
@@ -1505,6 +1665,7 @@ fn append_prove_common_cli_args(args: &mut Vec<String>, p: &ProveParams) {
         args.push("--python".to_string());
         args.push(py.to_string());
     }
+    append_signature_cli_args(args, &p.expected_signature, p.signature_file.as_deref());
 }
 
 fn verify_proof_in_process(
@@ -1657,6 +1818,7 @@ fn run_rewind_repro(p: ReproParams) -> Result<Value> {
         args.push("--store".to_string());
         args.push(store.to_string());
     }
+    append_signature_cli_args(&mut args, &p.expected_signature, p.signature_file.as_deref());
     args.push("--json".to_string());
 
     run_cli_json(&bin, &args, p.working_dir.as_deref())
@@ -1716,6 +1878,16 @@ mod tests {
             unmanaged_thread_names: None,
             target_reached: None,
             target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
             perturbations: PerturbationConfig::default(),
         }
     }
@@ -2747,5 +2919,304 @@ echo '{{"schemaVersion":"rewind-repro/v1","verdict":{{"verdict":"flake_proven","
                 "--json",
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expected_signature_and_signature_file_schemas_params_and_cli_forwarding() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let defs = tool_definitions();
+        let tools = defs.as_array().unwrap();
+        for tool_name in ["rewind_check", "rewind_prove", "rewind_repro"] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == tool_name)
+                .unwrap_or_else(|| panic!("missing tool {tool_name}"));
+            let props = &tool["inputSchema"]["properties"];
+            assert_eq!(
+                props["expectedSignature"]["type"], "array",
+                "{tool_name} expectedSignature type"
+            );
+            assert_eq!(
+                props["expectedSignature"]["items"]["type"], "string",
+                "{tool_name} expectedSignature items"
+            );
+            assert_eq!(
+                props["signatureFile"]["type"], "string",
+                "{tool_name} signatureFile type"
+            );
+        }
+
+        // Verify CheckParams deserialization (camelCase array + single string + snake_case) and CLI args.
+        let check_params: CheckParams = parse_params(json!({
+            "target": "com.example.RaceTest#testRace",
+            "expectedSignature": ["exception:AssertionError", "message:race"],
+            "signatureFile": "sig.json"
+        }))
+        .unwrap_or_else(|e| panic!("CheckParams camelCase parse failed: {e:?}"));
+        assert_eq!(
+            check_params.expected_signature,
+            vec!["exception:AssertionError", "message:race"]
+        );
+        assert_eq!(check_params.signature_file.as_deref(), Some("sig.json"));
+        let check_args = build_check_args(RuntimeKind::Jvm, check_params).unwrap();
+        assert_eq!(
+            check_args,
+            vec![
+                "check",
+                "--json",
+                "--seeds",
+                "50",
+                "--expected-signature",
+                "exception:AssertionError",
+                "--expected-signature",
+                "message:race",
+                "--signature-file",
+                "sig.json",
+                "--",
+                "com.example.RaceTest#testRace",
+            ]
+        );
+
+        let check_single: CheckParams = parse_params(json!({
+            "target": "com.example.RaceTest#testRace",
+            "expectedSignature": "rpc_status:UNAVAILABLE",
+            "signature_file": "other.json"
+        }))
+        .unwrap_or_else(|e| panic!("CheckParams single string parse failed: {e:?}"));
+        assert_eq!(
+            check_single.expected_signature,
+            vec!["rpc_status:UNAVAILABLE"]
+        );
+        assert_eq!(check_single.signature_file.as_deref(), Some("other.json"));
+
+        // Verify ProveParams and ReproParams deserialization and CLI forwarding via mock rewind bin.
+        let prove_params: ProveParams = parse_params(json!({
+            "run_id": "deadbeef",
+            "expectedSignature": ["stack:RaceTest"],
+            "signatureFile": "prove-sig.json"
+        }))
+        .unwrap_or_else(|e| panic!("ProveParams parse failed: {e:?}"));
+        assert_eq!(prove_params.expected_signature, vec!["stack:RaceTest"]);
+        assert_eq!(
+            prove_params.signature_file.as_deref(),
+            Some("prove-sig.json")
+        );
+
+        let repro_params: ReproParams = parse_params(json!({
+            "last": true,
+            "expectedSignature": ["assertion:expected 1"],
+            "signatureFile": "repro-sig.json"
+        }))
+        .unwrap_or_else(|e| panic!("ReproParams parse failed: {e:?}"));
+        assert_eq!(
+            repro_params.expected_signature,
+            vec!["assertion:expected 1"]
+        );
+        assert_eq!(
+            repro_params.signature_file.as_deref(),
+            Some("repro-sig.json")
+        );
+
+        let _lock = REWIND_BIN_ENV_LOCK.lock().unwrap();
+        let _guard = RewindBinEnvGuard(std::env::var("REWIND_BIN").ok());
+
+        let tmp = tempdir().unwrap();
+        let args_log = tmp.path().join("sig_args.log");
+        let mock_rewind = tmp.path().join("rewind");
+        std::fs::write(
+            &mock_rewind,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$@" > "{log}"
+echo '{{"ok":true}}'
+"#,
+                log = args_log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&mock_rewind).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_rewind, perms).unwrap();
+        std::env::set_var("REWIND_BIN", &mock_rewind);
+
+        let wd = tmp.path().to_string_lossy().into_owned();
+        call_tool(
+            "rewind_prove",
+            json!({
+                "run_id": "deadbeef",
+                "working_dir": wd,
+                "expectedSignature": ["stack:RaceTest", "message:boom"],
+                "signatureFile": "prove-sig.json"
+            }),
+        )
+        .unwrap_or_else(|e| panic!("rewind_prove with signature failed: {e:?}"));
+        let prove_logged: Vec<String> = std::fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            prove_logged,
+            vec![
+                "prove",
+                "deadbeef",
+                "--mode",
+                "auto",
+                "--max-probes",
+                "64",
+                "--json",
+                "--expected-signature",
+                "stack:RaceTest",
+                "--expected-signature",
+                "message:boom",
+                "--signature-file",
+                "prove-sig.json",
+            ]
+        );
+
+        call_tool(
+            "rewind_repro",
+            json!({
+                "last": true,
+                "working_dir": wd,
+                "expectedSignature": ["assertion:expected 1"],
+                "signatureFile": "repro-sig.json"
+            }),
+        )
+        .unwrap_or_else(|e| panic!("rewind_repro with signature failed: {e:?}"));
+        let repro_logged: Vec<String> = std::fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            repro_logged,
+            vec![
+                "repro",
+                "--last",
+                "--dir",
+                wd.as_str(),
+                "--seeds",
+                "200",
+                "--expected-signature",
+                "assertion:expected 1",
+                "--signature-file",
+                "repro-sig.json",
+                "--json",
+            ]
+        );
+    }
+
+    #[test]
+    fn where_tool_exposes_honest_blocker_localization_and_why_no_repro_stricter_fields() {
+        use rewind_core::schema::{BlockerInfo, FaultTelemetry};
+
+        let dir = tempdir().unwrap();
+        let store_dir = dir.path().join(".rewind-rt/runs");
+        let store = RunStore::new(store_dir.clone());
+
+        let mut blocker_rec = sample_record(
+            "blk00001",
+            RuntimeKind::Jvm,
+            "com.example.BrokenTest#testInit",
+        );
+        blocker_rec.status = RunStatus::Error;
+        blocker_rec.steps = 0;
+        blocker_rec.target_reached = Some(false);
+        blocker_rec.target_entry = Some(false);
+        blocker_rec.assertion_entry = Some(false);
+        blocker_rec.causal_boundary_reached = Some(false);
+        blocker_rec.valid_completion = Some(false);
+        blocker_rec.failure = Some(FailureInfo {
+            kind: "java.lang.ExceptionInInitializerError".to_string(),
+            message: "clinit failed".to_string(),
+            step: Some(0),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        blocker_rec.first_blocker = Some(BlockerInfo {
+            phase: "clinit".to_string(),
+            class_name: Some("com.example.Broken".to_string()),
+            exception_type: Some("java.lang.ExceptionInInitializerError".to_string()),
+            message: "clinit failed".to_string(),
+            stack_top: Some("Broken.java:14".to_string()),
+        });
+        blocker_rec.fault_telemetry = Some(FaultTelemetry {
+            configured: true,
+            target_call_reached: false,
+            fault_matched: false,
+            fault_injected: false,
+            matched_rules: vec![],
+            observed_calls: vec![],
+        });
+        let (_id, run_dir) = store.allocate_run_dir("blk00001").unwrap();
+        store.write_run_record(&run_dir, &blocker_rec).unwrap();
+        std::fs::write(
+            run_dir.join("events.jsonl"),
+            concat!(
+                r#"{"step":0,"t":0,"tid":"T0","kind":"RUN_START","op":"start","loc":"","res":"","detail":"seed=0"}"#,
+                "\n",
+                r#"{"step":0,"t":0,"tid":"T0","kind":"RUN_END","op":"error","loc":"","res":"","detail":"clinit failed"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let store_str = store_dir.to_string_lossy().into_owned();
+        let where_val = call_tool(
+            "rewind_where",
+            json!({
+                "run_id": "blk00001",
+                "store": store_str,
+            }),
+        )
+        .unwrap_or_else(|e| panic!("rewind_where on blocker failed: {e:?}"));
+
+        assert_eq!(where_val["localizationKind"], "setup_blocker");
+        assert_eq!(where_val["blockerLocalization"]["phase"], "clinit");
+        assert_eq!(
+            where_val["blockerLocalization"]["className"],
+            "com.example.Broken"
+        );
+        let summary = where_val["summary"].as_str().expect("summary string");
+        assert!(summary.contains("setup/blocker"), "summary={summary}");
+        assert!(summary.contains("clinit"), "summary={summary}");
+        assert!(
+            summary.contains("com.example.Broken"),
+            "summary={summary}"
+        );
+        let next = where_val["next"].as_array().expect("next array");
+        assert!(!next.is_empty());
+        assert!(
+            next[0]
+                .as_str()
+                .unwrap()
+                .contains("rewind_why_no_repro"),
+            "next={next:?}"
+        );
+
+        // Verify rewind_why_no_repro preserves stricter fields and faultTelemetry.
+        let wnr_val = call_tool(
+            "rewind_why_no_repro",
+            json!({
+                "run_id": "blk00001",
+                "store": store_str,
+            }),
+        )
+        .unwrap_or_else(|e| panic!("rewind_why_no_repro on blocker failed: {e:?}"));
+        let te = &wnr_val["targetExecuted"];
+        assert!(te["confidence"].is_string(), "missing confidence: {te}");
+        assert_eq!(te["targetEntry"], false);
+        assert_eq!(te["assertionEntry"], false);
+        assert_eq!(te["causalBoundaryReached"], false);
+        assert_eq!(te["validCompletion"], false);
+        assert_eq!(te["firstBlocker"]["phase"], "clinit");
+        assert_eq!(te["firstBlocker"]["className"], "com.example.Broken");
+        assert_eq!(wnr_val["faultTelemetry"]["configured"], true);
+        assert_eq!(wnr_val["faultTelemetry"]["targetCallReached"], false);
     }
 }

@@ -453,6 +453,16 @@ fn mcp_stdio_end_to_end_py_uv_project() {
             unmanaged_thread_names: None,
             target_reached: Some(true),
             target_name: Some("test_counter_buggy".to_string()),
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
             perturbations: PerturbationConfig::default(),
         };
         store.write_run_record(&pass_dir, &rec).unwrap();
@@ -780,6 +790,16 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
         unmanaged_thread_names: None,
         target_reached: None,
         target_name: None,
+        target_entry: None,
+        assertion_entry: None,
+        causal_boundary_reached: None,
+        valid_completion: None,
+        first_blocker: None,
+        fault_telemetry: None,
+        perturbation_induced: None,
+        perturbation_kind: None,
+        signature_matched: None,
+        matched_signature: None,
         perturbations: PerturbationConfig::default(),
     };
     store.write_run_record(&fail_dir, &rec).unwrap();

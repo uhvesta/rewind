@@ -19,15 +19,16 @@ import org.testng.xml.XmlClass;
 import org.testng.xml.XmlInclude;
 import org.testng.xml.XmlSuite;
 import org.testng.xml.XmlTest;
-import org.testng.xml.internal.Parser;
 
 import java.io.FileNotFoundException;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -57,13 +58,13 @@ final class TestNGInvoker {
 
         XmlSuite suite = new XmlSuite();
         suite.setName("rewind-testng-suite");
-        suite.setParallel(XmlSuite.ParallelMode.NONE);
+        setParallelNone(suite);
         suite.setThreadCount(1);
         suite.setDataProviderThreadCount(1);
 
         XmlTest test = new XmlTest(suite);
         test.setName("rewind-testng-test");
-        test.setParallel(XmlSuite.ParallelMode.NONE);
+        setParallelNone(test);
         test.setThreadCount(1);
 
         XmlClass xmlClass = new XmlClass(clazz);
@@ -86,7 +87,7 @@ final class TestNGInvoker {
             throw new FileNotFoundException("TestNG XML suite file not found: " + xmlPath);
         }
 
-        List<XmlSuite> suites = new Parser(path.toString()).parseToList();
+        List<XmlSuite> suites = parseXmlSuites(path.toString());
         if (suites == null || suites.isEmpty()) {
             return false;
         }
@@ -102,7 +103,7 @@ final class TestNGInvoker {
     private static boolean runTestNG(TestNG testng, Long testOrderSeed, boolean checkStateLeak) throws Throwable {
         testng.setUseDefaultListeners(false);
         testng.setVerbose(0);
-        testng.setParallel(XmlSuite.ParallelMode.NONE);
+        setParallelNone(testng);
         testng.setThreadCount(1);
         testng.setDataProviderThreadCount(1);
 
@@ -121,7 +122,7 @@ final class TestNGInvoker {
                 sched.recordTestOrderShuffle(testOrderSeed);
             }
             final long seed = testOrderSeed;
-            testng.addListener((IMethodInterceptor) (methods, context) ->
+            addTestNGListener(testng, (IMethodInterceptor) (methods, context) ->
                     RewindTestNGListener.shuffleMethods(methods, seed));
         }
 
@@ -131,7 +132,7 @@ final class TestNGInvoker {
 
         ResultCaptureListener listener = new ResultCaptureListener(
                 executedOrSkipped, firstFailure, checkStateLeak, targetStarted);
-        testng.addListener(listener);
+        addTestNGListener(testng, listener);
         boolean ok = false;
         try {
             testng.run();
@@ -139,6 +140,10 @@ final class TestNGInvoker {
             Throwable failure = firstFailure.get();
             if (failure != null) {
                 throw failure;
+            }
+            if (hasTestNGFailure(testng)) {
+                int status = getTestNGStatus(testng);
+                throw new AssertionError("TestNG reported failure (status=" + status + ")");
             }
             ok = true;
             return executedOrSkipped.get() > 0;
@@ -152,15 +157,136 @@ final class TestNGInvoker {
         }
     }
 
+    private static void setParallelNone(Object target) {
+        if (target == null) {
+            return;
+        }
+        Class<?> cls = target.getClass();
+        try {
+            Class<?> modeEnum = Class.forName("org.testng.xml.XmlSuite$ParallelMode", false, cls.getClassLoader());
+            Object noneVal = null;
+            Object[] constants = modeEnum.getEnumConstants();
+            if (constants != null) {
+                for (Object c : constants) {
+                    if (c instanceof Enum<?> && "NONE".equals(((Enum<?>) c).name())) {
+                        noneVal = c;
+                        break;
+                    }
+                }
+            }
+            if (noneVal != null) {
+                Method m = cls.getMethod("setParallel", modeEnum);
+                m.invoke(target, noneVal);
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Method m = cls.getMethod("setParallel", String.class);
+            m.invoke(target, "none");
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<XmlSuite> parseXmlSuites(String path) throws Throwable {
+        ClassLoader cl = XmlSuite.class.getClassLoader();
+        if (cl == null) {
+            cl = TestNGInvoker.class.getClassLoader();
+        }
+        String[] parserClasses = {
+                "org.testng.xml.internal.Parser",
+                "org.testng.xml.Parser"
+        };
+        Throwable lastError = null;
+        for (String clsName : parserClasses) {
+            try {
+                Class<?> parserCls = Class.forName(clsName, true, cl);
+                Object parser = parserCls.getConstructor(String.class).newInstance(path);
+                try {
+                    Method parseToList = parserCls.getMethod("parseToList");
+                    Object res = parseToList.invoke(parser);
+                    if (res instanceof List<?>) {
+                        return (List<XmlSuite>) res;
+                    }
+                } catch (NoSuchMethodException ignored) {
+                    Method parse = parserCls.getMethod("parse");
+                    Object res = parse.invoke(parser);
+                    if (res instanceof List<?>) {
+                        return (List<XmlSuite>) res;
+                    }
+                    if (res instanceof Collection<?>) {
+                        return new ArrayList<>((Collection<XmlSuite>) res);
+                    }
+                }
+            } catch (ClassNotFoundException | NoClassDefFoundError e) {
+                lastError = e;
+            } catch (InvocationTargetException ite) {
+                throw ite.getCause() != null ? ite.getCause() : ite;
+            }
+        }
+        if (lastError != null) {
+            throw lastError;
+        }
+        return Collections.emptyList();
+    }
+
+    private static void addTestNGListener(TestNG testng, Object listener) throws Throwable {
+        Class<?> testngCls = testng.getClass();
+        try {
+            Class<?> listenerIf = Class.forName("org.testng.ITestNGListener", false, testngCls.getClassLoader());
+            if (listenerIf.isInstance(listener)) {
+                Method m = testngCls.getMethod("addListener", listenerIf);
+                m.invoke(testng, listener);
+                return;
+            }
+        } catch (ClassNotFoundException | NoSuchMethodException ignored) {
+        } catch (InvocationTargetException ite) {
+            throw ite.getCause() != null ? ite.getCause() : ite;
+        }
+        try {
+            Method m = testngCls.getMethod("addListener", Object.class);
+            m.invoke(testng, listener);
+        } catch (InvocationTargetException ite) {
+            throw ite.getCause() != null ? ite.getCause() : ite;
+        }
+    }
+
+    private static boolean hasTestNGFailure(TestNG testng) {
+        try {
+            Method hasFailure = testng.getClass().getMethod("hasFailure");
+            Object res = hasFailure.invoke(testng);
+            if (res instanceof Boolean) {
+                return (Boolean) res;
+            }
+        } catch (NoSuchMethodException ignored) {
+            return getTestNGStatus(testng) != 0;
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static int getTestNGStatus(TestNG testng) {
+        try {
+            Method getStatus = testng.getClass().getMethod("getStatus");
+            Object res = getStatus.invoke(testng);
+            if (res instanceof Integer) {
+                return (Integer) res;
+            }
+        } catch (Throwable ignored) {
+        }
+        return 1;
+    }
+
     private static void forceSequentialSuite(XmlSuite suite) {
         if (suite == null) {
             return;
         }
-        suite.setParallel(XmlSuite.ParallelMode.NONE);
+        setParallelNone(suite);
         suite.setThreadCount(1);
         suite.setDataProviderThreadCount(1);
         for (XmlTest xmlTest : suite.getTests()) {
-            xmlTest.setParallel(XmlSuite.ParallelMode.NONE);
+            setParallelNone(xmlTest);
             xmlTest.setThreadCount(1);
         }
         for (XmlSuite child : suite.getChildSuites()) {
@@ -471,6 +597,15 @@ final class TestNGInvoker {
             Throwable err = result.getThrowable();
             if (err == null) {
                 err = new AssertionError(fallbackMessage);
+            }
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                String cls = result.getTestClass() != null ? result.getTestClass().getName() : null;
+                String name = result.getName();
+                String testId = (cls != null && !cls.isEmpty() && name != null && !name.isEmpty())
+                        ? (cls + "#" + name)
+                        : (name != null ? name : "");
+                sched.markAssertionEntry(testId, err);
             }
             firstFailure.compareAndSet(null, err);
         }

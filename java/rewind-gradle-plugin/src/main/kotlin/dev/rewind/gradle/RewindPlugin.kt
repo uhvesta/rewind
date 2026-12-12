@@ -131,12 +131,45 @@ abstract class RewindPlugin @Inject constructor(
         value: String
     ) {
         val prefix = "-D$propName="
-        if (task.jvmArgs.orEmpty().none { it.startsWith(prefix) } &&
+        val bare = "-D$propName"
+        if (task.jvmArgs.orEmpty().none { it.startsWith(prefix) || it == bare } &&
             !task.systemProperties.containsKey(propName)
         ) {
             task.jvmArgs("$prefix$value")
         }
     }
+
+    private fun forwardUserCliProperties(project: Project, task: org.gradle.process.JavaForkOptions) {
+        val sp = project.gradle.startParameter
+        for ((key, value) in sp.systemPropertiesArgs) {
+            if (isForwardableUserProperty(key)) {
+                appendSystemPropertyJvmArgIfAbsent(task, key, value)
+            }
+        }
+        for ((key, value) in sp.projectProperties) {
+            if (isForwardableUserProperty(key)) {
+                appendSystemPropertyJvmArgIfAbsent(task, key, value)
+            }
+        }
+    }
+
+    private fun resolveRequestedTestTaskProperty(project: Project): String? =
+        localOrGradleProperty(project, "rewind.testTask")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: localOrGradleProperty(project, "rewind.gradleTask")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: localOrGradleProperty(project, "rewind.sourceSet")?.trim()?.takeIf { it.isNotEmpty() }
+
+    private fun nonEmptyFileCollectionOrNull(fc: FileCollection?): FileCollection? {
+        if (fc == null) return null
+        if (fc is org.gradle.api.file.ConfigurableFileCollection) {
+            return if (fc.from.isNotEmpty()) fc else null
+        }
+        return fc
+    }
+
+    private fun resolveTargetTestTask(project: Project, preferredTestTaskName: String): Test? =
+        (project.tasks.findByName(preferredTestTaskName) as? Test)
+            ?: (project.tasks.findByName("test") as? Test)
+            ?: (project.tasks.findByName("jvmTest") as? Test)
 
     private fun configureDeclaredTestInputs(project: Project, testTask: Test) {
         val testInputsFile = project.layout.buildDirectory
@@ -198,6 +231,10 @@ abstract class RewindPlugin @Inject constructor(
             val traceTaskIo = resolveBooleanFlag(project, ext.traceTaskIo, "rewind.traceTaskIo")
             val auditConfigIo = resolveBooleanFlag(project, ext.auditConfigIo, "rewind.auditConfigIo")
             val offlineTrap = resolveBooleanFlag(project, ext.offlineTrap, "rewind.offlineTrap")
+
+            project.tasks.withType(Test::class.java).configureEach {
+                forwardUserCliProperties(project, this)
+            }
 
             if (workerSeed != null) {
                 project.tasks.withType(Test::class.java).configureEach {
@@ -400,6 +437,7 @@ abstract class RewindPlugin @Inject constructor(
                             appendSystemPropertyJvmArgIfAbsent(testTask, propName, value)
                         }
                     }
+                    forwardUserCliProperties(project, testTask)
 
                     val recordedTests = mutableListOf<String>()
                     testTask.addTestListener(object : TestListener {
@@ -464,41 +502,155 @@ abstract class RewindPlugin @Inject constructor(
         val javaExt = project.extensions.findByType(JavaPluginExtension::class.java)
         val hasJvmTest = project.tasks.names.contains("jvmTest")
         val hasTestClasses = project.tasks.names.contains("testClasses")
-        if (javaExt != null && !isKmp && !hasJvmTest && hasTestClasses) {
+        val hasExplicitTaskProp = resolveRequestedTestTaskProperty(project) != null
+
+        var eagerlyRegisteredForTest = false
+        var eagerTestClassesDirs: FileCollection? = null
+
+        if (javaExt != null && !isKmp && !hasJvmTest && hasTestClasses && !hasExplicitTaskProp) {
             val testSourceSet = javaExt.sourceSets.findByName("test")
+            eagerTestClassesDirs = testSourceSet?.output?.classesDirs
             registerVerificationTasks(
                 project = project,
                 ext = ext,
                 agentJarProvider = agentJarProvider,
-                classesDirs = testSourceSet?.output?.classesDirs,
+                classesDirs = eagerTestClassesDirs,
                 classpath = testSourceSet?.runtimeClasspath,
                 preferredTestTaskName = "test",
                 compileDependsOn = "testClasses"
             )
-        } else {
-            project.afterEvaluate {
-                if (project.tasks.findByName("rewindCheck") == null) {
-                    val jvmTestTask = (project.tasks.findByName("jvmTest") as? Test)
-                        ?: (project.tasks.findByName("test") as? Test)
-                    if (jvmTestTask != null) {
-                        val compileDep = when {
-                            jvmTestTask.name == "jvmTest" && project.tasks.findByName("jvmTestClasses") != null -> "jvmTestClasses"
-                            jvmTestTask.name == "test" && project.tasks.findByName("testClasses") != null -> "testClasses"
-                            else -> null
-                        }
-                        registerVerificationTasks(
+            eagerlyRegisteredForTest = true
+        }
+
+        project.afterEvaluate {
+            val rawRequested = resolveRequestedTestTaskProperty(project)
+                ?: ext.testTask.orNull?.trim()?.takeIf { it.isNotEmpty() }
+            val requestedTaskName = normalizeRequestedTestTaskName(project, rawRequested)
+            val resolvedJavaExt = project.extensions.findByType(JavaPluginExtension::class.java)
+
+            if ("rewindCheck" !in project.tasks.names) {
+                val requestedTask = requestedTaskName?.let { project.tasks.findByName(it) as? Test }
+                val targetTask = requestedTask
+                    ?: (project.tasks.findByName("jvmTest") as? Test)
+                    ?: (project.tasks.findByName("test") as? Test)
+                if (targetTask != null) {
+                    val targetSourceSet = resolvedJavaExt?.sourceSets?.findByName(targetTask.name)
+                    val classesDirs = nonEmptyFileCollectionOrNull(targetTask.testClassesDirs)
+                        ?: targetSourceSet?.output?.classesDirs
+                        ?: targetTask.testClassesDirs
+                    val classpath = nonEmptyFileCollectionOrNull(targetTask.classpath)
+                        ?: targetSourceSet?.runtimeClasspath
+                        ?: targetTask.classpath
+                    val compileDep = deriveClassesTaskName(project, resolvedJavaExt, targetTask.name)
+                    registerVerificationTasks(
+                        project = project,
+                        ext = ext,
+                        agentJarProvider = agentJarProvider,
+                        classesDirs = classesDirs,
+                        classpath = classpath,
+                        preferredTestTaskName = targetTask.name,
+                        compileDependsOn = compileDep
+                    )
+                }
+            } else if (eagerlyRegisteredForTest && requestedTaskName != null && requestedTaskName != "test") {
+                val requestedTask = project.tasks.findByName(requestedTaskName) as? Test
+                val targetSourceSet = resolvedJavaExt?.sourceSets?.findByName(requestedTaskName)
+                if (requestedTask != null || targetSourceSet != null) {
+                    val effectiveTaskName = requestedTask?.name ?: requestedTaskName
+                    val newClassesDirs = nonEmptyFileCollectionOrNull(requestedTask?.testClassesDirs)
+                        ?: targetSourceSet?.output?.classesDirs
+                        ?: requestedTask?.testClassesDirs
+                    val newClasspath = nonEmptyFileCollectionOrNull(requestedTask?.classpath)
+                        ?: targetSourceSet?.runtimeClasspath
+                        ?: requestedTask?.classpath
+                    val newCompileDep = deriveClassesTaskName(project, resolvedJavaExt, effectiveTaskName)
+                    project.tasks.named("rewindCheck", RewindCheckTask::class.java).configure {
+                        configureRewindCheckTarget(
                             project = project,
-                            ext = ext,
-                            agentJarProvider = agentJarProvider,
-                            classesDirs = jvmTestTask.testClassesDirs,
-                            classpath = jvmTestTask.classpath,
-                            preferredTestTaskName = jvmTestTask.name,
-                            compileDependsOn = compileDep
+                            task = this,
+                            classesDirs = newClassesDirs,
+                            classpath = newClasspath,
+                            preferredTestTaskName = effectiveTaskName,
+                            compileDependsOn = newCompileDep,
+                            previousCompileDependsOn = "testClasses",
+                            previousClassesDirs = eagerTestClassesDirs
                         )
                     }
                 }
             }
         }
+    }
+
+    private fun configureRewindCheckTarget(
+        project: Project,
+        task: RewindCheckTask,
+        classesDirs: FileCollection?,
+        classpath: FileCollection?,
+        preferredTestTaskName: String,
+        compileDependsOn: String?,
+        previousCompileDependsOn: String? = null,
+        previousClassesDirs: FileCollection? = null
+    ) {
+        if (previousCompileDependsOn != null || previousClassesDirs != null) {
+            val filteredDeps = task.dependsOn.filterNot { dep ->
+                (previousCompileDependsOn != null && dep == previousCompileDependsOn) ||
+                    (previousClassesDirs != null && dep === previousClassesDirs)
+            }
+            task.setDependsOn(filteredDeps)
+        }
+        if (compileDependsOn != null) {
+            task.dependsOn(compileDependsOn)
+        }
+        if (classesDirs != null) {
+            task.testClassesDirs.setFrom(classesDirs)
+            task.dependsOn(classesDirs)
+        } else {
+            task.testClassesDirs.setFrom(emptyList<Any>())
+        }
+        if (classpath != null) {
+            task.testClasspath.setFrom(classpath)
+        } else {
+            task.testClasspath.setFrom(emptyList<Any>())
+        }
+        task.declaredTestInputsFile.set(
+            project.layout.buildDirectory.file("reports/rewind/test-inputs/${preferredTestTaskName}.txt")
+        )
+        task.declaredTestInputPaths.set(
+            project.providers.provider {
+                val testTask = resolveTargetTestTask(project, preferredTestTaskName)
+                testTask?.inputs?.files?.files?.map { it.absolutePath } ?: emptyList()
+            }
+        )
+        task.jvmArgs.set(
+            project.providers.provider {
+                val testTask = resolveTargetTestTask(project, preferredTestTaskName)
+                val baseArgs = if (testTask == null) {
+                    emptyList()
+                } else {
+                    collectForwardedTestJvmArgs(testTask.allJvmArgs)
+                }
+                mergeForwardedUserProperties(project, baseArgs)
+            }
+        )
+        task.javaHomeProp.set(
+            project.providers.provider {
+                val testTask = resolveTargetTestTask(project, preferredTestTaskName)
+                val launcherHome = runCatching {
+                    testTask?.javaLauncher?.orNull?.metadata?.installationPath?.asFile?.absolutePath
+                }.getOrNull()
+                if (!launcherHome.isNullOrBlank()) {
+                    launcherHome
+                } else {
+                    val exe = testTask?.executable?.takeIf { it.isNotBlank() }
+                    val exeFile = exe?.let { File(it) }
+                    if (exeFile != null && exeFile.parentFile?.name == "bin") {
+                        exeFile.parentFile.parentFile?.absolutePath ?: ""
+                    } else {
+                        ""
+                    }
+                }
+            }
+        )
     }
 
     private fun registerVerificationTasks(
@@ -518,16 +670,14 @@ abstract class RewindPlugin @Inject constructor(
         project.tasks.register("rewindCheck", RewindCheckTask::class.java) {
             group = "verification"
             description = "Runs rewindjvm deterministic concurrency exploration over test targets."
-            if (compileDependsOn != null) {
-                dependsOn(compileDependsOn)
-            }
-            if (classesDirs != null) {
-                testClassesDirs.from(classesDirs)
-                dependsOn(classesDirs)
-            }
-            if (classpath != null) {
-                testClasspath.from(classpath)
-            }
+            configureRewindCheckTarget(
+                project = project,
+                task = this,
+                classesDirs = classesDirs,
+                classpath = classpath,
+                preferredTestTaskName = preferredTestTaskName,
+                compileDependsOn = compileDependsOn
+            )
             agentJar.set(project.layout.file(agentJarProvider))
             rewindBinary.set(propRewindBinary ?: ext.rewindBinary.get())
             seeds.set(localOrGradleProperty(project, "rewind.seeds")?.toIntOrNull() ?: ext.seeds.get())
@@ -574,50 +724,6 @@ abstract class RewindPlugin @Inject constructor(
             workerSeed.set(
                 project.providers.provider {
                     localOrGradleProperty(project, "rewind.workerSeed")?.trim()?.toLongOrNull() ?: ext.workerSeed.orNull
-                }
-            )
-            declaredTestInputsFile.set(
-                project.layout.buildDirectory.file("reports/rewind/test-inputs/${preferredTestTaskName}.txt")
-            )
-            declaredTestInputPaths.set(
-                project.providers.provider {
-                    val testTask = (project.tasks.findByName(preferredTestTaskName) as? Test)
-                        ?: (project.tasks.findByName("test") as? Test)
-                        ?: (project.tasks.findByName("jvmTest") as? Test)
-                    testTask?.inputs?.files?.files?.map { it.absolutePath } ?: emptyList()
-                }
-            )
-            jvmArgs.set(
-                project.providers.provider {
-                    val testTask = (project.tasks.findByName(preferredTestTaskName) as? Test)
-                        ?: (project.tasks.findByName("test") as? Test)
-                        ?: (project.tasks.findByName("jvmTest") as? Test)
-                    if (testTask == null) {
-                        emptyList()
-                    } else {
-                        collectForwardedTestJvmArgs(testTask.allJvmArgs)
-                    }
-                }
-            )
-            javaHomeProp.set(
-                project.providers.provider {
-                    val testTask = (project.tasks.findByName(preferredTestTaskName) as? Test)
-                        ?: (project.tasks.findByName("test") as? Test)
-                        ?: (project.tasks.findByName("jvmTest") as? Test)
-                    val launcherHome = runCatching {
-                        testTask?.javaLauncher?.orNull?.metadata?.installationPath?.asFile?.absolutePath
-                    }.getOrNull()
-                    if (!launcherHome.isNullOrBlank()) {
-                        launcherHome
-                    } else {
-                        val exe = testTask?.executable?.takeIf { it.isNotBlank() }
-                        val exeFile = exe?.let { File(it) }
-                        if (exeFile != null && exeFile.parentFile?.name == "bin") {
-                            exeFile.parentFile.parentFile?.absolutePath ?: ""
-                        } else {
-                            ""
-                        }
-                    }
                 }
             )
             storeDir.set(storeDirProp)
@@ -1335,6 +1441,87 @@ abstract class RewindPlugin @Inject constructor(
                 return extra.get(name)?.toString()
             }
             return project.providers.gradleProperty(name).orNull
+                ?: project.gradle.startParameter.systemPropertiesArgs[name]
+        }
+
+        internal fun normalizeRequestedTestTaskName(project: Project, raw: String?): String? {
+            val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            if (!trimmed.contains(':')) {
+                return trimmed
+            }
+            val leaf = trimmed.substringAfterLast(':').trim()
+            if (leaf.isEmpty()) return null
+            val rawProjectPath = trimmed.substringBeforeLast(':')
+            val targetProjectPath = when {
+                rawProjectPath.isEmpty() -> ":"
+                rawProjectPath.startsWith(":") -> rawProjectPath
+                else -> ":$rawProjectPath"
+            }
+            return if (targetProjectPath == project.path) leaf else null
+        }
+
+        private fun taskExists(project: Project, taskName: String): Boolean =
+            taskName in project.tasks.names || project.tasks.findByName(taskName) != null
+
+        internal fun deriveClassesTaskName(
+            project: Project,
+            javaExt: JavaPluginExtension?,
+            taskName: String
+        ): String? {
+            val sourceSetClassesTask = javaExt?.sourceSets?.findByName(taskName)?.classesTaskName
+            if (sourceSetClassesTask != null && taskExists(project, sourceSetClassesTask)) {
+                return sourceSetClassesTask
+            }
+            val conventionalClassesTask = "${taskName}Classes"
+            if (taskExists(project, conventionalClassesTask)) {
+                return conventionalClassesTask
+            }
+            return null
+        }
+
+        private val NON_FORWARDABLE_USER_PROPERTY_PREFIXES = listOf(
+            "rewind.",
+            "org.gradle.",
+            "java.",
+            "jdk.",
+            "sun.",
+            "os.",
+            "user.",
+            "file.",
+            "line.",
+            "path.",
+            "awt.",
+            "apple.",
+            "com.sun.",
+            "gradle."
+        )
+
+        internal fun isForwardableUserProperty(key: String): Boolean {
+            if (key.isBlank()) return false
+            return NON_FORWARDABLE_USER_PROPERTY_PREFIXES.none { key.startsWith(it) }
+        }
+
+        internal fun mergeForwardedUserProperties(
+            project: Project,
+            baseArgs: List<String>
+        ): List<String> {
+            val out = LinkedHashSet<String>(baseArgs)
+            fun addIfAbsent(key: String, value: String) {
+                if (!isForwardableUserProperty(key)) return
+                val prefix = "-D$key="
+                val bare = "-D$key"
+                if (out.none { it.startsWith(prefix) || it == bare }) {
+                    out.add("$prefix$value")
+                }
+            }
+            val sp = project.gradle.startParameter
+            for ((key, value) in sp.systemPropertiesArgs) {
+                addIfAbsent(key, value)
+            }
+            for ((key, value) in sp.projectProperties) {
+                addIfAbsent(key, value)
+            }
+            return out.toList()
         }
 
         internal fun resolveEffectiveSettings(project: Project, ext: RewindExtension): RewindEffectiveSettings {

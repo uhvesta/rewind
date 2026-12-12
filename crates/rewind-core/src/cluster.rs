@@ -15,6 +15,10 @@ const MAX_SITES_PER_RUN: usize = 256;
 const TAIL_EVENTS_READ_BYTES: u64 = 256 * 1024;
 const BULKY_EVENTS_SIZE_BYTES: u64 = 1024 * 1024;
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Group of failing runs sharing an exception type, normalized top stack frames, and deciding location.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,6 +30,12 @@ pub struct FailureCluster {
     pub count: usize,
     pub run_ids: Vec<String>,
     pub sample_message: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub perturbation_induced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perturbation_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_matched: Option<bool>,
 }
 
 /// Correlation score of event-site ordering `(site_a < site_b)` against run failure.
@@ -64,6 +74,14 @@ pub struct ClusterReport {
     pub distinct_bugs: usize,
     pub clusters: Vec<FailureCluster>,
     pub ordering_predicates: Vec<OrderingPredicateScore>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub perturbation_induced_failures: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub original_race_failures: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub signature_matched_runs: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub unmatched_failures: usize,
 }
 
 fn is_word_boundary_before(chars: &[char], idx: usize) -> bool {
@@ -518,10 +536,14 @@ pub fn cluster_runs(
 ) -> Result<ClusterReport> {
     let mut passing_runs = 0usize;
     let mut failing_runs = 0usize;
+    let mut perturbation_induced_failures = 0usize;
+    let mut original_race_failures = 0usize;
+    let mut signature_matched_runs = 0usize;
+    let mut unmatched_failures = 0usize;
     let mut outcome_breakdown = OutcomeBreakdown::default();
 
-    type ClusterKey = (String, Vec<String>, String);
-    let mut grouped: BTreeMap<ClusterKey, (Vec<String>, String)> = BTreeMap::new();
+    type ClusterKey = (String, Vec<String>, String, bool, Option<String>);
+    let mut grouped: BTreeMap<ClusterKey, (Vec<String>, String, Option<bool>)> = BTreeMap::new();
 
     for rec in records {
         let outcome = classify_outcome(rec);
@@ -542,26 +564,51 @@ pub fn cluster_runs(
             }
         }
 
+        let is_perturbation_induced = rec.perturbation_induced == Some(true);
+        if is_perturbation_induced {
+            perturbation_induced_failures += 1;
+        } else {
+            original_race_failures += 1;
+        }
+        match rec.signature_matched {
+            Some(true) => signature_matched_runs += 1,
+            Some(false) => unmatched_failures += 1,
+            None => {}
+        }
+
         let sample_msg = rec
             .failure
             .as_ref()
             .map(|f| f.message.clone())
             .unwrap_or_default();
 
-        let key = compute_failure_cluster_key(
+        let (exc, frames, dec_loc) = compute_failure_cluster_key(
             store,
             rec,
             deciding_locs.get(&rec.run_id).map(String::as_str),
         );
-        let entry = grouped.entry(key).or_insert_with(|| (Vec::new(), sample_msg));
+        let pert_kind = if is_perturbation_induced {
+            rec.perturbation_kind.clone()
+        } else {
+            None
+        };
+        let key = (exc, frames, dec_loc, is_perturbation_induced, pert_kind);
+        let entry = grouped
+            .entry(key)
+            .or_insert_with(|| (Vec::new(), sample_msg, None));
         entry.0.push(rec.run_id.clone());
+        match (entry.2, rec.signature_matched) {
+            (None, s) => entry.2 = s,
+            (Some(a), Some(b)) => entry.2 = Some(a && b),
+            (Some(_), None) => {}
+        }
     }
 
-    let mut raw_clusters: Vec<(ClusterKey, Vec<String>, String)> = grouped
+    let mut raw_clusters: Vec<(ClusterKey, Vec<String>, String, Option<bool>)> = grouped
         .into_iter()
-        .map(|(k, (mut run_ids, msg))| {
+        .map(|(k, (mut run_ids, msg, sig_matched))| {
             run_ids.sort();
-            (k, run_ids, msg)
+            (k, run_ids, msg, sig_matched)
         })
         .collect();
 
@@ -570,21 +617,28 @@ pub fn cluster_runs(
     let clusters: Vec<FailureCluster> = raw_clusters
         .into_iter()
         .enumerate()
-        .map(|(idx, ((exc, frames, dec_loc), run_ids, sample_message))| FailureCluster {
-            cluster_id: format!("cluster-{}", idx + 1),
-            exception_type: exc,
-            normalized_top_frames: frames,
-            deciding_step_loc: dec_loc,
-            count: run_ids.len(),
-            run_ids,
-            sample_message,
-        })
+        .map(
+            |(idx, ((exc, frames, dec_loc, perturbation_induced, perturbation_kind), run_ids, sample_message, signature_matched))| {
+                FailureCluster {
+                    cluster_id: format!("cluster-{}", idx + 1),
+                    exception_type: exc,
+                    normalized_top_frames: frames,
+                    deciding_step_loc: dec_loc,
+                    count: run_ids.len(),
+                    run_ids,
+                    sample_message,
+                    perturbation_induced,
+                    perturbation_kind,
+                    signature_matched,
+                }
+            },
+        )
         .collect();
 
     let distinct_bugs = clusters.len();
     let harness_errors = outcome_breakdown.harness_error;
     let other_invalid = outcome_breakdown.invalid_runs().saturating_sub(harness_errors);
-    let summary = if harness_errors > 0 && other_invalid == 0 {
+    let mut summary = if harness_errors > 0 && other_invalid == 0 {
         format!("{distinct_bugs} distinct bugs across {failing_runs} failing seeds ({harness_errors} harness errors excluded)")
     } else if outcome_breakdown.invalid_runs() > 0 {
         format!(
@@ -594,6 +648,11 @@ pub fn cluster_runs(
     } else {
         format!("{distinct_bugs} distinct bugs across {failing_runs} failing seeds")
     };
+    if perturbation_induced_failures > 0 {
+        summary.push_str(&format!(
+            " ({perturbation_induced_failures} synthetic perturbation-induced, {original_race_failures} original-race)"
+        ));
+    }
     let ordering_predicates = compute_ordering_predicates(store, records);
 
     Ok(ClusterReport {
@@ -606,6 +665,10 @@ pub fn cluster_runs(
         distinct_bugs,
         clusters,
         ordering_predicates,
+        perturbation_induced_failures,
+        original_race_failures,
+        signature_matched_runs,
+        unmatched_failures,
     })
 }
 
@@ -681,6 +744,16 @@ mod tests {
             unmanaged_thread_names: None,
             target_reached: None,
             target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
             perturbations: PerturbationConfig::default(),
         };
         store.write_run_record(&dir, &rec).unwrap();
@@ -1212,5 +1285,109 @@ mod tests {
         let report = cluster_runs(&store, &[r1, r2], &BTreeMap::new()).unwrap();
         assert_eq!(report.distinct_bugs, 1);
         assert_eq!(report.clusters[0].count, 2);
+    }
+
+    #[test]
+    fn cluster_runs_separates_synthetic_perturbation_failures_from_original_races() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        let evs = vec![
+            make_ev(1, "T0", EventKind::Step, "Svc.java:10", "x"),
+            make_ev(2, "T1", EventKind::Step, "Svc.java:20", "x"),
+        ];
+
+        // Original race failure matching expected signature
+        let mut orig1 = seed_run(
+            &store,
+            "orig_01",
+            1,
+            RunStatus::Fail,
+            Some(FailureInfo {
+                kind: "assertion".to_string(),
+                message: "AssertionError: bad state\nat Svc.run(Svc.java:20)".to_string(),
+                step: Some(2),
+                thread: Some("T1".to_string()),
+                location: None,
+                deadlock: None,
+                divergence: None,
+            }),
+            evs.clone(),
+        );
+        orig1.signature_matched = Some(true);
+
+        // Synthetic perturbation failure with identical exception/frames but perturbation_induced=true
+        let mut pert1 = seed_run(
+            &store,
+            "pert_01",
+            2,
+            RunStatus::Fail,
+            Some(FailureInfo {
+                kind: "assertion".to_string(),
+                message: "AssertionError: bad state\nat Svc.run(Svc.java:20)".to_string(),
+                step: Some(2),
+                thread: Some("T1".to_string()),
+                location: None,
+                deadlock: None,
+                divergence: None,
+            }),
+            evs.clone(),
+        );
+        pert1.perturbation_induced = Some(true);
+        pert1.perturbation_kind = Some("timeout_chaos".to_string());
+        pert1.signature_matched = Some(false);
+
+        // Second synthetic perturbation failure with a different perturbation_kind
+        let mut pert2 = seed_run(
+            &store,
+            "pert_02",
+            3,
+            RunStatus::Timeout,
+            Some(FailureInfo {
+                kind: "timeout".to_string(),
+                message: "never woke up".to_string(),
+                step: Some(2),
+                thread: Some("T0".to_string()),
+                location: None,
+                deadlock: None,
+                divergence: None,
+            }),
+            evs,
+        );
+        pert2.perturbation_induced = Some(true);
+        pert2.perturbation_kind = Some("sleep_sweep:never".to_string());
+        pert2.signature_matched = Some(false);
+
+        let report = cluster_runs(&store, &[orig1, pert1, pert2], &BTreeMap::new()).unwrap();
+        assert_eq!(report.failing_runs, 3);
+        assert_eq!(report.distinct_bugs, 3);
+        assert_eq!(report.perturbation_induced_failures, 2);
+        assert_eq!(report.original_race_failures, 1);
+        assert_eq!(report.signature_matched_runs, 1);
+        assert_eq!(report.unmatched_failures, 2);
+        assert!(report
+            .summary
+            .contains("(2 synthetic perturbation-induced, 1 original-race)"));
+
+        let orig_cluster = report
+            .clusters
+            .iter()
+            .find(|c| c.run_ids == vec!["orig_01".to_string()])
+            .unwrap();
+        assert!(!orig_cluster.perturbation_induced);
+        assert_eq!(orig_cluster.perturbation_kind, None);
+        assert_eq!(orig_cluster.signature_matched, Some(true));
+
+        let pert1_cluster = report
+            .clusters
+            .iter()
+            .find(|c| c.run_ids == vec!["pert_01".to_string()])
+            .unwrap();
+        assert!(pert1_cluster.perturbation_induced);
+        assert_eq!(
+            pert1_cluster.perturbation_kind.as_deref(),
+            Some("timeout_chaos")
+        );
+        assert_eq!(pert1_cluster.signature_matched, Some(false));
     }
 }

@@ -72,6 +72,14 @@ pub struct ReproArgs {
     #[arg(long, value_name = "CLASSPATH")]
     pub cp: Option<String>,
 
+    /// Expected failure signature expression(s) (`stack:...`, `assert:...`, `exception:...`, `rpc_status:...`, `rpc_method:...`).
+    #[arg(long = "expected-signature", value_name = "EXPR")]
+    pub expected_signature: Vec<String>,
+
+    /// Path to an expected failure signature file (JSON or line-separated expressions).
+    #[arg(long = "signature-file", value_name = "PATH")]
+    pub signature_file: Option<PathBuf>,
+
     /// Path to a `capsule-v1.json` file (optional when `--last` is specified).
     #[arg(value_name = "CAPSULE_PATH")]
     pub capsule_path: Option<PathBuf>,
@@ -635,6 +643,22 @@ pub fn render_repro_human(report: &ReproReport) -> String {
         lines.push(format!("failingRunId: {rid}"));
     }
 
+    if report.expected_signature.is_some()
+        || report.signature_matched_runs > 0
+        || report.unmatched_failures > 0
+    {
+        let sig_desc = report
+            .expected_signature
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" ({})", s.describe()))
+            .unwrap_or_default();
+        lines.push(format!(
+            "signature: matched={} unmatched_failures={}{sig_desc}",
+            report.signature_matched_runs, report.unmatched_failures
+        ));
+    }
+
     if !report.culprit_ranges.is_empty() {
         lines.push(format!("culpritRanges ({}):", report.culprit_ranges.len()));
         for cr in &report.culprit_ranges {
@@ -695,6 +719,10 @@ pub fn handle_repro(args: &ReproArgs) -> Result<i32> {
         bail!("repro requires --jobs >= 1");
     }
 
+    let expected_sig = crate::commands::load_expected_signature(
+        &args.expected_signature,
+        args.signature_file.as_deref(),
+    )?;
     let capsule_path = resolve_capsule_path(args)?;
     let capsule = CapsuleV1::read_from_file(&capsule_path)?;
     let store_dir = resolve_store_with_workdir(args.store.as_deref(), Some(&args.dir));
@@ -705,6 +733,7 @@ pub fn handle_repro(args: &ReproArgs) -> Result<i32> {
         store_dir: store_dir.clone(),
         project_dir: args.dir.clone(),
         capsule_path,
+        expected_signature: expected_sig,
         ..Default::default()
     };
 
@@ -739,6 +768,8 @@ mod tests {
             store: None,
             agent_jar: None,
             cp: None,
+            expected_signature: Vec::new(),
+            signature_file: None,
             capsule_path: None,
         }
     }
@@ -835,6 +866,9 @@ mod tests {
                 "rewind where --run fail1234 --step 3".to_string(),
                 "rewind prove --run fail1234".to_string(),
             ],
+            expected_signature: None,
+            signature_matched_runs: 0,
+            unmatched_failures: 0,
         };
 
         let mut human_buf = Vec::new();
@@ -907,5 +941,65 @@ mod tests {
 
         let args = JvmReproExecutor::safe_jvm_args_and_props(&plan);
         assert_eq!(args, vec!["-Xmx256m", "-Dfoo=bar", "-Dbaz=qux"]);
+    }
+
+    #[test]
+    fn repro_args_parse_expected_signature_and_render_signature_summary() {
+        use clap::Parser;
+        use rewind_core::schema::ExpectedSignature;
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: ReproArgs,
+        }
+
+        let parsed = Wrap::try_parse_from([
+            "repro",
+            "--last",
+            "--expected-signature",
+            "exception:java.lang.AssertionError",
+            "--signature-file",
+            "expected.sig",
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.args.expected_signature,
+            vec!["exception:java.lang.AssertionError"]
+        );
+        assert_eq!(
+            parsed.args.signature_file,
+            Some(PathBuf::from("expected.sig"))
+        );
+
+        let report = ReproReport {
+            schema_version: REPRO_SCHEMA_VERSION.to_string(),
+            verdict: ReproVerdict::Inconclusive {
+                reason: "unmatched failures".to_string(),
+            },
+            target: "com.example.RaceTest#testRace".to_string(),
+            capsule_path: PathBuf::from("capsule-v1.json"),
+            env_mismatches: Vec::new(),
+            signatures: Vec::new(),
+            launch_plan: None,
+            stages: Vec::new(),
+            uninstrumented_runs: Vec::new(),
+            order_probe: None,
+            guided_outcome: None,
+            proof: None,
+            failing_run_id: None,
+            culprit_ranges: Vec::new(),
+            next_commands: Vec::new(),
+            expected_signature: Some(ExpectedSignature::from_exprs(&[
+                "exception:java.lang.AssertionError".to_string(),
+            ])),
+            signature_matched_runs: 2,
+            unmatched_failures: 1,
+        };
+        let rendered = render_repro_human(&report);
+        assert!(
+            rendered.contains("signature: matched=2 unmatched_failures=1"),
+            "rendered={rendered}"
+        );
     }
 }

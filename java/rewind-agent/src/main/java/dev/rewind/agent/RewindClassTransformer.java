@@ -29,6 +29,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
     private static final String HOOKS = "dev/rewind/rt/RewindHooks";
     private static final String ASYNC_BOUNDARY = "dev/rewind/rt/RewindAsyncBoundary";
     private static final String COLLECTION_HOOKS = "dev/rewind/rt/RewindCollectionHooks";
+    private static final String JNI_OBSERVER = "dev/rewind/rt/RewindJniObserver";
     private static final String HTTP_SUPPORT = "dev/rewind/rt/RewindHttpServerSupport";
     private static final String NET_BOUNDARY = "dev/rewind/rt/RewindNetworkBoundary";
     private static final String JAVA9_HOOKS = "dev/rewind/rt/RewindJava9Hooks";
@@ -216,16 +217,28 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         final String method;
         final String descriptor;
         final String checkcast;
+        final String requiredReceiverType;
 
         HookSpec(String owner, String method, String descriptor) {
-            this(owner, method, descriptor, null);
+            this(owner, method, descriptor, null, null);
         }
 
         HookSpec(String owner, String method, String descriptor, String checkcast) {
+            this(owner, method, descriptor, checkcast, null);
+        }
+
+        HookSpec(
+                String owner,
+                String method,
+                String descriptor,
+                String checkcast,
+                String requiredReceiverType
+        ) {
             this.owner = owner;
             this.method = method;
             this.descriptor = descriptor;
             this.checkcast = checkcast;
+            this.requiredReceiverType = requiredReceiverType;
         }
     }
 
@@ -306,13 +319,24 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             // Adjust return type in hookDesc if checkcast is used on covariant return
             // Caller passes explicit hookReturnDesc overload when needed
         }
-        m.put(name + origDesc, new HookSpec(COLLECTION_HOOKS, hookMethod, hookDesc, checkcast));
+        m.put(name + origDesc, new HookSpec(COLLECTION_HOOKS, hookMethod, hookDesc, checkcast, receiverInternal));
     }
 
     private static void putHookCustom(
             Map<String, HookSpec> m, String name, String origDesc,
             String hookMethod, String hookDesc, String checkcast) {
-        m.put(name + origDesc, new HookSpec(COLLECTION_HOOKS, hookMethod, hookDesc, checkcast));
+        String receiverInternal = extractFirstParamInternalType(hookDesc);
+        m.put(name + origDesc, new HookSpec(COLLECTION_HOOKS, hookMethod, hookDesc, checkcast, receiverInternal));
+    }
+
+    private static String extractFirstParamInternalType(String hookDesc) {
+        if (hookDesc != null && hookDesc.startsWith("(L")) {
+            int semi = hookDesc.indexOf(';');
+            if (semi > 2) {
+                return hookDesc.substring(2, semi);
+            }
+        }
+        return null;
     }
 
     private static Map<String, HookSpec> buildCollectionMethodHooks() {
@@ -838,6 +862,44 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         if (preloadAsyncBoundary == null) {
             throw new AssertionError("RewindAsyncBoundary missing");
         }
+        Class<?>[] preloadAqs = {
+                java.util.concurrent.locks.AbstractOwnableSynchronizer.class,
+                java.util.concurrent.locks.AbstractQueuedSynchronizer.class,
+                java.util.concurrent.locks.AbstractQueuedLongSynchronizer.class,
+                java.util.concurrent.locks.LockSupport.class,
+                java.util.concurrent.locks.ReentrantLock.class
+        };
+        if (preloadAqs.length == 0) {
+            throw new AssertionError("AQS classes missing");
+        }
+    }
+
+    private static boolean isAqsSubclass(ClassLoader loader, String className, String superName) {
+        if (superName == null || "java/lang/Object".equals(superName)) {
+            return false;
+        }
+        return RewindTypeFilter.isAssignableType(
+                        loader, superName, "java/util/concurrent/locks/AbstractQueuedSynchronizer")
+                || RewindTypeFilter.isAssignableType(
+                        loader, superName, "java/util/concurrent/locks/AbstractQueuedLongSynchronizer")
+                || RewindTypeFilter.isAssignableType(
+                        loader, superName, "java/util/concurrent/locks/AbstractOwnableSynchronizer");
+    }
+
+    private static void registerDeclaredNativesFromReader(ClassReader cr, final String className) {
+        if (className == null) {
+            return;
+        }
+        cr.accept(new ClassVisitor(Opcodes.ASM9) {
+            @Override
+            public MethodVisitor visitMethod(
+                    int access, String name, String descriptor, String signature, String[] exceptions) {
+                if ((access & Opcodes.ACC_NATIVE) != 0) {
+                    dev.rewind.rt.RewindJniObserver.registerDeclaredNative(className, name, descriptor);
+                }
+                return null;
+            }
+        }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
     }
 
     @Override
@@ -848,15 +910,28 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             ProtectionDomain protectionDomain,
             byte[] classfileBuffer
     ) {
-        if (Boolean.TRUE.equals(IN_TRANSFORM.get())) {
+        if (className == null
+                || RewindTypeFilter.isRewindInternal(className)
+                || RewindTypeFilter.isJdkCore(className)) {
             return null;
         }
-        if (className == null || isExcluded(className, protectionDomain)) {
+        if (Boolean.TRUE.equals(IN_TRANSFORM.get())) {
             return null;
         }
         IN_TRANSFORM.set(Boolean.TRUE);
         try {
+            if (isExcluded(className, protectionDomain)) {
+                return null;
+            }
             dev.rewind.rt.RewindScheduler.touchHeartbeat();
+            ClassReader cr = new ClassReader(classfileBuffer);
+            if (isAqsSubclass(loader, className, cr.getSuperName())) {
+                return null;
+            }
+            boolean jniObserve = dev.rewind.rt.RewindJniObserver.isEnabled();
+            if (jniObserve) {
+                registerDeclaredNativesFromReader(cr, className);
+            }
             FieldMetaCache.ClassFieldInfo metaInfo =
                     fieldMetaCache.registerClassFromBytes(loader, className, classfileBuffer);
             boolean syncGranularity = "sync".equalsIgnoreCase(System.getProperty("rewind.granularity", "full"));
@@ -869,16 +944,17 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 String transformFlags = "v4|gran=" + (syncGranularity ? "sync" : "full")
                         + "|sr=" + staleReadsProp
                         + "|hier=" + hierarchyFp
-                        + "|edr=" + descriptorRegistry.getFingerprint();
+                        + "|edr=" + descriptorRegistry.getFingerprint()
+                        + "|jniObs=" + jniObserve;
                 cacheKey = BytecodeCache.computeKey(classfileBuffer, effectiveAgentFingerprint(), transformFlags);
                 byte[] cached = BytecodeCache.get(cacheKey);
                 if (cached != null) {
                     registerTransformedUserClass(className, loader, metaInfo);
+                    dev.rewind.rt.RewindScheduler.recordClassTransformEvent(className, null);
                     return cached;
                 }
             }
 
-            ClassReader cr = new ClassReader(classfileBuffer);
             byte[] transformed;
             try {
                 transformed = transformWithFlags(
@@ -905,9 +981,11 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                     BytecodeCache.put(cacheKey, transformed);
                 }
                 registerTransformedUserClass(className, loader, metaInfo);
+                dev.rewind.rt.RewindScheduler.recordClassTransformEvent(className, null);
             }
             return transformed;
         } catch (Throwable t) {
+            dev.rewind.rt.RewindScheduler.recordClassTransformEvent(className, t);
             System.err.println("[rewind-agent] Warning: failed to transform " + className + ": " + t);
             return null;
         } finally {
@@ -1177,6 +1255,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 fieldsRegistered = true;
                 fieldMetaCache.registerClassMeta(
                         loader, className, superName, skipFields, volatileFields, hasMutableStaticFields, hasClinit);
+            }
+            if ((access & Opcodes.ACC_NATIVE) != 0 && className != null) {
+                dev.rewind.rt.RewindJniObserver.registerDeclaredNative(className, name, descriptor);
             }
             if ("$jacocoInit".equals(name) || name.startsWith("$jacoco")) {
                 return super.visitMethod(access, name, descriptor, signature, exceptions);
@@ -2254,6 +2335,8 @@ public final class RewindClassTransformer implements ClassFileTransformer {
 
         @Override
         public void visitMethodInsn(int opcode, String owner, String name, String descriptor, boolean isInterface) {
+            tryEmitJniObserverHook(opcode, owner, name, descriptor);
+
             if (!isClinit && shouldEmitRewindLocSet(opcode, owner, name, descriptor)) {
                 emitRewindLocSet();
             }
@@ -4081,28 +4164,91 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             return isSubclassOf(owner, PARALLEL_STREAM_COLLECTION_OWNERS);
         }
 
+        private void tryEmitJniObserverHook(int opcode, String owner, String name, String descriptor) {
+            if (!dev.rewind.rt.RewindJniObserver.isEnabled() || owner == null || isRewindInternal(owner)) {
+                return;
+            }
+            if (opcode == Opcodes.INVOKESTATIC
+                    && "java/lang/System".equals(owner)
+                    && ("load".equals(name) || "loadLibrary".equals(name))
+                    && "(Ljava/lang/String;)V".equals(descriptor)) {
+                String file = (sourceFile != null && !sourceFile.isEmpty()) ? sourceFile : "unknown";
+                String loc = file + ":" + currentLine;
+                super.visitInsn(Opcodes.DUP);
+                super.visitLdcInsn("System." + name);
+                super.visitInsn(Opcodes.SWAP);
+                super.visitLdcInsn(loc);
+                super.visitMethodInsn(
+                        Opcodes.INVOKESTATIC,
+                        JNI_OBSERVER,
+                        "onLibraryLoad",
+                        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+                        false
+                );
+                return;
+            }
+            if (opcode == Opcodes.INVOKEVIRTUAL
+                    && "java/lang/Runtime".equals(owner)
+                    && ("load".equals(name) || "loadLibrary".equals(name))
+                    && "(Ljava/lang/String;)V".equals(descriptor)) {
+                String file = (sourceFile != null && !sourceFile.isEmpty()) ? sourceFile : "unknown";
+                String loc = file + ":" + currentLine;
+                super.visitInsn(Opcodes.DUP);
+                super.visitLdcInsn("Runtime." + name);
+                super.visitInsn(Opcodes.SWAP);
+                super.visitLdcInsn(loc);
+                super.visitMethodInsn(
+                        Opcodes.INVOKESTATIC,
+                        JNI_OBSERVER,
+                        "onLibraryLoad",
+                        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+                        false
+                );
+                return;
+            }
+            String category = jniNativeCategory(owner, name, descriptor);
+            if (category != null) {
+                String file = (sourceFile != null && !sourceFile.isEmpty()) ? sourceFile : "unknown";
+                String loc = file + ":" + currentLine;
+                super.visitLdcInsn(category);
+                super.visitLdcInsn(owner);
+                super.visitLdcInsn(name);
+                super.visitLdcInsn(descriptor);
+                super.visitLdcInsn(loc);
+                super.visitMethodInsn(
+                        Opcodes.INVOKESTATIC,
+                        JNI_OBSERVER,
+                        "onNativeBoundary",
+                        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+                        false
+                );
+            }
+        }
+
+        private static String jniNativeCategory(String owner, String name, String descriptor) {
+            if ("sun/misc/Unsafe".equals(owner) || "jdk/internal/misc/Unsafe".equals(owner)) {
+                return "unsafe";
+            }
+            if ("java/io/FileDescriptor".equals(owner)) {
+                return "file_descriptor";
+            }
+            if ("java/lang/ProcessBuilder".equals(owner)) {
+                return "process";
+            }
+            if ("java/net/Socket".equals(owner)
+                    || "java/net/ServerSocket".equals(owner)
+                    || "java/nio/channels/SocketChannel".equals(owner)
+                    || "java/nio/channels/ServerSocketChannel".equals(owner)) {
+                return "socket";
+            }
+            if (dev.rewind.rt.RewindJniObserver.isDeclaredNative(owner, name, descriptor)) {
+                return "user_native";
+            }
+            return null;
+        }
+
         private boolean isSubclassOf(String owner, String targetBase) {
-            if (targetBase.equals(owner)) {
-                return true;
-            }
-            TypeInfo info = readTypeInfo(loader, owner);
-            int depth = 0;
-            while (info != null && depth < 16) {
-                if (targetBase.equals(info.superName)) {
-                    return true;
-                }
-                for (String iface : info.interfaces) {
-                    if (targetBase.equals(iface)) {
-                        return true;
-                    }
-                }
-                if (info.superName == null || "java/lang/Object".equals(info.superName)) {
-                    break;
-                }
-                info = readTypeInfo(loader, info.superName);
-                depth++;
-            }
-            return false;
+            return isAssignableType(loader, owner, targetBase);
         }
 
         private boolean isSubclassOf(String owner, Set<String> targets) {
@@ -4129,6 +4275,19 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             return false;
         }
 
+        private boolean receiverMatchesSpec(String owner, HookSpec spec) {
+            return spec != null && (spec.requiredReceiverType == null
+                    || "java/lang/Object".equals(spec.requiredReceiverType)
+                    || isSubclassOf(owner, spec.requiredReceiverType));
+        }
+
+        private static boolean isExcludedCollectionOwner(String owner) {
+            return owner == null
+                    || owner.startsWith("com/fasterxml/jackson/")
+                    || owner.startsWith("com/google/protobuf/")
+                    || owner.startsWith("scala/");
+        }
+
         private void emitCollectionHookSpec(HookSpec spec) {
             pushFileLine();
             super.visitMethodInsn(Opcodes.INVOKESTATIC, spec.owner, spec.method, spec.descriptor, false);
@@ -4141,12 +4300,15 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             if (opcode != Opcodes.INVOKEINTERFACE && opcode != Opcodes.INVOKEVIRTUAL) {
                 return false;
             }
+            if (isExcludedCollectionOwner(owner)) {
+                return false;
+            }
             if ("java/util/ServiceLoader".equals(owner)) {
                 return false;
             }
             if ("java/lang/StringBuffer".equals(owner)) {
                 HookSpec spec = STRING_BUFFER_HOOKS.get(name + descriptor);
-                if (spec != null) {
+                if (spec != null && receiverMatchesSpec(owner, spec)) {
                     emitCollectionHookSpec(spec);
                     return true;
                 }
@@ -4154,7 +4316,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             }
             if ("java/util/Dictionary".equals(owner)) {
                 HookSpec spec = DICTIONARY_HOOKS.get(name + descriptor);
-                if (spec != null) {
+                if (spec != null && receiverMatchesSpec(owner, spec)) {
                     emitCollectionHookSpec(spec);
                     return true;
                 }
@@ -4166,56 +4328,56 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             String key = name + descriptor;
             if (isSubclassOf(owner, "java/util/Stack")) {
                 HookSpec spec = STACK_HOOKS.get(key);
-                if (spec != null) {
+                if (spec != null && receiverMatchesSpec(owner, spec)) {
                     emitCollectionHookSpec(spec);
                     return true;
                 }
             }
             if (isSubclassOf(owner, "java/util/Vector")) {
                 HookSpec spec = VECTOR_HOOKS.get(key);
-                if (spec != null) {
+                if (spec != null && receiverMatchesSpec(owner, spec)) {
                     emitCollectionHookSpec(spec);
                     return true;
                 }
             }
             if (isSubclassOf(owner, "java/util/concurrent/CopyOnWriteArrayList")) {
                 HookSpec spec = COW_HOOKS.get(key);
-                if (spec != null) {
+                if (spec != null && receiverMatchesSpec(owner, spec)) {
                     emitCollectionHookSpec(spec);
                     return true;
                 }
             }
             if (isSubclassOf(owner, "java/util/Properties")) {
                 HookSpec spec = PROPERTIES_HOOKS.get(key);
-                if (spec != null) {
+                if (spec != null && receiverMatchesSpec(owner, spec)) {
                     emitCollectionHookSpec(spec);
                     return true;
                 }
             }
             if (isSubclassOf(owner, "java/util/Hashtable")) {
                 HookSpec spec = HASHTABLE_HOOKS.get(key);
-                if (spec != null) {
+                if (spec != null && receiverMatchesSpec(owner, spec)) {
                     emitCollectionHookSpec(spec);
                     return true;
                 }
             }
             if (isSubclassOf(owner, "java/util/concurrent/ConcurrentHashMap")) {
                 HookSpec spec = CHM_HOOKS.get(key);
-                if (spec != null) {
+                if (spec != null && receiverMatchesSpec(owner, spec)) {
                     emitCollectionHookSpec(spec);
                     return true;
                 }
             }
             if (isSubclassOf(owner, MAP_SHADOW_OWNERS)) {
                 HookSpec spec = MAP_METHOD_HOOKS.get(key);
-                if (spec != null) {
+                if (spec != null && receiverMatchesSpec(owner, spec)) {
                     emitCollectionHookSpec(spec);
                     return true;
                 }
             }
             if (isSubclassOf(owner, COLLECTION_ITERABLE_OWNERS)) {
                 HookSpec spec = COLLECTION_METHOD_HOOKS.get(key);
-                if (spec != null) {
+                if (spec != null && receiverMatchesSpec(owner, spec)) {
                     emitCollectionHookSpec(spec);
                     return true;
                 }
@@ -4312,6 +4474,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
         private boolean tryRewriteCollectionShuffle(
                 int opcode, String owner, String name, String descriptor, boolean isInterface) {
             if (opcode != Opcodes.INVOKEINTERFACE && opcode != Opcodes.INVOKEVIRTUAL) {
+                return false;
+            }
+            if (isExcludedCollectionOwner(owner)) {
                 return false;
             }
             if (MAP_SHUFFLE_OWNERS.contains(owner)) {

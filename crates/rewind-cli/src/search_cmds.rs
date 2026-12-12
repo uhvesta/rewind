@@ -27,7 +27,7 @@ use rewind_core::scan::{scan_directory, ScanFinding, ScanReport};
 use rewind_core::schema::{
     RunRecord, RuntimeKind, StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS,
 };
-use rewind_core::sleep_sweep::{execute_sleep_sweep, SleepSweepReport};
+use rewind_core::sleep_sweep::{execute_sleep_sweep_with_signature, SleepSweepReport};
 use rewind_core::store::{
     list_runs_across_stores, resolve_store_dir, resolve_store_for_run, RunStore,
 };
@@ -91,6 +91,14 @@ pub struct SleepSweepArgs {
     /// Emit machine-readable JSON including `"next"` pointers.
     #[arg(long)]
     pub json: bool,
+
+    /// Expected failure signature expression(s) (`stack:...`, `assert:...`, `exception:...`, `rpc_status:...`, `rpc_method:...`).
+    #[arg(long = "expected-signature", value_name = "EXPR")]
+    pub expected_signature: Vec<String>,
+
+    /// Path to an expected failure signature file (JSON or line-separated expressions).
+    #[arg(long = "signature-file", value_name = "PATH")]
+    pub signature_file: Option<PathBuf>,
 
     #[command(flatten, next_help_heading = "JVM Options")]
     pub jvm: JvmCliExtra,
@@ -746,6 +754,24 @@ fn write_sleep_sweep_output(
             report.flipping_sites.len()
         ),
     )?;
+    if keep && (report.perturbation_induced_flips > 0 || report.original_race_flips > 0) {
+        keep = write_line_ignoring_broken_pipe(
+            out,
+            format_args!(
+                "sleep-sweep flips: original_race_flips={} perturbation_induced_flips={}",
+                report.original_race_flips, report.perturbation_induced_flips
+            ),
+        )?;
+    }
+    if keep && (report.signature_matched_runs > 0 || report.unmatched_failures > 0) {
+        keep = write_line_ignoring_broken_pipe(
+            out,
+            format_args!(
+                "signature: matched={} unmatched_failures={}",
+                report.signature_matched_runs, report.unmatched_failures
+            ),
+        )?;
+    }
 
     if keep && !report.discovered_sites.is_empty() {
         keep = write_line_ignoring_broken_pipe(
@@ -789,10 +815,26 @@ fn write_sleep_sweep_output(
             } else {
                 &probe.site.loc
             };
+            let mut annotations = Vec::new();
+            if probe.perturbation_induced == Some(true) {
+                let kind = probe.perturbation_kind.as_deref().unwrap_or("unknown");
+                annotations.push(format!("[perturbation:{kind}]"));
+            }
+            if let Some(matched) = probe.signature_matched {
+                annotations.push(format!(
+                    "[signature:{}]",
+                    if matched { "matched" } else { "unmatched" }
+                ));
+            }
+            let suffix = if annotations.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", annotations.join(" "))
+            };
             keep = write_line_ignoring_broken_pipe(
                 out,
                 format_args!(
-                    "  probe [{}] @ {loc} (fork_step={}): run={} status={} flipped={}",
+                    "  probe [{}] @ {loc} (fork_step={}): run={} status={} flipped={}{suffix}",
                     probe.mode, probe.fork_from_step, probe.run_id, probe.status, probe.flipped
                 ),
             )?;
@@ -840,7 +882,16 @@ pub fn handle_sleep_sweep(args: &SleepSweepArgs) -> Result<i32> {
         &args.python,
     )?;
 
-    let report = execute_sleep_sweep(&setup.store, setup.adapter.as_ref(), &setup.req)?;
+    let expected_sig = crate::commands::load_expected_signature(
+        &args.expected_signature,
+        args.signature_file.as_deref(),
+    )?;
+    let report = execute_sleep_sweep_with_signature(
+        &setup.store,
+        setup.adapter.as_ref(),
+        &setup.req,
+        expected_sig.as_ref(),
+    )?;
     let next = build_sleep_sweep_next_pointers(&report, args.store.as_deref());
 
     let stdout = std::io::stdout();
@@ -1902,19 +1953,23 @@ fn write_audit_blindspots_output(
         return write_json_with_next(out, val, next.to_vec());
     }
 
-    let mut keep = write_line_ignoring_broken_pipe(
-        out,
-        format_args!(
-            "audit-blindspots: coverage={:.1}% (matched={}/{} filtered_os_opens, total_os_opens={}, manifest_files={}, unobserved={}, tracer_available={})",
-            report.coverage_pct,
-            report.matched_count,
-            report.filtered_os_opens,
-            report.total_os_opens,
-            report.manifest_files_count,
-            report.unobserved_native_opens.len(),
-            report.tracer_available
-        ),
-    )?;
+    let mut keep = if !report.tracer_available {
+        write_line_ignoring_broken_pipe(out, format_args!("{}", report.format_human_summary()))?
+    } else {
+        write_line_ignoring_broken_pipe(
+            out,
+            format_args!(
+                "audit-blindspots: coverage={:.1}% (matched={}/{} filtered_os_opens, total_os_opens={}, manifest_files={}, unobserved={}, tracer_available={})",
+                report.coverage_pct,
+                report.matched_count,
+                report.filtered_os_opens,
+                report.total_os_opens,
+                report.manifest_files_count,
+                report.unobserved_native_opens.len(),
+                report.tracer_available
+            ),
+        )?
+    };
 
     if keep {
         if let Some(note) = manifest_note {
@@ -2149,6 +2204,16 @@ mod tests {
             unmanaged_thread_names: None,
             target_reached: None,
             target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
             perturbations: PerturbationConfig::default(),
         };
         store.write_run_record(&dir, &rec).unwrap();
@@ -2528,6 +2593,10 @@ public class TimerTest {
             distinct_bugs: 0,
             clusters: Vec::new(),
             ordering_predicates: Vec::new(),
+            perturbation_induced_failures: 0,
+            original_race_failures: 0,
+            signature_matched_runs: 0,
+            unmatched_failures: 0,
         };
         let next = build_cluster_next_pointers(&report, &[h_rec], None);
         assert_eq!(
@@ -2671,5 +2740,113 @@ public class TimerTest {
         assert_eq!(val["firstFailDelayMs"], 50);
         assert_eq!(val["firstFailRunId"], "qd000001");
         assert_eq!(val["next"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn sleep_sweep_output_separates_perturbation_and_original_race_flips() {
+        use clap::Parser;
+        use rewind_core::sleep_sweep::{
+            SleepScaleMode, SleepSite, SleepSweepProbeResult, SleepSweepReport,
+        };
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: SleepSweepArgs,
+        }
+
+        let parsed = Wrap::try_parse_from([
+            "sleep-sweep",
+            "--expected-signature",
+            "assert:race failed",
+            "--signature-file",
+            "sig.txt",
+            "--",
+            "tests/test_sleep.py::test_race",
+        ])
+        .unwrap();
+        assert_eq!(parsed.args.expected_signature, vec!["assert:race failed"]);
+        assert_eq!(parsed.args.signature_file, Some(PathBuf::from("sig.txt")));
+
+        let site_orig = SleepSite {
+            step: 4,
+            loc: "App.java:20".to_string(),
+            op: "sleep".to_string(),
+            tid: "T1".to_string(),
+            delta_ns: Some(1_000_000),
+            detail: String::new(),
+        };
+        let site_never = SleepSite {
+            step: 7,
+            loc: "App.java:45".to_string(),
+            op: "sleep".to_string(),
+            tid: "T2".to_string(),
+            delta_ns: Some(2_000_000),
+            detail: String::new(),
+        };
+
+        let report = SleepSweepReport {
+            baseline_run_id: "base0001".to_string(),
+            baseline_status: RunStatus::Pass,
+            discovered_sites: vec![site_orig.clone(), site_never.clone()],
+            probes: vec![
+                SleepSweepProbeResult {
+                    site: site_orig.clone(),
+                    mode: SleepScaleMode::ZeroX,
+                    fork_from_step: 3,
+                    run_id: "probe_orig".to_string(),
+                    status: RunStatus::Fail,
+                    flipped: true,
+                    failure_message: Some("race failed".to_string()),
+                    perturbation_induced: Some(false),
+                    perturbation_kind: None,
+                    signature_matched: Some(true),
+                },
+                SleepSweepProbeResult {
+                    site: site_never.clone(),
+                    mode: SleepScaleMode::Never,
+                    fork_from_step: 6,
+                    run_id: "probe_pert".to_string(),
+                    status: RunStatus::Timeout,
+                    flipped: true,
+                    failure_message: Some("timeout under never".to_string()),
+                    perturbation_induced: Some(true),
+                    perturbation_kind: Some("sleep_never".to_string()),
+                    signature_matched: Some(false),
+                },
+            ],
+            flipping_sites: vec![site_orig, site_never],
+            retained_run_ids: vec![
+                "base0001".to_string(),
+                "probe_orig".to_string(),
+                "probe_pert".to_string(),
+            ],
+            perturbation_induced_flips: 1,
+            original_race_flips: 1,
+            signature_matched_runs: 1,
+            unmatched_failures: 1,
+        };
+
+        let next = build_sleep_sweep_next_pointers(&report, None);
+        let mut txt_buf = Vec::new();
+        write_sleep_sweep_output(&report, Path::new("/tmp/store"), &next, false, &mut txt_buf)
+            .unwrap();
+        let txt = String::from_utf8(txt_buf).unwrap();
+        assert!(
+            txt.contains("original_race_flips=1 perturbation_induced_flips=1"),
+            "txt={txt}"
+        );
+        assert!(
+            txt.contains("signature: matched=1 unmatched_failures=1"),
+            "txt={txt}"
+        );
+        assert!(
+            txt.contains("probe [0x] @ App.java:20 (fork_step=3): run=probe_orig status=fail flipped=true [signature:matched]"),
+            "txt={txt}"
+        );
+        assert!(
+            txt.contains("probe [never] @ App.java:45 (fork_step=6): run=probe_pert status=timeout flipped=true [perturbation:sleep_never] [signature:unmatched]"),
+            "txt={txt}"
+        );
     }
 }

@@ -4,6 +4,7 @@ import org.gradle.api.Project
 import org.gradle.api.tasks.testing.Test as GradleTestTask
 import org.gradle.testfixtures.ProjectBuilder
 import org.gradle.testkit.runner.GradleRunner
+import org.gradle.testkit.runner.TaskOutcome
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Proxy
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -3387,5 +3388,365 @@ class RewindPluginTest {
             realLeaks.any { it.kind == "absolute_path_input_property" && it.propertyKey == "systemProperties" },
             "Expected customLeakPath leak in $realLeaks"
         )
+    }
+
+    private fun localJunit5Jars(): List<File> {
+        val out = LinkedHashSet<File>()
+        val probeClasses = listOf(
+            "org.junit.jupiter.api.Test",
+            "org.junit.jupiter.api.Assertions",
+            "org.junit.jupiter.engine.JupiterTestEngine",
+            "org.junit.platform.engine.TestEngine",
+            "org.junit.platform.commons.JUnitException",
+            "org.junit.platform.launcher.Launcher",
+            "org.opentest4j.AssertionFailedError",
+            "org.apiguardian.api.API"
+        )
+        for (clsName in probeClasses) {
+            runCatching {
+                Class.forName(clsName).protectionDomain?.codeSource?.location?.toURI()?.let { File(it) }
+            }.getOrNull()?.takeIf { it.isFile }?.let { out.add(it) }
+        }
+        System.getProperty("java.class.path")
+            ?.split(File.pathSeparator)
+            ?.map { File(it) }
+            ?.filter { f ->
+                f.isFile && f.name.endsWith(".jar") && (
+                    f.name.contains("junit") ||
+                        f.name.contains("opentest4j") ||
+                        f.name.contains("apiguardian")
+                    )
+            }
+            ?.forEach { out.add(it) }
+        return out.toList()
+    }
+
+    @Test
+    fun `custom integrationTest sourceSet and task selection routes rewindCheck to integrationTestClasses instead of testClasses`(
+        @TempDir tempDir: File
+    ) {
+        // Unit checks for task path normalization and classes task derivation
+        val rootProj = ProjectBuilder.builder().withProjectDir(tempDir).build()
+        val subProj = ProjectBuilder.builder().withProjectDir(File(tempDir, "sub").apply { mkdirs() })
+            .withParent(rootProj)
+            .withName("sub")
+            .build()
+        assertEquals("integrationTest", RewindPlugin.normalizeRequestedTestTaskName(rootProj, "integrationTest"))
+        assertEquals("integrationTest", RewindPlugin.normalizeRequestedTestTaskName(rootProj, ":integrationTest"))
+        assertNull(RewindPlugin.normalizeRequestedTestTaskName(subProj, ":integrationTest"))
+        assertEquals("integrationTest", RewindPlugin.normalizeRequestedTestTaskName(subProj, ":sub:integrationTest"))
+        assertEquals("integrationTest", RewindPlugin.normalizeRequestedTestTaskName(subProj, "sub:integrationTest"))
+        assertNull(RewindPlugin.normalizeRequestedTestTaskName(rootProj, ":sub:integrationTest"))
+        assertNull(RewindPlugin.normalizeRequestedTestTaskName(rootProj, "  "))
+
+        val projectDir = File(tempDir, "custom-sourceset-project").apply { mkdirs() }
+        val argsFile = File(tempDir, "custom-sourceset-args.txt")
+        val fakeRewindBin = File(tempDir, "fake-rewindjvm.sh").apply {
+            writeText(
+                """
+                #!/usr/bin/env sh
+                printf '%s\n' "$@" > "${argsFile.absolutePath}"
+                echo '{"status":"pass"}'
+                """.trimIndent()
+            )
+            setExecutable(true)
+        }
+
+        File(projectDir, "src/test/java/sample/UnitOnlyTest.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package sample;
+                public class UnitOnlyTest {
+                    public void dummy() {}
+                }
+                """.trimIndent()
+            )
+        }
+        File(projectDir, "src/integrationTest/java/sample/IntegrationOnlyTest.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package sample;
+                public class IntegrationOnlyTest {
+                    public void dummy() {}
+                }
+                """.trimIndent()
+            )
+        }
+        File(projectDir, "src/integrationTest/resources/integration-marker.txt").apply {
+            parentFile.mkdirs()
+            writeText("integration-classpath-marker\n")
+        }
+
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"custom-sourceset-project\"\n")
+        val baseBuildScript = """
+            plugins {
+                java
+                id("dev.rewind.jvm")
+            }
+
+            val integrationTestSourceSet = sourceSets.create("integrationTest") {
+                compileClasspath += sourceSets.main.get().output
+                runtimeClasspath += sourceSets.main.get().output
+            }
+
+            tasks.register<Test>("integrationTest") {
+                testClassesDirs = integrationTestSourceSet.output.classesDirs
+                classpath = integrationTestSourceSet.runtimeClasspath
+            }
+        """.trimIndent()
+        File(projectDir, "build.gradle.kts").writeText(baseBuildScript)
+
+        // 1) -Prewind.testTask=integrationTest defers registration and runs :integrationTestClasses without :testClasses
+        val propResult = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                "rewindCheck",
+                "-Prewind.testTask=integrationTest",
+                "-Prewind.rewindBinary=${fakeRewindBin.absolutePath}"
+            )
+            .build()
+
+        assertEquals(TaskOutcome.SUCCESS, propResult.task(":integrationTestClasses")?.outcome, propResult.output)
+        assertNull(propResult.task(":testClasses"), "Expected :testClasses not to run:\n${propResult.output}")
+        assertTrue(argsFile.isFile, "Expected fake-rewindjvm args file")
+        val propLines = argsFile.readLines()
+        assertTrue(propLines.contains("sample.IntegrationOnlyTest"), "Expected IntegrationOnlyTest in $propLines")
+        assertFalse(propLines.contains("sample.UnitOnlyTest"), "Did not expect UnitOnlyTest in $propLines")
+        val cpIdx = propLines.indexOf("--cp")
+        assertTrue(cpIdx >= 0 && cpIdx + 1 < propLines.size, "Missing --cp in $propLines")
+        assertTrue(
+            propLines[cpIdx + 1].replace('\\', '/').contains("integrationTest"),
+            "Expected integrationTest classes & runtime classpath in --cp: ${propLines[cpIdx + 1]}"
+        )
+
+        // 2) -Drewind.testTask=integrationTest works identically via startParameter.systemPropertiesArgs
+        argsFile.delete()
+        val sysPropResult = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                "clean",
+                "rewindCheck",
+                "-Drewind.testTask=integrationTest",
+                "-Prewind.rewindBinary=${fakeRewindBin.absolutePath}"
+            )
+            .build()
+
+        assertEquals(TaskOutcome.SUCCESS, sysPropResult.task(":integrationTestClasses")?.outcome, sysPropResult.output)
+        assertNull(sysPropResult.task(":testClasses"), "Expected :testClasses not to run:\n${sysPropResult.output}")
+        val sysPropLines = argsFile.readLines()
+        assertTrue(sysPropLines.contains("sample.IntegrationOnlyTest"), "Expected IntegrationOnlyTest in $sysPropLines")
+        assertFalse(sysPropLines.contains("sample.UnitOnlyTest"), "Did not expect UnitOnlyTest in $sysPropLines")
+
+        // 3) rewind { testTask.set("integrationTest") } reconfigures eagerly registered rewindCheck in afterEvaluate
+        File(projectDir, "build.gradle.kts").writeText(
+            baseBuildScript + "\n\nrewind {\n    testTask.set(\"integrationTest\")\n}\n"
+        )
+        argsFile.delete()
+        val dslResult = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                "clean",
+                "rewindCheck",
+                "-Prewind.rewindBinary=${fakeRewindBin.absolutePath}"
+            )
+            .build()
+
+        assertEquals(TaskOutcome.SUCCESS, dslResult.task(":integrationTestClasses")?.outcome, dslResult.output)
+        assertNull(dslResult.task(":testClasses"), "Expected :testClasses not to run:\n${dslResult.output}")
+        val dslLines = argsFile.readLines()
+        assertTrue(dslLines.contains("sample.IntegrationOnlyTest"), "Expected IntegrationOnlyTest in $dslLines")
+        assertFalse(dslLines.contains("sample.UnitOnlyTest"), "Did not expect UnitOnlyTest in $dslLines")
+    }
+
+    @Test
+    fun `user -P and -D properties are forwarded to custom integrationTest Test task and rewindCheck without clobbering build script systemProperty`(
+        @TempDir tempDir: File
+    ) {
+        assertFalse(RewindPlugin.isForwardableUserProperty("rewind.testTask"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("org.gradle.daemon"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("java.home"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("jdk.module.path"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("sun.arch.data.model"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("os.name"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("user.dir"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("file.encoding"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("line.separator"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("path.separator"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("awt.toolkit"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("apple.laf.useScreenMenuBar"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("com.sun.management.jmxremote"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("gradle.user.home"))
+        assertFalse(RewindPlugin.isForwardableUserProperty(""))
+        assertTrue(RewindPlugin.isForwardableUserProperty("customProjectProp"))
+        assertTrue(RewindPlugin.isForwardableUserProperty("customSysProp"))
+
+        val junitJars = localJunit5Jars()
+        assertTrue(junitJars.isNotEmpty(), "Expected local JUnit 5 jars on test classpath")
+        val junitFilesExpr = junitJars.joinToString(",\n                ") {
+            "\"${it.absolutePath.replace("\\", "\\\\")}\""
+        }
+
+        val projectDir = File(tempDir, "prop-forward-project").apply { mkdirs() }
+        val argsFile = File(tempDir, "prop-forward-args.txt")
+        val fakeRewindBin = File(tempDir, "fake-rewindjvm.sh").apply {
+            writeText(
+                """
+                #!/usr/bin/env sh
+                printf '%s\n' "$@" > "${argsFile.absolutePath}"
+                echo '{"status":"pass"}'
+                """.trimIndent()
+            )
+            setExecutable(true)
+        }
+
+        File(projectDir, "src/integrationTest/java/sample/IntegrationPropsTest.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package sample;
+
+                import org.junit.jupiter.api.Test;
+                import static org.junit.jupiter.api.Assertions.assertEquals;
+                import static org.junit.jupiter.api.Assertions.assertNull;
+
+                public class IntegrationPropsTest {
+                    @Test
+                    void receivesForwardedCliPropertiesWithoutClobberingBuildScript() {
+                        assertEquals("fromP", System.getProperty("customProjectProp"));
+                        assertEquals("fromD", System.getProperty("customSysProp"));
+                        assertEquals("fromD", System.getProperty("bothOverrideProp"));
+                        assertEquals("fromBuildScript", System.getProperty("buildScriptWins"));
+                        assertNull(System.getProperty("rewind.customInternal"));
+                    }
+                }
+                """.trimIndent()
+            )
+        }
+
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"prop-forward-project\"\n")
+        fun renderBuildScript(includePlugin: Boolean): String {
+            val pluginLine = if (includePlugin) "id(\"dev.rewind.jvm\")" else ""
+            return """
+                plugins {
+                    java
+                    $pluginLine
+                }
+
+                val integrationTestSourceSet = sourceSets.create("integrationTest") {
+                    compileClasspath += sourceSets.main.get().output
+                    runtimeClasspath += sourceSets.main.get().output
+                }
+
+                val localJunit = files(
+                    $junitFilesExpr
+                )
+
+                dependencies {
+                    "integrationTestImplementation"(localJunit)
+                    "integrationTestRuntimeOnly"(localJunit)
+                }
+
+                tasks.register<Test>("integrationTest") {
+                    testClassesDirs = integrationTestSourceSet.output.classesDirs
+                    classpath = integrationTestSourceSet.runtimeClasspath
+                    useJUnitPlatform()
+                    systemProperty("buildScriptWins", "fromBuildScript")
+                }
+            """.trimIndent()
+        }
+        File(projectDir, "build.gradle.kts").writeText(renderBuildScript(includePlugin = true))
+
+        // 1) Running integrationTest with -Prewind.enabled=true forwards -P and -D props into the real JUnit JVM
+        val testResult = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                "integrationTest",
+                "-Prewind.enabled=true",
+                "-PcustomProjectProp=fromP",
+                "-DcustomSysProp=fromD",
+                "-PbothOverrideProp=fromP",
+                "-DbothOverrideProp=fromD",
+                "-PbuildScriptWins=fromP",
+                "-DbuildScriptWins=fromD",
+                "-Prewind.customInternal=skipMe"
+            )
+            .build()
+
+        assertEquals(TaskOutcome.SUCCESS, testResult.task(":integrationTest")?.outcome, testResult.output)
+
+        // 2) Running rewindCheck -Prewind.testTask=integrationTest forwards -P and -D props as --jvm-arg
+        val checkResult = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                "rewindCheck",
+                "-Prewind.testTask=integrationTest",
+                "-Prewind.rewindBinary=${fakeRewindBin.absolutePath}",
+                "-PcustomProjectProp=fromP",
+                "-DcustomSysProp=fromD",
+                "-PbothOverrideProp=fromP",
+                "-DbothOverrideProp=fromD",
+                "-PbuildScriptWins=fromP",
+                "-DbuildScriptWins=fromD",
+                "-Prewind.customInternal=skipMe"
+            )
+            .build()
+
+        assertEquals(TaskOutcome.SUCCESS, checkResult.task(":rewindCheck")?.outcome, checkResult.output)
+        val capturedLines = argsFile.readLines()
+        assertTrue(capturedLines.contains("sample.IntegrationPropsTest"), "Expected IntegrationPropsTest in $capturedLines")
+        val forwardedJvmArgs = capturedLines.zipWithNext().filter { it.first == "--jvm-arg" }.map { it.second }
+        assertTrue(forwardedJvmArgs.contains("-DcustomProjectProp=fromP"), "Missing -P prop in $forwardedJvmArgs")
+        assertTrue(forwardedJvmArgs.contains("-DcustomSysProp=fromD"), "Missing -D prop in $forwardedJvmArgs")
+        assertTrue(forwardedJvmArgs.contains("-DbothOverrideProp=fromD"), "Expected -D to win in $forwardedJvmArgs")
+        assertFalse(forwardedJvmArgs.contains("-DbothOverrideProp=fromP"), "Duplicate -P prop in $forwardedJvmArgs")
+        assertTrue(
+            forwardedJvmArgs.contains("-DbuildScriptWins=fromBuildScript"),
+            "Expected build script systemProperty to win in $forwardedJvmArgs"
+        )
+        assertFalse(forwardedJvmArgs.contains("-DbuildScriptWins=fromP"), "Clobbered build script prop in $forwardedJvmArgs")
+        assertFalse(forwardedJvmArgs.contains("-DbuildScriptWins=fromD"), "Clobbered build script prop in $forwardedJvmArgs")
+        assertFalse(
+            forwardedJvmArgs.any { it.startsWith("-Drewind.customInternal=") },
+            "Expected internal rewind.* property not to be forwarded: $forwardedJvmArgs"
+        )
+
+        // 3) Init script fallback path also forwards -P and -D properties into integrationTest without clobbering
+        val initScriptText = checkNotNull(
+            javaClass.classLoader.getResource("rewind-init.gradle.kts")
+        ) { "rewind-init.gradle.kts resource missing" }.readText()
+        val fallbackInit = File(tempDir, "rewind-init-props-fallback.gradle.kts").apply {
+            writeText(
+                initScriptText.replace(
+                    "\"dev.rewind.gradle.RewindPlugin\"",
+                    "\"dev.rewind.gradle.NonExistentPlugin\""
+                )
+            )
+        }
+        File(projectDir, "build.gradle.kts").writeText(renderBuildScript(includePlugin = false))
+
+        val fallbackResult = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withArguments(
+                "integrationTest",
+                "--rerun-tasks",
+                "-I", fallbackInit.absolutePath,
+                "-PcustomProjectProp=fromP",
+                "-DcustomSysProp=fromD",
+                "-PbothOverrideProp=fromP",
+                "-DbothOverrideProp=fromD",
+                "-PbuildScriptWins=fromP",
+                "-DbuildScriptWins=fromD",
+                "-Prewind.customInternal=skipMe"
+            )
+            .build()
+
+        assertEquals(TaskOutcome.SUCCESS, fallbackResult.task(":integrationTest")?.outcome, fallbackResult.output)
     }
 }

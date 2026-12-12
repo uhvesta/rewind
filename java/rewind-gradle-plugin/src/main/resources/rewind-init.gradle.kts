@@ -68,16 +68,40 @@ if (gradle.parent == null) {
 
                     fun appendPropIfAbsent(task: org.gradle.process.JavaForkOptions, propName: String, value: String) {
                         val prefix = "-D$propName="
-                        if (task.jvmArgs.orEmpty().none { it.startsWith(prefix) } &&
+                        val bare = "-D$propName"
+                        if (task.jvmArgs.orEmpty().none { it.startsWith(prefix) || it == bare } &&
                             !task.systemProperties.containsKey(propName)
                         ) {
                             task.jvmArgs("$prefix$value")
                         }
                     }
 
+                    val nonForwardableUserPropertyPrefixes = listOf(
+                        "rewind.",
+                        "org.gradle.",
+                        "java.",
+                        "jdk.",
+                        "sun.",
+                        "os.",
+                        "user.",
+                        "file.",
+                        "line.",
+                        "path.",
+                        "awt.",
+                        "apple.",
+                        "com.sun.",
+                        "gradle."
+                    )
+                    fun isForwardableUserProperty(key: String): Boolean {
+                        if (key.isBlank()) return false
+                        return nonForwardableUserPropertyPrefixes.none { key.startsWith(it) }
+                    }
+
                     // Fallback direct Test instrumentation if plugin jar was not on initscript classpath
-                    val enabled = providers.gradleProperty("rewind.enabled").orNull?.toBoolean() == true
+                    val enabled = (providers.gradleProperty("rewind.enabled").orNull
+                        ?: gradle.startParameter.systemPropertiesArgs["rewind.enabled"])?.toBoolean() == true
                     val agentJar = providers.gradleProperty("rewind.agentJar").orNull
+                        ?: gradle.startParameter.systemPropertiesArgs["rewind.agentJar"]
                         ?: System.getenv("REWIND_AGENT_JAR")
                     if (enabled && agentJar != null && file(agentJar).isFile) {
                         val tierRaw = providers.gradleProperty("rewind.tier").orNull?.trim()
@@ -278,6 +302,17 @@ if (gradle.parent == null) {
                                 appendPropIfAbsent(tTask, "https.proxyPort", "1")
                                 appendPropIfAbsent(tTask, "http.nonProxyHosts", "localhost|127.0.0.1")
                                 appendPropIfAbsent(tTask, "rewind.offlineTrap", "true")
+                            }
+                            val spFallback = gradle.startParameter
+                            for ((key, value) in spFallback.systemPropertiesArgs) {
+                                if (isForwardableUserProperty(key)) {
+                                    appendPropIfAbsent(tTask, key, value)
+                                }
+                            }
+                            for ((key, value) in spFallback.projectProperties) {
+                                if (isForwardableUserProperty(key)) {
+                                    appendPropIfAbsent(tTask, key, value)
+                                }
                             }
                         }
                         if (workerSeedFallback != null || offlineTrapFallback) {

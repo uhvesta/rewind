@@ -341,6 +341,21 @@ fn classify_line(line: &str, source: &str, proj: &str) -> Option<LogSignatureMat
         });
     }
 
+    if crate::schema::looks_like_instrumentation_linkage_corruption(line) {
+        return Some(LogSignatureMatch {
+            id: "instrumentation_linkage_corruption".to_string(),
+            category: SignatureCategory::Infra,
+            label: "Bytecode / Instrumentation Linkage Corruption".to_string(),
+            matched_text: truncate_line(line),
+            source: source.to_string(),
+            remediation: "Rewind's bytecode instrumentation caused a JVM linkage or bytecode verification error rather than a product-code failure. Inspect the agent instrumentation log or exclude the affected class.".to_string(),
+            next_commands: vec![
+                format!("rewind why-failed --dir {proj}"),
+                format!("rewind check --dir {proj}"),
+            ],
+        });
+    }
+
     if let Some(kw) = match_abi_keyword(line) {
         let sym = extract_abi_symbol(line, kw).unwrap_or_else(|| "<symbol>".to_string());
         return Some(LogSignatureMatch {
@@ -813,9 +828,46 @@ mod tests {
             "test_or_compile_failure",
             "order_dependent_state_leak",
             "classpath_abi_linkage",
+            "instrumentation_linkage_corruption",
             "unknown",
         ] {
             assert!(!is_environment_failure_signature(non_env), "{non_env}");
         }
+    }
+
+    #[test]
+    fn classifies_instrumentation_linkage_corruption_before_abi_linkage() {
+        let cases = [
+            "java.lang.IncompatibleClassChangeError: class Foo does not implement java.util.Collection",
+            "java.lang.VerifyError: Bad type on operand stack",
+            "java.lang.ClassFormatError: Illegal method name",
+            "java.lang.ClassCircularityError: dev/rewind/agent/Foo",
+            "java.lang.IllegalAccessError: illegal lookupClass: class com.example.Foo",
+            "java.lang.NoSuchMethodError: 'void dev.rewind.agent.RewindRuntime.hook()'",
+            "java.lang.NoClassDefFoundError: dev/rewind/agent/RewindRuntime",
+            "java.lang.AbstractMethodError: Receiver class com.example.MyExec does not define RewindRunnable",
+        ];
+        for text in cases {
+            let matches = classify_failure_signatures(&[("stderr.log", text)], &proj());
+            assert_eq!(matches.len(), 1, "failed on: {text}");
+            assert_eq!(matches[0].id, "instrumentation_linkage_corruption");
+            assert_eq!(matches[0].category, SignatureCategory::Infra);
+            assert_eq!(
+                matches[0].label,
+                "Bytecode / Instrumentation Linkage Corruption"
+            );
+            assert!(!is_environment_failure_signature(&matches[0].id));
+        }
+
+        // Regular app-level ABI error without dev.rewind.* must still match classpath_abi_linkage.
+        let app_abi = classify_failure_signatures(
+            &[(
+                "test.log",
+                "java.lang.NoSuchMethodError: 'void com.example.Helper.run()'",
+            )],
+            &proj(),
+        );
+        assert_eq!(app_abi.len(), 1);
+        assert_eq!(app_abi[0].id, "classpath_abi_linkage");
     }
 }

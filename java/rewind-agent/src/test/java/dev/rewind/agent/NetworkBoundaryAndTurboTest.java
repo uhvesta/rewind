@@ -20,13 +20,18 @@ import javax.tools.ToolProvider;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStreamWriter;
 import java.lang.instrument.IllegalClassFormatException;
 import java.lang.reflect.InvocationTargetException;
+import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.ServerSocket;
+import java.net.URI;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -1186,5 +1191,281 @@ public class NetworkBoundaryAndTurboTest {
         assertEquals(Integer.valueOf(1), r2.nthCall);
         assertEquals(FaultActionKind.DELAY_MS, r2.actionKind);
         assertEquals(350L, r2.delayMs);
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Fault telemetry & deterministic in-memory HTTP/gRPC response replay
+    // -------------------------------------------------------------------------
+
+    @Test
+    void faultTelemetryTargetNotReachedWhenNoClientCallInvoked(@TempDir Path tempDir) throws IOException {
+        List<FaultRule> rules = RewindNetworkBoundary.parseFaultSpecString(
+                "http:api.example.com:/v1/orders:1=status_code:503");
+        RewindNetworkBoundary boundary = new RewindNetworkBoundary(
+                false, null, null, RewindNetworkBoundary.DEFAULT_IDLE_TIMEOUT_NS, rules, null);
+
+        assertTrue(boundary.hasConfiguredFaultRules());
+        assertFalse(boundary.isTargetCallReached());
+        assertEquals(0L, boundary.getTargetCallCount());
+        assertFalse(boundary.isFaultMatched());
+        assertEquals(0L, boundary.getFaultMatchCount());
+        assertFalse(boundary.isFaultInjected());
+        assertEquals(0L, boundary.getFaultInjectCount());
+        assertTrue(boundary.getMatchedRules().isEmpty());
+        assertTrue(boundary.getObservedCalls().isEmpty());
+
+        boundary.writeFaultTelemetry(tempDir.toFile());
+        Path telemetryFile = tempDir.resolve("fault-telemetry.json");
+        assertTrue(Files.isRegularFile(telemetryFile));
+
+        String json = Files.readString(telemetryFile, StandardCharsets.UTF_8);
+        Map<String, Object> parsed = RewindRunner.parseJsonObject(json);
+        assertEquals(Boolean.TRUE, parsed.get("configured"));
+        assertEquals(1L, ((Number) parsed.get("ruleCount")).longValue());
+        assertEquals(Boolean.FALSE, parsed.get("targetCallReached"));
+        assertEquals(0L, ((Number) parsed.get("targetCallCount")).longValue());
+        assertEquals(Boolean.FALSE, parsed.get("faultMatched"));
+        assertEquals(0L, ((Number) parsed.get("faultMatchCount")).longValue());
+        assertEquals(Boolean.FALSE, parsed.get("faultInjected"));
+        assertEquals(0L, ((Number) parsed.get("faultInjectCount")).longValue());
+        assertTrue(((List<?>) parsed.get("matchedRules")).isEmpty());
+        assertTrue(((List<?>) parsed.get("observedCalls")).isEmpty());
+    }
+
+    @Test
+    void faultTelemetryTargetReachedNotMatchedAndThenMatchedAndInjected() throws IOException {
+        List<FaultRule> rules = RewindNetworkBoundary.parseFaultSpecString(
+                "http:api.example.com:/v1/orders:2=status_code:503");
+        RewindNetworkBoundary boundary = new RewindNetworkBoundary(
+                false, null, null, RewindNetworkBoundary.DEFAULT_IDLE_TIMEOUT_NS, rules, null);
+
+        // Call 1: different host/path -> target boundary reached, not matched
+        boundary.checkAndInjectFault("http", "other.example.com", "/health", "Test.java:10");
+        assertTrue(boundary.isTargetCallReached());
+        assertEquals(1L, boundary.getTargetCallCount());
+        assertFalse(boundary.isFaultMatched());
+        assertFalse(boundary.isFaultInjected());
+
+        // Call 2: target authority/path, nthCall=1 (rule wants nthCall=2) -> reached, not matched
+        boundary.checkAndInjectFault("http", "api.example.com", "/v1/orders", "Test.java:20");
+        assertTrue(boundary.isTargetCallReached());
+        assertEquals(2L, boundary.getTargetCallCount());
+        assertFalse(boundary.isFaultMatched());
+        assertFalse(boundary.isFaultInjected());
+
+        // Call 3: target authority/path, nthCall=2 -> matched & injected
+        IOException injected = assertThrows(IOException.class,
+                () -> boundary.checkAndInjectFault("http", "api.example.com", "/v1/orders", "Test.java:30"));
+        assertTrue(injected.getMessage().contains("503"));
+
+        assertTrue(boundary.isTargetCallReached());
+        assertEquals(3L, boundary.getTargetCallCount());
+        assertTrue(boundary.isFaultMatched());
+        assertEquals(1L, boundary.getFaultMatchCount());
+        assertTrue(boundary.isFaultInjected());
+        assertEquals(1L, boundary.getFaultInjectCount());
+
+        assertEquals(
+                List.of("#0 http:api.example.com:/v1/orders:2=status_code:503"),
+                boundary.getMatchedRules());
+        assertEquals(
+                List.of(
+                        "http|other.example.com|/health",
+                        "http|api.example.com|/v1/orders",
+                        "http|api.example.com|/v1/orders"),
+                boundary.getObservedCalls());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void replayResponseHttpUrlConnectionAndHttpClientWithoutLiveServer() throws Exception {
+        String specJson = "{"
+                + "\"schemaVersion\":\"rewind-fault-spec/v1\","
+                + "\"rules\":[{"
+                + "  \"boundary\":\"http\","
+                + "  \"authority\":\"nonexistent.invalid:9999\","
+                + "  \"pathOrMethod\":\"/v1/orders\","
+                + "  \"action\":{"
+                + "    \"kind\":\"replay_response\","
+                + "    \"httpStatus\":200,"
+                + "    \"headers\":{\"Content-Type\":\"application/json\",\"X-Rewind\":\"replayed\"},"
+                + "    \"body\":\"{\\\"ok\\\":true}\""
+                + "  }"
+                + "}]}";
+        List<FaultRule> rules = RewindNetworkBoundary.parseFaultSpecString(specJson);
+        RewindNetworkBoundary boundary = new RewindNetworkBoundary(
+                false, null, null, RewindNetworkBoundary.DEFAULT_IDLE_TIMEOUT_NS, rules, null);
+
+        // 1. HttpURLConnection replay without touching live network
+        HttpURLConnection conn = boundary.tryReplayUrlConnection(
+                new URL("http://nonexistent.invalid:9999/v1/orders"), "Test.java:10");
+        assertNotNull(conn);
+        assertEquals(200, conn.getResponseCode());
+        assertEquals("application/json", conn.getHeaderField("content-type"));
+        assertEquals("replayed", conn.getHeaderField("X-Rewind"));
+        try (InputStream is = conn.getInputStream()) {
+            String body = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+            assertEquals("{\"ok\":true}", body);
+        }
+        assertTrue(boundary.isTargetCallReached());
+        assertTrue(boundary.isFaultMatched());
+        assertTrue(boundary.isFaultInjected());
+        assertEquals(1L, boundary.getFaultInjectCount());
+
+        // 2. java.net.http.HttpClient (HttpRequest -> HttpResponse) replay without touching live network
+        HttpRequest req = HttpRequest.newBuilder(
+                URI.create("http://nonexistent.invalid:9999/v1/orders")).GET().build();
+        Object respObj = boundary.tryReplayHttpRequest(req, HttpResponse.BodyHandlers.ofString(), "Test.java:20");
+        assertNotNull(respObj);
+        assertTrue(respObj instanceof HttpResponse);
+        HttpResponse<String> resp = (HttpResponse<String>) respObj;
+        assertEquals(200, resp.statusCode());
+        assertEquals("{\"ok\":true}", resp.body());
+        assertEquals("replayed", resp.headers().firstValue("X-Rewind").orElse(null));
+        assertEquals(2L, boundary.getFaultMatchCount());
+        assertEquals(2L, boundary.getFaultInjectCount());
+    }
+
+    @Test
+    void replayResponseGrpcWithoutLiveServer(@TempDir Path tempDir) throws Throwable {
+        Map<String, String> sources = new LinkedHashMap<>();
+        sources.put("io/grpc/Status.java", ""
+                + "package io.grpc;\n"
+                + "public final class Status {\n"
+                + "  public enum Code {\n"
+                + "    OK(0), UNKNOWN(2), UNAVAILABLE(14), INTERNAL(13);\n"
+                + "    private final int value;\n"
+                + "    Code(int v) { this.value = v; }\n"
+                + "    public int value() { return value; }\n"
+                + "  }\n"
+                + "  private final Code code;\n"
+                + "  private final String description;\n"
+                + "  private Status(Code code, String description) {\n"
+                + "    this.code = code;\n"
+                + "    this.description = description;\n"
+                + "  }\n"
+                + "  public static Status fromCode(Code code) { return new Status(code, null); }\n"
+                + "  public static Status fromCodeValue(int v) {\n"
+                + "    for (Code c : Code.values()) if (c.value == v) return new Status(c, null);\n"
+                + "    return new Status(Code.UNKNOWN, null);\n"
+                + "  }\n"
+                + "  public Status withDescription(String desc) { return new Status(code, desc); }\n"
+                + "  public Code getCode() { return code; }\n"
+                + "  public String getDescription() { return description; }\n"
+                + "}\n");
+        sources.put("io/grpc/Metadata.java", ""
+                + "package io.grpc;\n"
+                + "public final class Metadata {\n"
+                + "  public Metadata() {}\n"
+                + "}\n");
+        sources.put("io/grpc/CallOptions.java", ""
+                + "package io.grpc;\n"
+                + "public final class CallOptions {\n"
+                + "  public static final CallOptions DEFAULT = new CallOptions();\n"
+                + "}\n");
+        sources.put("io/grpc/MethodDescriptor.java", ""
+                + "package io.grpc;\n"
+                + "public class MethodDescriptor<ReqT, RespT> {\n"
+                + "  private final String fullMethodName;\n"
+                + "  public MethodDescriptor(String fullMethodName) { this.fullMethodName = fullMethodName; }\n"
+                + "  public String getFullMethodName() { return fullMethodName; }\n"
+                + "}\n");
+        sources.put("io/grpc/ClientCall.java", ""
+                + "package io.grpc;\n"
+                + "public abstract class ClientCall<ReqT, RespT> {\n"
+                + "  public static abstract class Listener<T> {\n"
+                + "    public void onHeaders(Metadata headers) {}\n"
+                + "    public void onMessage(T message) {}\n"
+                + "    public void onClose(Status status, Metadata trailers) {}\n"
+                + "  }\n"
+                + "  public abstract void start(Listener<RespT> responseListener, Metadata headers);\n"
+                + "}\n");
+        sources.put("io/grpc/Channel.java", ""
+                + "package io.grpc;\n"
+                + "public abstract class Channel {\n"
+                + "  public abstract <ReqT, RespT> ClientCall<ReqT, RespT> newCall(\n"
+                + "      MethodDescriptor<ReqT, RespT> methodDescriptor, CallOptions callOptions);\n"
+                + "  public abstract String authority();\n"
+                + "}\n");
+        sources.put("sample/GrpcReplayTarget.java", ""
+                + "package sample;\n"
+                + "import dev.rewind.rt.RewindNetworkBoundary;\n"
+                + "import io.grpc.*;\n"
+                + "public class GrpcReplayTarget {\n"
+                + "  public static void run() {\n"
+                + "    final boolean[] underlyingStarted = new boolean[1];\n"
+                + "    Channel ch = new Channel() {\n"
+                + "      @Override public String authority() { return \"orders.Service\"; }\n"
+                + "      @Override public <ReqT, RespT> ClientCall<ReqT, RespT> newCall(\n"
+                + "          MethodDescriptor<ReqT, RespT> md, CallOptions opts) {\n"
+                + "        return new ClientCall<ReqT, RespT>() {\n"
+                + "          @Override public void start(Listener<RespT> l, Metadata h) {\n"
+                + "            underlyingStarted[0] = true;\n"
+                + "          }\n"
+                + "        };\n"
+                + "      }\n"
+                + "    };\n"
+                + "    MethodDescriptor<String, String> md = new MethodDescriptor<>(\"orders.Service/CreateOrder\");\n"
+                + "    final boolean[] headersCalled = new boolean[1];\n"
+                + "    final String[] receivedMsg = new String[1];\n"
+                + "    final Status[] closedStatus = new Status[1];\n"
+                + "    ClientCall.Listener<String> listener = new ClientCall.Listener<String>() {\n"
+                + "      @Override public void onHeaders(Metadata headers) { headersCalled[0] = true; }\n"
+                + "      @Override public void onMessage(String message) { receivedMsg[0] = message; }\n"
+                + "      @Override public void onClose(Status status, Metadata trailers) { closedStatus[0] = status; }\n"
+                + "    };\n"
+                + "    Object call = RewindNetworkBoundary.grpcChannelNewCall(\n"
+                + "        ch, md, CallOptions.DEFAULT, \"GrpcReplayTarget.java\", 30);\n"
+                + "    RewindNetworkBoundary.grpcClientCallStart(\n"
+                + "        call, listener, new Metadata(), \"GrpcReplayTarget.java\", 31);\n"
+                + "    if (underlyingStarted[0]) {\n"
+                + "      throw new AssertionError(\"underlying ClientCall.start must not be invoked when replayed\");\n"
+                + "    }\n"
+                + "    if (!headersCalled[0]) {\n"
+                + "      throw new AssertionError(\"expected listener.onHeaders to be invoked\");\n"
+                + "    }\n"
+                + "    if (!\"{\\\"orderId\\\":42}\".equals(receivedMsg[0])) {\n"
+                + "      throw new AssertionError(\"expected payload {\\\"orderId\\\":42}, got=\" + receivedMsg[0]);\n"
+                + "    }\n"
+                + "    if (closedStatus[0] == null || closedStatus[0].getCode() != Status.Code.OK) {\n"
+                + "      throw new AssertionError(\"expected Status.Code.OK, got=\" + closedStatus[0]);\n"
+                + "    }\n"
+                + "  }\n"
+                + "}\n");
+
+        Path classesDir = tempDir.resolve("grpc-classes");
+        compileSources(classesDir, sources);
+
+        String specJson = "{"
+                + "\"schemaVersion\":\"rewind-fault-spec/v1\","
+                + "\"rules\":[{"
+                + "  \"boundary\":\"grpc\","
+                + "  \"authority\":\"orders.Service\","
+                + "  \"pathOrMethod\":\"/orders.Service/CreateOrder\","
+                + "  \"action\":{"
+                + "    \"kind\":\"replay_response\","
+                + "    \"grpcStatus\":\"OK\","
+                + "    \"grpcPayload\":\"{\\\"orderId\\\":42}\""
+                + "  }"
+                + "}]}";
+        List<FaultRule> rules = RewindNetworkBoundary.parseFaultSpecString(specJson);
+        RewindNetworkBoundary boundary = new RewindNetworkBoundary(
+                false, null, null, RewindNetworkBoundary.DEFAULT_IDLE_TIMEOUT_NS, rules, null);
+
+        RewindNetworkBoundary.setCurrentForSession(boundary);
+        try (URLClassLoader loader = new URLClassLoader(
+                new URL[]{classesDir.toUri().toURL()}, NetworkBoundaryAndTurboTest.class.getClassLoader())) {
+            Class<?> cls = Class.forName("sample.GrpcReplayTarget", true, loader);
+            invokeRun(cls, "run");
+        } finally {
+            RewindNetworkBoundary.setCurrentForSession(null);
+        }
+
+        assertTrue(boundary.isTargetCallReached());
+        assertTrue(boundary.isFaultMatched());
+        assertTrue(boundary.isFaultInjected());
+        assertEquals(1L, boundary.getTargetCallCount());
+        assertEquals(1L, boundary.getFaultMatchCount());
+        assertEquals(1L, boundary.getFaultInjectCount());
     }
 }

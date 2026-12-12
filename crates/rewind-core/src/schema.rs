@@ -460,6 +460,337 @@ pub fn default_locale() -> String {
     DEFAULT_LOCALE.to_string()
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockerInfo {
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "class_name")]
+    pub class_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "exception_type")]
+    pub exception_type: Option<String>,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "stack_top")]
+    pub stack_top: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FaultTelemetry {
+    #[serde(default)]
+    pub configured: bool,
+    #[serde(default, alias = "target_call_reached")]
+    pub target_call_reached: bool,
+    #[serde(default, alias = "fault_matched")]
+    pub fault_matched: bool,
+    #[serde(default, alias = "fault_injected")]
+    pub fault_injected: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "matched_rules")]
+    pub matched_rules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "observed_calls")]
+    pub observed_calls: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpectedSignature {
+    #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "stack_contains")]
+    pub stack_contains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "assertion_contains")]
+    pub assertion_contains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "rpc_status")]
+    pub rpc_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "rpc_method")]
+    pub rpc_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "exception_type")]
+    pub exception_type: Option<String>,
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+impl ExpectedSignature {
+    pub fn is_empty(&self) -> bool {
+        self.stack_contains.is_empty()
+            && self.assertion_contains.is_empty()
+            && self
+                .rpc_status
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            && self
+                .rpc_method
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            && self
+                .exception_type
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+    }
+
+    pub fn parse_expr(&mut self, expr: &str) {
+        let trimmed = expr.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(rest) = strip_prefix_ci(trimmed, "stack:") {
+            let val = rest.trim();
+            if !val.is_empty() {
+                self.stack_contains.push(val.to_string());
+            }
+        } else if let Some(rest) = strip_prefix_ci(trimmed, "assertion:")
+            .or_else(|| strip_prefix_ci(trimmed, "assert:"))
+        {
+            let val = rest.trim();
+            if !val.is_empty() {
+                self.assertion_contains.push(val.to_string());
+            }
+        } else if let Some(rest) = strip_prefix_ci(trimmed, "exception:")
+            .or_else(|| strip_prefix_ci(trimmed, "exc:"))
+        {
+            let val = rest.trim();
+            if !val.is_empty() {
+                self.exception_type = Some(val.to_string());
+            }
+        } else if let Some(rest) = strip_prefix_ci(trimmed, "rpc_method:") {
+            let val = rest.trim();
+            if !val.is_empty() {
+                self.rpc_method = Some(val.to_string());
+            }
+        } else if let Some(rest) = strip_prefix_ci(trimmed, "rpc_status:")
+            .or_else(|| strip_prefix_ci(trimmed, "rpc:"))
+        {
+            let val = rest.trim();
+            if !val.is_empty() {
+                self.rpc_status = Some(val.to_string());
+            }
+        } else {
+            self.assertion_contains.push(trimmed.to_string());
+        }
+    }
+
+    pub fn from_exprs(exprs: &[String]) -> Self {
+        let mut sig = Self::default();
+        for expr in exprs {
+            sig.parse_expr(expr);
+        }
+        sig
+    }
+
+    pub fn from_file(path: &std::path::Path) -> anyhow::Result<Self> {
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to read expected signature file {}: {e}",
+                path.display()
+            )
+        })?;
+        let trimmed = raw.trim();
+        if trimmed.starts_with('{') {
+            let sig: ExpectedSignature = serde_json::from_str(trimmed).map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to parse JSON expected signature {}: {e}",
+                    path.display()
+                )
+            })?;
+            return Ok(sig);
+        }
+        let mut sig = Self::default();
+        for line in raw.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            sig.parse_expr(t);
+        }
+        Ok(sig)
+    }
+
+    pub fn merge(&mut self, other: ExpectedSignature) {
+        self.stack_contains.extend(other.stack_contains);
+        self.assertion_contains.extend(other.assertion_contains);
+        if other.rpc_status.is_some() {
+            self.rpc_status = other.rpc_status;
+        }
+        if other.rpc_method.is_some() {
+            self.rpc_method = other.rpc_method;
+        }
+        if other.exception_type.is_some() {
+            self.exception_type = other.exception_type;
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(exc) = self.exception_type.as_deref().filter(|s| !s.trim().is_empty()) {
+            parts.push(format!("exception:{exc}"));
+        }
+        for s in &self.stack_contains {
+            if !s.trim().is_empty() {
+                parts.push(format!("stack:{s}"));
+            }
+        }
+        for a in &self.assertion_contains {
+            if !a.trim().is_empty() {
+                parts.push(format!("assert:{a}"));
+            }
+        }
+        if let Some(st) = self.rpc_status.as_deref().filter(|s| !s.trim().is_empty()) {
+            parts.push(format!("rpc:{st}"));
+        }
+        if let Some(m) = self.rpc_method.as_deref().filter(|s| !s.trim().is_empty()) {
+            parts.push(format!("rpc_method:{m}"));
+        }
+        parts.join(" & ")
+    }
+
+    pub fn matches_run(&self, record: &RunRecord) -> bool {
+        if self.is_empty() || record.status.is_pass() {
+            return false;
+        }
+
+        let fail_kind = record
+            .failure
+            .as_ref()
+            .map(|f| f.kind.to_ascii_lowercase())
+            .unwrap_or_default();
+        let fail_msg = record
+            .failure
+            .as_ref()
+            .map(|f| f.message.to_ascii_lowercase())
+            .unwrap_or_default();
+        let fail_loc = record
+            .failure
+            .as_ref()
+            .and_then(|f| f.location.as_ref())
+            .map(|l| {
+                format!(
+                    "{} {} {}",
+                    l.file,
+                    l.line.map(|n| n.to_string()).unwrap_or_default(),
+                    l.function.as_deref().unwrap_or_default()
+                )
+                .to_ascii_lowercase()
+            })
+            .unwrap_or_default();
+
+        let blocker_exc = record
+            .first_blocker
+            .as_ref()
+            .and_then(|b| b.exception_type.as_deref())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let blocker_msg = record
+            .first_blocker
+            .as_ref()
+            .map(|b| b.message.to_ascii_lowercase())
+            .unwrap_or_default();
+        let blocker_stack = record
+            .first_blocker
+            .as_ref()
+            .and_then(|b| b.stack_top.as_deref())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let blocker_class = record
+            .first_blocker
+            .as_ref()
+            .and_then(|b| b.class_name.as_deref())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+
+        let telemetry_calls: Vec<String> = record
+            .fault_telemetry
+            .as_ref()
+            .map(|t| {
+                t.observed_calls
+                    .iter()
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let telemetry_rules: Vec<String> = record
+            .fault_telemetry
+            .as_ref()
+            .map(|t| {
+                t.matched_rules
+                    .iter()
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if let Some(exc) = self
+            .exception_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let needle = exc.to_ascii_lowercase();
+            if !fail_kind.contains(&needle)
+                && !fail_msg.contains(&needle)
+                && !blocker_exc.contains(&needle)
+            {
+                return false;
+            }
+        }
+
+        if !self.stack_contains.is_empty() {
+            let stack_haystack =
+                format!("{fail_msg}\n{fail_loc}\n{blocker_stack}\n{blocker_class}");
+            for item in &self.stack_contains {
+                let needle = item.trim().to_ascii_lowercase();
+                if !needle.is_empty() && !stack_haystack.contains(&needle) {
+                    return false;
+                }
+            }
+        }
+
+        if !self.assertion_contains.is_empty() {
+            let assert_haystack =
+                format!("{fail_kind}\n{fail_msg}\n{blocker_msg}\n{blocker_stack}");
+            for item in &self.assertion_contains {
+                let needle = item.trim().to_ascii_lowercase();
+                if !needle.is_empty() && !assert_haystack.contains(&needle) {
+                    return false;
+                }
+            }
+        }
+
+        if let Some(st) = self
+            .rpc_status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let needle = st.to_ascii_lowercase();
+            if !fail_msg.contains(&needle) && !fail_kind.contains(&needle) {
+                return false;
+            }
+        }
+
+        if let Some(m) = self
+            .rpc_method
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let needle = m.to_ascii_lowercase();
+            let in_calls = telemetry_calls.iter().any(|c| c.contains(&needle));
+            let in_rules = telemetry_rules.iter().any(|r| r.contains(&needle));
+            if !fail_msg.contains(&needle) && !in_calls && !in_rules {
+                return false;
+            }
+        }
+
+        true
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunRecord {
@@ -510,6 +841,26 @@ pub struct RunRecord {
     pub target_reached: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "target_entry")]
+    pub target_entry: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "assertion_entry")]
+    pub assertion_entry: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "causal_boundary_reached")]
+    pub causal_boundary_reached: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "valid_completion")]
+    pub valid_completion: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "first_blocker")]
+    pub first_blocker: Option<BlockerInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "fault_telemetry")]
+    pub fault_telemetry: Option<FaultTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "perturbation_induced")]
+    pub perturbation_induced: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "perturbation_kind")]
+    pub perturbation_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "signature_matched")]
+    pub signature_matched: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "matched_signature")]
+    pub matched_signature: Option<String>,
     #[serde(flatten, default)]
     pub perturbations: PerturbationConfig,
 }
@@ -675,6 +1026,18 @@ pub struct WorkerResult {
     pub target_reached: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "target_entry")]
+    pub target_entry: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "assertion_entry")]
+    pub assertion_entry: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "causal_boundary_reached")]
+    pub causal_boundary_reached: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "valid_completion")]
+    pub valid_completion: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "first_blocker")]
+    pub first_blocker: Option<BlockerInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "fault_telemetry")]
+    pub fault_telemetry: Option<FaultTelemetry>,
 }
 
 impl WorkerResult {
@@ -837,6 +1200,130 @@ fn is_harness_error_failure(f: &FailureInfo) -> bool {
         || looks_like_harness_bootstrap_failure(&f.message)
 }
 
+/// Returns `true` iff `text` matches a JVM bytecode/instrumentation linkage corruption error
+/// caused by agent instrumentation rather than a product-code bug.
+pub fn looks_like_instrumentation_linkage_corruption(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("incompatibleclasschangeerror")
+        || lower.contains("does not implement collection")
+        || lower.contains("does not implement java.util.collection")
+        || lower.contains("verifyerror")
+        || lower.contains("classformaterror")
+        || lower.contains("classcircularityerror")
+        || lower.contains("illegal lookupclass")
+    {
+        return true;
+    }
+    if (lower.contains("nosuchmethoderror") || lower.contains("noclassdeffounderror"))
+        && (lower.contains("dev.rewind.") || lower.contains("dev/rewind/"))
+    {
+        return true;
+    }
+    if lower.contains("abstractmethoderror")
+        && (lower.contains("rewind")
+            || lower.contains("dev.rewind.")
+            || lower.contains("dev/rewind/"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` iff `text` looks like a genuine test-framework assertion failure and does NOT
+/// match an instrumentation linkage corruption error.
+pub fn looks_like_test_framework_assertion_failure(text: &str) -> bool {
+    if looks_like_instrumentation_linkage_corruption(text) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.contains("assertionerror")
+        || lower.contains("assertionfailederror")
+        || lower.contains("comparisonfailure")
+        || lower.contains("testfailedexception")
+        || text.contains("FAILED:")
+        || lower.contains("org.opentest4j.assertionfailederror")
+        || lower.contains("org.testng.assert")
+        || lower.contains("org.scalatest.exceptions.testfailedexception")
+}
+
+/// Returns the canonical name of the first active perturbation flag/option in `p`, if any.
+pub fn detect_active_perturbation_kind(p: &PerturbationConfig) -> Option<String> {
+    if p.timeout_chaos {
+        return Some("timeout_chaos".to_string());
+    }
+    if p.queue_delay_max_ms.is_some_and(|ms| ms > 0) {
+        return Some("queue_delay".to_string());
+    }
+    if p.spurious_wakeups {
+        return Some("spurious_wakeups".to_string());
+    }
+    if p.clock_chaos || p.clock_epoch.is_some() {
+        return Some("clock_chaos".to_string());
+    }
+    if p.sleep_jitter_pct.is_some_and(|pct| pct > 0) {
+        return Some("sleep_jitter".to_string());
+    }
+    if p.interrupt_chaos {
+        return Some("interrupt_chaos".to_string());
+    }
+    if p.cancel_chaos {
+        return Some("cancel_chaos".to_string());
+    }
+    if p.stale_reads {
+        return Some("stale_reads".to_string());
+    }
+    if p.gc_chaos {
+        return Some("gc_chaos".to_string());
+    }
+    if !p.fault_specs.is_empty() {
+        return Some("fault_spec".to_string());
+    }
+    None
+}
+
+/// Evaluates `expected_signature` against `record` and tags perturbation-induced failures.
+pub fn tag_perturbation_and_signature(
+    record: &mut RunRecord,
+    expected_signature: Option<&ExpectedSignature>,
+    explicit_perturbation_kind: Option<&str>,
+) {
+    if let Some(sig) = expected_signature.filter(|s| !s.is_empty()) {
+        let matched = sig.matches_run(record);
+        record.signature_matched = Some(matched);
+        record.matched_signature = if matched { Some(sig.describe()) } else { None };
+    }
+    if !record.status.is_pass() {
+        let pert_kind = explicit_perturbation_kind
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| detect_active_perturbation_kind(&record.perturbations));
+        if let Some(kind) = pert_kind {
+            let timeout_or_pert_like = record.status == RunStatus::Timeout
+                || record.failure.as_ref().is_some_and(|f| {
+                    let kind_lower = f.kind.to_ascii_lowercase();
+                    let msg_lower = f.message.to_ascii_lowercase();
+                    matches!(
+                        kind_lower.as_str(),
+                        "timeout"
+                            | "wall_timeout"
+                            | "timing_margin"
+                            | "perturbation"
+                            | "sleep_sweep"
+                    ) || msg_lower.contains("timeout")
+                        || msg_lower.contains("timed out")
+                        || msg_lower.contains("never woke up")
+                });
+            let sig_mismatch = expected_signature.is_some_and(|s| !s.is_empty())
+                && record.signature_matched == Some(false);
+            if timeout_or_pert_like || sig_mismatch {
+                record.perturbation_induced = Some(true);
+                record.perturbation_kind = Some(kind);
+            }
+        }
+    }
+}
+
 fn is_instrumentation_abort_failure(f: &FailureInfo) -> bool {
     matches!(
         f.kind.to_ascii_lowercase().as_str(),
@@ -846,7 +1333,28 @@ fn is_instrumentation_abort_failure(f: &FailureInfo) -> bool {
             | "unmanaged_error"
             | "unmanaged"
             | "divergence"
-    )
+    ) || looks_like_instrumentation_linkage_corruption(&f.message)
+        || looks_like_instrumentation_linkage_corruption(&f.kind)
+}
+
+fn record_has_instrumentation_linkage_corruption(record: &RunRecord) -> bool {
+    if let Some(f) = record.failure.as_ref() {
+        if looks_like_instrumentation_linkage_corruption(&f.message)
+            || looks_like_instrumentation_linkage_corruption(&f.kind)
+        {
+            return true;
+        }
+    }
+    if let Some(b) = record.first_blocker.as_ref() {
+        if looks_like_instrumentation_linkage_corruption(&b.message)
+            || b.exception_type
+                .as_deref()
+                .is_some_and(looks_like_instrumentation_linkage_corruption)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_environment_failure(record: &RunRecord) -> bool {
@@ -900,6 +1408,7 @@ fn is_target_not_reached_failure(f: &FailureInfo) -> bool {
 }
 
 /// Classify a [`RunRecord`] into its canonical [`OutcomeClass`] using strict priority order:
+/// 0. `InstrumentationAbort` (instrumentation linkage/bytecode corruption signals, before `HarnessError`)
 /// 1. `HarnessError`
 /// 2. `InstrumentationAbort` (explicit unmanaged/divergence/abort signals)
 /// 3. `EnvironmentFailure` (exit 137, wall_timeout, infra/bind_collision signatures; excluding `port_leak`)
@@ -908,6 +1417,10 @@ fn is_target_not_reached_failure(f: &FailureInfo) -> bool {
 /// 6. `TargetPass` (`RunStatus::Pass`)
 /// 7. `TargetFailure` (`Fail | Deadlock | Timeout`)
 pub fn classify_outcome(record: &RunRecord) -> OutcomeClass {
+    if record_has_instrumentation_linkage_corruption(record) {
+        return OutcomeClass::InstrumentationAbort;
+    }
+
     if record.status == RunStatus::HarnessError
         || (record.status == RunStatus::Error
             && record.failure.as_ref().is_some_and(is_harness_error_failure))
@@ -1624,6 +2137,16 @@ mod tests {
             unmanaged_thread_names: None,
             target_reached: None,
             target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
             perturbations: PerturbationConfig::default(),
         }
     }
@@ -1995,5 +2518,370 @@ mod tests {
         assert_eq!(cfg_val["turboPrefixUntilStep"], 42);
         let cfg_roundtrip: WorkerConfig = serde_json::from_value(cfg_val).unwrap();
         assert_eq!(cfg_roundtrip.turbo_prefix_until_step, Some(42));
+    }
+
+    #[test]
+    fn linkage_corruption_patterns_classify_as_instrumentation_abort_above_harness_error() {
+        let patterns = [
+            "java.lang.IncompatibleClassChangeError: foo",
+            "class Bar does not implement Collection",
+            "class Bar does not implement java.util.Collection",
+            "java.lang.VerifyError: Bad type on operand stack",
+            "java.lang.ClassFormatError: Truncated class file",
+            "java.lang.ClassCircularityError: dev/rewind/agent/Hook",
+            "java.lang.IllegalAccessError: illegal lookupClass: class Foo",
+            "java.lang.NoSuchMethodError: 'void dev.rewind.agent.Runtime.enter()'",
+            "java.lang.NoClassDefFoundError: dev/rewind/agent/Runtime",
+            "java.lang.AbstractMethodError: Receiver class Foo does not implement RewindTask",
+        ];
+
+        for pat in patterns {
+            assert!(
+                looks_like_instrumentation_linkage_corruption(pat),
+                "expected linkage corruption match for: {pat}"
+            );
+            assert!(
+                !looks_like_test_framework_assertion_failure(pat),
+                "linkage corruption must not look like assertion failure: {pat}"
+            );
+
+            // Even with RunStatus::Fail or RunStatus::HarnessError, Priority 0 returns InstrumentationAbort
+            for status in [RunStatus::Fail, RunStatus::HarnessError, RunStatus::Error] {
+                let mut rec = base_test_record(status);
+                rec.failure = Some(make_failure("exception", pat));
+                assert_eq!(
+                    classify_outcome(&rec),
+                    OutcomeClass::InstrumentationAbort,
+                    "status={status:?} pattern={pat}"
+                );
+            }
+
+            // Also via failure.kind
+            let mut rec_kind = base_test_record(RunStatus::HarnessError);
+            rec_kind.failure = Some(make_failure(pat, "unrelated message"));
+            assert_eq!(classify_outcome(&rec_kind), OutcomeClass::InstrumentationAbort);
+
+            // Also via first_blocker.exception_type or first_blocker.message
+            let mut rec_blocker_exc = base_test_record(RunStatus::Fail);
+            rec_blocker_exc.first_blocker = Some(BlockerInfo {
+                phase: "execute".to_string(),
+                exception_type: Some(pat.to_string()),
+                message: "failed".to_string(),
+                ..Default::default()
+            });
+            assert_eq!(
+                classify_outcome(&rec_blocker_exc),
+                OutcomeClass::InstrumentationAbort
+            );
+
+            let mut rec_blocker_msg = base_test_record(RunStatus::Fail);
+            rec_blocker_msg.first_blocker = Some(BlockerInfo {
+                phase: "execute".to_string(),
+                message: pat.to_string(),
+                ..Default::default()
+            });
+            assert_eq!(
+                classify_outcome(&rec_blocker_msg),
+                OutcomeClass::InstrumentationAbort
+            );
+        }
+
+        // Non-rewind NoSuchMethodError is NOT linkage corruption
+        assert!(!looks_like_instrumentation_linkage_corruption(
+            "java.lang.NoSuchMethodError: com.example.Foo.bar()"
+        ));
+        assert!(!looks_like_instrumentation_linkage_corruption(
+            "java.lang.AbstractMethodError: com.example.Foo.bar()"
+        ));
+
+        // Linkage corruption runs are excluded from OutcomeBreakdown::valid_runs()
+        let mut corrupt = base_test_record(RunStatus::Fail);
+        corrupt.failure = Some(make_failure(
+            "exception",
+            "java.lang.VerifyError: Bad return type",
+        ));
+        let bd = OutcomeBreakdown::from_records(&[corrupt, base_test_record(RunStatus::Pass)]);
+        assert_eq!(bd.instrumentation_abort, 1);
+        assert_eq!(bd.target_pass, 1);
+        assert_eq!(bd.valid_runs(), 1);
+        assert_eq!(bd.invalid_runs(), 1);
+    }
+
+    #[test]
+    fn test_framework_assertion_failure_detection() {
+        for msg in [
+            "java.lang.AssertionError: expected true",
+            "org.opentest4j.AssertionFailedError: expected: <1> but was: <2>",
+            "junit.framework.ComparisonFailure: expected:<[a]> but was:<[b]>",
+            "org.scalatest.exceptions.TestFailedException: 1 did not equal 2",
+            "FAILED: testConcurrentInsert",
+            "org.testng.Assert.fail(Assert.java:110)",
+        ] {
+            assert!(
+                looks_like_test_framework_assertion_failure(msg),
+                "expected true for: {msg}"
+            );
+        }
+
+        // Linkage corruption combined with AssertionError text still returns false
+        assert!(!looks_like_test_framework_assertion_failure(
+            "java.lang.VerifyError wrapping AssertionError"
+        ));
+        // Lowercase "failed:" without TestNG uppercase "FAILED:" must not match
+        assert!(!looks_like_test_framework_assertion_failure(
+            "build failed: network timeout"
+        ));
+    }
+
+    #[test]
+    fn expected_signature_parsing_file_merge_describe_and_matching() {
+        let mut sig = ExpectedSignature::from_exprs(&[
+            "  ".to_string(),
+            "stack:com.example.OrderService.place".to_string(),
+            "assert:race lost".to_string(),
+            "assertion:expected 2".to_string(),
+            "exception:IllegalStateException".to_string(),
+            "rpc:UNAVAILABLE".to_string(),
+            "rpc_method:/orders.v1.OrderSvc/Create".to_string(),
+            "plain substring".to_string(),
+        ]);
+        assert!(!sig.is_empty());
+        assert_eq!(sig.stack_contains, vec!["com.example.OrderService.place"]);
+        assert_eq!(
+            sig.assertion_contains,
+            vec!["race lost", "expected 2", "plain substring"]
+        );
+        assert_eq!(sig.exception_type.as_deref(), Some("IllegalStateException"));
+        assert_eq!(sig.rpc_status.as_deref(), Some("UNAVAILABLE"));
+        assert_eq!(
+            sig.rpc_method.as_deref(),
+            Some("/orders.v1.OrderSvc/Create")
+        );
+
+        let desc = sig.describe();
+        assert!(desc.contains("exception:IllegalStateException"));
+        assert!(desc.contains("stack:com.example.OrderService.place"));
+        assert!(desc.contains("assert:race lost"));
+        assert!(desc.contains("rpc:UNAVAILABLE"));
+        assert!(desc.contains("rpc_method:/orders.v1.OrderSvc/Create"));
+
+        // exc: and rpc_status: aliases + merge
+        let mut other = ExpectedSignature::default();
+        other.parse_expr("exc:NullPointerException");
+        other.parse_expr("rpc_status:DEADLINE_EXCEEDED");
+        other.parse_expr("stack:Helper.run");
+        sig.merge(other);
+        assert_eq!(sig.exception_type.as_deref(), Some("NullPointerException"));
+        assert_eq!(sig.rpc_status.as_deref(), Some("DEADLINE_EXCEEDED"));
+        assert_eq!(
+            sig.stack_contains,
+            vec!["com.example.OrderService.place", "Helper.run"]
+        );
+
+        // from_file: line-based and JSON
+        let dir = tempfile::tempdir().unwrap();
+        let line_file = dir.path().join("sig.txt");
+        std::fs::write(
+            &line_file,
+            "# comment\n\nstack:Foo.bar\nassert:boom\nexc:AssertionError\n",
+        )
+        .unwrap();
+        let from_lines = ExpectedSignature::from_file(&line_file).unwrap();
+        assert_eq!(from_lines.stack_contains, vec!["Foo.bar"]);
+        assert_eq!(from_lines.assertion_contains, vec!["boom"]);
+        assert_eq!(from_lines.exception_type.as_deref(), Some("AssertionError"));
+
+        let json_file = dir.path().join("sig.json");
+        std::fs::write(
+            &json_file,
+            r#"{"stackContains":["Foo.bar"],"assertionContains":["boom"],"exceptionType":"AssertionError","rpcStatus":"ABORTED","rpcMethod":"/Svc/Op"}"#,
+        )
+        .unwrap();
+        let from_json = ExpectedSignature::from_file(&json_file).unwrap();
+        assert_eq!(from_json.rpc_status.as_deref(), Some("ABORTED"));
+        assert_eq!(from_json.rpc_method.as_deref(), Some("/Svc/Op"));
+
+        // matches_run
+        let pass_rec = base_test_record(RunStatus::Pass);
+        assert!(!from_json.matches_run(&pass_rec));
+        assert!(!ExpectedSignature::default().matches_run(&base_test_record(RunStatus::Fail)));
+
+        let mut fail_rec = base_test_record(RunStatus::Fail);
+        fail_rec.failure = Some(FailureInfo {
+            kind: "java.lang.AssertionError".to_string(),
+            message: "BOOM: rpc status ABORTED".to_string(),
+            step: Some(3),
+            thread: Some("T1".to_string()),
+            location: Some(LocationInfo {
+                file: "Foo.java".to_string(),
+                line: Some(12),
+                function: Some("Foo.bar".to_string()),
+            }),
+            deadlock: None,
+            divergence: None,
+        });
+        fail_rec.fault_telemetry = Some(FaultTelemetry {
+            configured: true,
+            target_call_reached: true,
+            fault_matched: true,
+            fault_injected: true,
+            matched_rules: vec!["rule1".to_string()],
+            observed_calls: vec!["grpc:/Svc/Op".to_string()],
+        });
+        assert!(from_json.matches_run(&fail_rec));
+
+        // Missing one clause (AND semantics) -> false
+        let mut partial_rec = fail_rec.clone();
+        partial_rec.fault_telemetry = None;
+        assert!(!from_json.matches_run(&partial_rec));
+    }
+
+    #[test]
+    fn perturbation_detection_and_tagging_and_new_fields_serde_roundtrip() {
+        let mut p = PerturbationConfig::default();
+        assert_eq!(detect_active_perturbation_kind(&p), None);
+        p.sleep_jitter_pct = Some(20);
+        assert_eq!(
+            detect_active_perturbation_kind(&p).as_deref(),
+            Some("sleep_jitter")
+        );
+        p.queue_delay_max_ms = Some(50);
+        assert_eq!(
+            detect_active_perturbation_kind(&p).as_deref(),
+            Some("queue_delay")
+        );
+        p.timeout_chaos = true;
+        assert_eq!(
+            detect_active_perturbation_kind(&p).as_deref(),
+            Some("timeout_chaos")
+        );
+
+        let sig = ExpectedSignature::from_exprs(&["assert:expected 42".to_string()]);
+        let mut rec = base_test_record(RunStatus::Fail);
+        rec.perturbations.spurious_wakeups = true;
+        rec.failure = Some(make_failure("exception", "Thread never woke up in wait()"));
+        tag_perturbation_and_signature(&mut rec, Some(&sig), None);
+        assert_eq!(rec.signature_matched, Some(false));
+        assert_eq!(rec.matched_signature, None);
+        assert_eq!(rec.perturbation_induced, Some(true));
+        assert_eq!(rec.perturbation_kind.as_deref(), Some("spurious_wakeups"));
+
+        // Matching signature without timeout/perturbation markers -> not perturbation_induced
+        let mut rec_match = base_test_record(RunStatus::Fail);
+        rec_match.perturbations.clock_chaos = true;
+        rec_match.failure = Some(make_failure("assertion", "expected 42 got 41"));
+        tag_perturbation_and_signature(&mut rec_match, Some(&sig), None);
+        assert_eq!(rec_match.signature_matched, Some(true));
+        assert_eq!(
+            rec_match.matched_signature.as_deref(),
+            Some("assert:expected 42")
+        );
+        assert_eq!(rec_match.perturbation_induced, None);
+        assert_eq!(rec_match.perturbation_kind, None);
+
+        // Serde roundtrip for new RunRecord and WorkerResult fields + omission when None
+        let clean = base_test_record(RunStatus::Pass);
+        let clean_json = serde_json::to_string(&clean).unwrap();
+        for omitted in [
+            "targetEntry",
+            "assertionEntry",
+            "causalBoundaryReached",
+            "validCompletion",
+            "firstBlocker",
+            "faultTelemetry",
+            "perturbationInduced",
+            "perturbationKind",
+            "signatureMatched",
+            "matchedSignature",
+        ] {
+            assert!(
+                !clean_json.contains(omitted),
+                "unexpected key {omitted} in {clean_json}"
+            );
+        }
+
+        rec.target_entry = Some(true);
+        rec.assertion_entry = Some(false);
+        rec.causal_boundary_reached = Some(true);
+        rec.valid_completion = Some(false);
+        rec.first_blocker = Some(BlockerInfo {
+            phase: "assertion".to_string(),
+            class_name: Some("com.example.Test".to_string()),
+            exception_type: Some("TimeoutException".to_string()),
+            message: "timed out".to_string(),
+            stack_top: Some("com.example.Test.run(Test.java:10)".to_string()),
+        });
+        rec.fault_telemetry = Some(FaultTelemetry {
+            configured: true,
+            target_call_reached: true,
+            fault_matched: false,
+            fault_injected: false,
+            matched_rules: vec![],
+            observed_calls: vec!["http://api/orders".to_string()],
+        });
+        let val = serde_json::to_value(&rec).unwrap();
+        assert_eq!(val["targetEntry"], true);
+        assert_eq!(val["assertionEntry"], false);
+        assert_eq!(val["causalBoundaryReached"], true);
+        assert_eq!(val["validCompletion"], false);
+        assert_eq!(val["firstBlocker"]["phase"], "assertion");
+        assert_eq!(val["faultTelemetry"]["configured"], true);
+        assert_eq!(val["perturbationInduced"], true);
+        assert_eq!(val["perturbationKind"], "spurious_wakeups");
+        assert_eq!(val["signatureMatched"], false);
+
+        let decoded: RunRecord = serde_json::from_value(val).unwrap();
+        assert_eq!(decoded.target_entry, Some(true));
+        assert_eq!(decoded.assertion_entry, Some(false));
+        assert_eq!(decoded.causal_boundary_reached, Some(true));
+        assert_eq!(decoded.valid_completion, Some(false));
+        assert_eq!(decoded.first_blocker, rec.first_blocker);
+        assert_eq!(decoded.fault_telemetry, rec.fault_telemetry);
+        assert_eq!(decoded.perturbation_induced, Some(true));
+        assert_eq!(decoded.perturbation_kind.as_deref(), Some("spurious_wakeups"));
+        assert_eq!(decoded.signature_matched, Some(false));
+
+        // WorkerResult roundtrip + snake_case alias deserialization
+        let wr_snake = r#"{
+            "status": "fail",
+            "exitCode": 1,
+            "steps": 5,
+            "virtualTimeNs": 100,
+            "eventCount": 5,
+            "eventHash": "sha256:aa",
+            "failure": null,
+            "target_entry": true,
+            "assertion_entry": false,
+            "causal_boundary_reached": true,
+            "valid_completion": false,
+            "first_blocker": {
+                "phase": "setup",
+                "class_name": "Foo",
+                "exception_type": "ISE",
+                "message": "bad",
+                "stack_top": "Foo.init(Foo.java:1)"
+            },
+            "fault_telemetry": {
+                "configured": true,
+                "target_call_reached": true,
+                "fault_matched": true,
+                "fault_injected": false,
+                "matched_rules": ["r1"],
+                "observed_calls": ["c1"]
+            }
+        }"#;
+        let wr: WorkerResult = serde_json::from_str(wr_snake).unwrap();
+        assert_eq!(wr.target_entry, Some(true));
+        assert_eq!(wr.assertion_entry, Some(false));
+        assert_eq!(wr.causal_boundary_reached, Some(true));
+        assert_eq!(wr.valid_completion, Some(false));
+        assert_eq!(
+            wr.first_blocker.as_ref().and_then(|b| b.class_name.as_deref()),
+            Some("Foo")
+        );
+        assert!(wr.fault_telemetry.as_ref().unwrap().fault_matched);
+        let wr_json = serde_json::to_string(&wr).unwrap();
+        assert!(wr_json.contains("\"targetEntry\":true"));
+        assert!(wr_json.contains("\"faultTelemetry\""));
     }
 }

@@ -105,4 +105,5 @@ abstract class RewindExtension @Inject constructor(objects: ObjectFactory) {
     val overlapGateSeed: Property<Long> = objects.property(Long::class.java)
     val offlineTrap: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
     val auditWarmLeaks: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
+    val testTask: Property<String> = objects.property(String::class.java)
 }

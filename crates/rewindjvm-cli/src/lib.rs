@@ -2,8 +2,8 @@ pub mod agent;
 pub mod worker;
 
 use agent::{
-    discover_jvm_env_with_toolchain, find_agent_jar, find_java_executable,
-    resolve_cached_java_executable, resolve_classpath,
+    discover_jvm_env_with_toolchain_and_gradle_task, find_agent_jar, find_java_executable,
+    resolve_cached_java_executable, resolve_classpath, resolve_classpath_with_gradle_task,
 };
 use anyhow::{bail, Result};
 use clap::{Args, ValueEnum};
@@ -64,6 +64,10 @@ pub struct JvmCliExtra {
     /// Hermetic JDK major version (`8`, `11`, `17`, `19`, `21`, `25`) cached via `rewind jdk-fetch`.
     #[arg(long, global = true, value_name = "VER")]
     pub jdk_version: Option<u16>,
+
+    /// Gradle test task name or path (e.g. `integrationTest` or `:app:integrationTest`).
+    #[arg(long = "gradle-task", global = true, value_name = "TASK")]
+    pub gradle_task: Option<String>,
 }
 
 pub struct JvmBackend {
@@ -130,11 +134,12 @@ impl CliBackend for JvmBackend {
             validate_jdk_version(version)?;
         }
         let target = args.target.join(" ");
-        let env_info = discover_jvm_env_with_toolchain(
+        let env_info = discover_jvm_env_with_toolchain_and_gradle_task(
             self.extra.cp.as_deref(),
             self.extra.agent_jar.as_deref(),
             jdk_vendor,
             self.extra.jdk_version,
+            self.extra.gradle_task.as_deref(),
         )?;
 
         let perturbations = args.try_resolved_perturbations()?;
@@ -232,7 +237,13 @@ impl CliBackend for JvmBackend {
         } else if let Some(cp) = rec_cp {
             cp
         } else {
-            resolve_classpath(None, &agent_jar, &work_dir).1
+            resolve_classpath_with_gradle_task(
+                None,
+                &agent_jar,
+                &work_dir,
+                self.extra.gradle_task.as_deref(),
+            )
+            .1
         };
 
         let junit_mode = self.extra.junit || rec_junit;
@@ -511,6 +522,16 @@ mod tests {
             unmanaged_thread_names: None,
             target_reached: Some(true),
             target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
             perturbations: Default::default(),
         }
     }
@@ -555,6 +576,33 @@ mod tests {
         .unwrap();
         assert_eq!(custom_cli.extra.jdk_vendor, Some(CliJdkVendor::ZuluCrac));
         assert_eq!(custom_cli.extra.jdk_version, Some(21));
+        assert!(matches!(custom_cli.command, CliCommand::Check(_)));
+    }
+
+    #[test]
+    fn jvm_cli_extra_parses_gradle_task_flag_and_defaults_to_none() {
+        use clap::Parser;
+        use rewind_cli_common::cli::{CliCommand, RewindCli};
+
+        assert_eq!(JvmCliExtra::default().gradle_task, None);
+
+        let default_cli =
+            RewindCli::<JvmCliExtra>::try_parse_from(["rewindjvm", "check", "Example#test"])
+                .unwrap();
+        assert_eq!(default_cli.extra.gradle_task, None);
+
+        let custom_cli = RewindCli::<JvmCliExtra>::try_parse_from([
+            "rewindjvm",
+            "check",
+            "--gradle-task",
+            ":app:integrationTest",
+            "Example#test",
+        ])
+        .unwrap();
+        assert_eq!(
+            custom_cli.extra.gradle_task.as_deref(),
+            Some(":app:integrationTest")
+        );
         assert!(matches!(custom_cli.command, CliCommand::Check(_)));
     }
 

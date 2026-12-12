@@ -19,9 +19,9 @@ use crate::runner::{
 };
 use crate::schedule::{DecisionKind, Schedule};
 use crate::schema::{
-    classify_outcome, CanonicalEvent, ClockEpoch, EventKind, FailureInfo, OutcomeBreakdown,
-    OutcomeClass, PerturbationConfig, RunRecord, RunStatus, RuntimeKind, StrategyKind,
-    DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS, DEFAULT_WALL_TIMEOUT_MS,
+    classify_outcome, CanonicalEvent, ClockEpoch, EventKind, ExpectedSignature, FailureInfo,
+    OutcomeBreakdown, OutcomeClass, PerturbationConfig, RunRecord, RunStatus, RuntimeKind,
+    StrategyKind, DEFAULT_LOCALE, DEFAULT_TIMEZONE, DEFAULT_VIRTUAL_CPUS, DEFAULT_WALL_TIMEOUT_MS,
 };
 use crate::sleep_sweep::EnvOverlayAdapter;
 use crate::store::RunStore;
@@ -707,6 +707,8 @@ pub struct CausalProof {
     pub replay_target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_config: Option<ProofReplayConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_matched: Option<bool>,
 }
 
 impl CausalProof {
@@ -816,6 +818,16 @@ impl CausalProof {
             unmanaged_thread_names: None,
             target_reached: Some(true),
             target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
             perturbations: rc.perturbations.clone(),
         })
     }
@@ -824,6 +836,42 @@ impl CausalProof {
         self.replay_target = Some(req.target.clone());
         self.replay_config = Some(ProofReplayConfig::from_request_and_record(req, rec));
         self
+    }
+
+    fn with_signature_match(
+        mut self,
+        expected_signature: Option<&ExpectedSignature>,
+        rec: Option<&RunRecord>,
+    ) -> Self {
+        if let Some(r) = rec {
+            self.signature_matched = expected_signature_matches_run(expected_signature, r);
+        }
+        self
+    }
+}
+
+/// Evaluate whether `rec` matches `expected_signature` when a non-empty signature is configured.
+pub fn expected_signature_matches_run(
+    expected_signature: Option<&ExpectedSignature>,
+    rec: &RunRecord,
+) -> Option<bool> {
+    expected_signature
+        .filter(|s| !s.is_empty())
+        .map(|s| s.matches_run(rec))
+}
+
+fn matches_expected_signature_for_candidate(
+    expected_signature: Option<&ExpectedSignature>,
+    orig_fail: &RunRecord,
+    cand: &RunRecord,
+) -> bool {
+    let Some(sig) = expected_signature.filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    if sig.matches_run(orig_fail) {
+        sig.matches_run(cand)
+    } else {
+        true
     }
 }
 
@@ -839,6 +887,7 @@ pub struct ProveConfig {
     pub jobs: Option<usize>,
     pub no_warm_pool: bool,
     pub debug: bool,
+    pub expected_signature: Option<ExpectedSignature>,
 }
 
 impl Default for ProveConfig {
@@ -853,6 +902,7 @@ impl Default for ProveConfig {
             jobs: None,
             no_warm_pool: false,
             debug: false,
+            expected_signature: None,
         }
     }
 }
@@ -1010,7 +1060,64 @@ fn check_non_provable_outcome(fail_rec: &RunRecord, context_label: &str) -> Opti
                 fail_rec.status
             ),
         ),
-        OutcomeClass::TargetPass | OutcomeClass::TargetFailure => return None,
+        OutcomeClass::TargetPass => (
+            "non_target_outcome",
+            format!(
+                "Run '{}' has outcome '{}' rather than target_failure, so {context_label} cannot be constructed.",
+                fail_rec.run_id, outcome
+            ),
+        ),
+        OutcomeClass::TargetFailure => {
+            if let Some(ref blocker) = fail_rec.first_blocker {
+                let mut parts = Vec::new();
+                if !blocker.phase.trim().is_empty() {
+                    parts.push(format!("phase={}", blocker.phase));
+                }
+                if let Some(ref cls) = blocker
+                    .class_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    parts.push(format!("class={cls}"));
+                }
+                if let Some(ref exc) = blocker
+                    .exception_type
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    parts.push(format!("exception={exc}"));
+                }
+                if !blocker.message.trim().is_empty() {
+                    parts.push(format!("message={}", blocker.message));
+                }
+                let detail = if parts.is_empty() {
+                    "blocker reported".to_string()
+                } else {
+                    parts.join(", ")
+                };
+                (
+                    "blocker_failure",
+                    format!(
+                        "Run '{}' encountered a blocker/setup/init failure ({detail}), so {context_label} cannot be constructed.",
+                        fail_rec.run_id
+                    ),
+                )
+            } else if fail_rec.valid_completion == Some(false)
+                || fail_rec.target_entry == Some(false)
+            {
+                (
+                    "incomplete_target_execution",
+                    format!(
+                        "Run '{}' did not complete target execution validly (targetEntry={:?}, validCompletion={:?}), so {context_label} cannot be constructed.",
+                        fail_rec.run_id, fail_rec.target_entry, fail_rec.valid_completion
+                    ),
+                )
+            } else {
+                return None;
+            }
+        }
     };
 
     let mut proof = build_inconclusive_proof(
@@ -1374,6 +1481,7 @@ fn build_inconclusive_proof(
         snapshot_stats: None,
         replay_target: target,
         replay_config: None,
+        signature_matched: None,
     }
 }
 
@@ -1420,6 +1528,7 @@ fn verify_passing_candidate(
     guard: &ProveProbeGuard<'_>,
     warm_pool: Option<&WarmWorkerPool>,
     fail_rec: &RunRecord,
+    expected_signature: Option<&ExpectedSignature>,
     bp: &BranchPoint,
     bp_idx: usize,
     alt_tid: u32,
@@ -1443,6 +1552,7 @@ fn verify_passing_candidate(
         outcome_breakdown.add_outcome(classify_outcome(&probed_fail));
         if classify_outcome(&probed_fail) == OutcomeClass::TargetFailure
             && is_matching_failure(fail_rec.status, probed_fail.status)
+            && matches_expected_signature_for_candidate(expected_signature, fail_rec, &probed_fail)
         {
             probed_fail
         } else {
@@ -1602,6 +1712,7 @@ fn search_linear_phase_parallel(
     guard: &ProveProbeGuard<'_>,
     warm_pool: Option<&WarmWorkerPool>,
     fail_rec: &RunRecord,
+    expected_signature: Option<&ExpectedSignature>,
     fail_dir: &Path,
     base_req: &RunRequest,
     max_probes: usize,
@@ -1727,6 +1838,7 @@ fn search_linear_phase_parallel(
                 guard,
                 warm_pool,
                 fail_rec,
+                expected_signature,
                 bp,
                 cand.bp_idx,
                 cand.alt_tid,
@@ -1778,6 +1890,7 @@ pub fn prove_schedule_causation(
 
     let proof_path = default_proof_path(&fail_dir, config);
     if let Some(proof) = check_non_provable_outcome(&fail_rec, "a counterfactual schedule proof") {
+        let proof = proof.with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
         proof.write_proof_file(&proof_path)?;
         return Ok(proof);
     }
@@ -1835,7 +1948,8 @@ pub fn prove_schedule_causation(
                 Some(fail_rec.seed),
                 probes_executed,
             )
-            .with_replay_metadata(&base_req, Some(&fail_rec));
+            .with_replay_metadata(&base_req, Some(&fail_rec))
+            .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
             proof.outcome_breakdown = outcome_breakdown;
             proof.write_proof_file(&proof_path)?;
             return Ok(proof);
@@ -1940,6 +2054,7 @@ pub fn prove_schedule_causation(
                     &guard,
                     warm_pool.as_ref(),
                     &fail_rec,
+                    config.expected_signature.as_ref(),
                     bp,
                     idx,
                     alt_tid,
@@ -2008,6 +2123,7 @@ pub fn prove_schedule_causation(
                     &guard,
                     warm_pool.as_ref(),
                     &fail_rec,
+                    config.expected_signature.as_ref(),
                     &fail_dir,
                     &base_req,
                     config.max_probes,
@@ -2032,6 +2148,7 @@ pub fn prove_schedule_causation(
                     &guard,
                     warm_pool.as_ref(),
                     &fail_rec,
+                    config.expected_signature.as_ref(),
                     &fail_dir,
                     &base_req,
                     config.max_probes,
@@ -2056,6 +2173,7 @@ pub fn prove_schedule_causation(
                     &guard,
                     warm_pool.as_ref(),
                     &fail_rec,
+                    config.expected_signature.as_ref(),
                     &fail_dir,
                     &base_req,
                     config.max_probes,
@@ -2107,6 +2225,7 @@ pub fn prove_schedule_causation(
                         &guard,
                         warm_pool.as_ref(),
                         &fail_rec,
+                        config.expected_signature.as_ref(),
                         &fail_dir,
                         &base_req,
                         config.max_probes,
@@ -2273,8 +2392,10 @@ pub fn prove_schedule_causation(
             snapshot_stats: None,
             replay_target: None,
             replay_config: None,
+            signature_matched: None,
         }
-        .with_replay_metadata(&base_req, Some(&fail_rec));
+        .with_replay_metadata(&base_req, Some(&fail_rec))
+        .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
         proof.write_proof_file(&proof_path)?;
         return Ok(proof);
     }
@@ -2301,6 +2422,11 @@ pub fn prove_schedule_causation(
         outcome_breakdown.add_outcome(classify_outcome(&det_rec));
         if classify_outcome(&det_rec) == OutcomeClass::TargetFailure
             && is_matching_failure(fail_rec.status, det_rec.status)
+            && matches_expected_signature_for_candidate(
+                config.expected_signature.as_ref(),
+                &fail_rec,
+                &det_rec,
+            )
         {
             let det_replayed = replay_run_and_verify(
                 store,
@@ -2345,8 +2471,10 @@ pub fn prove_schedule_causation(
                     snapshot_stats: None,
                     replay_target: None,
                     replay_config: None,
+                    signature_matched: None,
                 }
-                .with_replay_metadata(&base_req, Some(&fail_rec));
+                .with_replay_metadata(&base_req, Some(&fail_rec))
+                .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
                 proof.write_proof_file(&proof_path)?;
                 return Ok(proof);
             }
@@ -2372,7 +2500,8 @@ pub fn prove_schedule_causation(
         Some(fail_rec.seed),
         probes_executed,
     )
-    .with_replay_metadata(&base_req, Some(&fail_rec));
+    .with_replay_metadata(&base_req, Some(&fail_rec))
+    .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
     proof.outcome_breakdown = outcome_breakdown;
     proof.write_proof_file(&proof_path)?;
     Ok(proof)
@@ -2766,6 +2895,7 @@ pub fn prove_perturbation_causation(
 
     let proof_path = default_proof_path(&fail_dir, config);
     if let Some(proof) = check_non_provable_outcome(&fail_rec, "perturbation causation") {
+        let proof = proof.with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
         proof.write_proof_file(&proof_path)?;
         return Ok(proof);
     }
@@ -2790,7 +2920,8 @@ pub fn prove_perturbation_causation(
             Some(fail_rec.seed),
             0,
         )
-        .with_replay_metadata(&full_req, Some(&fail_rec));
+        .with_replay_metadata(&full_req, Some(&fail_rec))
+        .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
         proof.outcome_breakdown = outcome_breakdown;
         proof.write_proof_file(&proof_path)?;
         return Ok(proof);
@@ -2835,7 +2966,8 @@ pub fn prove_perturbation_causation(
             Some(fail_rec.seed),
             probes_executed,
         )
-        .with_replay_metadata(&full_req, Some(&fail_rec));
+        .with_replay_metadata(&full_req, Some(&fail_rec))
+        .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
         proof.outcome_breakdown = outcome_breakdown;
         proof.write_proof_file(&proof_path)?;
         return Ok(proof);
@@ -2885,7 +3017,13 @@ pub fn prove_perturbation_causation(
         warm_run_idx += 1;
         guard.track(single_rec.run_id.clone());
         outcome_breakdown.add_outcome(classify_outcome(&single_rec));
-        if classify_outcome(&single_rec) != OutcomeClass::TargetFailure {
+        if classify_outcome(&single_rec) != OutcomeClass::TargetFailure
+            || !matches_expected_signature_for_candidate(
+                config.expected_signature.as_ref(),
+                &fail_rec,
+                &single_rec,
+            )
+        {
             guard.discard(&loo_rec.run_id);
             guard.discard(&single_rec.run_id);
             continue;
@@ -2964,8 +3102,10 @@ pub fn prove_perturbation_causation(
             snapshot_stats: None,
             replay_target: None,
             replay_config: None,
+            signature_matched: None,
         }
-        .with_replay_metadata(&full_req, Some(&fail_rec));
+        .with_replay_metadata(&full_req, Some(&fail_rec))
+        .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
         proof.write_proof_file(&proof_path)?;
         return Ok(proof);
     }
@@ -2987,7 +3127,8 @@ pub fn prove_perturbation_causation(
         Some(fail_rec.seed),
         probes_executed,
     )
-    .with_replay_metadata(&full_req, Some(&fail_rec));
+    .with_replay_metadata(&full_req, Some(&fail_rec))
+    .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
     proof.outcome_breakdown = outcome_breakdown;
     proof.write_proof_file(&proof_path)?;
     Ok(proof)
@@ -3244,8 +3385,10 @@ pub fn prove_env_factor_causation(
         snapshot_stats: None,
         replay_target: None,
         replay_config: None,
+        signature_matched: None,
     }
-    .with_replay_metadata(baseline_req, None);
+    .with_replay_metadata(baseline_req, None)
+    .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
     persist_if_requested(&proof, config.out_path.as_deref())?;
     Ok(proof)
 }
@@ -3385,6 +3528,7 @@ pub fn prove_env_causation(
 
     let proof_path = default_proof_path(&fail_dir, config);
     if let Some(proof) = check_non_provable_outcome(&fail_rec, "environment causation") {
+        let proof = proof.with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
         proof.write_proof_file(&proof_path)?;
         return Ok(proof);
     }
@@ -3426,7 +3570,8 @@ pub fn prove_env_causation(
                 Some(fail_rec.seed),
                 probes_executed,
             )
-            .with_replay_metadata(&full_req, Some(&fail_rec));
+            .with_replay_metadata(&full_req, Some(&fail_rec))
+            .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
             proof.outcome_breakdown = outcome_breakdown;
             proof.write_proof_file(&proof_path)?;
             return Ok(proof);
@@ -3468,7 +3613,14 @@ pub fn prove_env_causation(
                 &guard,
             )?;
             outcome_breakdown.add_outcome(classify_outcome(&single_rec));
-            if classify_outcome(&single_rec) != OutcomeClass::TargetFailure || !single_replayed {
+            if classify_outcome(&single_rec) != OutcomeClass::TargetFailure
+                || !single_replayed
+                || !matches_expected_signature_for_candidate(
+                    config.expected_signature.as_ref(),
+                    &fail_rec,
+                    &single_rec,
+                )
+            {
                 guard.discard(&loo_rec.run_id);
                 guard.discard(&single_rec.run_id);
                 continue;
@@ -3528,8 +3680,10 @@ pub fn prove_env_causation(
                 snapshot_stats: None,
                 replay_target: None,
                 replay_config: None,
+                signature_matched: None,
             }
-            .with_replay_metadata(&full_req, Some(&fail_rec));
+            .with_replay_metadata(&full_req, Some(&fail_rec))
+            .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
             proof.write_proof_file(&proof_path)?;
             return Ok(proof);
         }
@@ -3594,7 +3748,9 @@ pub fn prove_env_causation(
                 if proof.verdict == ProofVerdict::ProvenInputCausal {
                     proof.original_run_id = Some(fail_rec.run_id.clone());
                     proof.outcome_breakdown.add_outcome(classify_outcome(&fail_rec));
-                    let proof = proof.with_replay_metadata(&full_req, Some(&fail_rec));
+                    let proof = proof
+                        .with_replay_metadata(&full_req, Some(&fail_rec))
+                        .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
                     proof.write_proof_file(&proof_path)?;
                     return Ok(proof);
                 }
@@ -3613,7 +3769,8 @@ pub fn prove_env_causation(
         Some(fail_rec.seed),
         probes_executed,
     )
-    .with_replay_metadata(&full_req, Some(&fail_rec));
+    .with_replay_metadata(&full_req, Some(&fail_rec))
+    .with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
     proof.outcome_breakdown = outcome_breakdown;
     proof.write_proof_file(&proof_path)?;
     Ok(proof)
@@ -3750,6 +3907,7 @@ where
                     snapshot_stats: None,
                     replay_target: None,
                     replay_config: None,
+                    signature_matched: None,
                 };
                 persist_if_requested(&proof, cfg.out_path.as_deref())?;
                 return Ok(proof);
@@ -3889,6 +4047,7 @@ where
                 snapshot_stats: None,
                 replay_target: None,
                 replay_config: None,
+                signature_matched: None,
             };
             persist_if_requested(&proof, cfg.out_path.as_deref())?;
             Ok(proof)
@@ -4277,6 +4436,7 @@ pub fn prove_build_causation(cfg: &ProveBuildConfig) -> Result<CausalProof> {
                             snapshot_stats: None,
                             replay_target: None,
                             replay_config: None,
+                            signature_matched: None,
                         };
                         persist_if_requested(&proof, effective_out.as_deref())?;
                         return Ok(proof);
@@ -4341,6 +4501,7 @@ pub fn prove_auto(
 
     let proof_path = default_proof_path(&fail_dir, config);
     if let Some(proof) = check_non_provable_outcome(&fail_rec, "a causal proof") {
+        let proof = proof.with_signature_match(config.expected_signature.as_ref(), Some(&fail_rec));
         proof.write_proof_file(&proof_path)?;
         return Ok(proof);
     }
@@ -4979,6 +5140,16 @@ mod tests {
             unmanaged_thread_names: None,
             target_reached: None,
             target_name: None,
+            target_entry: None,
+            assertion_entry: None,
+            causal_boundary_reached: None,
+            valid_completion: None,
+            first_blocker: None,
+            fault_telemetry: None,
+            perturbation_induced: None,
+            perturbation_kind: None,
+            signature_matched: None,
+            matched_signature: None,
             perturbations: PerturbationConfig::default(),
         };
         store.write_run_record(&dir, &rec).unwrap();
@@ -7295,5 +7466,130 @@ exit 0
             calls[1], ":sub-b:use,:sub-a:gen",
             "expected targeted mode to probe swapped overlap pair second, calls={calls:?}"
         );
+    }
+
+    #[test]
+    fn prove_config_expected_signature_populates_signature_matched() {
+        let tmp = tempdir().unwrap();
+        let store = RunStore::new(tmp.path().join("runs"));
+        let events = vec![
+            make_event(0, "T0", EventKind::RunStart, "start", "", ""),
+            make_event(1, "T0", EventKind::ThreadCreate, "thread.start", "race.py:5", "T1"),
+            make_event(2, "T0", EventKind::Step, "prep", "race.py:8", ""),
+            make_event(3, "T0", EventKind::MemRead, "read", "race.py:12", "shared_x"),
+            make_event(4, "T1", EventKind::MemWrite, "write", "race.py:21", "shared_x"),
+        ];
+        let sched = Schedule::new(
+            7,
+            vec![
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 0, kind: DecisionKind::Run, clock_advance_ns: None },
+                ScheduleStep { thread_id: 1, kind: DecisionKind::Run, clock_advance_ns: None },
+            ],
+        );
+        let fail_dir = write_mock_run(&store, "sig_fail", RunStatus::Fail, 4, &events, Some(&sched), Some(true));
+        let (mut sig_rec, _) = store.read_run_record("sig_fail").unwrap();
+        if let Some(ref mut f) = sig_rec.failure {
+            f.message = "race lost".to_string();
+        }
+        store.write_run_record(&fail_dir, &sig_rec).unwrap();
+        let bp_file = BranchPointsFile {
+            schema_version: BRANCH_POINTS_SCHEMA_VERSION.to_string(),
+            points: vec![
+                BranchPoint { step: 3, chosen_tid: 0, alternatives: vec![1], loc: "race.py:12".into(), op: "read".into() },
+            ],
+        };
+        fs::write(fail_dir.join("branch_points.json"), serde_json::to_string_pretty(&bp_file).unwrap()).unwrap();
+
+        let adapter = ScheduleMockAdapter {
+            bug_fixed: Arc::new(AtomicBool::new(false)),
+            pivot_step: 3,
+        };
+
+        let matching_sig = ExpectedSignature {
+            assertion_contains: vec!["race lost".to_string()],
+            ..Default::default()
+        };
+        let matched_proof = prove_schedule_causation(
+            &store,
+            &adapter,
+            "sig_fail",
+            &ProveConfig {
+                expected_signature: Some(matching_sig),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(matched_proof.verdict, ProofVerdict::ProvenCausal);
+        assert_eq!(matched_proof.signature_matched, Some(true));
+
+        let non_matching_sig = ExpectedSignature {
+            assertion_contains: vec!["unrelated failure".to_string()],
+            ..Default::default()
+        };
+        let unmatched_proof = prove_schedule_causation(
+            &store,
+            &adapter,
+            "sig_fail",
+            &ProveConfig {
+                expected_signature: Some(non_matching_sig),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(unmatched_proof.verdict, ProofVerdict::ProvenCausal);
+        assert_eq!(unmatched_proof.signature_matched, Some(false));
+    }
+
+    #[test]
+    fn prove_rejects_blocker_and_incomplete_runs_without_false_proven_verdict() {
+        let tmp = tempdir().unwrap();
+        let store = RunStore::new(tmp.path().join("runs"));
+        let events = vec![
+            make_event(0, "T0", EventKind::RunStart, "start", "", ""),
+        ];
+        let blocker_dir = write_mock_run(&store, "blocker_run", RunStatus::Fail, 0, &events, None, Some(true));
+        let (mut blocker_rec, _) = store.read_run_record("blocker_run").unwrap();
+        blocker_rec.first_blocker = Some(crate::schema::BlockerInfo {
+            phase: "clinit".to_string(),
+            class_name: Some("com.example.BrokenInit".to_string()),
+            exception_type: Some("java.lang.ExceptionInInitializerError".to_string()),
+            message: "clinit failed".to_string(),
+            stack_top: None,
+        });
+        store.write_run_record(&blocker_dir, &blocker_rec).unwrap();
+
+        let incomplete_dir = write_mock_run(&store, "incomplete_run", RunStatus::Fail, 0, &events, None, Some(true));
+        let (mut incomplete_rec, _) = store.read_run_record("incomplete_run").unwrap();
+        incomplete_rec.valid_completion = Some(false);
+        store.write_run_record(&incomplete_dir, &incomplete_rec).unwrap();
+
+        struct FailIfCalledAdapter;
+        impl WorkerAdapter for FailIfCalledAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                panic!("adapter should not be invoked for blocker/incomplete runs");
+            }
+        }
+
+        let p_sched = prove_schedule_causation(&store, &FailIfCalledAdapter, "blocker_run", &ProveConfig::default()).unwrap();
+        assert_eq!(p_sched.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(p_sched.cause_kind, "blocker_failure");
+        assert!(p_sched.explanation.contains("clinit"), "{}", p_sched.explanation);
+        assert_eq!(p_sched.probes_executed, 0);
+
+        let p_auto = prove_auto(&store, &FailIfCalledAdapter, "blocker_run", &ProveConfig::default()).unwrap();
+        assert_eq!(p_auto.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(p_auto.cause_kind, "blocker_failure");
+
+        let p_inc = prove_schedule_causation(&store, &FailIfCalledAdapter, "incomplete_run", &ProveConfig::default()).unwrap();
+        assert_eq!(p_inc.verdict, ProofVerdict::Inconclusive);
+        assert_eq!(p_inc.cause_kind, "incomplete_target_execution");
+        assert_eq!(p_inc.probes_executed, 0);
     }
 }

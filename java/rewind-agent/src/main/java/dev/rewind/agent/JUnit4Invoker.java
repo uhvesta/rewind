@@ -189,8 +189,17 @@ final class JUnit4Invoker {
 
             @Override
             public void testFailure(Failure failure) {
-                if (failedDescs != null && failure != null && failure.getDescription() != null) {
-                    failedDescs.add(failure.getDescription());
+                if (failure != null) {
+                    if (failedDescs != null && failure.getDescription() != null) {
+                        failedDescs.add(failure.getDescription());
+                    }
+                    RewindScheduler sched = RewindScheduler.current();
+                    if (sched != null) {
+                        String testId = failure.getDescription() != null
+                                ? resolveTestId(failure.getDescription())
+                                : "";
+                        sched.markAssertionEntry(testId, failure.getException());
+                    }
                 }
             }
 

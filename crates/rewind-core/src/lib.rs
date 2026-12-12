@@ -26,6 +26,7 @@ pub mod log_signatures;
 pub mod manifest;
 pub mod minimize;
 pub mod pct;
+pub mod prerequisites;
 pub mod prng;
 pub mod prove;
 pub mod replay_fork;

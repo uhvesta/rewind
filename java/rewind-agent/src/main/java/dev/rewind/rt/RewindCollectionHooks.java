@@ -232,6 +232,9 @@ public final class RewindCollectionHooks {
     // ---- Iterable ----
 
     public static <T> Iterator<T> iterableIterator(Iterable<T> iterable, String sourceFile, int line) {
+        if (iterable == null) {
+            throw new NullPointerException();
+        }
         if (iterable instanceof java.util.ServiceLoader<?>) {
             return RewindHooks.serviceLoaderIterator((java.util.ServiceLoader<T>) iterable);
         }
@@ -245,6 +248,9 @@ public final class RewindCollectionHooks {
 
     public static <T> void iterableForEach(
             Iterable<T> iterable, Consumer<? super T> action, String sourceFile, int line) {
+        if (iterable == null) {
+            throw new NullPointerException();
+        }
         Object lockToken = acquireShadow(iterable, LockMode.ALWAYS_SHADOW, sourceFile, line);
         try {
             iterable.forEach(action);
@@ -255,12 +261,40 @@ public final class RewindCollectionHooks {
 
     public static <T> Spliterator<T> iterableSpliterator(
             Iterable<T> iterable, String sourceFile, int line) {
+        if (iterable == null) {
+            throw new NullPointerException();
+        }
         Object lockToken = acquireShadow(iterable, LockMode.SYNC_SELF_ONLY, sourceFile, line);
         try {
             return iterable.spliterator();
         } finally {
             releaseShadow(iterable, lockToken, sourceFile, line);
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    public static Iterator<?> iterableIteratorObj(Object target, String sourceFile, int line) {
+        if (target == null) {
+            throw new NullPointerException();
+        }
+        return iterableIterator((Iterable<Object>) target, sourceFile, line);
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public static void iterableForEachObj(
+            Object target, Consumer action, String sourceFile, int line) {
+        if (target == null) {
+            throw new NullPointerException();
+        }
+        iterableForEach((Iterable) target, action, sourceFile, line);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static Spliterator<?> iterableSpliteratorObj(Object target, String sourceFile, int line) {
+        if (target == null) {
+            throw new NullPointerException();
+        }
+        return iterableSpliterator((Iterable<Object>) target, sourceFile, line);
     }
 
     // ---- Collection ----

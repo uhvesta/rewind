@@ -482,7 +482,24 @@ public final class RewindAgent {
         return foreign.isEmpty() ? Collections.<String>emptySet() : Collections.unmodifiableSet(foreign);
     }
 
+    private static void preloadJdkLockClasses() {
+        String[] lockClasses = {
+                "java.util.concurrent.locks.AbstractOwnableSynchronizer",
+                "java.util.concurrent.locks.AbstractQueuedSynchronizer",
+                "java.util.concurrent.locks.AbstractQueuedLongSynchronizer",
+                "java.util.concurrent.locks.LockSupport",
+                "java.util.concurrent.locks.ReentrantLock"
+        };
+        for (String name : lockClasses) {
+            try {
+                Class.forName(name, true, null);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     private static void preloadRuntimeClasses(File agentFile, File bootJar) {
+        preloadJdkLockClasses();
         if (bootJar != null) {
             try {
                 Class<?> hooksCls = Class.forName(
