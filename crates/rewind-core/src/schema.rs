@@ -475,21 +475,57 @@ pub struct BlockerInfo {
     pub stack_top: Option<String>,
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// Runtime telemetry emitted by the Rewind agent/fault interceptor into `fault-telemetry.json`.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FaultTelemetry {
     #[serde(default)]
     pub configured: bool,
+    #[serde(default, skip_serializing_if = "is_zero_usize", alias = "rule_count")]
+    pub rule_count: usize,
     #[serde(default, alias = "target_call_reached")]
     pub target_call_reached: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u64", alias = "target_call_count")]
+    pub target_call_count: u64,
     #[serde(default, alias = "fault_matched")]
     pub fault_matched: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u64", alias = "fault_match_count")]
+    pub fault_match_count: u64,
     #[serde(default, alias = "fault_injected")]
     pub fault_injected: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u64", alias = "fault_inject_count")]
+    pub fault_inject_count: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "matched_rules")]
     pub matched_rules: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "observed_calls")]
     pub observed_calls: Vec<String>,
+}
+
+impl FaultTelemetry {
+    /// Read and deserialize a `FaultTelemetry` JSON file from disk.
+    pub fn read_from_file(path: &std::path::Path) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read fault telemetry file {}", path.display()))?;
+        serde_json::from_str(&raw)
+            .with_context(|| format!("invalid fault telemetry file {}", path.display()))
+    }
+
+    /// Read `fault-telemetry.json` from a run directory, returning `Ok(None)` if absent.
+    pub fn read_from_run_dir(run_dir: &std::path::Path) -> anyhow::Result<Option<Self>> {
+        let path = run_dir.join(crate::fault_spec::FAULT_TELEMETRY_FILENAME);
+        if !path.exists() {
+            return Ok(None);
+        }
+        Ok(Some(Self::read_from_file(&path)?))
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -1229,6 +1265,42 @@ pub fn looks_like_instrumentation_linkage_corruption(text: &str) -> bool {
     false
 }
 
+fn is_testng_failed_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let Some(rest) = trimmed.strip_prefix("FAILED:") else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    if rest.is_empty() {
+        return false;
+    }
+    let first_token = rest.split_whitespace().next().unwrap_or("");
+    if first_token.is_empty() {
+        return false;
+    }
+    let rest_lower = rest.to_ascii_lowercase();
+    let first_lower = first_token.to_ascii_lowercase();
+    let has_test_sep = first_token.contains('.') || first_token.contains('#') || first_token.contains('(');
+    if !has_test_sep
+        && (matches!(
+            first_lower.as_str(),
+            "bootstrap" | "agent" | "harness" | "worker" | "setup" | "init"
+        ) || (rest != first_token
+            && ["bootstrap", "agent", "harness", "worker", "setup", "init"]
+                .iter()
+                .any(|w| rest_lower.contains(w))))
+    {
+        return false;
+    }
+    first_token.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '_' | '$' | '.' | '#' | '(' | ')' | ',' | '[' | ']')
+    }) && first_token
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+}
+
 /// Returns `true` iff `text` looks like a genuine test-framework assertion failure and does NOT
 /// match an instrumentation linkage corruption error.
 pub fn looks_like_test_framework_assertion_failure(text: &str) -> bool {
@@ -1240,7 +1312,7 @@ pub fn looks_like_test_framework_assertion_failure(text: &str) -> bool {
         || lower.contains("assertionfailederror")
         || lower.contains("comparisonfailure")
         || lower.contains("testfailedexception")
-        || text.contains("FAILED:")
+        || text.lines().any(is_testng_failed_line)
         || lower.contains("org.opentest4j.assertionfailederror")
         || lower.contains("org.testng.assert")
         || lower.contains("org.scalatest.exceptions.testfailedexception")
@@ -1324,7 +1396,66 @@ pub fn tag_perturbation_and_signature(
     }
 }
 
-fn is_instrumentation_abort_failure(f: &FailureInfo) -> bool {
+fn is_assertion_failure_not_linkage_error(record: &RunRecord, f: &FailureInfo) -> bool {
+    if record.status != RunStatus::Fail {
+        return false;
+    }
+    if looks_like_instrumentation_linkage_corruption(&f.kind) {
+        return false;
+    }
+    if record.first_blocker.as_ref().is_some_and(|b| {
+        looks_like_instrumentation_linkage_corruption(&b.message)
+            || b.exception_type
+                .as_deref()
+                .is_some_and(looks_like_instrumentation_linkage_corruption)
+    }) {
+        return false;
+    }
+    let kind_lower = f.kind.to_ascii_lowercase();
+    let msg_lower = f.message.trim_start().to_ascii_lowercase();
+    let kind_is_assertion = matches!(kind_lower.as_str(), "assertion_failure" | "assertion")
+        || kind_lower.contains("assertionerror")
+        || kind_lower.contains("assertionfailederror")
+        || kind_lower.contains("comparisonfailure")
+        || kind_lower.contains("testfailedexception");
+    let msg_starts_with_assertion = [
+        "assertionerror",
+        "java.lang.assertionerror",
+        "assertionfailederror",
+        "org.opentest4j.assertionfailederror",
+        "junit.framework.assertionfailederror",
+        "comparisonfailure",
+        "junit.framework.comparisonfailure",
+        "org.junit.comparisonfailure",
+        "testfailedexception",
+        "org.scalatest.exceptions.testfailedexception",
+    ]
+    .iter()
+    .any(|prefix| msg_lower.starts_with(prefix));
+
+    if !kind_is_assertion && !msg_starts_with_assertion {
+        return false;
+    }
+
+    let msg_starts_with_linkage = [
+        "verifyerror",
+        "java.lang.verifyerror",
+        "incompatibleclasschangeerror",
+        "java.lang.incompatibleclasschangeerror",
+        "classformaterror",
+        "java.lang.classformaterror",
+        "classcircularityerror",
+        "java.lang.classcircularityerror",
+    ]
+    .iter()
+    .any(|prefix| msg_lower.starts_with(prefix));
+    !msg_starts_with_linkage
+}
+
+fn is_instrumentation_abort_failure(record: &RunRecord, f: &FailureInfo) -> bool {
+    if is_assertion_failure_not_linkage_error(record, f) {
+        return false;
+    }
     matches!(
         f.kind.to_ascii_lowercase().as_str(),
         "instrumentation_abort"
@@ -1339,8 +1470,9 @@ fn is_instrumentation_abort_failure(f: &FailureInfo) -> bool {
 
 fn record_has_instrumentation_linkage_corruption(record: &RunRecord) -> bool {
     if let Some(f) = record.failure.as_ref() {
-        if looks_like_instrumentation_linkage_corruption(&f.message)
-            || looks_like_instrumentation_linkage_corruption(&f.kind)
+        if !is_assertion_failure_not_linkage_error(record, f)
+            && (looks_like_instrumentation_linkage_corruption(&f.message)
+                || looks_like_instrumentation_linkage_corruption(&f.kind))
         {
             return true;
         }
@@ -1433,7 +1565,7 @@ pub fn classify_outcome(record: &RunRecord) -> OutcomeClass {
         || record
             .failure
             .as_ref()
-            .is_some_and(is_instrumentation_abort_failure)
+            .is_some_and(|f| is_instrumentation_abort_failure(record, f))
     {
         return OutcomeClass::InstrumentationAbort;
     }
@@ -2615,6 +2747,9 @@ mod tests {
             "junit.framework.ComparisonFailure: expected:<[a]> but was:<[b]>",
             "org.scalatest.exceptions.TestFailedException: 1 did not equal 2",
             "FAILED: testConcurrentInsert",
+            "FAILED: com.example.MyTest.testFoo",
+            "FAILED: com.acme.ServiceTest#testRetry expected true",
+            "  FAILED: com.example.BootstrapTest.testInit",
             "org.testng.Assert.fail(Assert.java:110)",
         ] {
             assert!(
@@ -2631,6 +2766,57 @@ mod tests {
         assert!(!looks_like_test_framework_assertion_failure(
             "build failed: network timeout"
         ));
+        // Generic bootstrap/agent FAILED logs must not false-positive as TestNG test failures
+        for non_test_failed in [
+            "Bootstrap FAILED: could not init",
+            "Agent initialization FAILED: missing jar",
+            "FAILED: bootstrap could not init",
+            "FAILED: agent setup error",
+            "FAILED: Error: something broke",
+        ] {
+            assert!(
+                !looks_like_test_framework_assertion_failure(non_test_failed),
+                "expected false for: {non_test_failed}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_outcome_treats_assertion_failure_mentioning_verify_error_as_target_failure() {
+        let mut rec_assertion_kind = base_test_record(RunStatus::Fail);
+        rec_assertion_kind.failure = Some(make_failure(
+            "assertion_failure",
+            "AssertionError: expected VerifyError",
+        ));
+        assert_eq!(
+            classify_outcome(&rec_assertion_kind),
+            OutcomeClass::TargetFailure
+        );
+
+        let mut rec_msg_only = base_test_record(RunStatus::Fail);
+        rec_msg_only.failure = Some(make_failure(
+            "assertion_failure",
+            "expected VerifyError to be thrown",
+        ));
+        assert_eq!(classify_outcome(&rec_msg_only), OutcomeClass::TargetFailure);
+
+        let mut rec_exc_kind = base_test_record(RunStatus::Fail);
+        rec_exc_kind.failure = Some(make_failure(
+            "exception",
+            "java.lang.AssertionError: expected VerifyError",
+        ));
+        assert_eq!(classify_outcome(&rec_exc_kind), OutcomeClass::TargetFailure);
+
+        // Actual uncaught VerifyError still classifies as InstrumentationAbort
+        let mut actual_verify_err = base_test_record(RunStatus::Fail);
+        actual_verify_err.failure = Some(make_failure(
+            "exception",
+            "java.lang.VerifyError: Bad type on operand stack",
+        ));
+        assert_eq!(
+            classify_outcome(&actual_verify_err),
+            OutcomeClass::InstrumentationAbort
+        );
     }
 
     #[test]
@@ -2727,6 +2913,7 @@ mod tests {
             fault_injected: true,
             matched_rules: vec!["rule1".to_string()],
             observed_calls: vec!["grpc:/Svc/Op".to_string()],
+            ..Default::default()
         });
         assert!(from_json.matches_run(&fail_rec));
 
@@ -2818,6 +3005,7 @@ mod tests {
             fault_injected: false,
             matched_rules: vec![],
             observed_calls: vec!["http://api/orders".to_string()],
+            ..Default::default()
         });
         let val = serde_json::to_value(&rec).unwrap();
         assert_eq!(val["targetEntry"], true);
@@ -2883,5 +3071,52 @@ mod tests {
         let wr_json = serde_json::to_string(&wr).unwrap();
         assert!(wr_json.contains("\"targetEntry\":true"));
         assert!(wr_json.contains("\"faultTelemetry\""));
+    }
+
+    #[test]
+    fn fault_telemetry_serde_counts_aliases_and_zero_omission() {
+        let zero_counts = FaultTelemetry {
+            configured: true,
+            ..Default::default()
+        };
+        let zero_json = serde_json::to_string(&zero_counts).unwrap();
+        for omitted in [
+            "ruleCount",
+            "targetCallCount",
+            "faultMatchCount",
+            "faultInjectCount",
+            "matchedRules",
+            "observedCalls",
+        ] {
+            assert!(!zero_json.contains(omitted), "unexpected {omitted} in {zero_json}");
+        }
+
+        let snake = r#"{
+            "configured": true,
+            "rule_count": 2,
+            "target_call_reached": true,
+            "target_call_count": 4,
+            "fault_matched": true,
+            "fault_match_count": 3,
+            "fault_injected": true,
+            "fault_inject_count": 1,
+            "matched_rules": ["r1"],
+            "observed_calls": ["http://example.com"]
+        }"#;
+        let parsed: FaultTelemetry = serde_json::from_str(snake).unwrap();
+        assert_eq!(parsed.rule_count, 2);
+        assert_eq!(parsed.target_call_count, 4);
+        assert_eq!(parsed.fault_match_count, 3);
+        assert_eq!(parsed.fault_inject_count, 1);
+        assert_eq!(parsed.matched_rules, vec!["r1"]);
+        assert_eq!(parsed.observed_calls, vec!["http://example.com"]);
+
+        let camel_val = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(camel_val["ruleCount"], 2);
+        assert_eq!(camel_val["targetCallCount"], 4);
+        assert_eq!(camel_val["faultMatchCount"], 3);
+        assert_eq!(camel_val["faultInjectCount"], 1);
+        let roundtrip: FaultTelemetry = serde_json::from_value(camel_val).unwrap();
+        assert_eq!(roundtrip, parsed);
     }
 }

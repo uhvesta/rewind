@@ -280,23 +280,6 @@ public final class RewindCollectionHooks {
         return iterableIterator((Iterable<Object>) target, sourceFile, line);
     }
 
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    public static void iterableForEachObj(
-            Object target, Consumer action, String sourceFile, int line) {
-        if (target == null) {
-            throw new NullPointerException();
-        }
-        iterableForEach((Iterable) target, action, sourceFile, line);
-    }
-
-    @SuppressWarnings("unchecked")
-    public static Spliterator<?> iterableSpliteratorObj(Object target, String sourceFile, int line) {
-        if (target == null) {
-            throw new NullPointerException();
-        }
-        return iterableSpliterator((Iterable<Object>) target, sourceFile, line);
-    }
-
     // ---- Collection ----
 
     public static int collectionSize(Collection<?> col, String sourceFile, int line) {

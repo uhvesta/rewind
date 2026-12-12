@@ -90,11 +90,29 @@ if (gradle.parent == null) {
                         "awt.",
                         "apple.",
                         "com.sun.",
-                        "gradle."
+                        "gradle.",
+                        "kotlin.",
+                        "android.",
+                        "signing.",
+                        "maven.",
+                        "sonatype.",
+                        "publish.",
+                        "javax.",
+                        "http.",
+                        "https.",
+                        "systemProp."
+                    )
+                    val sensitiveUserPropertySubstrings = listOf(
+                        "password",
+                        "secret",
+                        "token",
+                        "key",
+                        "auth"
                     )
                     fun isForwardableUserProperty(key: String): Boolean {
                         if (key.isBlank()) return false
-                        return nonForwardableUserPropertyPrefixes.none { key.startsWith(it) }
+                        if (nonForwardableUserPropertyPrefixes.any { key.startsWith(it) }) return false
+                        return sensitiveUserPropertySubstrings.none { key.contains(it, ignoreCase = true) }
                     }
 
                     // Fallback direct Test instrumentation if plugin jar was not on initscript classpath

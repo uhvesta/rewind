@@ -586,7 +586,7 @@ fn parse_jni_observation_value(val: &Value, default_kind: &str) -> Option<JniBou
                 obj,
                 &["target", "path", "library", "libraryName", "file"],
             );
-            let cls = non_empty_str_field(obj, &["className", "class"]);
+            let cls = non_empty_str_field(obj, &["className", "class", "owner"]);
             let meth = non_empty_str_field(obj, &["method", "methodName"]);
             let target = explicit_target.or_else(|| match (cls, meth.as_ref()) {
                 (Some(c), Some(m)) => Some(format!("{c}.{m}")),
@@ -595,22 +595,25 @@ fn parse_jni_observation_value(val: &Value, default_kind: &str) -> Option<JniBou
                 (None, None) => None,
             })?;
 
-            let kind = non_empty_str_field(obj, &["kind", "type", "event"]).unwrap_or_else(|| {
-                if obj.contains_key("library")
-                    || obj.contains_key("libraryName")
-                    || obj.contains_key("path")
-                    || obj.contains_key("file")
-                {
-                    "native_library".to_string()
-                } else if meth.is_some() {
-                    "native_method".to_string()
-                } else {
-                    default_kind.to_string()
-                }
-            });
+            let kind =
+                non_empty_str_field(obj, &["kind", "type", "event", "category"]).unwrap_or_else(
+                    || {
+                        if obj.contains_key("library")
+                            || obj.contains_key("libraryName")
+                            || obj.contains_key("path")
+                            || obj.contains_key("file")
+                        {
+                            "native_library".to_string()
+                        } else if meth.is_some() {
+                            "native_method".to_string()
+                        } else {
+                            default_kind.to_string()
+                        }
+                    },
+                );
 
             let caller =
-                non_empty_str_field(obj, &["caller", "callerClass", "stackTop", "thread"]);
+                non_empty_str_field(obj, &["caller", "callerClass", "stackTop", "thread", "loc"]);
             let source = non_empty_str_field(obj, &["source"]);
 
             Some(JniBoundaryObservation {
@@ -1467,6 +1470,89 @@ stat64("/app/ignored", 0x7ffee) = 0 0
         assert!(from_obj.iter().any(|o| o.target == "/opt/native/libcrypto.dylib" && o.kind == "native_library"));
         assert!(from_obj.iter().any(|o| o.target == "zstd" && o.kind == "native_library"));
         assert!(from_obj.iter().any(|o| o.target == "org.sqlite.NativeDB.open" && o.kind == "native_method"));
+    }
+
+    #[test]
+    fn parses_rewind_jni_observer_v1_schema_without_losing_fields() {
+        let observer_json = r#"{
+            "schemaVersion": "rewind-jni-observations/v1",
+            "enabled": true,
+            "loadedLibraries": [
+                {
+                    "method": "System.loadLibrary",
+                    "library": "sqlitejdbc",
+                    "loc": "org/sqlite/SQLiteJDBCLoader.loadNativeLibrary:120",
+                    "count": 1
+                },
+                {
+                    "method": "System.load",
+                    "path": "/opt/native/libcrypto.dylib",
+                    "loc": "com/example/CryptoInit.<clinit>:18",
+                    "count": 1
+                }
+            ],
+            "nativeCalls": [
+                {
+                    "category": "unsafe",
+                    "owner": "sun/misc/Unsafe",
+                    "method": "allocateMemory",
+                    "descriptor": "(J)J",
+                    "loc": "com/example/OffHeapBuffer.alloc:42",
+                    "count": 3
+                },
+                {
+                    "category": "process",
+                    "owner": "java/lang/ProcessBuilder",
+                    "method": "start",
+                    "descriptor": "()Ljava/lang/Process;",
+                    "loc": "com/example/Runner.exec:15",
+                    "count": 1
+                }
+            ],
+            "declaredNativeMethods": [
+                "com/example/NativeBridge#bar()V"
+            ],
+            "summary": {
+                "totalLibraryLoads": 2,
+                "totalNativeCalls": 4,
+                "uniqueNativeBoundaries": 2,
+                "categories": {"process": 1, "unsafe": 3}
+            }
+        }"#;
+
+        let parsed = parse_jni_observations_json(observer_json).unwrap();
+        assert_eq!(parsed.len(), 5);
+
+        assert!(parsed.contains(&JniBoundaryObservation {
+            kind: "native_library".to_string(),
+            target: "sqlitejdbc".to_string(),
+            caller: Some("org/sqlite/SQLiteJDBCLoader.loadNativeLibrary:120".to_string()),
+            source: None,
+        }));
+        assert!(parsed.contains(&JniBoundaryObservation {
+            kind: "native_library".to_string(),
+            target: "/opt/native/libcrypto.dylib".to_string(),
+            caller: Some("com/example/CryptoInit.<clinit>:18".to_string()),
+            source: None,
+        }));
+        assert!(parsed.contains(&JniBoundaryObservation {
+            kind: "unsafe".to_string(),
+            target: "sun/misc/Unsafe.allocateMemory".to_string(),
+            caller: Some("com/example/OffHeapBuffer.alloc:42".to_string()),
+            source: None,
+        }));
+        assert!(parsed.contains(&JniBoundaryObservation {
+            kind: "process".to_string(),
+            target: "java/lang/ProcessBuilder.start".to_string(),
+            caller: Some("com/example/Runner.exec:15".to_string()),
+            source: None,
+        }));
+        assert!(parsed.contains(&JniBoundaryObservation {
+            kind: "native_method".to_string(),
+            target: "com/example/NativeBridge#bar()V".to_string(),
+            caller: None,
+            source: None,
+        }));
     }
 
     #[test]

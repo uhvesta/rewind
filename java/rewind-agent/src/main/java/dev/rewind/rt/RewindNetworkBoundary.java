@@ -1248,6 +1248,16 @@ public final class RewindNetworkBoundary {
 
     public URLConnectionStateInfo prepareUrlConnectionSend(URLConnection conn, URL fallbackUrl, String loc)
             throws IOException {
+        if (conn instanceof ReplayedHttpURLConnection) {
+            URL effectiveUrl = fallbackUrl != null ? fallbackUrl : conn.getURL();
+            return new URLConnectionStateInfo(
+                    false,
+                    effectiveUrl,
+                    authorityOf(effectiveUrl),
+                    logicalPortOf(effectiveUrl),
+                    pathOf(effectiveUrl),
+                    null);
+        }
         URL effectiveUrl;
         String authority;
         int logicalPort;
@@ -1858,6 +1868,18 @@ public final class RewindNetworkBoundary {
         if (targetBoundary == null) {
             return null;
         }
+        return evaluateFaultMatchInternal(targetBoundary, authority, pathOrMethod, loc, false);
+    }
+
+    private FaultMatchResult evaluateFaultMatchInternal(
+            FaultBoundary targetBoundary,
+            String authority,
+            String pathOrMethod,
+            String loc,
+            boolean replayOnly) {
+        if (faultRules.isEmpty() || targetBoundary == null) {
+            return null;
+        }
         String safeAuth = toLogicalAuthority(authority);
         String safePath = pathOrMethod != null ? pathOrMethod : "";
         String safeLoc = loc != null ? loc : "";
@@ -1869,6 +1891,23 @@ public final class RewindNetworkBoundary {
 
         boundaryLock.lock();
         try {
+            if (replayOnly) {
+                FaultActionKind winningKind = null;
+                for (int i = 0; i < faultRules.size(); i++) {
+                    FaultRule rule = faultRules.get(i);
+                    if (!rule.matchesTarget(targetBoundary, safeAuth, safePath, sessionSeed)) {
+                        continue;
+                    }
+                    int nextIdx = ruleMatchCounts[i] + 1;
+                    if (rule.nthCall == null || nextIdx == rule.nthCall.intValue()) {
+                        winningKind = rule.actionKind;
+                        break;
+                    }
+                }
+                if (winningKind != FaultActionKind.REPLAY_RESPONSE) {
+                    return null;
+                }
+            }
             recordObservedCallLocked(targetBoundary, safeAuth, safePath);
             boolean boundaryMatchesAnyRule = false;
             for (int i = 0; i < faultRules.size(); i++) {
@@ -1938,7 +1977,6 @@ public final class RewindNetworkBoundary {
             recordFaultInjected(match);
             return;
         }
-        recordFaultInjected(match);
         Throwable t = buildFaultThrowable(match);
         if (t instanceof IOException) {
             throw (IOException) t;
@@ -2007,15 +2045,11 @@ public final class RewindNetworkBoundary {
         }
         String authority = authorityOf(url);
         String path = pathOf(url);
-        FaultMatchResult match = evaluateFaultMatch("http", authority, path, loc);
+        FaultMatchResult match = evaluateFaultMatchInternal(FaultBoundary.HTTP, authority, path, loc, true);
         if (match == null) {
             return null;
         }
-        if (match.rule.actionKind == FaultActionKind.REPLAY_RESPONSE) {
-            return openReplayedUrlConnection(url, match, loc);
-        }
-        executeFaultMatch(match, loc);
-        return null;
+        return openReplayedUrlConnection(url, match, loc);
     }
 
     public Object buildReplayedHttpResponse(FaultMatchResult match, Object httpRequest, Object bodyHandler)

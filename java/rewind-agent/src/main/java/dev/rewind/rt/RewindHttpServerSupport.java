@@ -561,14 +561,7 @@ public final class RewindHttpServerSupport {
         if (st != null && st.bridgeExecutor != null) {
             // Shut down and drain the cooperative bridge worker BEFORE calling ServerImpl.stop(delay)
             // so no paused managed thread can hold ServerImpl internal locks while stop() joins the dispatcher.
-            st.bridgeExecutor.shutdown();
-            if (sched != null && RewindScheduler.isActive() && sched.isManagedCurrentThread()) {
-                try {
-                    sched.joinThread(st.bridgeExecutor.getWorkerThread(), 2000L, 0, "httpserver.stop");
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-            }
+            shutdownAndJoinBridgeExecutor(st.bridgeExecutor, sched);
         }
         try {
             invokeReflect(httpServerStopMethod, server, delay);
@@ -757,8 +750,11 @@ public final class RewindHttpServerSupport {
         }
         ensureHttpServerMeta();
         RewindNetworkBoundary net = currentNetBoundary();
+        RewindScheduler sched = RewindScheduler.current();
+        shutdownAndJoinBridgeExecutor(asyncExec, sched);
         for (ServerBridgeState st : servers) {
             int physPort = getPhysicalServerPort(st.server);
+            shutdownAndJoinBridgeExecutor(st.bridgeExecutor, sched);
             if (st.started && httpServerStopMethod != null) {
                 try {
                     invokeReflect(httpServerStopMethod, st.server, 0);
@@ -767,9 +763,6 @@ public final class RewindHttpServerSupport {
             }
             if (net != null && physPort > 0) {
                 net.releaseBoundPort(physPort);
-            }
-            if (st.bridgeExecutor != null) {
-                st.bridgeExecutor.shutdown();
             }
         }
         if (net != null) {
@@ -780,8 +773,28 @@ public final class RewindHttpServerSupport {
                 }
             }
         }
-        if (asyncExec != null) {
-            asyncExec.shutdown();
+    }
+
+    private static void shutdownAndJoinBridgeExecutor(
+            RewindHttpBridgeExecutor bridgeExecutor, RewindScheduler sched) {
+        if (bridgeExecutor == null) {
+            return;
+        }
+        bridgeExecutor.shutdown();
+        RewindThread wt = bridgeExecutor.getWorkerThread();
+        if (wt == null || !wt.isAlive()) {
+            return;
+        }
+        try {
+            if (sched != null && RewindScheduler.isActive()) {
+                if (sched.isManagedCurrentThread()) {
+                    sched.joinThread(wt, 2000L, 0, "httpserver.stop");
+                }
+            } else {
+                wt.join(2000L);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 

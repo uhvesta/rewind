@@ -260,7 +260,7 @@ final class TestNGInvoker {
                 return (Boolean) res;
             }
         } catch (NoSuchMethodException ignored) {
-            return getTestNGStatus(testng) != 0;
+            return (getTestNGStatus(testng) & 1) != 0;
         } catch (Throwable ignored) {
         }
         return false;
@@ -508,6 +508,10 @@ final class TestNGInvoker {
         @Override
         public void onTestSuccess(ITestResult result) {
             executedOrSkipped.incrementAndGet();
+            RewindScheduler sched = RewindScheduler.current();
+            if (sched != null) {
+                sched.markAssertionEntry(resolveTestId(result), null);
+            }
         }
 
         @Override
@@ -593,19 +597,26 @@ final class TestNGInvoker {
             }
         }
 
+        private static String resolveTestId(ITestResult result) {
+            if (result == null) {
+                return "";
+            }
+            String cls = result.getTestClass() != null ? result.getTestClass().getName() : null;
+            String name = result.getName();
+            if (cls != null && !cls.isEmpty() && name != null && !name.isEmpty()) {
+                return cls + "#" + name;
+            }
+            return name != null ? name : "";
+        }
+
         private void recordFailure(ITestResult result, String fallbackMessage) {
             Throwable err = result.getThrowable();
             if (err == null) {
                 err = new AssertionError(fallbackMessage);
             }
             RewindScheduler sched = RewindScheduler.current();
-            if (sched != null) {
-                String cls = result.getTestClass() != null ? result.getTestClass().getName() : null;
-                String name = result.getName();
-                String testId = (cls != null && !cls.isEmpty() && name != null && !name.isEmpty())
-                        ? (cls + "#" + name)
-                        : (name != null ? name : "");
-                sched.markAssertionEntry(testId, err);
+            if (sched != null && RewindScheduler.isAssertionThrowable(err)) {
+                sched.markAssertionEntry(resolveTestId(result), err);
             }
             firstFailure.compareAndSet(null, err);
         }

@@ -103,12 +103,21 @@ pub fn reconstruct_where_from_store(
 ) -> Result<WhereSnapshot> {
     let (record, run_dir) = store.read_run_record(run_id_or_prefix)?;
     let events_path = run_dir.join("events.jsonl");
+    let win_start = step.saturating_sub(context_window);
+    let win_end = step.saturating_add(context_window);
+
+    if !events_path.is_file()
+        && (record.first_blocker.is_some()
+            || record.valid_completion == Some(false)
+            || record.target_entry == Some(false)
+            || record.steps == 0)
+    {
+        return reconstruct_where_from_iter(&record, step, win_start, win_end, std::iter::empty());
+    }
+
     let file = File::open(&events_path)
         .with_context(|| format!("failed to open {}", events_path.display()))?;
     let reader = BufReader::new(file);
-
-    let win_start = step.saturating_sub(context_window);
-    let win_end = step.saturating_add(context_window);
 
     let events_iter = reader
         .lines()
@@ -1219,5 +1228,32 @@ mod tests {
         let snap = reconstruct_where_from_iter(&rec, 2, 0, 3, events.into_iter().map(Ok)).unwrap();
         assert_eq!(snap.localization_kind.as_deref(), Some("schedule_step"));
         assert_eq!(snap.blocker_localization, None);
+    }
+
+    #[test]
+    fn where_from_store_succeeds_without_events_jsonl_for_early_blocker() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+        let (run_id, run_dir) = store.allocate_run_dir("earlyblk").unwrap();
+
+        let mut rec = make_record(&run_id, 0, RunStatus::Error);
+        rec.valid_completion = Some(false);
+        rec.first_blocker = Some(BlockerInfo {
+            phase: "clinit".to_string(),
+            class_name: Some("com.example.EarlyFail".to_string()),
+            exception_type: Some("java.lang.ExceptionInInitializerError".to_string()),
+            message: "failed before events.jsonl created".to_string(),
+            stack_top: Some("EarlyFail.java:9".to_string()),
+        });
+        store.write_run_record(&run_dir, &rec).unwrap();
+        assert!(!run_dir.join("events.jsonl").exists());
+
+        let snap = reconstruct_where_from_store(&store, &run_id, 0, 5).unwrap();
+        assert_eq!(snap.localization_kind.as_deref(), Some("setup_blocker"));
+        let blk = snap.blocker_localization.as_ref().expect("blocker_localization");
+        assert_eq!(blk.phase, "clinit");
+        assert_eq!(blk.class_name.as_deref(), Some("com.example.EarlyFail"));
+        assert_eq!(blk.message, "failed before events.jsonl created");
+        assert!(snap.surrounding_events.is_empty());
     }
 }

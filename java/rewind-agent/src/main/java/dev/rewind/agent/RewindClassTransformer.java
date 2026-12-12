@@ -879,11 +879,7 @@ public final class RewindClassTransformer implements ClassFileTransformer {
             return false;
         }
         return RewindTypeFilter.isAssignableType(
-                        loader, superName, "java/util/concurrent/locks/AbstractQueuedSynchronizer")
-                || RewindTypeFilter.isAssignableType(
-                        loader, superName, "java/util/concurrent/locks/AbstractQueuedLongSynchronizer")
-                || RewindTypeFilter.isAssignableType(
-                        loader, superName, "java/util/concurrent/locks/AbstractOwnableSynchronizer");
+                loader, superName, "java/util/concurrent/locks/AbstractOwnableSynchronizer");
     }
 
     private static void registerDeclaredNativesFromReader(ClassReader cr, final String className) {
@@ -1256,7 +1252,9 @@ public final class RewindClassTransformer implements ClassFileTransformer {
                 fieldMetaCache.registerClassMeta(
                         loader, className, superName, skipFields, volatileFields, hasMutableStaticFields, hasClinit);
             }
-            if ((access & Opcodes.ACC_NATIVE) != 0 && className != null) {
+            if ((access & Opcodes.ACC_NATIVE) != 0
+                    && className != null
+                    && dev.rewind.rt.RewindJniObserver.isEnabled()) {
                 dev.rewind.rt.RewindJniObserver.registerDeclaredNative(className, name, descriptor);
             }
             if ("$jacocoInit".equals(name) || name.startsWith("$jacoco")) {

@@ -628,6 +628,9 @@ pub fn render_proof_human(proof: &CausalProof, proof_path: Option<&Path>) -> Str
         ));
     }
 
+    if let Some(matched) = proof.signature_matched {
+        lines.push(format!("signature_matched: {matched}"));
+    }
     lines.push(format!("explanation: {}", proof.explanation));
     if let Some(path) = proof_path {
         lines.push(format!("proofPath: {}", path.display()));
@@ -1827,5 +1830,25 @@ fi
             vec!["assert:expected 42", "stack:Counter.inc"]
         );
         assert_eq!(parsed.args.signature_file, Some(PathBuf::from("sig.txt")));
+    }
+
+    #[test]
+    fn render_proof_human_displays_signature_matched_when_present() {
+        let mut proof = sample_schedule_proof();
+        assert!(!render_proof_human(&proof, None).contains("signature_matched:"));
+
+        proof.signature_matched = Some(true);
+        let txt_true = render_proof_human(&proof, None);
+        assert!(
+            txt_true.contains("signature_matched: true"),
+            "txt_true={txt_true}"
+        );
+
+        proof.signature_matched = Some(false);
+        let txt_false = render_proof_human(&proof, None);
+        assert!(
+            txt_false.contains("signature_matched: false"),
+            "txt_false={txt_false}"
+        );
     }
 }

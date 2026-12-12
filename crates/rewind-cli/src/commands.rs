@@ -9,15 +9,20 @@ use rewind_cli_common::commands::{
     execute_replay_with_backend, flush_ignoring_broken_pipe, write_line_ignoring_broken_pipe,
     CheckOutcome, CliBackend, ForkOutcome, ForkSweepOutcome, ReplayOutcome,
 };
+use rewind_core::cluster::cluster_runs;
 use rewind_core::events::format_event_summary;
 use rewind_core::gradle::{
     run_gradle_check_build, run_gradle_diagnose_with_log, GradleCheckBuildParams,
     GradleDiagnoseParams,
 };
 use rewind_core::log_signatures::SignatureCategory;
+use rewind_core::prerequisites::{
+    detect_missing_prerequisites, MissingPrerequisite, PrerequisiteKind,
+};
 use rewind_core::schema::{
     classify_outcome, tag_perturbation_and_signature, CanonicalEvent, EventKind,
-    ExpectedSignature, OutcomeBreakdown, OutcomeClass, RunRecord, RunStatus, RuntimeKind,
+    ExpectedSignature, FaultTelemetry, OutcomeBreakdown, OutcomeClass, RunRecord, RunStatus,
+    RuntimeKind,
 };
 use rewind_core::store::{list_runs_across_stores, resolve_store_dir, resolve_store_for_run, RunStore};
 use rewind_core::where_state::{reconstruct_where_from_store, WhereSnapshot};
@@ -25,6 +30,7 @@ use rewind_core::why_no_repro::inspect_why_no_repro;
 use rewindjvm_cli::{CliJdkVendor, JvmBackend, JvmCliExtra};
 use rewindpy_cli::{PythonBackend, PythonCliExtra};
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -324,7 +330,12 @@ pub fn infer_check_runtime(
         }
     }
 
-    if jvm.cp.is_some() || jvm.junit || jvm.agent_jar.is_some() || !jvm.jvm_args.is_empty() {
+    if jvm.cp.is_some()
+        || jvm.junit
+        || jvm.agent_jar.is_some()
+        || !jvm.jvm_args.is_empty()
+        || jvm.gradle_task.is_some()
+    {
         return RuntimeKind::Jvm;
     }
     if python.python.is_some()
@@ -548,14 +559,11 @@ pub fn run_check_and_print(
     run_check_and_print_with_signature(args, backend, runtime, None)
 }
 
-fn run_check_and_print_with_signature(
-    args: &CheckArgs,
-    backend: &dyn CliBackend,
-    runtime: RuntimeKind,
+fn apply_signature_and_refresh_clustering(
+    outcome: &mut CheckOutcome,
+    store: &RunStore,
     expected_sig: Option<&ExpectedSignature>,
-) -> Result<i32> {
-    let mut outcome = execute_check_with_backend(args, backend)?;
-    let store = RunStore::new(resolve_store_dir(args.store.as_deref()));
+) -> Result<()> {
     for rec in &mut outcome.batch.records {
         tag_perturbation_and_signature(rec, expected_sig, None);
         if expected_sig.is_some() || rec.perturbation_induced == Some(true) {
@@ -568,6 +576,35 @@ fn run_check_and_print_with_signature(
     for rec in &mut outcome.batch.failed_runs {
         tag_perturbation_and_signature(rec, expected_sig, None);
     }
+
+    if outcome.clustering.is_some() {
+        let mut deciding_locs = BTreeMap::new();
+        if let Some(an) = &outcome.analysis {
+            if let Some(ev) = &an.deciding_event {
+                if !ev.loc.is_empty() {
+                    deciding_locs.insert(an.failing_run_id.clone(), ev.loc.clone());
+                }
+            }
+        }
+        outcome.clustering = Some(cluster_runs(
+            store,
+            &outcome.batch.records,
+            &deciding_locs,
+        )?);
+    }
+
+    Ok(())
+}
+
+fn run_check_and_print_with_signature(
+    args: &CheckArgs,
+    backend: &dyn CliBackend,
+    runtime: RuntimeKind,
+    expected_sig: Option<&ExpectedSignature>,
+) -> Result<i32> {
+    let mut outcome = execute_check_with_backend(args, backend)?;
+    let store = RunStore::new(resolve_store_dir(args.store.as_deref()));
+    apply_signature_and_refresh_clustering(&mut outcome, &store, expected_sig)?;
 
     let next = build_check_next_pointers(&outcome, args.store.as_deref());
 
@@ -893,6 +930,144 @@ fn write_unified_check_output(
     write_unified_check_output_with_signature(outcome, runtime, next, None, json_mode, out)
 }
 
+fn aggregate_fault_telemetry(outcome: &CheckOutcome) -> Option<FaultTelemetry> {
+    let records = if outcome.batch.records.is_empty() {
+        outcome.batch.failed_runs.as_slice()
+    } else {
+        outcome.batch.records.as_slice()
+    };
+
+    let mut any_present = false;
+    let mut configured = false;
+    let mut rule_count = 0usize;
+    let mut target_call_reached = false;
+    let mut target_call_count = 0u64;
+    let mut fault_matched = false;
+    let mut fault_match_count = 0u64;
+    let mut fault_injected = false;
+    let mut fault_inject_count = 0u64;
+    let mut matched_rules_set = BTreeSet::new();
+    let mut observed_calls_set = BTreeSet::new();
+
+    for rec in records {
+        if let Some(ft) = &rec.fault_telemetry {
+            any_present = true;
+            configured |= ft.configured;
+            rule_count = rule_count.max(ft.rule_count);
+            target_call_reached |= ft.target_call_reached;
+            target_call_count = target_call_count.saturating_add(ft.target_call_count);
+            fault_matched |= ft.fault_matched;
+            fault_match_count = fault_match_count.saturating_add(ft.fault_match_count);
+            fault_injected |= ft.fault_injected;
+            fault_inject_count = fault_inject_count.saturating_add(ft.fault_inject_count);
+            for rule in &ft.matched_rules {
+                if !rule.is_empty() {
+                    matched_rules_set.insert(rule.clone());
+                }
+            }
+            for call in &ft.observed_calls {
+                if !call.is_empty() {
+                    observed_calls_set.insert(call.clone());
+                }
+            }
+        }
+    }
+
+    if !any_present {
+        if let Some(ft) = outcome
+            .why_no_repro
+            .as_ref()
+            .and_then(|w| w.fault_telemetry.as_ref())
+        {
+            return Some(ft.clone());
+        }
+        return None;
+    }
+
+    Some(FaultTelemetry {
+        configured,
+        rule_count,
+        target_call_reached,
+        target_call_count,
+        fault_matched,
+        fault_match_count,
+        fault_injected,
+        fault_inject_count,
+        matched_rules: matched_rules_set.into_iter().collect(),
+        observed_calls: observed_calls_set.into_iter().collect(),
+    })
+}
+
+fn collect_missing_prerequisites(
+    outcome: &CheckOutcome,
+    fault_telemetry: Option<&FaultTelemetry>,
+) -> Vec<MissingPrerequisite> {
+    let mut results = Vec::new();
+    let mut seen: HashSet<(PrerequisiteKind, String)> = HashSet::new();
+
+    if let Some(why) = &outcome.why_no_repro {
+        for prereq in &why.missing_prerequisites {
+            let key = (prereq.kind, prereq.service_hint.to_ascii_lowercase());
+            if seen.insert(key) {
+                results.push(prereq.clone());
+            }
+        }
+    }
+
+    let records = if outcome.batch.records.is_empty() {
+        outcome.batch.failed_runs.as_slice()
+    } else {
+        outcome.batch.records.as_slice()
+    };
+    let target_call_reached = fault_telemetry.is_some_and(|ft| ft.target_call_reached);
+
+    let mut corpus = String::new();
+    for rec in records {
+        if let Some(ref f) = rec.failure {
+            match (f.kind.trim(), f.message.trim()) {
+                (k, m) if !k.is_empty() && !m.is_empty() => {
+                    corpus.push_str(k);
+                    corpus.push_str(": ");
+                    corpus.push_str(m);
+                    corpus.push('\n');
+                }
+                (_, m) if !m.is_empty() => {
+                    corpus.push_str(m);
+                    corpus.push('\n');
+                }
+                (k, _) if !k.is_empty() => {
+                    corpus.push_str(k);
+                    corpus.push('\n');
+                }
+                _ => {}
+            }
+        }
+        if let Some(ref b) = rec.first_blocker {
+            if let Some(ex) = b.exception_type.as_deref() {
+                if !ex.trim().is_empty() {
+                    corpus.push_str(ex.trim());
+                    corpus.push('\n');
+                }
+            }
+            if !b.message.trim().is_empty() {
+                corpus.push_str(b.message.trim());
+                corpus.push('\n');
+            }
+        }
+    }
+
+    if !corpus.is_empty() {
+        for prereq in detect_missing_prerequisites(&corpus, target_call_reached) {
+            let key = (prereq.kind, prereq.service_hint.to_ascii_lowercase());
+            if seen.insert(key) {
+                results.push(prereq);
+            }
+        }
+    }
+
+    results
+}
+
 fn write_unified_check_output_with_signature(
     outcome: &CheckOutcome,
     runtime: RuntimeKind,
@@ -948,6 +1123,9 @@ fn write_unified_check_output_with_signature(
     } else {
         ""
     };
+    let fault_telemetry = aggregate_fault_telemetry(outcome);
+    let missing_prerequisites =
+        collect_missing_prerequisites(outcome, fault_telemetry.as_ref());
 
     if json_mode {
         let mut val = json!({
@@ -1018,6 +1196,15 @@ fn write_unified_check_output_with_signature(
                 obj.insert(
                     "unmanagedThreadsObserved".to_string(),
                     json!(outcome.unmanaged_threads_observed),
+                );
+            }
+            if let Some(ref ft) = fault_telemetry {
+                obj.insert("faultTelemetry".to_string(), serde_json::to_value(ft)?);
+            }
+            if !missing_prerequisites.is_empty() {
+                obj.insert(
+                    "missingPrerequisites".to_string(),
+                    serde_json::to_value(&missing_prerequisites)?,
                 );
             }
         }
@@ -1259,6 +1446,77 @@ fn write_unified_check_output_with_signature(
                     "perturbation: synthetic_failures={perturbation_induced_failures} original_race_failures={original_race_failures}"
                 ),
             )?;
+        }
+        if keep {
+            if let Some(ref ft) = fault_telemetry {
+                keep = write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!(
+                        "fault_telemetry: configured={} rules={} target_call_reached={} ({}) fault_matched={} ({}) fault_injected={} ({})",
+                        ft.configured,
+                        ft.rule_count,
+                        ft.target_call_reached,
+                        ft.target_call_count,
+                        ft.fault_matched,
+                        ft.fault_match_count,
+                        ft.fault_injected,
+                        ft.fault_inject_count,
+                    ),
+                )?;
+                if keep && !ft.matched_rules.is_empty() {
+                    keep = write_line_ignoring_broken_pipe(
+                        out,
+                        format_args!("  matched_rules: {}", ft.matched_rules.join(", ")),
+                    )?;
+                }
+                if keep && !ft.observed_calls.is_empty() {
+                    keep = write_line_ignoring_broken_pipe(
+                        out,
+                        format_args!("  observed_calls: {}", ft.observed_calls.join(", ")),
+                    )?;
+                }
+                if keep && ft.configured && !ft.target_call_reached && breakdown.target_failure > 0
+                {
+                    keep = write_line_ignoring_broken_pipe(
+                        out,
+                        format_args!(
+                            "warning: fault injection configured but targeted client call was never reached; failure may be an unrelated setup/prerequisite error"
+                        ),
+                    )?;
+                }
+            }
+        }
+        if keep && !missing_prerequisites.is_empty() {
+            keep = write_line_ignoring_broken_pipe(
+                out,
+                format_args!("missing_prerequisites: {}", missing_prerequisites.len()),
+            )?;
+            for prereq in &missing_prerequisites {
+                if !keep {
+                    break;
+                }
+                keep = write_line_ignoring_broken_pipe(
+                    out,
+                    format_args!(
+                        "  - kind={} service_hint={} occurred_before_target_call={}",
+                        prereq.kind, prereq.service_hint, prereq.occurred_before_target_call
+                    ),
+                )?;
+                if keep {
+                    keep = write_line_ignoring_broken_pipe(
+                        out,
+                        format_args!("    suggested_fix: {}", prereq.suggested_fix),
+                    )?;
+                }
+                if keep {
+                    if let Some(snippet) = &prereq.replay_spec_snippet {
+                        keep = write_line_ignoring_broken_pipe(
+                            out,
+                            format_args!("    replay_spec_snippet: {snippet}"),
+                        )?;
+                    }
+                }
+            }
         }
         if keep && breakdown.target_failure == 0 {
             if let Some(why) = &outcome.why_no_repro {
@@ -3626,5 +3884,257 @@ mod tests {
         assert_eq!(val["unmatchedFailures"], 1);
         assert_eq!(val["perturbationInducedFailures"], 1);
         assert_eq!(val["originalRaceFailures"], 1);
+    }
+
+    #[test]
+    fn check_output_surfaces_fault_telemetry_and_missing_prerequisites_when_failed_gt_zero() {
+        use rewind_core::runner::CheckBatchResult;
+        use rewind_core::schema::FailureInfo;
+
+        let mut rec1 = make_test_record("fail_ft1", 0, RunStatus::Fail, 10);
+        rec1.failure = Some(FailureInfo {
+            kind: "java.net.UnknownHostException".to_string(),
+            message: "consul.internal:8500: Name or service not known".to_string(),
+            step: Some(4),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        rec1.fault_telemetry = Some(FaultTelemetry {
+            configured: true,
+            rule_count: 2,
+            target_call_reached: false,
+            target_call_count: 0,
+            fault_matched: false,
+            fault_match_count: 0,
+            fault_injected: false,
+            fault_inject_count: 0,
+            matched_rules: vec![],
+            observed_calls: vec!["GET http://consul.internal:8500/v1/agent/self".to_string()],
+        });
+
+        let mut rec2 = make_test_record("fail_ft2", 1, RunStatus::Fail, 12);
+        rec2.failure = Some(FailureInfo {
+            kind: "RuntimeException".to_string(),
+            message: "Kafka broker localhost:9092 not available".to_string(),
+            step: Some(6),
+            thread: Some("T1".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        rec2.fault_telemetry = Some(FaultTelemetry {
+            configured: true,
+            rule_count: 3,
+            target_call_reached: true,
+            target_call_count: 4,
+            fault_matched: true,
+            fault_match_count: 2,
+            fault_injected: true,
+            fault_inject_count: 1,
+            matched_rules: vec!["http-orders-503".to_string()],
+            observed_calls: vec![
+                "GET http://consul.internal:8500/v1/agent/self".to_string(),
+                "POST http://orders.internal/v1/charge".to_string(),
+            ],
+        });
+
+        let outcome = CheckOutcome {
+            batch: CheckBatchResult {
+                records: vec![rec1.clone(), rec2.clone()],
+                retained_passing: Vec::new(),
+                failed_runs: vec![rec1, rec2],
+            },
+            harness_error_runs: Vec::new(),
+            outcome_breakdown: OutcomeBreakdown {
+                target_failure: 2,
+                ..OutcomeBreakdown::default()
+            },
+            distinct_schedules: 2,
+            zero_step_runs: 0,
+            confidence_bound_95: None,
+            recommended_verify_seeds: None,
+            replayed_prior_failures: 0,
+            replayed_prior_seeds: Vec::new(),
+            unmanaged_threads_observed: 0,
+            unmanaged_thread_names: Vec::new(),
+            analysis: None,
+            exhaustive: None,
+            guided: None,
+            clustering: None,
+            why_no_repro: None,
+            target: "com.example.OrderClientTest#testRetry".to_string(),
+        };
+
+        let mut txt_buf = Vec::new();
+        write_unified_check_output(&outcome, RuntimeKind::Jvm, &[], false, &mut txt_buf).unwrap();
+        let txt = String::from_utf8(txt_buf).unwrap();
+        assert!(
+            txt.contains("fault_telemetry: configured=true rules=3 target_call_reached=true (4) fault_matched=true (2) fault_injected=true (1)"),
+            "txt={txt}"
+        );
+        assert!(txt.contains("matched_rules: http-orders-503"), "txt={txt}");
+        assert!(
+            txt.contains("observed_calls: GET http://consul.internal:8500/v1/agent/self, POST http://orders.internal/v1/charge"),
+            "txt={txt}"
+        );
+        assert!(txt.contains("missing_prerequisites: 2"), "txt={txt}");
+        assert!(txt.contains("kind=service_discovery"), "txt={txt}");
+        assert!(txt.contains("kind=message_broker"), "txt={txt}");
+
+        let mut json_buf = Vec::new();
+        write_unified_check_output(&outcome, RuntimeKind::Jvm, &[], true, &mut json_buf).unwrap();
+        let val: Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(val["failed"], 2);
+        assert_eq!(val["faultTelemetry"]["configured"], true);
+        assert_eq!(val["faultTelemetry"]["ruleCount"], 3);
+        assert_eq!(val["faultTelemetry"]["targetCallReached"], true);
+        assert_eq!(val["faultTelemetry"]["targetCallCount"], 4);
+        assert_eq!(val["faultTelemetry"]["faultMatched"], true);
+        assert_eq!(val["faultTelemetry"]["faultMatchCount"], 2);
+        assert_eq!(val["faultTelemetry"]["faultInjected"], true);
+        assert_eq!(val["faultTelemetry"]["faultInjectCount"], 1);
+        assert_eq!(
+            val["faultTelemetry"]["matchedRules"],
+            json!(["http-orders-503"])
+        );
+        assert_eq!(
+            val["faultTelemetry"]["observedCalls"].as_array().unwrap().len(),
+            2
+        );
+        let prereqs = val["missingPrerequisites"].as_array().unwrap();
+        assert_eq!(prereqs.len(), 2);
+    }
+
+    #[test]
+    fn apply_signature_and_refresh_clustering_updates_cluster_signature_counts() {
+        use rewind_core::runner::CheckBatchResult;
+        use rewind_core::schema::FailureInfo;
+
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().to_path_buf());
+
+        let mut match_rec = make_test_record("cl_match", 0, RunStatus::Fail, 10);
+        match_rec.failure = Some(FailureInfo {
+            kind: "assertion_error".to_string(),
+            message: "expected 42 but got 0".to_string(),
+            step: Some(8),
+            thread: Some("T1".to_string()),
+            location: Some(rewind_core::schema::LocationInfo {
+                file: "Counter.java".to_string(),
+                line: Some(15),
+                function: None,
+            }),
+            deadlock: None,
+            divergence: None,
+        });
+        let (_id1, d1) = store.allocate_run_dir("cl_match").unwrap();
+        store.write_run_record(&d1, &match_rec).unwrap();
+        std::fs::write(d1.join("events.jsonl"), "").unwrap();
+
+        let mut other_rec = make_test_record("cl_other", 1, RunStatus::Fail, 10);
+        other_rec.failure = Some(FailureInfo {
+            kind: "java.lang.NullPointerException".to_string(),
+            message: "null pointer in cleanup".to_string(),
+            step: Some(5),
+            thread: Some("T0".to_string()),
+            location: Some(rewind_core::schema::LocationInfo {
+                file: "Cleanup.java".to_string(),
+                line: Some(9),
+                function: None,
+            }),
+            deadlock: None,
+            divergence: None,
+        });
+        let (_id2, d2) = store.allocate_run_dir("cl_other").unwrap();
+        store.write_run_record(&d2, &other_rec).unwrap();
+        std::fs::write(d2.join("events.jsonl"), "").unwrap();
+
+        let initial_records = vec![match_rec.clone(), other_rec.clone()];
+        let initial_cluster = cluster_runs(&store, &initial_records, &BTreeMap::new()).unwrap();
+        assert_eq!(initial_cluster.signature_matched_runs, 0);
+        assert_eq!(initial_cluster.unmatched_failures, 0);
+
+        let mut outcome = CheckOutcome {
+            batch: CheckBatchResult {
+                records: initial_records,
+                retained_passing: Vec::new(),
+                failed_runs: vec![match_rec, other_rec],
+            },
+            harness_error_runs: Vec::new(),
+            outcome_breakdown: OutcomeBreakdown {
+                target_failure: 2,
+                ..OutcomeBreakdown::default()
+            },
+            distinct_schedules: 2,
+            zero_step_runs: 0,
+            confidence_bound_95: None,
+            recommended_verify_seeds: None,
+            replayed_prior_failures: 0,
+            replayed_prior_seeds: Vec::new(),
+            unmanaged_threads_observed: 0,
+            unmanaged_thread_names: Vec::new(),
+            analysis: None,
+            exhaustive: None,
+            guided: None,
+            clustering: Some(initial_cluster),
+            why_no_repro: None,
+            target: "com.example.CounterTest#testInc".to_string(),
+        };
+
+        let sig = ExpectedSignature::from_exprs(&["assert:expected 42".to_string()]);
+        apply_signature_and_refresh_clustering(&mut outcome, &store, Some(&sig)).unwrap();
+
+        let refreshed = outcome.clustering.as_ref().expect("refreshed clustering");
+        assert_eq!(refreshed.signature_matched_runs, 1);
+        assert_eq!(refreshed.unmatched_failures, 1);
+        assert!(refreshed
+            .clusters
+            .iter()
+            .any(|c| c.run_ids.contains(&"cl_match".to_string())
+                && c.signature_matched == Some(true)));
+        assert!(refreshed
+            .clusters
+            .iter()
+            .any(|c| c.run_ids.contains(&"cl_other".to_string())
+                && c.signature_matched == Some(false)));
+    }
+
+    #[test]
+    fn unified_check_parses_gradle_task_and_infers_jvm_even_with_pyproject() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: UnifiedCheckArgs,
+        }
+
+        let parsed = Wrap::try_parse_from([
+            "check",
+            "--gradle-task",
+            ":app:integrationTest",
+            "--",
+            "CustomTarget",
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.args.jvm.gradle_task.as_deref(),
+            Some(":app:integrationTest")
+        );
+
+        let py_dir = tempdir().unwrap();
+        std::fs::write(py_dir.path().join("pyproject.toml"), "[project]\nname='x'\n").unwrap();
+        assert_eq!(
+            infer_check_runtime(
+                parsed.args.runtime,
+                &parsed.args.check.target,
+                &parsed.args.jvm,
+                &PythonCliExtra::default(),
+                py_dir.path(),
+            ),
+            RuntimeKind::Jvm
+        );
     }
 }

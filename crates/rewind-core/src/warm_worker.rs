@@ -628,7 +628,10 @@ impl WarmWorkerPool {
             let _ = store.delete_run(&fresh_outcome.record.run_id);
 
             if let Some((cache, cache_key)) = cache_info {
-                if warm_outcome.record.target_reached != Some(false)
+                if req.perturbations.fault_specs.is_empty()
+                    && warm_outcome.record.target_reached != Some(false)
+                    && warm_outcome.record.valid_completion != Some(false)
+                    && warm_outcome.record.first_blocker.is_none()
                     && is_replayable_deterministic_pass(
                         warm_outcome.record.status,
                         warm_outcome.record.failure.is_some(),
@@ -659,6 +662,10 @@ impl WarmWorkerPool {
                         },
                         target_reached: warm_outcome.record.target_reached,
                         target_name: warm_outcome.record.target_name.clone(),
+                        target_entry: warm_outcome.record.target_entry,
+                        assertion_entry: warm_outcome.record.assertion_entry,
+                        causal_boundary_reached: warm_outcome.record.causal_boundary_reached,
+                        valid_completion: warm_outcome.record.valid_completion,
                         cached_at_utc: Utc::now().to_rfc3339(),
                     };
                     let _ = cache.put(&entry);

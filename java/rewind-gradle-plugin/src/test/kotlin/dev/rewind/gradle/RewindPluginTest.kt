@@ -3581,9 +3581,30 @@ class RewindPluginTest {
         assertFalse(RewindPlugin.isForwardableUserProperty("apple.laf.useScreenMenuBar"))
         assertFalse(RewindPlugin.isForwardableUserProperty("com.sun.management.jmxremote"))
         assertFalse(RewindPlugin.isForwardableUserProperty("gradle.user.home"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("kotlin.daemon.jvm.options"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("android.useAndroidX"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("signing.gnupg.executable"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("maven.repo.local"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("sonatype.profileId"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("publish.dryRun"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("javax.xml.parsers.DocumentBuilderFactory"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("http.proxyHost"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("https.proxyHost"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("systemProp.custom"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("db.password"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("MY_PASSWORD"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("apiSecret"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("SECRET_VALUE"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("oauthToken"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("GITHUB_TOKEN"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("signingKey"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("API_KEY"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("basicAuth"))
+        assertFalse(RewindPlugin.isForwardableUserProperty("AUTH_HEADER"))
         assertFalse(RewindPlugin.isForwardableUserProperty(""))
         assertTrue(RewindPlugin.isForwardableUserProperty("customProjectProp"))
         assertTrue(RewindPlugin.isForwardableUserProperty("customSysProp"))
+        assertTrue(RewindPlugin.isForwardableUserProperty("feature.flag"))
 
         val junitJars = localJunit5Jars()
         assertTrue(junitJars.isNotEmpty(), "Expected local JUnit 5 jars on test classpath")
@@ -3748,5 +3769,179 @@ class RewindPluginTest {
             .build()
 
         assertEquals(TaskOutcome.SUCCESS, fallbackResult.task(":integrationTest")?.outcome, fallbackResult.output)
+    }
+
+    @Test
+    fun `isForwardableUserProperty blocks denylisted prefixes and sensitive substrings case-insensitively and fallback respects denylist`(
+        @TempDir tempDir: File
+    ) {
+        val blockedPrefixes = listOf(
+            "kotlin.code.style",
+            "android.enableJetifier",
+            "signing.useGpgCmd",
+            "maven.repo.local",
+            "sonatype.stagingProfileId",
+            "publish.dryRun",
+            "javax.net.debug",
+            "http.proxyHost",
+            "https.proxyPort",
+            "systemProp.http.nonProxyHosts"
+        )
+        for (prop in blockedPrefixes) {
+            assertFalse(RewindPlugin.isForwardableUserProperty(prop), "Expected prefix denylist to block $prop")
+        }
+
+        val sensitiveKeys = listOf(
+            "password",
+            "db.Password",
+            "USER_PASSWORD",
+            "secret",
+            "clientSecret",
+            "WEBHOOK_SECRET",
+            "token",
+            "bearerToken",
+            "CI_JOB_TOKEN",
+            "key",
+            "encryptionKey",
+            "ACCESS_KEY_ID",
+            "auth",
+            "oauthMode",
+            "PROXY_AUTH"
+        )
+        for (prop in sensitiveKeys) {
+            assertFalse(RewindPlugin.isForwardableUserProperty(prop), "Expected sensitive substring filter to block $prop")
+        }
+
+        // Verify rewindCheck also omits denylisted prefixes and sensitive substrings
+        val projectDir = File(tempDir, "denylist-project").apply { mkdirs() }
+        val argsFile = File(tempDir, "denylist-args.txt")
+        val fakeRewindBin = File(tempDir, "fake-rewindjvm.sh").apply {
+            writeText(
+                """
+                #!/usr/bin/env sh
+                printf '%s\n' "$@" > "${argsFile.absolutePath}"
+                echo '{"status":"pass"}'
+                """.trimIndent()
+            )
+            setExecutable(true)
+        }
+        File(projectDir, "src/test/java/sample/SampleTest.java").apply {
+            parentFile.mkdirs()
+            writeText("package sample; public class SampleTest { public void ok() {} }\n")
+        }
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"denylist-project\"\n")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+                id("dev.rewind.jvm")
+            }
+            """.trimIndent()
+        )
+
+        val result = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                "rewindCheck",
+                "-Prewind.rewindBinary=${fakeRewindBin.absolutePath}",
+                "-PallowedProp=ok",
+                "-Pkotlin.incremental=false",
+                "-Ppublish.dryRun=true",
+                "-Psonatype.profileId=123",
+                "-PdbPassword=supersecret",
+                "-PAPI_TOKEN=tok123",
+                "-PsigningKey=key123",
+                "-PbasicAuth=user:pass",
+                "-Dhttp.proxyHost=10.0.0.1",
+                "-DsystemProp.custom=val"
+            )
+            .build()
+
+        assertEquals(TaskOutcome.SUCCESS, result.task(":rewindCheck")?.outcome, result.output)
+        val forwardedJvmArgs = argsFile.readLines().zipWithNext().filter { it.first == "--jvm-arg" }.map { it.second }
+        assertTrue(forwardedJvmArgs.contains("-DallowedProp=ok"), "Expected allowedProp in $forwardedJvmArgs")
+        for (blocked in listOf(
+            "kotlin.incremental",
+            "publish.dryRun",
+            "sonatype.profileId",
+            "dbPassword",
+            "API_TOKEN",
+            "signingKey",
+            "basicAuth",
+            "http.proxyHost",
+            "systemProp.custom"
+        )) {
+            assertFalse(
+                forwardedJvmArgs.any { it.startsWith("-D$blocked=") || it == "-D$blocked" },
+                "Did not expect blocked property $blocked in $forwardedJvmArgs"
+            )
+        }
+    }
+
+    @Test
+    fun `user -P and -D properties are not forwarded to Test task when rewind is disabled`(
+        @TempDir tempDir: File
+    ) {
+        val junitJars = localJunit5Jars()
+        assertTrue(junitJars.isNotEmpty(), "Expected local JUnit 5 jars on test classpath")
+        val junitFilesExpr = junitJars.joinToString(",\n                ") {
+            "\"${it.absolutePath.replace("\\", "\\\\")}\""
+        }
+
+        val projectDir = File(tempDir, "disabled-prop-forward").apply { mkdirs() }
+        File(projectDir, "src/test/java/sample/DisabledForwardingTest.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package sample;
+
+                import org.junit.jupiter.api.Test;
+                import static org.junit.jupiter.api.Assertions.assertNull;
+
+                public class DisabledForwardingTest {
+                    @Test
+                    void doesNotReceiveCliPropertiesWhenRewindDisabled() {
+                        assertNull(System.getProperty("customProjectProp"));
+                        assertNull(System.getProperty("customSysProp"));
+                    }
+                }
+                """.trimIndent()
+            )
+        }
+        File(projectDir, "settings.gradle.kts").writeText("rootProject.name = \"disabled-prop-forward\"\n")
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+                id("dev.rewind.jvm")
+            }
+
+            val localJunit = files(
+                $junitFilesExpr
+            )
+
+            dependencies {
+                testImplementation(localJunit)
+                testRuntimeOnly(localJunit)
+            }
+
+            tasks.test {
+                useJUnitPlatform()
+            }
+            """.trimIndent()
+        )
+
+        val result = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments(
+                "test",
+                "-PcustomProjectProp=fromP",
+                "-DcustomSysProp=fromD"
+            )
+            .build()
+
+        assertEquals(TaskOutcome.SUCCESS, result.task(":test")?.outcome, result.output)
     }
 }

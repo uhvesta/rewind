@@ -251,10 +251,16 @@ final class JUnitPlatformInvoker {
                     Throwable err = testExecutionResult.getThrowable()
                             .orElseGet(() -> new AssertionError("Test failed: " + testDescriptor.getDisplayName()));
                     RewindScheduler sched = RewindScheduler.current();
-                    if (sched != null) {
+                    if (sched != null && RewindScheduler.isAssertionThrowable(err)) {
                         sched.markAssertionEntry(resolveTestId(testDescriptor), err);
                     }
                     firstFailure.compareAndSet(null, err);
+                } else if (testDescriptor.isTest()
+                        && testExecutionResult.getStatus() == TestExecutionResult.Status.SUCCESSFUL) {
+                    RewindScheduler sched = RewindScheduler.current();
+                    if (sched != null) {
+                        sched.markAssertionEntry(resolveTestId(testDescriptor), null);
+                    }
                 }
                 if (staticBefore != null && RewindScheduler.isCheckStaticMutationActive()) {
                     RewindScheduler sched = RewindScheduler.current();
@@ -405,10 +411,16 @@ final class JUnitPlatformInvoker {
                         Throwable err = testExecutionResult.getThrowable()
                                 .orElseGet(() -> new AssertionError("Test failed: " + testIdentifier.getDisplayName()));
                         RewindScheduler sched = RewindScheduler.current();
-                        if (sched != null) {
+                        if (sched != null && RewindScheduler.isAssertionThrowable(err)) {
                             sched.markAssertionEntry(resolveTestId(testIdentifier), err);
                         }
                         firstFailure.compareAndSet(null, err);
+                    } else if (testIdentifier.isTest()
+                            && testExecutionResult.getStatus() == TestExecutionResult.Status.SUCCESSFUL) {
+                        RewindScheduler sched = RewindScheduler.current();
+                        if (sched != null) {
+                            sched.markAssertionEntry(resolveTestId(testIdentifier), null);
+                        }
                     }
                     if (staticBefore != null && RewindScheduler.isCheckStaticMutationActive()) {
                         RewindScheduler sched = RewindScheduler.current();

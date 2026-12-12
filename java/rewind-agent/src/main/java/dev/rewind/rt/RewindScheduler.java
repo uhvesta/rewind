@@ -669,6 +669,11 @@ public final class RewindScheduler {
             return false;
         }
         return INTERNAL_THREAD_NAMES.contains(name)
+                || (name.startsWith("rewind-")
+                        && !name.startsWith("rewind-pool-")
+                        && !name.startsWith("rewind-tpe-")
+                        && !"rewind-http-bridge".equals(name)
+                        && !"rewind-httpclient-bridge".equals(name))
                 || "process reaper".equals(name)
                 || name.startsWith("process reaper")
                 || name.startsWith("ByteBuddy")
@@ -8841,7 +8846,7 @@ public final class RewindScheduler {
             if (target == null) {
                 target = threadsById.get(rec.threadId);
             }
-            if ((target == null && pendingExternalAsyncTasks > 0)
+            if ((target == null && (pendingExternalAsyncTasks > 0 || hasActiveHttpServers()))
                     || (target != null
                     && !target.exited
                     && target.status == ThreadStatus.BLOCKED
@@ -8850,7 +8855,8 @@ public final class RewindScheduler {
                     || "httpserver.accept".equals(target.waitingForResource)
                     || "pool.idle".equals(target.waitingForResource)))) {
                 long waitStartNs = System.nanoTime();
-                long maxWaitNs = (config.unmanagedBlockMs > 0L ? config.unmanagedBlockMs : 10_000L) * 1_000_000L;
+                long maxWaitNs = Math.max(5_000L, config.unmanagedBlockMs > 0L ? config.unmanagedBlockMs : 10_000L)
+                        * 1_000_000L;
                 while ((target == null || target.status == ThreadStatus.BLOCKED) && !aborted && !finished) {
                     startPendingExternalIoTasksLocked();
                     try {
@@ -10224,13 +10230,16 @@ public final class RewindScheduler {
                         branchPointsToWrite);
             }
             synchronized (workerResultLock) {
-                if (config.runDir != null) {
+                if (!workerResultWritten) {
+                    if (networkBoundary != null && config.runDir != null) {
+                        networkBoundary.finishRun(config.runDir.toFile());
+                    }
                     RewindJniObserver.writeObservationsIfEnabled(config.runDir);
+                    if (config.workerResultPath != null) {
+                        writeWorkerResultQuietly(config.workerResultPath, result);
+                    }
+                    workerResultWritten = true;
                 }
-                if (config.workerResultPath != null) {
-                    writeWorkerResultQuietly(config.workerResultPath, result);
-                }
-                workerResultWritten = true;
             }
 
             if (poolToShutdown != null) {
@@ -10362,7 +10371,7 @@ public final class RewindScheduler {
     }
 
     public void emergencyShutdownFlush(Throwable cause) {
-        if (workerResultWritten) {
+        if (finished || workerResultWritten) {
             return;
         }
         SessionResult result = null;
@@ -10374,7 +10383,7 @@ public final class RewindScheduler {
         }
         if (locked) {
             try {
-                if (workerResultWritten) {
+                if (finished || workerResultWritten) {
                     return;
                 }
                 if (this.firstBlocker == null) {
@@ -10417,6 +10426,9 @@ public final class RewindScheduler {
                 schedLock.unlock();
             }
         } else {
+            if (finished || workerResultWritten) {
+                return;
+            }
             if (eventLog != null) {
                 try {
                     eventLog.materializeIfDeferred();
@@ -10452,12 +10464,13 @@ public final class RewindScheduler {
         }
 
         synchronized (workerResultLock) {
-            if (workerResultWritten) {
+            if (finished || workerResultWritten) {
                 return;
             }
-            if (config.runDir != null) {
-                RewindJniObserver.writeObservationsIfEnabled(config.runDir);
+            if (networkBoundary != null && config.runDir != null) {
+                networkBoundary.finishRun(config.runDir.toFile());
             }
+            RewindJniObserver.writeObservationsIfEnabled(config.runDir);
             if (config.workerResultPath != null) {
                 writeWorkerResultQuietly(config.workerResultPath, result);
             }
@@ -10465,7 +10478,7 @@ public final class RewindScheduler {
         }
     }
 
-    static boolean isAssertionThrowable(Throwable t) {
+    public static boolean isAssertionThrowable(Throwable t) {
         if (t == null) {
             return false;
         }

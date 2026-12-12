@@ -733,4 +733,76 @@ class Track1HardeningAndLifecycleTest {
             RewindJniObserver.setEnabledForTest(null);
         }
     }
+
+    @Test
+    void jniObserverHonorsJniObserveOutAndSkipsRegistrationWhenDisabled(@TempDir Path dir) throws Exception {
+        String prevOut = System.getProperty("rewind.jniObserveOut");
+        RewindJniObserver.setEnabledForTest(Boolean.TRUE);
+        RewindJniObserver.resetForSession();
+        try {
+            Path customOut = dir.resolve("nested/custom/jni-out.json");
+            Path unusedRunDir = dir.resolve("unused-run-dir");
+            System.setProperty("rewind.jniObserveOut", "  " + customOut.toAbsolutePath() + "  ");
+            RewindJniObserver.onNativeBoundary(
+                    "socket", "java/net/Socket", "connect", "()V", "JniOutTest.java:10");
+
+            RewindJniObserver.writeObservationsIfEnabled(unusedRunDir);
+
+            assertTrue(Files.isRegularFile(customOut), "Expected output at -Drewind.jniObserveOut");
+            assertFalse(Files.exists(unusedRunDir.resolve("jni-observations.json")),
+                    "Should not write to runDir when rewind.jniObserveOut is set");
+            String json = Files.readString(customOut, StandardCharsets.UTF_8);
+            assertTrue(json.contains("\"schemaVersion\": \"rewind-jni-observations/v1\""), json);
+            assertTrue(json.contains("java/net/Socket"), json);
+
+            Files.deleteIfExists(customOut);
+            RewindJniObserver.writeObservationsIfEnabled(null);
+            assertTrue(Files.isRegularFile(customOut),
+                    "Should write to -Drewind.jniObserveOut even when runDir is null");
+        } finally {
+            if (prevOut == null) {
+                System.clearProperty("rewind.jniObserveOut");
+            } else {
+                System.setProperty("rewind.jniObserveOut", prevOut);
+            }
+            RewindJniObserver.resetForSession();
+            RewindJniObserver.setEnabledForTest(null);
+        }
+
+        Path classesDir = dir.resolve("disabled-jni-classes");
+        Map<String, String> sources = new LinkedHashMap<>();
+        sources.put("sample/DisabledJniNativeSample.java",
+                "package sample;\n"
+                + "public class DisabledJniNativeSample {\n"
+                + "    public native void disabledProbeNative();\n"
+                + "}\n");
+        compileSources(classesDir, sources, false);
+
+        RewindJniObserver.setEnabledForTest(Boolean.FALSE);
+        try (TransformingDirClassLoader loader = new TransformingDirClassLoader(
+                classesDir, Track1HardeningAndLifecycleTest.class.getClassLoader())) {
+            loader.loadClass("sample.DisabledJniNativeSample");
+            assertFalse(RewindJniObserver.isDeclaredNative(
+                    "sample/DisabledJniNativeSample", "disabledProbeNative", "()V"),
+                    "Declared native must not be registered when RewindJniObserver is disabled");
+        } finally {
+            RewindJniObserver.setEnabledForTest(null);
+        }
+    }
+
+    @Test
+    void rewindInternalThreadsAllowlistedInIsJvmInternalThread() throws Exception {
+        Method isInternalMethod = RewindScheduler.class.getDeclaredMethod("isJvmInternalThread", String.class);
+        isInternalMethod.setAccessible(true);
+        assertTrue((Boolean) isInternalMethod.invoke(null, "rewind-shutdown-flush"));
+        assertTrue((Boolean) isInternalMethod.invoke(null, "rewind-fault-telemetry-shutdown"));
+        assertTrue((Boolean) isInternalMethod.invoke(null, "rewind-exit-guard"));
+        assertTrue((Boolean) isInternalMethod.invoke(null, "rewind-watchdog"));
+        assertTrue((Boolean) isInternalMethod.invoke(null, "rewind-profile-sampler"));
+
+        assertFalse((Boolean) isInternalMethod.invoke(null, "rewind-pool-1"));
+        assertFalse((Boolean) isInternalMethod.invoke(null, "rewind-tpe-1"));
+        assertFalse((Boolean) isInternalMethod.invoke(null, "rewind-http-bridge"));
+        assertFalse((Boolean) isInternalMethod.invoke(null, "rewind-httpclient-bridge"));
+    }
 }

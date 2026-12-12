@@ -1,8 +1,11 @@
 package dev.rewind.agent;
 
+import com.sun.net.httpserver.HttpServer;
 import dev.rewind.rt.EventLog;
 import dev.rewind.rt.EventLog.CanonicalEvent;
 import dev.rewind.rt.EventLog.EventKind;
+import dev.rewind.rt.RewindHooks;
+import dev.rewind.rt.RewindHttpServerSupport;
 import dev.rewind.rt.RewindNetworkBoundary;
 import dev.rewind.rt.RewindNetworkBoundary.FaultActionKind;
 import dev.rewind.rt.RewindNetworkBoundary.FaultBoundary;
@@ -26,10 +29,12 @@ import java.lang.instrument.IllegalClassFormatException;
 import java.lang.reflect.InvocationTargetException;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.URI;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.net.URLConnection;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
@@ -1467,5 +1472,182 @@ public class NetworkBoundaryAndTurboTest {
         assertEquals(1L, boundary.getTargetCallCount());
         assertEquals(1L, boundary.getFaultMatchCount());
         assertEquals(1L, boundary.getFaultInjectCount());
+    }
+
+    @Test
+    void urlOpenConnectionReplayAndSingleFaultEvaluationWithoutDoubleCounting() throws Exception {
+        // 1. url.openConnection() + getResponseCode() + getInputStream() with REPLAY_RESPONSE
+        String replaySpec = "{"
+                + "\"schemaVersion\":\"rewind-fault-spec/v1\","
+                + "\"rules\":[{"
+                + "  \"boundary\":\"http\","
+                + "  \"authority\":\"nonexistent.invalid:9999\","
+                + "  \"pathOrMethod\":\"/v1/orders\","
+                + "  \"action\":{"
+                + "    \"kind\":\"replay_response\","
+                + "    \"httpStatus\":200,"
+                + "    \"headers\":{\"X-Rewind\":\"open-conn\"},"
+                + "    \"body\":\"{\\\"replayed\\\":true}\""
+                + "  }"
+                + "}]}";
+        RewindNetworkBoundary replayBoundary = new RewindNetworkBoundary(
+                false, null, null, RewindNetworkBoundary.DEFAULT_IDLE_TIMEOUT_NS,
+                RewindNetworkBoundary.parseFaultSpecString(replaySpec), null);
+        RewindNetworkBoundary.setCurrentForSession(replayBoundary);
+        try {
+            URLConnection rawConn = RewindHooks.urlOpenConnection(
+                    new URL("http://nonexistent.invalid:9999/v1/orders"), "Test.java", 10);
+            assertTrue(rawConn instanceof HttpURLConnection);
+            HttpURLConnection conn = (HttpURLConnection) rawConn;
+            assertEquals(200, RewindHttpServerSupport.httpUrlConnectionGetResponseCode(conn, "Test.java", 11));
+            assertEquals("open-conn", conn.getHeaderField("X-Rewind"));
+            try (InputStream is = RewindHttpServerSupport.urlConnectionGetInputStream(conn, "Test.java", 12)) {
+                assertEquals("{\"replayed\":true}", new String(is.readAllBytes(), StandardCharsets.UTF_8));
+            }
+        } finally {
+            RewindNetworkBoundary.setCurrentForSession(null);
+        }
+        assertEquals(1L, replayBoundary.getTargetCallCount());
+        assertEquals(1L, replayBoundary.getFaultMatchCount());
+        assertEquals(1L, replayBoundary.getFaultInjectCount());
+
+        // 2. Thrown fault (STATUS_CODE 503): openConnection does not throw/count; send throws & counts 1
+        String statusSpec = "{"
+                + "\"schemaVersion\":\"rewind-fault-spec/v1\","
+                + "\"rules\":[{"
+                + "  \"boundary\":\"http\","
+                + "  \"authority\":\"127.0.0.1:18080\","
+                + "  \"pathOrMethod\":\"/fail\","
+                + "  \"action\":{\"kind\":\"status_code\",\"code\":\"503\"}"
+                + "}]}";
+        RewindNetworkBoundary statusBoundary = new RewindNetworkBoundary(
+                false, null, null, RewindNetworkBoundary.DEFAULT_IDLE_TIMEOUT_NS,
+                RewindNetworkBoundary.parseFaultSpecString(statusSpec), null);
+        RewindNetworkBoundary.setCurrentForSession(statusBoundary);
+        try {
+            HttpURLConnection conn = (HttpURLConnection) RewindHooks.urlOpenConnection(
+                    new URL("http://127.0.0.1:18080/fail"), "Test.java", 20);
+            assertEquals(0L, statusBoundary.getTargetCallCount());
+            assertEquals(0L, statusBoundary.getFaultMatchCount());
+            assertEquals(0L, statusBoundary.getFaultInjectCount());
+            IOException ex = assertThrows(IOException.class,
+                    () -> RewindHttpServerSupport.httpUrlConnectionGetResponseCode(conn, "Test.java", 21));
+            assertTrue(ex.getMessage().contains("503"));
+        } finally {
+            RewindNetworkBoundary.setCurrentForSession(null);
+        }
+        assertEquals(1L, statusBoundary.getTargetCallCount());
+        assertEquals(1L, statusBoundary.getFaultMatchCount());
+        assertEquals(1L, statusBoundary.getFaultInjectCount());
+
+        // 3. url.openStream() with thrown fault counts 1
+        RewindNetworkBoundary openStreamFailBoundary = new RewindNetworkBoundary(
+                false, null, null, RewindNetworkBoundary.DEFAULT_IDLE_TIMEOUT_NS,
+                RewindNetworkBoundary.parseFaultSpecString(statusSpec), null);
+        RewindNetworkBoundary.setCurrentForSession(openStreamFailBoundary);
+        try {
+            IOException ex = assertThrows(IOException.class,
+                    () -> RewindHttpServerSupport.urlOpenStream(
+                            new URL("http://127.0.0.1:18080/fail"), "Test.java", 25));
+            assertTrue(ex.getMessage().contains("503"));
+        } finally {
+            RewindNetworkBoundary.setCurrentForSession(null);
+        }
+        assertEquals(1L, openStreamFailBoundary.getTargetCallCount());
+        assertEquals(1L, openStreamFailBoundary.getFaultMatchCount());
+        assertEquals(1L, openStreamFailBoundary.getFaultInjectCount());
+
+        // 4. Direct buildFaultThrowable (used by httpClient.sendAsync) records faultInjectCount == 1
+        RewindNetworkBoundary directThrowBoundary = new RewindNetworkBoundary(
+                false, null, null, RewindNetworkBoundary.DEFAULT_IDLE_TIMEOUT_NS,
+                RewindNetworkBoundary.parseFaultSpecString(statusSpec), null);
+        RewindNetworkBoundary.FaultMatchResult directMatch =
+                directThrowBoundary.evaluateFaultMatch("http", "127.0.0.1:18080", "/fail", "Test.java:28");
+        assertNotNull(directMatch);
+        Throwable built = directThrowBoundary.buildFaultThrowable(directMatch);
+        assertTrue(built instanceof IOException);
+        assertEquals(1L, directThrowBoundary.getFaultMatchCount());
+        assertEquals(1L, directThrowBoundary.getFaultInjectCount());
+
+        // 5. DELAY_MS with url.openStream() and url.openConnection() evaluates/sleeps/counts exactly once
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/ok", exchange -> {
+            byte[] body = "ok".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        server.start();
+        try {
+            int port = server.getAddress().getPort();
+            String delaySpec = "{"
+                    + "\"schemaVersion\":\"rewind-fault-spec/v1\","
+                    + "\"rules\":[{"
+                    + "  \"boundary\":\"http\","
+                    + "  \"authority\":\"127.0.0.1:" + port + "\","
+                    + "  \"pathOrMethod\":\"/ok\","
+                    + "  \"action\":{\"kind\":\"delay_ms\",\"delayMs\":25}"
+                    + "}]}";
+
+            final int[] streamSleeps = new int[1];
+            final long[] streamSleptMs = new long[1];
+            RewindNetworkBoundary streamDelayBoundary = new RewindNetworkBoundary(
+                    false, null, null, RewindNetworkBoundary.DEFAULT_IDLE_TIMEOUT_NS,
+                    RewindNetworkBoundary.parseFaultSpecString(delaySpec),
+                    newSleepCountingBridge(streamSleeps, streamSleptMs));
+            RewindNetworkBoundary.setCurrentForSession(streamDelayBoundary);
+            try (InputStream is = RewindHttpServerSupport.urlOpenStream(
+                    new URL("http://127.0.0.1:" + port + "/ok"), "Test.java", 30)) {
+                assertEquals("ok", new String(is.readAllBytes(), StandardCharsets.UTF_8));
+            } finally {
+                RewindNetworkBoundary.setCurrentForSession(null);
+            }
+            assertEquals(1, streamSleeps[0]);
+            assertEquals(25L, streamSleptMs[0]);
+            assertEquals(1L, streamDelayBoundary.getTargetCallCount());
+            assertEquals(1L, streamDelayBoundary.getFaultMatchCount());
+            assertEquals(1L, streamDelayBoundary.getFaultInjectCount());
+
+            final int[] connSleeps = new int[1];
+            final long[] connSleptMs = new long[1];
+            RewindNetworkBoundary connDelayBoundary = new RewindNetworkBoundary(
+                    false, null, null, RewindNetworkBoundary.DEFAULT_IDLE_TIMEOUT_NS,
+                    RewindNetworkBoundary.parseFaultSpecString(delaySpec),
+                    newSleepCountingBridge(connSleeps, connSleptMs));
+            RewindNetworkBoundary.setCurrentForSession(connDelayBoundary);
+            try {
+                HttpURLConnection conn = (HttpURLConnection) RewindHooks.urlOpenConnection(
+                        new URL("http://127.0.0.1:" + port + "/ok"), "Test.java", 40);
+                assertEquals(0, connSleeps[0]);
+                assertEquals(200, RewindHttpServerSupport.httpUrlConnectionGetResponseCode(conn, "Test.java", 41));
+                try (InputStream is = RewindHttpServerSupport.urlConnectionGetInputStream(conn, "Test.java", 42)) {
+                    assertEquals("ok", new String(is.readAllBytes(), StandardCharsets.UTF_8));
+                }
+            } finally {
+                RewindNetworkBoundary.setCurrentForSession(null);
+            }
+            assertEquals(1, connSleeps[0]);
+            assertEquals(25L, connSleptMs[0]);
+            assertEquals(1L, connDelayBoundary.getTargetCallCount());
+            assertEquals(1L, connDelayBoundary.getFaultMatchCount());
+            assertEquals(1L, connDelayBoundary.getFaultInjectCount());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static RewindNetworkBoundary.RuntimeBridge newSleepCountingBridge(
+            final int[] sleeps, final long[] sleptMs) {
+        return new RewindNetworkBoundary.RuntimeBridge() {
+            @Override public long virtualTimeNs() { return sleptMs[0] * 1_000_000L; }
+            @Override public long seed() { return 1L; }
+            @Override public String currentTid() { return "T0"; }
+            @Override public void emitStep(String tid, String op, String loc, String res, String detail) {}
+            @Override public void emitStepLocked(String tid, String op, String loc, String res, String detail) {}
+            @Override public void sleepVirtualMs(long delayMs, String loc) {
+                sleeps[0]++;
+                sleptMs[0] += delayMs;
+            }
+        };
     }
 }

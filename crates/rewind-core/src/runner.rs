@@ -693,6 +693,7 @@ pub(crate) fn check_result_cache(
         || req.forced_step.is_some()
         || req.forced_tid.is_some()
         || req.record_branch_points
+        || !req.perturbations.fault_specs.is_empty()
     {
         return Ok((None, None));
     }
@@ -729,7 +730,7 @@ pub(crate) fn check_result_cache(
     let Some(cached) = cache.get(&cache_key) else {
         return Ok((Some((cache, cache_key)), None));
     };
-    if cached.target_reached == Some(false) {
+    if cached.target_reached == Some(false) || cached.valid_completion == Some(false) {
         return Ok((Some((cache, cache_key)), None));
     }
 
@@ -772,10 +773,10 @@ pub(crate) fn check_result_cache(
         unmanaged_thread_names: None,
         target_reached: cached.target_reached,
         target_name: cached.target_name,
-        target_entry: None,
-        assertion_entry: None,
-        causal_boundary_reached: None,
-        valid_completion: None,
+        target_entry: cached.target_entry,
+        assertion_entry: cached.assertion_entry,
+        causal_boundary_reached: cached.causal_boundary_reached,
+        valid_completion: cached.valid_completion,
         first_blocker: None,
         fault_telemetry: None,
         perturbation_induced: None,
@@ -1311,17 +1312,9 @@ pub(crate) fn finalize_worker_run(
         valid_completion: worker_result.valid_completion,
         first_blocker: worker_result.first_blocker.clone(),
         fault_telemetry: worker_result.fault_telemetry.clone().or_else(|| {
-            crate::fault_spec::FaultTelemetry::read_from_run_dir(&abs_run_dir)
+            crate::schema::FaultTelemetry::read_from_run_dir(&abs_run_dir)
                 .ok()
                 .flatten()
-                .map(|ft| crate::schema::FaultTelemetry {
-                    configured: ft.configured,
-                    target_call_reached: ft.target_call_reached,
-                    fault_matched: ft.fault_matched,
-                    fault_injected: ft.fault_injected,
-                    matched_rules: ft.matched_rules,
-                    observed_calls: ft.observed_calls,
-                })
         }),
         perturbation_induced: None,
         perturbation_kind: None,
@@ -1340,7 +1333,8 @@ pub(crate) fn finalize_worker_run(
         } else {
             None
         };
-        if record.target_reached != Some(false)
+        if req.perturbations.fault_specs.is_empty()
+            && record.target_reached != Some(false)
             && record.valid_completion != Some(false)
             && record.first_blocker.is_none()
             && is_replayable_deterministic_pass(
@@ -1365,6 +1359,10 @@ pub(crate) fn finalize_worker_run(
                 conflict_sites: conflict_sites.clone(),
                 target_reached: record.target_reached,
                 target_name: record.target_name.clone(),
+                target_entry: record.target_entry,
+                assertion_entry: record.assertion_entry,
+                causal_boundary_reached: record.causal_boundary_reached,
+                valid_completion: record.valid_completion,
                 cached_at_utc: Utc::now().to_rfc3339(),
             };
             let _ = cache.put(&entry);
@@ -1516,12 +1514,13 @@ fn execute_single_run_once(
                 let raw_code = status.code().unwrap_or(1);
                 let code = if raw_code == 0 { 1 } else { raw_code };
                 let log_tail = read_worker_log_tail(&prepared.abs_run_dir);
+                let logs_full = read_worker_logs_bounded(&prepared.abs_run_dir);
                 let msg = if log_tail.is_empty() {
                     format!("worker exited with status {raw_code} without .worker_result.json")
                 } else {
                     format!("worker exited with status {raw_code}: {log_tail}")
                 };
-                if crate::schema::looks_like_instrumentation_linkage_corruption(&log_tail) {
+                if crate::schema::looks_like_instrumentation_linkage_corruption(&logs_full) {
                     WorkerResult {
                         status: RunStatus::UnmanagedError,
                         exit_code: code,
@@ -1560,7 +1559,7 @@ fn execute_single_run_once(
                         }),
                         fault_telemetry: None,
                     }
-                } else if crate::schema::looks_like_test_framework_assertion_failure(&log_tail) {
+                } else if crate::schema::looks_like_test_framework_assertion_failure(&logs_full) {
                     WorkerResult {
                         status: RunStatus::Fail,
                         exit_code: code,
@@ -1581,7 +1580,7 @@ fn execute_single_run_once(
                         last_concurrent_step: None,
                         had_unmanaged: false,
                         had_external_io: false,
-                        replayable: Some(true),
+                        replayable: Some(false),
                         unmanaged_threads_observed: None,
                         unmanaged_thread_names: None,
                         target_reached: Some(true),
@@ -1687,6 +1686,42 @@ fn verify_fork_prefix(
         .collect();
     let (_shared, div) = find_schedule_divergence(&parent_prefix, &actual_prefix);
     div
+}
+
+const WORKER_LOG_SCAN_MAX_BYTES: usize = 32 * 1024;
+
+fn read_bounded_log_text(path: &Path, max_bytes: usize) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = File::open(path) else {
+        return String::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return String::new();
+    };
+    let len = meta.len();
+    if len == 0 {
+        return String::new();
+    }
+    let to_read = (len as usize).min(max_bytes);
+    if len > max_bytes as u64 {
+        let _ = file.seek(SeekFrom::End(-(to_read as i64)));
+    }
+    let mut buf = Vec::with_capacity(to_read);
+    if file.take(max_bytes as u64).read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn read_worker_logs_bounded(run_dir: &Path) -> String {
+    let stderr = read_bounded_log_text(&run_dir.join("stderr.log"), WORKER_LOG_SCAN_MAX_BYTES);
+    let stdout = read_bounded_log_text(&run_dir.join("stdout.log"), WORKER_LOG_SCAN_MAX_BYTES);
+    match (stderr.trim().is_empty(), stdout.trim().is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => stderr,
+        (true, false) => stdout,
+        (false, false) => format!("{stderr}\n{stdout}"),
+    }
 }
 
 fn read_log_tail(path: &Path) -> String {
@@ -5684,7 +5719,7 @@ with open(os.path.join(run_dir, ".worker_result.json"), "w") as out:
             assert_eq!(out.record.target_entry, Some(true));
             assert_eq!(out.record.assertion_entry, Some(true));
             assert_eq!(out.record.valid_completion, Some(true));
-            assert_eq!(out.record.replayable, Some(true));
+            assert_eq!(out.record.replayable, Some(false));
             assert_eq!(
                 out.record.failure.as_ref().map(|f| f.kind.as_str()),
                 Some("assertion_failure")
@@ -5747,9 +5782,24 @@ fi
         assert_eq!(tel.matched_rules, vec!["r1".to_string()]);
         assert_eq!(tel.observed_calls, vec!["rpc.Call".to_string()]);
 
-        // Valid completion without blocker IS cached.
+        // Valid completion without blocker IS cached and restores new telemetry fields on hit.
         let out0_hit = execute_single_run_detailed(&store, &TelemetryAdapter, &req0).unwrap();
         assert!(out0_hit.cache_hit);
+        assert_eq!(out0_hit.record.target_entry, Some(true));
+        assert_eq!(out0_hit.record.assertion_entry, Some(true));
+        assert_eq!(out0_hit.record.causal_boundary_reached, Some(true));
+        assert_eq!(out0_hit.record.valid_completion, Some(true));
+
+        // Non-empty fault_specs MUST skip both cache lookup and cache write.
+        let mut req_fault = test_req(RunMode::Check, 0);
+        req_fault.perturbations.fault_specs = vec![crate::fault_spec::parse_inline_fault_rule(
+            "http:api.example.com=status_code:503",
+        )
+        .unwrap()];
+        let out_fault1 = execute_single_run_detailed(&store, &TelemetryAdapter, &req_fault).unwrap();
+        assert!(!out_fault1.cache_hit);
+        let out_fault2 = execute_single_run_detailed(&store, &TelemetryAdapter, &req_fault).unwrap();
+        assert!(!out_fault2.cache_hit);
 
         // valid_completion=false + first_blocker=Some(...) propagates and MUST NOT be cached.
         let req1 = test_req(RunMode::Check, 1);
@@ -5768,5 +5818,120 @@ fi
 
         let out1_second = execute_single_run_detailed(&store, &TelemetryAdapter, &req1).unwrap();
         assert!(!out1_second.cache_hit);
+    }
+
+    #[test]
+    fn missing_worker_result_scans_long_stderr_and_stdout_logs_and_marks_synthesized_unreplayable() {
+        let _no_cache_guard = lock_clear_no_cache();
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        struct ScriptCrashAdapter {
+            script: String,
+        }
+        impl WorkerAdapter for ScriptCrashAdapter {
+            fn build_command(
+                &self,
+                _req: &RunRequest,
+                _run_dir: &Path,
+                _config_path: &Path,
+            ) -> Result<WorkerCommand> {
+                Ok(WorkerCommand {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), self.script.clone()],
+                    env: Vec::new(),
+                    cwd: None,
+                })
+            }
+        }
+
+        // 1. Linkage corruption buried >20 stack lines before end of stderr.log
+        let mut stack_frames = String::new();
+        for i in 0..25 {
+            stack_frames.push_str(&format!("printf '\tat com.example.Frame.m{i}(Frame.java:{i})\\n' >&2\n"));
+        }
+        let linkage_script = format!(
+            "printf 'java.lang.VerifyError: Bad type on operand stack\\n' >&2\n{stack_frames}exit 1\n"
+        );
+        let mut req0 = test_req(RunMode::Check, 0);
+        req0.no_cache = true;
+        let out_linkage = execute_single_run_detailed(
+            &store,
+            &ScriptCrashAdapter {
+                script: linkage_script,
+            },
+            &req0,
+        )
+        .unwrap();
+        assert_eq!(out_linkage.record.status, RunStatus::UnmanagedError);
+        assert_eq!(
+            classify_outcome(&out_linkage.record),
+            OutcomeClass::InstrumentationAbort
+        );
+        assert_eq!(out_linkage.record.replayable, Some(false));
+
+        // 2. AssertionError buried >20 stack lines before end of stderr.log -> TargetFailure, replayable=false
+        let assertion_script = format!(
+            "printf 'java.lang.AssertionError: expected 1 but got 2\\n' >&2\n{stack_frames}exit 1\n"
+        );
+        let mut req1 = test_req(RunMode::Check, 1);
+        req1.no_cache = true;
+        let out_assertion = execute_single_run_detailed(
+            &store,
+            &ScriptCrashAdapter {
+                script: assertion_script,
+            },
+            &req1,
+        )
+        .unwrap();
+        assert_eq!(out_assertion.record.status, RunStatus::Fail);
+        assert_eq!(
+            classify_outcome(&out_assertion.record),
+            OutcomeClass::TargetFailure
+        );
+        assert_eq!(out_assertion.record.replayable, Some(false));
+        assert_eq!(
+            out_assertion.record.failure.as_ref().map(|f| f.kind.as_str()),
+            Some("assertion_failure")
+        );
+
+        // 3. Stdout-only TestNG FAILED line (even with non-empty benign stderr) -> TargetFailure, replayable=false
+        let stdout_testng_script = concat!(
+            "printf 'WARNING: benign stderr notice\\n' >&2\n",
+            "printf 'FAILED: com.example.MyTest.testFoo\\n'\n",
+            "exit 1\n"
+        )
+        .to_string();
+        let mut req2 = test_req(RunMode::Check, 2);
+        req2.no_cache = true;
+        let out_testng = execute_single_run_detailed(
+            &store,
+            &ScriptCrashAdapter {
+                script: stdout_testng_script,
+            },
+            &req2,
+        )
+        .unwrap();
+        assert_eq!(out_testng.record.status, RunStatus::Fail);
+        assert_eq!(classify_outcome(&out_testng.record), OutcomeClass::TargetFailure);
+        assert_eq!(out_testng.record.replayable, Some(false));
+
+        // 4. Generic "Bootstrap FAILED: could not init" must NOT be classified as TargetFailure
+        let bootstrap_script = "printf 'Bootstrap FAILED: could not init\\n' >&2\nexit 1\n".to_string();
+        let mut req3 = test_req(RunMode::Check, 3);
+        req3.no_cache = true;
+        let out_bootstrap = execute_single_run_detailed(
+            &store,
+            &ScriptCrashAdapter {
+                script: bootstrap_script,
+            },
+            &req3,
+        )
+        .unwrap();
+        assert_eq!(out_bootstrap.record.status, RunStatus::HarnessError);
+        assert_eq!(
+            classify_outcome(&out_bootstrap.record),
+            OutcomeClass::HarnessError
+        );
     }
 }

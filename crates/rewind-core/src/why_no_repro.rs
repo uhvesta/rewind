@@ -8,8 +8,10 @@ use crate::schema::{
 use crate::store::{list_runs_across_stores, resolve_store_for_run, RunStore};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
+use std::hash::{Hash, Hasher};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// Environment capsule snapshot captured from an original failing or CI run.
@@ -217,6 +219,15 @@ impl WhyNoReproReport {
             lines.push(format!("blocker: {}", format_blocker_summary(b)));
         }
 
+        if !self.missing_prerequisites.is_empty() {
+            let items: Vec<String> = self
+                .missing_prerequisites
+                .iter()
+                .map(|p| format!("{}({})", p.kind, p.service_hint))
+                .collect();
+            lines.push(format!("missing_prerequisites: {}", items.join(", ")));
+        }
+
         if let Some(ref ft) = self.fault_telemetry {
             if ft.configured && !ft.target_call_reached {
                 lines.push(format!(
@@ -328,6 +339,43 @@ fn is_uncontrolled_callback_event(ev: &CanonicalEvent) -> bool {
     }
     contains_any_ci(&ev.op, EXPLICIT_UNCONTROLLED)
         || contains_any_ci(&ev.detail, EXPLICIT_UNCONTROLLED)
+}
+
+const MAX_PREREQ_LOG_BYTES: usize = 32 * 1024;
+
+fn read_bounded_log(path: &Path, max_bytes: usize) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 || max_bytes == 0 {
+        return None;
+    }
+    if len <= max_bytes as u64 {
+        let mut buf = Vec::with_capacity(len as usize);
+        file.read_to_end(&mut buf).ok()?;
+        if buf.is_empty() {
+            return None;
+        }
+        return Some(String::from_utf8_lossy(&buf).into_owned());
+    }
+    let head_len = max_bytes / 2;
+    let tail_len = max_bytes - head_len;
+    let mut head = vec![0u8; head_len];
+    file.read_exact(&mut head).ok()?;
+    file.seek(SeekFrom::End(-(tail_len as i64))).ok()?;
+    let mut tail = vec![0u8; tail_len];
+    file.read_exact(&mut tail).ok()?;
+    let mut out = String::from_utf8_lossy(&head).into_owned();
+    out.push('\n');
+    out.push_str(&String::from_utf8_lossy(&tail));
+    Some(out)
+}
+
+fn format_opt_stage_bool(val: Option<bool>) -> &'static str {
+    match val {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "unknown",
+    }
 }
 
 fn load_run_artifacts(
@@ -452,9 +500,13 @@ pub fn build_why_no_repro_from_batch(
     let mut max_non_start_events = 0usize;
 
     let mut fault_configured = false;
+    let mut fault_rule_count = 0usize;
     let mut fault_target_call_reached = false;
+    let mut fault_target_call_count = 0u64;
     let mut fault_matched = false;
+    let mut fault_match_count = 0u64;
     let mut fault_injected = false;
+    let mut fault_inject_count = 0u64;
     let mut fault_matched_rules: BTreeSet<String> = BTreeSet::new();
     let mut fault_observed_calls: BTreeSet<String> = BTreeSet::new();
 
@@ -520,9 +572,14 @@ pub fn build_why_no_repro_from_batch(
         if let Some(ft) = &rec.fault_telemetry {
             if ft.configured {
                 fault_configured = true;
+                fault_rule_count = fault_rule_count.max(ft.rule_count);
                 fault_target_call_reached |= ft.target_call_reached;
+                fault_target_call_count =
+                    fault_target_call_count.saturating_add(ft.target_call_count);
                 fault_matched |= ft.fault_matched;
+                fault_match_count = fault_match_count.saturating_add(ft.fault_match_count);
                 fault_injected |= ft.fault_injected;
+                fault_inject_count = fault_inject_count.saturating_add(ft.fault_inject_count);
                 for rule in &ft.matched_rules {
                     if !rule.is_empty() {
                         fault_matched_rules.insert(rule.clone());
@@ -703,9 +760,13 @@ pub fn build_why_no_repro_from_batch(
     let fault_telemetry = if fault_configured {
         Some(FaultTelemetry {
             configured: true,
+            rule_count: fault_rule_count,
             target_call_reached: fault_target_call_reached,
+            target_call_count: fault_target_call_count,
             fault_matched,
+            fault_match_count,
             fault_injected,
+            fault_inject_count,
             matched_rules: fault_matched_rules.into_iter().collect(),
             observed_calls: fault_observed_calls.into_iter().collect(),
         })
@@ -930,22 +991,31 @@ pub fn build_why_no_repro_from_batch(
         format!("rewind guided --seeds 100 -- {target}")
     };
 
+    let stage_flags = format!(
+        "targetEntry={}, assertionEntry={}, causalBoundaryReached={}, validCompletion={}",
+        format_opt_stage_bool(target_executed.target_entry),
+        format_opt_stage_bool(target_executed.assertion_entry),
+        format_opt_stage_bool(target_executed.causal_boundary_reached),
+        format_opt_stage_bool(target_executed.valid_completion),
+    );
     let target_executed_summary = if let Some(ref b) = target_executed.first_blocker {
         format!(
-            "status={}, confidence={}, targetReached={:?}, targetNotReachedRuns={}, blocker=({})",
+            "status={}, confidence={}, targetReached={:?}, targetNotReachedRuns={}, {}, blocker=({})",
             target_executed.status,
             target_executed.confidence,
             target_executed.target_reached,
             target_executed.target_not_reached_runs,
+            stage_flags,
             format_blocker_summary(b)
         )
     } else {
         format!(
-            "status={}, confidence={}, targetReached={:?}, targetNotReachedRuns={}",
+            "status={}, confidence={}, targetReached={:?}, targetNotReachedRuns={}, {}",
             target_executed.status,
             target_executed.confidence,
             target_executed.target_reached,
-            target_executed.target_not_reached_runs
+            target_executed.target_not_reached_runs,
+            stage_flags
         )
     };
 
@@ -1066,6 +1136,7 @@ pub fn build_why_no_repro_from_batch(
         .as_ref()
         .is_some_and(|ft| ft.target_call_reached);
     let mut prereq_corpus = String::new();
+    let mut seen_log_hashes: HashSet<u64> = HashSet::new();
     for rec in records {
         if let Some(ref f) = rec.failure {
             if !f.message.is_empty() {
@@ -1082,6 +1153,20 @@ pub fn build_why_no_repro_from_batch(
                 if !ex.is_empty() {
                     prereq_corpus.push_str(ex);
                     prereq_corpus.push('\n');
+                }
+            }
+        }
+        if let Ok((_, run_dir)) = store.resolve_run(&rec.run_id) {
+            for log_name in ["stderr.log", "stdout.log"] {
+                if let Some(log_text) =
+                    read_bounded_log(&run_dir.join(log_name), MAX_PREREQ_LOG_BYTES)
+                {
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    log_text.hash(&mut hasher);
+                    if seen_log_hashes.insert(hasher.finish()) {
+                        prereq_corpus.push_str(&log_text);
+                        prereq_corpus.push('\n');
+                    }
                 }
             }
         }
@@ -1599,6 +1684,7 @@ mod tests {
             fault_injected: false,
             matched_rules: Vec::new(),
             observed_calls: vec!["http://other.local/health".to_string()],
+            ..Default::default()
         });
         let events = vec![
             make_ev(0, "T0", EventKind::RunStart, "start", "", ""),
@@ -1627,5 +1713,120 @@ mod tests {
 
         let footer = report.render_control_footer();
         assert!(footer.iter().any(|l| l.contains("never reached")));
+    }
+
+    #[test]
+    fn why_no_repro_summary_includes_stage_booleans() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        let mut rec = make_record("stage_01", 1, RunStatus::Pass, 4, "sha256:st1");
+        rec.target_reached = Some(true);
+        rec.target_entry = Some(true);
+        rec.assertion_entry = Some(false);
+        rec.causal_boundary_reached = Some(true);
+        rec.valid_completion = Some(true);
+        write_run_with_artifacts(&store, &rec, &[], None);
+
+        let report = build_why_no_repro_for_run(&store, &rec, None);
+        let summary = &report.diagnostics[0].summary;
+        assert!(summary.contains("targetEntry=true"), "summary={summary}");
+        assert!(summary.contains("assertionEntry=false"), "summary={summary}");
+        assert!(
+            summary.contains("causalBoundaryReached=true"),
+            "summary={summary}"
+        );
+        assert!(
+            summary.contains("validCompletion=true"),
+            "summary={summary}"
+        );
+    }
+
+    #[test]
+    fn why_no_repro_footer_renders_missing_prerequisites_when_present() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        let mut rec = make_record("prereq_footer_01", 1, RunStatus::Fail, 1, "sha256:pf1");
+        rec.failure = Some(crate::schema::FailureInfo {
+            kind: "UnknownHostException".to_string(),
+            message: "java.net.UnknownHostException: consul.internal:8500".to_string(),
+            step: Some(1),
+            thread: Some("T0".to_string()),
+            location: None,
+            deadlock: None,
+            divergence: None,
+        });
+        write_run_with_artifacts(&store, &rec, &[], None);
+
+        let report = build_why_no_repro_for_run(&store, &rec, None);
+        assert!(!report.missing_prerequisites.is_empty());
+        let footer = report.render_control_footer();
+        assert!(
+            footer
+                .iter()
+                .any(|l| l.starts_with("missing_prerequisites: ") && l.contains("consul.internal")),
+            "footer={footer:?}"
+        );
+    }
+
+    #[test]
+    fn inspect_why_no_repro_detects_missing_prerequisite_from_run_logs() {
+        let dir = tempdir().unwrap();
+        let store = RunStore::new(dir.path().join("runs"));
+
+        let rec = make_record("prereq_log_01", 1, RunStatus::Error, 0, "");
+        write_run_with_artifacts(&store, &rec, &[], None);
+        let run_dir = store.root().join("prereq_log_01");
+        fs::write(
+            run_dir.join("stderr.log"),
+            "Caused by: org.postgresql.util.PSQLException: Connection to postgres.local:5432 refused\n",
+        )
+        .unwrap();
+
+        let report = inspect_why_no_repro(
+            Some(store.root()),
+            None,
+            Some("prereq_log_01"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            report
+                .missing_prerequisites
+                .iter()
+                .any(|p| p.kind == crate::prerequisites::PrerequisiteKind::Database
+                    && p.service_hint.contains("postgres.local:5432")),
+            "missing_prerequisites={:?}",
+            report.missing_prerequisites
+        );
+
+        // Also verify stdout.log scanning in batch mode (no run_id filter).
+        let rec2 = make_record("prereq_log_02", 2, RunStatus::Error, 0, "");
+        write_run_with_artifacts(&store, &rec2, &[], None);
+        let run_dir2 = store.root().join("prereq_log_02");
+        fs::write(
+            run_dir2.join("stdout.log"),
+            "Failed to connect to Kafka broker kafka.internal:9092\n",
+        )
+        .unwrap();
+
+        let batch_report = inspect_why_no_repro(
+            Some(store.root()),
+            None,
+            None,
+            Some("com.acme.RaceTest#testTransfer"),
+            None,
+        )
+        .unwrap();
+        assert!(
+            batch_report
+                .missing_prerequisites
+                .iter()
+                .any(|p| p.kind == crate::prerequisites::PrerequisiteKind::MessageBroker),
+            "missing_prerequisites={:?}",
+            batch_report.missing_prerequisites
+        );
     }
 }

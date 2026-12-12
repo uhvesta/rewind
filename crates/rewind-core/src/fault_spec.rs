@@ -1518,50 +1518,7 @@ pub fn build_fault_spec_from_inputs(trace: Option<&str>, capsule: Option<&Capsul
     }
 }
 
-/// Runtime telemetry emitted by the Rewind agent/fault interceptor into `fault-telemetry.json`.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FaultTelemetry {
-    #[serde(default)]
-    pub configured: bool,
-    #[serde(default)]
-    pub rule_count: usize,
-    #[serde(default)]
-    pub target_call_reached: bool,
-    #[serde(default)]
-    pub target_call_count: u64,
-    #[serde(default)]
-    pub fault_matched: bool,
-    #[serde(default)]
-    pub fault_match_count: u64,
-    #[serde(default)]
-    pub fault_injected: bool,
-    #[serde(default)]
-    pub fault_inject_count: u64,
-    #[serde(default)]
-    pub matched_rules: Vec<String>,
-    #[serde(default)]
-    pub observed_calls: Vec<String>,
-}
-
-impl FaultTelemetry {
-    /// Read and deserialize a `FaultTelemetry` JSON file from disk.
-    pub fn read_from_file(path: &Path) -> Result<Self> {
-        let raw = fs::read_to_string(path)
-            .with_context(|| format!("failed to read fault telemetry file {}", path.display()))?;
-        serde_json::from_str(&raw)
-            .with_context(|| format!("invalid fault telemetry file {}", path.display()))
-    }
-
-    /// Read `fault-telemetry.json` from a run directory, returning `Ok(None)` if absent.
-    pub fn read_from_run_dir(run_dir: &Path) -> Result<Option<Self>> {
-        let path = run_dir.join(FAULT_TELEMETRY_FILENAME);
-        if !path.exists() {
-            return Ok(None);
-        }
-        Ok(Some(Self::read_from_file(&path)?))
-    }
-}
+pub use crate::schema::FaultTelemetry;
 
 /// Proof classification for whether a fault boundary was reached, matched, and injected.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

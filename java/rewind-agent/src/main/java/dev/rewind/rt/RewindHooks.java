@@ -2834,11 +2834,18 @@ public final class RewindHooks {
             java.net.URL url, java.net.Proxy proxy, boolean hasProxy, String sourceFile, int line)
             throws java.io.IOException {
         RewindNetworkBoundary net = currentNetBoundary();
+        String loc = fileLoc(sourceFile, line);
         if (RewindScheduler.isExternalBoundaryActive()) {
             RewindScheduler sched = RewindScheduler.current();
             if (sched != null) {
                 String detail = net != null ? net.formatLogicalUrl(url) : String.valueOf(url);
-                sched.onNetworkIo("url.open", fileLoc(sourceFile, line), detail);
+                sched.onNetworkIo("url.open", loc, detail);
+            }
+        }
+        if (net != null) {
+            java.net.HttpURLConnection replayed = net.tryReplayUrlConnection(url, loc);
+            if (replayed != null) {
+                return replayed;
             }
         }
         java.net.URL targetUrl = net != null ? net.translateConnectUrl(url) : url;

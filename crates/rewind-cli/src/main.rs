@@ -1434,6 +1434,9 @@ fn runtime_arg_help_fallback(id: &str) -> Option<&'static str> {
         "agent_jar" => Some("Explicit path to `rewind-agent-all.jar`"),
         "junit" => Some("Launch JVM target via JUnit Platform / JUnitCore test runner"),
         "jvm_args" => Some("Extra JVM option passed to the target process (repeatable)"),
+        "gradle_task" => {
+            Some("Gradle test task name or path (e.g. `integrationTest` or `:app:integrationTest`)")
+        }
         "runner" => Some("Python execution mode (`auto`, `pytest`, or raw `script`)"),
         "preempt_on" => {
             Some("Python scheduler hook granularity (`shared-op`, `line`, or `instruction`)")
@@ -2256,6 +2259,7 @@ mod tests {
                     "--strategy exhaustive --max-preemptions",
                     "--strategy guided",
                     "--shuffle-classpath",
+                    "--gradle-task",
                     "clustering",
                     "starve",
                     "--spurious-wakeups",
@@ -2302,5 +2306,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cli_parses_check_gradle_task_and_enriches_help() {
+        let parsed = RewindUnifiedCli::try_parse_from([
+            "rewind",
+            "check",
+            "--gradle-task",
+            ":app:integrationTest",
+            "--",
+            "com.example.AppTest#testIt",
+        ])
+        .unwrap();
+        match parsed.command {
+            RewindCommand::Check(c) => {
+                assert_eq!(
+                    c.jvm.gradle_task.as_deref(),
+                    Some(":app:integrationTest")
+                );
+            }
+            other => panic!("expected Check command, got {other:?}"),
+        }
+
+        let mut root = cli_command();
+        let check_cmd = root.find_subcommand_mut("check").expect("check subcommand");
+        let help = check_cmd.render_long_help().to_string();
+        assert!(help.contains("--gradle-task"), "help={help}");
     }
 }

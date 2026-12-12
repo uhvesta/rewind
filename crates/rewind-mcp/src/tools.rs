@@ -1323,6 +1323,12 @@ fn compact_check_json(val: &mut Value) {
                             "failure",
                             "targetReached",
                             "targetName",
+                            "signatureMatched",
+                            "matchedSignature",
+                            "perturbationInduced",
+                            "perturbationKind",
+                            "firstBlocker",
+                            "faultTelemetry",
                         ] {
                             if let Some(val) = run_obj.get(k) {
                                 compact.insert(k.to_string(), val.clone());
@@ -2787,6 +2793,160 @@ fi
         assert!(he_runs[0].get("command").is_none());
     }
 
+    #[test]
+    fn compact_check_json_preserves_signature_perturbation_blocker_and_fault_telemetry() {
+        let mut raw = json!({
+            "totalSchedules": 2,
+            "passed": 0,
+            "failed": 2,
+            "signatureMatched": true,
+            "matchedSignature": "assert:boom",
+            "perturbationInduced": false,
+            "perturbationKind": "none",
+            "firstBlocker": {
+                "phase": "before_each",
+                "className": "com.example.BrokenTest",
+                "exceptionType": "java.net.BindException",
+                "message": "Address already in use"
+            },
+            "faultTelemetry": {
+                "configured": true,
+                "ruleCount": 1,
+                "targetCallReached": true,
+                "targetCallCount": 2,
+                "faultMatched": true,
+                "faultMatchCount": 1,
+                "faultInjected": true,
+                "faultInjectCount": 1,
+                "matchedRules": ["http-503"],
+                "observedCalls": ["GET http://orders.internal/v1"]
+            },
+            "retainedPassing": [],
+            "firstFailure": {
+                "runId": "f1",
+                "signatureMatched": true,
+                "matchedSignature": "assert:boom",
+                "perturbationInduced": false,
+                "perturbationKind": "none",
+                "firstBlocker": {
+                    "phase": "before_each",
+                    "message": "Address already in use"
+                },
+                "faultTelemetry": {
+                    "configured": true,
+                    "ruleCount": 1,
+                    "targetCallReached": true,
+                    "targetCallCount": 1,
+                    "faultMatched": true,
+                    "faultMatchCount": 1,
+                    "faultInjected": true,
+                    "faultInjectCount": 1
+                },
+                "command": ["java", "-cp", "huge"]
+            },
+            "failedRuns": [{
+                "runId": "f1",
+                "seed": 1,
+                "status": "fail",
+                "steps": 5,
+                "failure": {"kind": "assertion", "message": "boom"},
+                "targetReached": true,
+                "targetName": "testFlaky",
+                "signatureMatched": true,
+                "matchedSignature": "assert:boom",
+                "perturbationInduced": true,
+                "perturbationKind": "timeout_chaos",
+                "firstBlocker": {
+                    "phase": "before_each",
+                    "message": "Address already in use"
+                },
+                "faultTelemetry": {
+                    "configured": true,
+                    "ruleCount": 1,
+                    "targetCallReached": true,
+                    "targetCallCount": 1,
+                    "faultMatched": true,
+                    "faultMatchCount": 1,
+                    "faultInjected": true,
+                    "faultInjectCount": 1
+                },
+                "command": ["java"]
+            }],
+            "harnessErrorRuns": [{
+                "runId": "he0",
+                "seed": 2,
+                "status": "harness_error",
+                "steps": 0,
+                "failure": {"kind": "agent_error", "message": "clinit"},
+                "targetReached": false,
+                "targetName": "testInit",
+                "signatureMatched": false,
+                "matchedSignature": "none",
+                "perturbationInduced": false,
+                "perturbationKind": "none",
+                "firstBlocker": {
+                    "phase": "clinit",
+                    "className": "com.example.Broken",
+                    "message": "clinit failed"
+                },
+                "faultTelemetry": {
+                    "configured": true,
+                    "ruleCount": 1,
+                    "targetCallReached": false,
+                    "targetCallCount": 0,
+                    "faultMatched": false,
+                    "faultMatchCount": 0,
+                    "faultInjected": false,
+                    "faultInjectCount": 0
+                },
+                "command": ["java"]
+            }]
+        });
+
+        compact_check_json(&mut raw);
+
+        // Top-level fields preserved.
+        assert_eq!(raw["signatureMatched"], true);
+        assert_eq!(raw["matchedSignature"], "assert:boom");
+        assert_eq!(raw["perturbationInduced"], false);
+        assert_eq!(raw["perturbationKind"], "none");
+        assert_eq!(raw["firstBlocker"]["phase"], "before_each");
+        assert_eq!(raw["faultTelemetry"]["configured"], true);
+        assert_eq!(raw["faultTelemetry"]["faultInjectCount"], 1);
+        assert!(raw.get("retainedPassing").is_none());
+
+        // firstFailure fields preserved and command stripped.
+        assert_eq!(raw["firstFailure"]["signatureMatched"], true);
+        assert_eq!(raw["firstFailure"]["matchedSignature"], "assert:boom");
+        assert_eq!(raw["firstFailure"]["perturbationInduced"], false);
+        assert_eq!(raw["firstFailure"]["perturbationKind"], "none");
+        assert_eq!(raw["firstFailure"]["firstBlocker"]["phase"], "before_each");
+        assert_eq!(raw["firstFailure"]["faultTelemetry"]["configured"], true);
+        assert!(raw["firstFailure"].get("command").is_none());
+
+        // Compacted failedRuns preserve all 6 new fields.
+        let fr = &raw["failedRuns"][0];
+        assert_eq!(fr["signatureMatched"], true);
+        assert_eq!(fr["matchedSignature"], "assert:boom");
+        assert_eq!(fr["perturbationInduced"], true);
+        assert_eq!(fr["perturbationKind"], "timeout_chaos");
+        assert_eq!(fr["firstBlocker"]["phase"], "before_each");
+        assert_eq!(fr["faultTelemetry"]["configured"], true);
+        assert_eq!(fr["faultTelemetry"]["targetCallCount"], 1);
+        assert!(fr.get("command").is_none());
+
+        // Compacted harnessErrorRuns preserve all 6 new fields.
+        let hr = &raw["harnessErrorRuns"][0];
+        assert_eq!(hr["signatureMatched"], false);
+        assert_eq!(hr["matchedSignature"], "none");
+        assert_eq!(hr["perturbationInduced"], false);
+        assert_eq!(hr["perturbationKind"], "none");
+        assert_eq!(hr["firstBlocker"]["phase"], "clinit");
+        assert_eq!(hr["faultTelemetry"]["configured"], true);
+        assert_eq!(hr["faultTelemetry"]["targetCallReached"], false);
+        assert!(hr.get("command").is_none());
+    }
+
     #[cfg(unix)]
     static REWIND_BIN_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -3152,6 +3312,7 @@ echo '{{"ok":true}}'
             fault_injected: false,
             matched_rules: vec![],
             observed_calls: vec![],
+            ..Default::default()
         });
         let (_id, run_dir) = store.allocate_run_dir("blk00001").unwrap();
         store.write_run_record(&run_dir, &blocker_rec).unwrap();

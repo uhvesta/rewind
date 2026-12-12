@@ -159,6 +159,14 @@ pub struct CachedPassResult {
     pub target_reached: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_entry: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assertion_entry: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub causal_boundary_reached: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_completion: Option<bool>,
     pub cached_at_utc: String,
 }
 
@@ -588,12 +596,37 @@ mod tests {
             conflict_sites: vec!["Counter.java:42".to_string()],
             target_reached: Some(true),
             target_name: Some("CounterTest#inc".to_string()),
+            target_entry: Some(true),
+            assertion_entry: Some(true),
+            causal_boundary_reached: Some(true),
+            valid_completion: Some(true),
             cached_at_utc: "2026-12-10T00:00:00Z".to_string(),
         };
 
         cache.put(&entry).unwrap();
         assert!(cache.entry_path("abc123").is_file());
         assert_eq!(cache.get("abc123"), Some(entry.clone()));
+
+        // Backward-compat: entries missing the 4 optional telemetry booleans deserialize with None
+        let legacy_json = serde_json::json!({
+            "formatVersion": CACHE_FORMAT_VERSION,
+            "cacheKey": "legacy123",
+            "eventHash": "sha256:deadbeef",
+            "eventCount": 1,
+            "steps": 1,
+            "virtualTimeNs": 0,
+            "cachedAtUtc": "2026-12-10T00:00:00Z"
+        });
+        fs::write(
+            cache.entry_path("legacy123"),
+            serde_json::to_vec(&legacy_json).unwrap(),
+        )
+        .unwrap();
+        let legacy_loaded = cache.get("legacy123").unwrap();
+        assert_eq!(legacy_loaded.target_entry, None);
+        assert_eq!(legacy_loaded.assertion_entry, None);
+        assert_eq!(legacy_loaded.causal_boundary_reached, None);
+        assert_eq!(legacy_loaded.valid_completion, None);
 
         // Mismatched cache_key or format_version or corrupt JSON must return None.
         let mut wrong_version = entry.clone();

@@ -3,6 +3,7 @@ package dev.rewind.rt;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -247,12 +248,24 @@ public final class RewindJniObserver {
     }
 
     public static void writeObservationsIfEnabled(Path runDir) {
-        if (!isEnabled() || runDir == null) {
+        if (!isEnabled()) {
+            return;
+        }
+        String outProp = System.getProperty("rewind.jniObserveOut");
+        Path outPath;
+        if (outProp != null && !outProp.trim().isEmpty()) {
+            outPath = Paths.get(outProp.trim());
+        } else if (runDir != null) {
+            outPath = runDir.resolve("jni-observations.json");
+        } else {
             return;
         }
         try {
-            Files.createDirectories(runDir);
-            RewindCompat.writeUtf8(runDir.resolve("jni-observations.json"), formatObservationsJson());
+            Path parent = outPath.getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
+            RewindCompat.writeUtf8(outPath, formatObservationsJson());
         } catch (IOException ignored) {
         }
     }

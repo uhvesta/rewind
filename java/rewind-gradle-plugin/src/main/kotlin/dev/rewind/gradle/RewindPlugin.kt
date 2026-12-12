@@ -29,6 +29,7 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.IdentityHashMap
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 
@@ -140,16 +141,8 @@ abstract class RewindPlugin @Inject constructor(
     }
 
     private fun forwardUserCliProperties(project: Project, task: org.gradle.process.JavaForkOptions) {
-        val sp = project.gradle.startParameter
-        for ((key, value) in sp.systemPropertiesArgs) {
-            if (isForwardableUserProperty(key)) {
-                appendSystemPropertyJvmArgIfAbsent(task, key, value)
-            }
-        }
-        for ((key, value) in sp.projectProperties) {
-            if (isForwardableUserProperty(key)) {
-                appendSystemPropertyJvmArgIfAbsent(task, key, value)
-            }
+        for ((key, value) in collectForwardableUserProperties(project)) {
+            appendSystemPropertyJvmArgIfAbsent(task, key, value)
         }
     }
 
@@ -232,8 +225,10 @@ abstract class RewindPlugin @Inject constructor(
             val auditConfigIo = resolveBooleanFlag(project, ext.auditConfigIo, "rewind.auditConfigIo")
             val offlineTrap = resolveBooleanFlag(project, ext.offlineTrap, "rewind.offlineTrap")
 
-            project.tasks.withType(Test::class.java).configureEach {
-                forwardUserCliProperties(project, this)
+            if (enabled) {
+                project.tasks.withType(Test::class.java).configureEach {
+                    forwardUserCliProperties(project, this)
+                }
             }
 
             if (workerSeed != null) {
@@ -612,45 +607,38 @@ abstract class RewindPlugin @Inject constructor(
         } else {
             task.testClasspath.setFrom(emptyList<Any>())
         }
+        val precomputedUserProps = collectForwardableUserProperties(project)
+        val targetTestTask = resolveTargetTestTask(project, preferredTestTaskName)
         task.declaredTestInputsFile.set(
             project.layout.buildDirectory.file("reports/rewind/test-inputs/${preferredTestTaskName}.txt")
         )
-        task.declaredTestInputPaths.set(
-            project.providers.provider {
-                val testTask = resolveTargetTestTask(project, preferredTestTaskName)
-                testTask?.inputs?.files?.files?.map { it.absolutePath } ?: emptyList()
-            }
-        )
-        task.jvmArgs.set(
-            project.providers.provider {
-                val testTask = resolveTargetTestTask(project, preferredTestTaskName)
-                val baseArgs = if (testTask == null) {
-                    emptyList()
-                } else {
-                    collectForwardedTestJvmArgs(testTask.allJvmArgs)
+        if (targetTestTask != null) {
+            task.declaredTestInputPaths.set(
+                targetTestTask.inputs.files.elements.map { elems ->
+                    elems.map { it.asFile.absolutePath }
                 }
-                mergeForwardedUserProperties(project, baseArgs)
-            }
-        )
-        task.javaHomeProp.set(
-            project.providers.provider {
-                val testTask = resolveTargetTestTask(project, preferredTestTaskName)
-                val launcherHome = runCatching {
-                    testTask?.javaLauncher?.orNull?.metadata?.installationPath?.asFile?.absolutePath
-                }.getOrNull()
-                if (!launcherHome.isNullOrBlank()) {
-                    launcherHome
+            )
+            val baseArgs = collectForwardedTestJvmArgs(targetTestTask.allJvmArgs)
+            task.jvmArgs.set(mergeForwardedUserProperties(precomputedUserProps, baseArgs))
+            val fallbackJavaHome = runCatching {
+                val exe = targetTestTask.executable?.takeIf { it.isNotBlank() }
+                val exeFile = exe?.let { File(it) }
+                if (exeFile != null && exeFile.parentFile?.name == "bin") {
+                    exeFile.parentFile.parentFile?.absolutePath ?: ""
                 } else {
-                    val exe = testTask?.executable?.takeIf { it.isNotBlank() }
-                    val exeFile = exe?.let { File(it) }
-                    if (exeFile != null && exeFile.parentFile?.name == "bin") {
-                        exeFile.parentFile.parentFile?.absolutePath ?: ""
-                    } else {
-                        ""
-                    }
+                    ""
                 }
-            }
-        )
+            }.getOrDefault("")
+            task.javaHomeProp.set(
+                targetTestTask.javaLauncher
+                    .map { it.metadata.installationPath.asFile.absolutePath }
+                    .orElse(fallbackJavaHome)
+            )
+        } else {
+            task.declaredTestInputPaths.set(emptyList())
+            task.jvmArgs.set(mergeForwardedUserProperties(precomputedUserProps, emptyList()))
+            task.javaHomeProp.set("")
+        }
     }
 
     private fun registerVerificationTasks(
@@ -1493,36 +1481,72 @@ abstract class RewindPlugin @Inject constructor(
             "awt.",
             "apple.",
             "com.sun.",
-            "gradle."
+            "gradle.",
+            "kotlin.",
+            "android.",
+            "signing.",
+            "maven.",
+            "sonatype.",
+            "publish.",
+            "javax.",
+            "http.",
+            "https.",
+            "systemProp."
+        )
+
+        private val SENSITIVE_USER_PROPERTY_SUBSTRINGS = listOf(
+            "password",
+            "secret",
+            "token",
+            "key",
+            "auth"
         )
 
         internal fun isForwardableUserProperty(key: String): Boolean {
             if (key.isBlank()) return false
-            return NON_FORWARDABLE_USER_PROPERTY_PREFIXES.none { key.startsWith(it) }
+            if (NON_FORWARDABLE_USER_PROPERTY_PREFIXES.any { key.startsWith(it) }) return false
+            val lower = key.lowercase(Locale.ROOT)
+            return SENSITIVE_USER_PROPERTY_SUBSTRINGS.none { lower.contains(it) }
+        }
+
+        internal fun collectForwardableUserProperties(project: Project): List<Pair<String, String>> {
+            val sp = project.gradle.startParameter
+            val collected = ArrayList<Pair<String, String>>(
+                sp.systemPropertiesArgs.size + sp.projectProperties.size
+            )
+            for ((key, value) in sp.systemPropertiesArgs) {
+                if (isForwardableUserProperty(key)) {
+                    collected.add(key to value)
+                }
+            }
+            for ((key, value) in sp.projectProperties) {
+                if (isForwardableUserProperty(key)) {
+                    collected.add(key to value)
+                }
+            }
+            return collected
         }
 
         internal fun mergeForwardedUserProperties(
-            project: Project,
+            forwardedProperties: List<Pair<String, String>>,
             baseArgs: List<String>
         ): List<String> {
             val out = LinkedHashSet<String>(baseArgs)
-            fun addIfAbsent(key: String, value: String) {
-                if (!isForwardableUserProperty(key)) return
+            for ((key, value) in forwardedProperties) {
+                if (!isForwardableUserProperty(key)) continue
                 val prefix = "-D$key="
                 val bare = "-D$key"
                 if (out.none { it.startsWith(prefix) || it == bare }) {
                     out.add("$prefix$value")
                 }
             }
-            val sp = project.gradle.startParameter
-            for ((key, value) in sp.systemPropertiesArgs) {
-                addIfAbsent(key, value)
-            }
-            for ((key, value) in sp.projectProperties) {
-                addIfAbsent(key, value)
-            }
             return out.toList()
         }
+
+        internal fun mergeForwardedUserProperties(
+            project: Project,
+            baseArgs: List<String>
+        ): List<String> = mergeForwardedUserProperties(collectForwardableUserProperties(project), baseArgs)
 
         internal fun resolveEffectiveSettings(project: Project, ext: RewindExtension): RewindEffectiveSettings {
             val propTier = localOrGradleProperty(project, "rewind.tier")?.trim()?.takeIf { it.isNotEmpty() }

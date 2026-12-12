@@ -160,7 +160,8 @@ final class JUnit4Invoker {
         AtomicBoolean targetStarted = new AtomicBoolean(false);
         Map<Description, StateSnapshot> snapshots = checkStateLeak ? new ConcurrentHashMap<>() : null;
         Map<Description, RewindStaticMutationTracker.Snapshot> staticSnapshots = new ConcurrentHashMap<>();
-        Set<Description> failedDescs = checkStateLeak ? ConcurrentHashMap.newKeySet() : null;
+        Set<Description> failedDescs = ConcurrentHashMap.newKeySet();
+        Set<Description> assumptionFailedDescs = ConcurrentHashMap.newKeySet();
         core.addListener(new RunListener() {
             @Override
             public void testStarted(Description description) {
@@ -190,21 +191,37 @@ final class JUnit4Invoker {
             @Override
             public void testFailure(Failure failure) {
                 if (failure != null) {
-                    if (failedDescs != null && failure.getDescription() != null) {
+                    if (failure.getDescription() != null) {
                         failedDescs.add(failure.getDescription());
                     }
+                    Throwable err = failure.getException();
                     RewindScheduler sched = RewindScheduler.current();
-                    if (sched != null) {
+                    if (sched != null && RewindScheduler.isAssertionThrowable(err)) {
                         String testId = failure.getDescription() != null
                                 ? resolveTestId(failure.getDescription())
                                 : "";
-                        sched.markAssertionEntry(testId, failure.getException());
+                        sched.markAssertionEntry(testId, err);
                     }
                 }
             }
 
             @Override
+            public void testAssumptionFailure(Failure failure) {
+                if (failure != null && failure.getDescription() != null) {
+                    assumptionFailedDescs.add(failure.getDescription());
+                }
+            }
+
+            @Override
             public void testFinished(Description description) {
+                if (description != null && description.isTest()
+                        && !failedDescs.contains(description)
+                        && !assumptionFailedDescs.contains(description)) {
+                    RewindScheduler sched = RewindScheduler.current();
+                    if (sched != null) {
+                        sched.markAssertionEntry(resolveTestId(description), null);
+                    }
+                }
                 RewindStaticMutationTracker.Snapshot staticBefore = description.isTest()
                         ? staticSnapshots.remove(description)
                         : null;
@@ -227,7 +244,7 @@ final class JUnit4Invoker {
                         if (sched != null) {
                             sched.recordStateLeak(description.getDisplayName(), diff);
                         }
-                        if (failedDescs != null && !failedDescs.contains(description)) {
+                        if (!failedDescs.contains(description)) {
                             leakFailure.compareAndSet(null, new AssertionError(
                                     "State leak detected after " + description.getDisplayName() + ": " + diff));
                         }

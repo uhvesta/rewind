@@ -1212,6 +1212,9 @@ public final class RewindRunner {
                 if (status != 0) {
                     throw new AssertionError("org.testng.TestNG exited with status " + status);
                 }
+                if (sched != null) {
+                    sched.markAssertionEntry(testId, null);
+                }
                 ok = true;
                 return;
             }
@@ -1220,18 +1223,28 @@ public final class RewindRunner {
                 Object res = runMethod.invoke(null, (Object) args);
                 if (Boolean.FALSE.equals(res)) {
                     AssertionError err = new AssertionError("ScalaTest runner reported test failure");
-                    if (sched != null) {
+                    if (sched != null && RewindScheduler.isAssertionThrowable(err)) {
                         sched.markAssertionEntry(testId, err);
                     }
                     throw err;
+                }
+                if (sched != null) {
+                    sched.markAssertionEntry(testId, null);
                 }
                 ok = true;
                 return;
             }
             mainMethod.invoke(null, (Object) args);
+            if (sched != null) {
+                sched.markAssertionEntry(testId, null);
+            }
             ok = true;
         } catch (InvocationTargetException ite) {
-            throw unwrap(ite);
+            Throwable unwrapped = unwrap(ite);
+            if (sched != null && RewindScheduler.isAssertionThrowable(unwrapped)) {
+                sched.markAssertionEntry(testId, unwrapped);
+            }
+            throw unwrapped;
         } finally {
             if (startedHere) {
                 sched.markTargetEnd(testId, ok);
@@ -1417,15 +1430,18 @@ public final class RewindRunner {
             Object res = runMethod.invoke(null, (Object) runnerArgs.toArray(new String[0]));
             if (Boolean.FALSE.equals(res)) {
                 AssertionError err = new AssertionError("ScalaTest runner reported test failure for " + testId);
-                if (sched != null) {
+                if (sched != null && RewindScheduler.isAssertionThrowable(err)) {
                     sched.markAssertionEntry(testId, err);
                 }
                 throw err;
             }
+            if (sched != null) {
+                sched.markAssertionEntry(testId, null);
+            }
             ok = true;
         } catch (InvocationTargetException ite) {
             Throwable unwrapped = unwrap(ite);
-            if (sched != null) {
+            if (sched != null && RewindScheduler.isAssertionThrowable(unwrapped)) {
                 sched.markAssertionEntry(testId, unwrapped);
             }
             throw unwrapped;
@@ -1533,9 +1549,12 @@ public final class RewindRunner {
             }
             try {
                 testMethod.invoke(instance);
+                if (sched != null) {
+                    sched.markAssertionEntry(testId, null);
+                }
             } catch (Throwable t) {
                 Throwable unwrapped = unwrap(t);
-                if (sched != null) {
+                if (sched != null && RewindScheduler.isAssertionThrowable(unwrapped)) {
                     sched.markAssertionEntry(testId, unwrapped);
                 }
                 throw unwrapped;
