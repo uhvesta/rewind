@@ -224,6 +224,7 @@ public final class RewindHttpServerSupport {
         }
 
         private void workerLoop() {
+            boolean waitedForThisTask = false;
             while (!stopped && RewindScheduler.isActive()) {
                 Runnable next;
                 long seenSeq;
@@ -242,9 +243,13 @@ public final class RewindHttpServerSupport {
                     bridgeLock.unlock();
                 }
                 if (next == null) {
-                    session.awaitHttpExchange(enqueueSeq, seenSeq, "httpserver.accept");
+                    waitedForThisTask = session.awaitHttpExchange(enqueueSeq, seenSeq, "httpserver.accept");
                     continue;
                 }
+                if (!waitedForThisTask) {
+                    session.recordHttpExchangeAcceptStep("httpserver.accept");
+                }
+                waitedForThisTask = false;
                 try {
                     if (delegate != null) {
                         delegate.execute(next);

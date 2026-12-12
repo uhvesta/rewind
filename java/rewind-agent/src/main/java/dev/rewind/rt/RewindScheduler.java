@@ -6103,18 +6103,18 @@ public final class RewindScheduler {
         }
     }
 
-    public void awaitHttpExchange(java.util.concurrent.atomic.AtomicLong enqueueSeq, long seenSeq, String loc) {
-        if (!active) return;
+    public boolean awaitHttpExchange(java.util.concurrent.atomic.AtomicLong enqueueSeq, long seenSeq, String loc) {
+        if (!active) return false;
         schedLock.lock();
         try {
             ThreadState me = requireManagedThreadLocked();
-            if (me == null) return;
+            if (me == null) return false;
             checkAbortedLocked();
             if (!httpBridgeWorkers.contains(me)) {
                 httpBridgeWorkers.add(me);
             }
             if (enqueueSeq.get() != seenSeq || aborted || finished) {
-                return;
+                return false;
             }
             me.status = ThreadStatus.BLOCKED;
             me.hasTimeout = false;
@@ -6124,6 +6124,23 @@ public final class RewindScheduler {
             } finally {
                 me.waitingForResource = null;
             }
+            return true;
+        } finally {
+            schedLock.unlock();
+        }
+    }
+
+    public void recordHttpExchangeAcceptStep(String loc) {
+        if (!active) return;
+        schedLock.lock();
+        try {
+            ThreadState me = requireManagedThreadLocked();
+            if (me == null) return;
+            checkAbortedLocked();
+            if (!httpBridgeWorkers.contains(me)) {
+                httpBridgeWorkers.add(me);
+            }
+            yieldPointLocked(me, EventKind.SYNC_BLOCK, "httpserver.accept", loc, "", "", ScheduleCodec.KIND_YIELD);
         } finally {
             schedLock.unlock();
         }
