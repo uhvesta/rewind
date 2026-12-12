@@ -6171,10 +6171,41 @@ public final class RewindScheduler {
             if (inFlightHttpExchanges > 0) {
                 inFlightHttpExchanges--;
             }
+            if (inFlightHttpExchanges == 0
+                    && deferredHttpClientWaiters.isEmpty()
+                    && hasBlockedExternalIoWaiterLocked()
+                    && !aborted
+                    && !finished) {
+                long deadlineNs = System.nanoTime() + 200_000_000L;
+                while (inFlightHttpExchanges == 0
+                        && deferredHttpClientWaiters.isEmpty()
+                        && hasBlockedExternalIoWaiterLocked()
+                        && !aborted
+                        && !finished) {
+                    long remainingNs = deadlineNs - System.nanoTime();
+                    if (remainingNs <= 0L) {
+                        break;
+                    }
+                    try {
+                        externalIoCond.awaitNanos(Math.min(remainingNs, 2_000_000L));
+                    } catch (InterruptedException ignored) {
+                        break;
+                    }
+                }
+            }
             flushCooperativeHttpClientWaitersLocked();
         } finally {
             schedLock.unlock();
         }
+    }
+
+    private boolean hasBlockedExternalIoWaiterLocked() {
+        for (ThreadState ts : threadsById.values()) {
+            if (!ts.exited && ts.status == ThreadStatus.BLOCKED && "external.io".equals(ts.waitingForResource)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public void flushCooperativeHttpClientWaiters() {

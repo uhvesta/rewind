@@ -564,9 +564,7 @@ public final class RewindHttpServerSupport {
             shutdownAndJoinBridgeExecutor(st.bridgeExecutor, sched);
         }
         try {
-            invokeReflect(httpServerStopMethod, server, delay);
-        } catch (Throwable t) {
-            throw rethrowUnchecked(t);
+            stopServerBounded(server, delay);
         } finally {
             RewindNetworkBoundary net = currentNetBoundary();
             if (net != null && physPort > 0) {
@@ -756,10 +754,7 @@ public final class RewindHttpServerSupport {
             int physPort = getPhysicalServerPort(st.server);
             shutdownAndJoinBridgeExecutor(st.bridgeExecutor, sched);
             if (st.started && httpServerStopMethod != null) {
-                try {
-                    invokeReflect(httpServerStopMethod, st.server, 0);
-                } catch (Throwable ignored) {
-                }
+                stopServerBounded(st.server, 0);
             }
             if (net != null && physPort > 0) {
                 net.releaseBoundPort(physPort);
@@ -793,6 +788,26 @@ public final class RewindHttpServerSupport {
             } else {
                 wt.join(2000L);
             }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void stopServerBounded(Object server, int delay) {
+        if (server == null || httpServerStopMethod == null) {
+            return;
+        }
+        RewindThread stopper = new RewindThread(() -> {
+            try {
+                invokeReflect(httpServerStopMethod, server, delay);
+            } catch (Throwable ignored) {
+            }
+        }, "rewind-httpserver-stop");
+        stopper.setDaemon(true);
+        stopper.setInternalJvmBypass(true);
+        stopper.start();
+        try {
+            stopper.join(Math.max(2000L, Math.max(0, delay) * 1000L + 1000L));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
